@@ -19,6 +19,9 @@ pub const DEFAULT_HANGAR_POLL_MS: u64 = 1_000;
 /// Default minimum `Tab` hold time before capturing a scoreboard screenshot.
 pub const DEFAULT_TAB_HOLD_MS: u64 = 180;
 
+/// Default public GitHub repository slug (`owner/repo`) hosting signed releases.
+pub const DEFAULT_UPDATE_GITHUB_REPO: &str = "Irenid/wtbot-overlay";
+
 /// Selected overlay rendering backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -217,7 +220,7 @@ impl Default for UpdaterSection {
         Self {
             check_on_startup: true,
             auto_apply_in_hangar: false,
-            github_repo: String::new(),
+            github_repo: DEFAULT_UPDATE_GITHUB_REPO.to_owned(),
         }
     }
 }
@@ -443,6 +446,7 @@ mod tests {
         assert_eq!(parsed.war_thunder.battle_poll_ms, DEFAULT_BATTLE_POLL_MS);
         assert_eq!(parsed.overlay.backend, OverlayBackend::Auto);
         assert_eq!(parsed.capture.tab_hold_ms, DEFAULT_TAB_HOLD_MS);
+        assert_eq!(parsed.updater.github_repo, DEFAULT_UPDATE_GITHUB_REPO);
     }
 
     #[test]

@@ -12,6 +12,29 @@ use sha2::{Digest, Sha256};
 /// Current binary version compiled from Cargo workspace metadata.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Embedded Ed25519 public verifying key (32 bytes lowercase hex) for official signed releases.
+pub const DEFAULT_RELEASE_PUBKEY_HEX: &str =
+    "ed7e18a37f33cb6345a90c4c314eaee3c6d07dc05ea88896da0ac71c77a684f7";
+
+/// Decodes a 64-character hex-encoded Ed25519 verifying key into raw 32 bytes.
+pub fn parse_ed25519_pubkey_hex(hex: &str) -> Option<[u8; 32]> {
+    let trimmed = hex.trim();
+    if trimmed.len() != 64 {
+        return None;
+    }
+    let (chunks, remainder) = trimmed.as_bytes().as_chunks::<2>();
+    if chunks.len() != 32 || !remainder.is_empty() {
+        return None;
+    }
+    let mut out = [0_u8; 32];
+    for (slot, chunk) in out.iter_mut().zip(chunks) {
+        let pair = std::str::from_utf8(chunk).ok()?;
+        *slot = u8::from_str_radix(pair, 16).ok()?;
+    }
+    VerifyingKey::from_bytes(&out).ok()?;
+    Some(out)
+}
+
 /// Outcome of comparing installed version against signed `manifest.json` and server policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateDecision {
@@ -338,6 +361,15 @@ mod tests {
     }
 
     #[test]
+    fn embedded_release_pubkey_is_valid_ed25519_key() {
+        let bytes = parse_ed25519_pubkey_hex(DEFAULT_RELEASE_PUBKEY_HEX)
+            .expect("embedded Ed25519 public key must parse");
+        VerifyingKey::from_bytes(&bytes).expect("embedded key must be a valid Ed25519 point");
+        assert!(parse_ed25519_pubkey_hex("short").is_none());
+        assert!(parse_ed25519_pubkey_hex(&"zz".repeat(32)).is_none());
+    }
+
+    #[test]
     fn ed25519_signature_verification_accepts_valid_and_rejects_tampered() {
         let signing = SigningKey::from_bytes(&[7_u8; 32]);
         let verifying_bytes = signing.verifying_key().to_bytes();
@@ -357,6 +389,41 @@ mod tests {
         let mut tampered = manifest_json.to_vec();
         tampered[15] = b'9';
         assert!(verify_manifest_signature(&tampered, &sig.to_bytes(), &verifying_bytes).is_err());
+    }
+
+    #[test]
+    fn verifies_openssl_pkeyutl_rawin_signature_vector() {
+        // Test vector generated offline with an ephemeral OpenSSL ED25519 key via
+        // `openssl pkeyutl -sign -rawin` and `openssl pkey -pubout -outform DER` (last 32 bytes),
+        // matching the exact signing pipeline in `.github/workflows/release.yml`.
+        let pubkey = parse_ed25519_pubkey_hex(
+            "23e5b62017e933bea004db06a71b7acebab7729a9741cd3336d26bb3a2eba0f9",
+        )
+        .expect("valid test pubkey");
+        let sig_hex = concat!(
+            "9d2de2a9e6530df1e2ee268dc866241d18770586f773f464a2482d6dac95f080",
+            "41750003ea38fc005728ce847d72529cea891b54e7ee9cc6feaf751ed0ce590e"
+        );
+        let mut sig = [0_u8; 64];
+        for (slot, chunk) in sig.iter_mut().zip(sig_hex.as_bytes().as_chunks::<2>().0) {
+            *slot = u8::from_str_radix(std::str::from_utf8(chunk).expect("ascii"), 16)
+                .expect("hex byte");
+        }
+        let manifest_bytes = concat!(
+            "{\n",
+            "  \"version\": \"0.1.0\",\n",
+            "  \"minProtocolVersion\": 1,\n",
+            "  \"releasedAt\": \"2026-12-15T00:00:00Z\",\n",
+            "  \"notes\": \"Release v0.1.0\",\n",
+            "  \"targets\": {}\n",
+            "}\n"
+        )
+        .as_bytes();
+
+        let verified = verify_manifest_signature(manifest_bytes, &sig, &pubkey)
+            .expect("OpenSSL rawin signature must verify with ed25519-dalek");
+        assert_eq!(verified.version, "0.1.0");
+        assert_eq!(verified.min_protocol_version, 1);
     }
 
     #[tokio::test]

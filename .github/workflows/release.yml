@@ -9,8 +9,81 @@ permissions:
   contents: write
 
 jobs:
+  validate:
+    name: validate tag & signing key
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify tag matches Cargo.toml workspace version
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+          import tomllib
+
+          tag = os.environ["TAG"]
+          if not re.fullmatch(r"v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", tag):
+              sys.exit(f"Release tag {tag!r} must follow vMAJOR.MINOR.PATCH")
+
+          expected = tag[1:]
+          with open("Cargo.toml", "rb") as f:
+              actual = tomllib.load(f)["workspace"]["package"]["version"]
+
+          if actual != expected:
+              sys.exit(
+                  f"Cargo.toml [workspace.package].version ({actual!r}) does not match tag {tag!r}"
+              )
+
+          print(f"Tag {tag} matches Cargo.toml version {actual}")
+          PY
+      - name: Verify OVERLAY_RELEASE_SIGNING_KEY matches embedded public key
+        shell: bash
+        env:
+          OVERLAY_RELEASE_SIGNING_KEY: ${{ secrets.OVERLAY_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${OVERLAY_RELEASE_SIGNING_KEY}" ]; then
+            echo "OVERLAY_RELEASE_SIGNING_KEY secret is not configured in repository Actions secrets." >&2
+            exit 1
+          fi
+          if [[ "${OVERLAY_RELEASE_SIGNING_KEY}" != *"BEGIN PRIVATE KEY"* ]]; then
+            echo "OVERLAY_RELEASE_SIGNING_KEY must contain the PEM private key (ed25519-release.pem)." >&2
+            exit 1
+          fi
+
+          KEY_FILE=$(mktemp)
+          trap 'rm -f "$KEY_FILE"' EXIT
+          chmod 600 "$KEY_FILE"
+          printf '%s\n' "${OVERLAY_RELEASE_SIGNING_KEY}" | tr -d '\r' > "$KEY_FILE"
+
+          ACTUAL_PUBKEY=$(
+            openssl pkey -in "$KEY_FILE" -pubout -outform DER |
+            python3 -c 'import sys; d = sys.stdin.buffer.read(); assert len(d) == 44, f"expected 44-byte SPKI DER, got {len(d)}"; print(d[-32:].hex())'
+          )
+          EXPECTED_PUBKEY=$(
+            python3 -c '
+          import re, sys
+          src = open("crates/overlay-net/src/updater.rs", encoding="utf-8").read()
+          m = re.search(r"pub const DEFAULT_RELEASE_PUBKEY_HEX:\s*&str\s*=\s*\"([0-9a-fA-F]{64})\";", src)
+          if not m:
+              sys.exit("DEFAULT_RELEASE_PUBKEY_HEX not found in crates/overlay-net/src/updater.rs")
+          print(m.group(1).lower())
+          '
+          )
+
+          if [ "$ACTUAL_PUBKEY" != "$EXPECTED_PUBKEY" ]; then
+            echo "Ed25519 secret key public part (${ACTUAL_PUBKEY}) does not match embedded DEFAULT_RELEASE_PUBKEY_HEX (${EXPECTED_PUBKEY})." >&2
+            exit 1
+          fi
+          echo "Signing key matches embedded Ed25519 public key (${ACTUAL_PUBKEY})."
+
   build:
     name: build (${{ matrix.target_id }})
+    needs: [validate]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -42,7 +115,7 @@ jobs:
 
   publish:
     name: sign manifest & publish release
-    needs: [build]
+    needs: [validate, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -50,42 +123,93 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
-      - name: Generate SHA256SUMS and manifest.json
+      - name: Generate SHA256SUMS.txt and manifest.json
         shell: bash
         env:
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           cd artifacts
-          sha256sum wtbot-overlay-* > SHA256SUMS.txt
-          WIN_SHA=$(sha256sum wtbot-overlay-windows-x86_64.exe | awk '{print $1}')
-          LIN_SHA=$(sha256sum wtbot-overlay-linux-x86_64 | awk '{print $1}')
-          VERSION="${TAG#v}"
-          NOW=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-          cat > manifest.json <<EOF
-          {
-            "version": "${VERSION}",
-            "minProtocolVersion": 1,
-            "releasedAt": "${NOW}",
-            "notes": "Release ${TAG}",
-            "targets": {
-              "windows-x86_64": {
-                "url": "https://github.com/${REPO}/releases/download/${TAG}/wtbot-overlay-windows-x86_64.exe",
-                "sha256": "${WIN_SHA}"
+          sha256sum wtbot-overlay-windows-x86_64.exe wtbot-overlay-linux-x86_64 > SHA256SUMS.txt
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          version = tag.removeprefix("v")
+
+          def sha256_file(path: str) -> str:
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          manifest = {
+              "version": version,
+              "minProtocolVersion": 1,
+              "releasedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "notes": f"Release {tag}",
+              "targets": {
+                  "windows-x86_64": {
+                      "url": f"https://github.com/{repo}/releases/download/{tag}/wtbot-overlay-windows-x86_64.exe",
+                      "sha256": sha256_file("wtbot-overlay-windows-x86_64.exe"),
+                  },
+                  "linux-x86_64": {
+                      "url": f"https://github.com/{repo}/releases/download/{tag}/wtbot-overlay-linux-x86_64",
+                      "sha256": sha256_file("wtbot-overlay-linux-x86_64"),
+                  },
               },
-              "linux-x86_64": {
-                "url": "https://github.com/${REPO}/releases/download/${TAG}/wtbot-overlay-linux-x86_64",
-                "sha256": "${LIN_SHA}"
-              }
-            }
           }
-          EOF
-          # Stage 4: sign manifest.json with Ed25519 private key from secrets.OVERLAY_RELEASE_SIGNING_KEY
-          # producing manifest.json.sig verified by overlay-net::updater.
+
+          with open("manifest.json", "w", encoding="utf-8", newline="\n") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          PY
+      - name: Sign manifest.json with Ed25519
+        shell: bash
+        env:
+          OVERLAY_RELEASE_SIGNING_KEY: ${{ secrets.OVERLAY_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          KEY_FILE=$(mktemp)
+          PUB_FILE=$(mktemp)
+          trap 'rm -f "$KEY_FILE" "$PUB_FILE"' EXIT
+          chmod 600 "$KEY_FILE"
+          printf '%s\n' "${OVERLAY_RELEASE_SIGNING_KEY}" | tr -d '\r' > "$KEY_FILE"
+
+          openssl pkeyutl -sign \
+            -inkey "$KEY_FILE" \
+            -rawin \
+            -in artifacts/manifest.json \
+            -out artifacts/manifest.json.sig
+
+          SIG_SIZE=$(wc -c < artifacts/manifest.json.sig)
+          if [ "$SIG_SIZE" -ne 64 ]; then
+            echo "Expected 64-byte Ed25519 signature, got ${SIG_SIZE} bytes" >&2
+            exit 1
+          fi
+
+          openssl pkey -in "$KEY_FILE" -pubout -out "$PUB_FILE"
+          openssl pkeyutl -verify \
+            -pubin \
+            -inkey "$PUB_FILE" \
+            -rawin \
+            -in artifacts/manifest.json \
+            -sigfile artifacts/manifest.json.sig
+          echo "Signed and verified artifacts/manifest.json.sig (64 bytes)."
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
-            artifacts/wtbot-overlay-*
+            artifacts/wtbot-overlay-windows-x86_64.exe
+            artifacts/wtbot-overlay-linux-x86_64
             artifacts/SHA256SUMS.txt
             artifacts/manifest.json
+            artifacts/manifest.json.sig

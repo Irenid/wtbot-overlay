@@ -30,9 +30,9 @@ use overlay_net::sync::{
     InitialBattleContext, TabUploadJob, run_sync_loop, should_attempt_tab_capture,
 };
 use overlay_net::updater::{
-    CURRENT_VERSION, UpdateDecision, cleanup_old_binary, current_target_key,
-    download_and_replace_binary, evaluate_update, fetch_signed_manifest, is_install_dir_writable,
-    resolve_replaceable_binary_path,
+    CURRENT_VERSION, DEFAULT_RELEASE_PUBKEY_HEX, UpdateDecision, cleanup_old_binary,
+    current_target_key, download_and_replace_binary, evaluate_update, fetch_signed_manifest,
+    is_install_dir_writable, parse_ed25519_pubkey_hex, resolve_replaceable_binary_path,
 };
 use overlay_net::wt8111_poller::{Wt8111Event, probe_once, run_wt8111_poller};
 use tokio::sync::{Mutex, mpsc, watch};
@@ -177,18 +177,14 @@ fn device_hostname() -> String {
 }
 
 fn parse_release_pubkey() -> Option<[u8; 32]> {
-    // Public Ed25519 release signing key (32 bytes hex). Optional env override for custom forks.
-    let hex = std::env::var("WTBOT_OVERLAY_PUBKEY_HEX").ok()?;
-    let trimmed = hex.trim();
-    if trimmed.len() != 64 {
-        return None;
+    // Optional env override for custom forks; otherwise use the embedded official release key.
+    if let Ok(hex) = std::env::var("WTBOT_OVERLAY_PUBKEY_HEX") {
+        let trimmed = hex.trim();
+        if !trimmed.is_empty() {
+            return parse_ed25519_pubkey_hex(trimmed);
+        }
     }
-    let mut out = [0_u8; 32];
-    for (idx, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let pair = std::str::from_utf8(chunk).ok()?;
-        out[idx] = u8::from_str_radix(pair, 16).ok()?;
-    }
-    Some(out)
+    parse_ed25519_pubkey_hex(DEFAULT_RELEASE_PUBKEY_HEX)
 }
 
 async fn run_probe_8111(local_api_url: &str) -> ExitCode {

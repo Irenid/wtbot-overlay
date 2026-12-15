@@ -69,4 +69,4 @@ check_on_startup = true
 # Never restarts during an active battle; prompts or applies on next hangar start.
 auto_apply_in_hangar = false
 # Public GitHub repository slug ("owner/repo") hosting signed releases.
-github_repo = ""
+github_repo = "Irenid/wtbot-overlay"
