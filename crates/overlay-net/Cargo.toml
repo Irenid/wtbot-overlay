@@ -1,0 +1,23 @@
+[package]
+name = "overlay-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Async 127.0.0.1:8111 poller, /api/overlay/v1/* client, Discord/WT auth, SSE stream and Ed25519 self-updater"
+
+[dependencies]
+base64.workspace = true
+ed25519-dalek.workspace = true
+futures-util.workspace = true
+open.workspace = true
+overlay-core.workspace = true
+reqwest.workspace = true
+self-replace.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

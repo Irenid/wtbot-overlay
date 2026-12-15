@@ -1,0 +1,497 @@
+//! Async HTTP client for `/api/overlay/v1/*`.
+
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use overlay_core::config::normalize_server_url;
+use overlay_core::protocol::{
+    HeartbeatPayload, HudMsgBatch, MAX_SCOUT_IMAGE_BYTES, MeResponse, OverlayScoutView, ScoutState,
+    ScoutUploadMeta,
+};
+use reqwest::{Client, StatusCode};
+use serde::{Deserialize, Serialize};
+
+/// Structured HTTP or transport error returned by `/api/overlay/v1/*` calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiError {
+    Http {
+        status: u16,
+        code: Option<String>,
+        message: String,
+    },
+    Transport(String),
+}
+
+impl ApiError {
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(self, Self::Http { status: 401, .. })
+    }
+
+    pub fn display_message(&self) -> String {
+        match self {
+            Self::Http {
+                status,
+                code,
+                message,
+            } => {
+                if let Some(c) = code {
+                    format!("HTTP {status} ({c}): {message}")
+                } else {
+                    format!("HTTP {status}: {message}")
+                }
+            }
+            Self::Transport(msg) => msg.clone(),
+        }
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.display_message())
+    }
+}
+
+/// Header carrying base64url-encoded JSON metadata alongside raw PNG/JPEG scout uploads.
+pub const SCOUT_META_HEADER: &str = "X-Overlay-Scout-Meta";
+
+/// Canonical API route paths matching `docs/protocol-v1.md`.
+#[derive(Debug, Clone)]
+pub struct ApiEndpoints {
+    base: String,
+}
+
+impl ApiEndpoints {
+    pub fn new(server_base: &str) -> Self {
+        Self {
+            base: server_base.trim_end_matches('/').to_owned(),
+        }
+    }
+
+    pub fn me(&self) -> String {
+        format!("{}/api/overlay/v1/me", self.base)
+    }
+
+    pub fn stream(&self) -> String {
+        format!("{}/api/overlay/v1/stream", self.base)
+    }
+
+    pub fn heartbeat(&self) -> String {
+        format!("{}/api/overlay/v1/heartbeat", self.base)
+    }
+
+    pub fn hudmsg(&self) -> String {
+        format!("{}/api/overlay/v1/hudmsg", self.base)
+    }
+
+    pub fn scout_image(&self) -> String {
+        format!("{}/api/overlay/v1/scout-image", self.base)
+    }
+
+    pub fn auth_exchange(&self) -> String {
+        format!("{}/api/overlay/v1/auth/exchange", self.base)
+    }
+
+    pub fn auth_link_code(&self) -> String {
+        format!("{}/api/overlay/v1/auth/link-code", self.base)
+    }
+
+    pub fn auth_link_poll(&self) -> String {
+        format!("{}/api/overlay/v1/auth/link-poll", self.base)
+    }
+
+    pub fn auth_logout(&self) -> String {
+        format!("{}/api/overlay/v1/auth/logout", self.base)
+    }
+
+    pub fn wt_link_start(&self) -> String {
+        format!("{}/api/overlay/v1/wt-link/start", self.base)
+    }
+
+    pub fn room_reset(&self) -> String {
+        format!("{}/api/overlay/v1/room/reset", self.base)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthExchangeResponse {
+    pub ok: bool,
+    pub token: String,
+    pub expires_at: u64,
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkCodeResponse {
+    pub ok: bool,
+    pub link_id: String,
+    pub code: String,
+    pub poll_secret: String,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkPollResponse {
+    pub ok: bool,
+    pub status: String,
+    pub token: Option<String>,
+    pub expires_at: Option<u64>,
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WtVerifyStartResponse {
+    pub ok: bool,
+    pub code: String,
+    pub expires_at: u64,
+    pub target_hint: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeartbeatResponse {
+    pub ok: bool,
+    pub match_key: Option<String>,
+    pub scout_state: ScoutState,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HudMsgResponse {
+    pub ok: bool,
+    pub accepted_lines: u32,
+    pub total_lines: u32,
+    pub rescore_scheduled: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScoutImageUploadResponse {
+    pub ok: bool,
+    pub accepted: bool,
+    pub reason: Option<String>,
+    pub revision: Option<u32>,
+    pub scout: Option<OverlayScoutView>,
+}
+
+/// Async HTTPS client bound to a configured `/api/overlay/v1/*` server.
+#[derive(Debug, Clone)]
+pub struct OverlayApiClient {
+    endpoints: ApiEndpoints,
+    http: Client,
+    sse_http: Client,
+    token: Option<String>,
+}
+
+impl OverlayApiClient {
+    pub fn new(server_base: &str, token: Option<String>) -> Result<Self, String> {
+        let normalized_base = normalize_server_url(server_base)?;
+        let http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(20))
+            .user_agent(concat!("wtbot-overlay/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|err| format!("failed to build HTTPS client: {err}"))?;
+        // Dedicated streaming client without a total response timeout so long-lived SSE
+        // connections are never forcibly killed after 20 s.
+        let sse_http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .user_agent(concat!("wtbot-overlay/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|err| format!("failed to build SSE HTTPS client: {err}"))?;
+        Ok(Self {
+            endpoints: ApiEndpoints::new(&normalized_base),
+            http,
+            sse_http,
+            token: token.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()),
+        })
+    }
+
+    pub fn endpoints(&self) -> &ApiEndpoints {
+        &self.endpoints
+    }
+
+    pub fn http(&self) -> &Client {
+        &self.http
+    }
+
+    pub fn sse_http(&self) -> &Client {
+        &self.sse_http
+    }
+
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
+    fn require_bearer(&self) -> Result<String, String> {
+        let tok = self
+            .token
+            .as_deref()
+            .ok_or_else(|| "not authenticated".to_owned())?;
+        Ok(format!("Bearer {tok}"))
+    }
+
+    pub async fn me(&self) -> Result<MeResponse, String> {
+        self.me_detailed()
+            .await
+            .map_err(|err| err.display_message())
+    }
+
+    pub async fn me_detailed(&self) -> Result<MeResponse, ApiError> {
+        let auth = self.require_bearer().map_err(ApiError::Transport)?;
+        let resp = self
+            .http
+            .get(self.endpoints.me())
+            .header("authorization", auth)
+            .send()
+            .await
+            .map_err(|err| ApiError::Transport(format!("GET /me failed: {err}")))?;
+        decode_json_detailed(resp, "GET /me").await
+    }
+
+    pub async fn exchange_oauth(
+        &self,
+        exchange: &str,
+        device_name: &str,
+    ) -> Result<AuthExchangeResponse, String> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Body<'a> {
+            exchange: &'a str,
+            device_name: &'a str,
+        }
+        let resp = self
+            .http
+            .post(self.endpoints.auth_exchange())
+            .json(&Body {
+                exchange,
+                device_name,
+            })
+            .send()
+            .await
+            .map_err(|err| format!("POST /auth/exchange failed: {err}"))?;
+        decode_json(resp, "POST /auth/exchange").await
+    }
+
+    pub async fn request_link_code(&self, device_name: &str) -> Result<LinkCodeResponse, String> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Body<'a> {
+            device_name: &'a str,
+        }
+        let resp = self
+            .http
+            .post(self.endpoints.auth_link_code())
+            .json(&Body { device_name })
+            .send()
+            .await
+            .map_err(|err| format!("POST /auth/link-code failed: {err}"))?;
+        decode_json(resp, "POST /auth/link-code").await
+    }
+
+    pub async fn poll_link_code(
+        &self,
+        link_id: &str,
+        poll_secret: &str,
+    ) -> Result<LinkPollResponse, String> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Body<'a> {
+            link_id: &'a str,
+            poll_secret: &'a str,
+        }
+        let resp = self
+            .http
+            .post(self.endpoints.auth_link_poll())
+            .json(&Body {
+                link_id,
+                poll_secret,
+            })
+            .send()
+            .await
+            .map_err(|err| format!("POST /auth/link-poll failed: {err}"))?;
+        decode_json(resp, "POST /auth/link-poll").await
+    }
+
+    pub async fn start_wt_link(&self) -> Result<WtVerifyStartResponse, String> {
+        let auth = self.require_bearer()?;
+        let resp = self
+            .http
+            .post(self.endpoints.wt_link_start())
+            .header("authorization", auth)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|err| format!("POST /wt-link/start failed: {err}"))?;
+        decode_json(resp, "POST /wt-link/start").await
+    }
+
+    pub async fn logout(&self) -> Result<(), String> {
+        let auth = self.require_bearer()?;
+        let resp = self
+            .http
+            .post(self.endpoints.auth_logout())
+            .header("authorization", auth)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|err| format!("POST /auth/logout failed: {err}"))?;
+        if resp.status().is_success() || resp.status() == StatusCode::UNAUTHORIZED {
+            Ok(())
+        } else {
+            Err(format!("POST /auth/logout returned HTTP {}", resp.status()))
+        }
+    }
+
+    pub async fn send_heartbeat(
+        &self,
+        payload: &HeartbeatPayload,
+    ) -> Result<HeartbeatResponse, String> {
+        let auth = self.require_bearer()?;
+        let resp = self
+            .http
+            .post(self.endpoints.heartbeat())
+            .header("authorization", auth)
+            .json(payload)
+            .send()
+            .await
+            .map_err(|err| format!("POST /heartbeat failed: {err}"))?;
+        decode_json(resp, "POST /heartbeat").await
+    }
+
+    pub async fn send_hudmsg(&self, batch: &HudMsgBatch) -> Result<HudMsgResponse, String> {
+        let auth = self.require_bearer()?;
+        let resp = self
+            .http
+            .post(self.endpoints.hudmsg())
+            .header("authorization", auth)
+            .json(batch)
+            .send()
+            .await
+            .map_err(|err| format!("POST /hudmsg failed: {err}"))?;
+        decode_json(resp, "POST /hudmsg").await
+    }
+
+    pub async fn upload_scout_png(
+        &self,
+        png_bytes: Vec<u8>,
+        meta: &ScoutUploadMeta,
+    ) -> Result<ScoutImageUploadResponse, String> {
+        if png_bytes.len() > MAX_SCOUT_IMAGE_BYTES {
+            let mib_tenths = (png_bytes.len() * 10) / (1024 * 1024);
+            return Err(format!(
+                "scoreboard PNG ({}.{} MiB) exceeds {} MiB server limit",
+                mib_tenths / 10,
+                mib_tenths % 10,
+                MAX_SCOUT_IMAGE_BYTES / (1024 * 1024)
+            ));
+        }
+        let auth = self.require_bearer()?;
+        let meta_json = serde_json::to_vec(meta)
+            .map_err(|err| format!("failed to serialize scout meta: {err}"))?;
+        let meta_header = URL_SAFE_NO_PAD.encode(meta_json);
+        // Use the streaming client with an explicit 60 s per-request timeout so large PNG uploads
+        // plus server-side OCR + opening position forecasting never hit the 20 s API timeout.
+        let resp = self
+            .sse_http
+            .post(self.endpoints.scout_image())
+            .timeout(Duration::from_secs(60))
+            .header("authorization", auth)
+            .header("content-type", "image/png")
+            .header(SCOUT_META_HEADER, meta_header)
+            .body(png_bytes)
+            .send()
+            .await
+            .map_err(|err| format!("POST /scout-image failed: {err}"))?;
+        decode_json(resp, "POST /scout-image").await
+    }
+
+    pub async fn reset_room(&self) -> Result<(), String> {
+        let auth = self.require_bearer()?;
+        let resp = self
+            .http
+            .post(self.endpoints.room_reset())
+            .header("authorization", auth)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|err| format!("POST /room/reset failed: {err}"))?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("POST /room/reset returned HTTP {}", resp.status()))
+        }
+    }
+}
+
+async fn decode_json<T: for<'de> Deserialize<'de>>(
+    resp: reqwest::Response,
+    label: &str,
+) -> Result<T, String> {
+    decode_json_detailed(resp, label)
+        .await
+        .map_err(|err| err.display_message())
+}
+
+async fn decode_json_detailed<T: for<'de> Deserialize<'de>>(
+    resp: reqwest::Response,
+    label: &str,
+) -> Result<T, ApiError> {
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|err| ApiError::Transport(format!("{label} body read error: {err}")))?;
+    if !status.is_success() {
+        let (code, message) = parse_server_error_body(&text, label);
+        return Err(ApiError::Http {
+            status: status.as_u16(),
+            code,
+            message,
+        });
+    }
+    serde_json::from_str(&text)
+        .map_err(|err| ApiError::Transport(format!("{label} invalid JSON: {err}")))
+}
+
+fn parse_server_error_body(body: &str, label: &str) -> (Option<String>, String) {
+    #[derive(Deserialize)]
+    struct ErrBody {
+        code: Option<String>,
+        error: Option<String>,
+        message: Option<String>,
+    }
+    if let Ok(parsed) = serde_json::from_str::<ErrBody>(body) {
+        let msg = parsed
+            .error
+            .or(parsed.message)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("{label} failed"));
+        return (parsed.code, truncate_error_text(&msg, 180));
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        (None, format!("{label} failed"))
+    } else {
+        (None, truncate_error_text(trimmed, 180))
+    }
+}
+
+fn truncate_error_text(raw: &str, max_chars: usize) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars).collect();
+        out.push_str("...");
+        out
+    }
+}

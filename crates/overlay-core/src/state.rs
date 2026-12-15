@@ -1,0 +1,164 @@
+//! Lock-free immutable UI state snapshots published by background tasks (`ArcSwap`).
+
+use std::sync::{Arc, Mutex};
+
+use arc_swap::ArcSwap;
+
+use crate::permissions::Permissions;
+use crate::protocol::{AllyStatus, MemberSessionInfo, OverlayScoutView, ScoutState};
+use crate::wt8111::LocalVehicleTelemetry;
+
+/// Connection health to the configured `/api/overlay/v1/*` server.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ConnectionState {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+    Revoked {
+        reason: String,
+    },
+}
+
+/// Immutable snapshot read by the render thread without blocking on network/8111.
+#[derive(Debug, Clone)]
+pub struct AppSnapshot {
+    pub wt_connected: bool,
+    pub in_battle: bool,
+    pub map_generation: Option<u64>,
+    pub mission_objective: Option<String>,
+    pub telemetry: LocalVehicleTelemetry,
+    pub connection: ConnectionState,
+    pub member: Option<MemberSessionInfo>,
+    pub scout_state: ScoutState,
+    pub scout_submitted_by: Option<String>,
+    pub scout_view: Option<OverlayScoutView>,
+    pub allies: Vec<AllyStatus>,
+    pub available_update_version: Option<String>,
+    pub update_required: bool,
+    pub status_banner: Option<String>,
+    pub active_link_code: Option<String>,
+    pub active_wt_verify_code: Option<String>,
+    pub edit_mode: bool,
+    pub overlay_visible: bool,
+    pub wt_focused: bool,
+    pub capture_hidden: bool,
+    pub auth_in_progress: bool,
+    pub capture_in_progress: bool,
+}
+
+impl Default for AppSnapshot {
+    fn default() -> Self {
+        Self {
+            wt_connected: false,
+            in_battle: false,
+            map_generation: None,
+            mission_objective: None,
+            telemetry: LocalVehicleTelemetry::default(),
+            connection: ConnectionState::Disconnected,
+            member: None,
+            scout_state: ScoutState::Needed,
+            scout_submitted_by: None,
+            scout_view: None,
+            allies: Vec::new(),
+            available_update_version: None,
+            update_required: false,
+            status_banner: None,
+            active_link_code: None,
+            active_wt_verify_code: None,
+            edit_mode: false,
+            overlay_visible: true,
+            wt_focused: true,
+            capture_hidden: false,
+            auth_in_progress: false,
+            capture_in_progress: false,
+        }
+    }
+}
+
+impl AppSnapshot {
+    /// Active server-granted RBAC capabilities (empty when logged out).
+    pub fn permissions(&self) -> Permissions {
+        self.member
+            .as_ref()
+            .map_or(Permissions::EMPTY, |m| m.permissions)
+    }
+}
+
+/// Lock-free state holder for background producers and the GPU render consumer.
+///
+/// Readers (`load`) are strictly lock-free (`ArcSwap::load_full`), while writers
+/// (`update`) serialize via a lightweight mutex so concurrent background tasks
+/// (20 Hz `8111` poller, SSE, focus watcher, UI) never suffer lost-update races.
+#[derive(Debug)]
+pub struct StateStore {
+    inner: ArcSwap<AppSnapshot>,
+    write_lock: Mutex<()>,
+}
+
+impl Default for StateStore {
+    fn default() -> Self {
+        Self::new(AppSnapshot::default())
+    }
+}
+
+impl StateStore {
+    pub fn new(initial: AppSnapshot) -> Self {
+        Self {
+            inner: ArcSwap::from_pointee(initial),
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn load(&self) -> Arc<AppSnapshot> {
+        self.inner.load_full()
+    }
+
+    pub fn update(&self, mutate: impl FnOnce(&mut AppSnapshot)) -> Arc<AppSnapshot> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = self.inner.load_full();
+        let mut next = (*current).clone();
+        mutate(&mut next);
+        let arc = Arc::new(next);
+        self.inner.store(arc.clone());
+        arc
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_updates_do_not_drop_independent_fields() {
+        let store = Arc::new(StateStore::default());
+        let s1 = store.clone();
+        let s2 = store.clone();
+        let t1 = std::thread::spawn(move || {
+            for i in 0..200 {
+                s1.update(|s| {
+                    s.in_battle = true;
+                    s.map_generation = Some(i);
+                });
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for _ in 0..200 {
+                s2.update(|s| {
+                    s.edit_mode = true;
+                    s.wt_connected = true;
+                });
+            }
+        });
+        t1.join().expect("t1");
+        t2.join().expect("t2");
+        let final_snap = store.load();
+        assert!(final_snap.in_battle);
+        assert_eq!(final_snap.map_generation, Some(199));
+        assert!(final_snap.edit_mode);
+        assert!(final_snap.wt_connected);
+    }
+}

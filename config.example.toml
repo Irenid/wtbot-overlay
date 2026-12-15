@@ -1,0 +1,72 @@
+# wtbot-overlay configuration template.
+# Copy to `config.toml` (gitignored). Never commit session tokens or restore tokens.
+
+[server]
+# Base URL of a compatible /api/overlay/v1/* server (leave empty for local-only WTRTI mode).
+url = ""
+# Session token issued via Discord OAuth2 (Method A) or `/overlay link` (Method B).
+# Stored locally after login; never share.
+session_token = ""
+
+[war_thunder]
+# War Thunder's official local web server endpoint.
+local_api_url = "http://127.0.0.1:8111"
+# Game UI language for kill-feed parsing ("en" or "ru").
+locale = "en"
+# Active battle polling interval in milliseconds (50 ms = 20 Hz).
+battle_poll_ms = 50
+# Hangar idle polling interval in milliseconds.
+hangar_poll_ms = 1000
+
+[overlay]
+# Backend selection: "auto", "win32", "linux_x11", "linux_wayland", or "no_overlay".
+backend = "auto"
+# Hide overlay automatically when War Thunder loses window focus (Win32 / X11).
+hide_when_unfocused = true
+# Global UI scale factor (0.75 .. 2.0).
+ui_scale = 1.0
+# Panel background opacity (0.15 .. 0.95).
+opacity = 0.78
+
+[hud]
+# Local WTRTI-style HUD widgets (never uploaded to server).
+enabled = true
+show_speed = true
+show_altitude = true
+show_g_load = true
+show_engine_temps = true
+show_fuel = true
+
+[squadron]
+# Porofessor-style squadron battle widgets (also gated by server RBAC permissions).
+show_scout_panel = true
+show_positions = true
+show_ally_bar = true
+# Opt-in: share compact live status (alive, vehicle, altitude, IAS, fuel %) with teammates.
+share_self_telemetry = true
+
+[capture]
+# Automatically capture a single Tab scoreboard PNG early in battle when the room still needs it.
+auto_capture_tab = true
+# Minimum Tab hold duration (ms) before capturing so the scoreboard finishes rendering.
+tab_hold_ms = 180
+# Wayland only: optional read-only /dev/input/event* KEY_TAB listener (requires `input` group).
+wayland_evdev_tab = false
+# Wayland XDG ScreenCast portal restore_token (populated automatically after first consent).
+wayland_restore_token = ""
+
+[hotkeys]
+# Toggle interactive layout/settings edit mode.
+edit_mode = "Alt+O"
+# Manual screenshot trigger while holding Tab (also used as primary Wayland portal shortcut).
+manual_scout_capture = "F9"
+# Toggle visibility of the entire overlay.
+toggle_visibility = "Alt+H"
+
+[updater]
+# Check GitHub Releases manifest.json + Ed25519 signature on startup and every 6 h in hangar.
+check_on_startup = true
+# Never restarts during an active battle; prompts or applies on next hangar start.
+auto_apply_in_hangar = false
+# Public GitHub repository slug ("owner/repo") hosting signed releases.
+github_repo = ""

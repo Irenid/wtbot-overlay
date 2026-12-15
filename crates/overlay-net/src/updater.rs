@@ -1,0 +1,373 @@
+//! Signed in-app self-updater (Ed25519 manifest + SHA-256 + `self-replace` / `APPIMAGE`).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use overlay_core::protocol::{ReleaseTargetAsset, UpdateManifest};
+use reqwest::Client;
+use sha2::{Digest, Sha256};
+
+/// Current binary version compiled from Cargo workspace metadata.
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Outcome of comparing installed version against signed `manifest.json` and server policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateDecision {
+    UpToDate,
+    /// Available, but must not apply/restart until the current battle ends.
+    DeferredUntilHangar {
+        target_version: String,
+        mandatory: bool,
+    },
+    /// Safe to download, verify SHA-256, and replace executable now.
+    ReadyToApply {
+        target_version: String,
+        mandatory: bool,
+    },
+    /// Executable resides in a read-only system directory (e.g. `/usr/bin`).
+    ManualUpdateRequired {
+        target_version: String,
+        mandatory: bool,
+    },
+}
+
+/// Simple `MAJOR.MINOR.PATCH` comparison without external crates.
+pub fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = version.trim().trim_start_matches('v');
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Evaluates whether an update should be applied now, deferred until hangar, or handled manually.
+pub fn evaluate_update(
+    current_version: &str,
+    latest_version: &str,
+    server_min_version: Option<&str>,
+    in_battle: bool,
+    install_dir_writable: bool,
+) -> UpdateDecision {
+    let Some(cur) = parse_semver(current_version) else {
+        return UpdateDecision::UpToDate;
+    };
+    let Some(latest) = parse_semver(latest_version) else {
+        return UpdateDecision::UpToDate;
+    };
+    if latest <= cur {
+        return UpdateDecision::UpToDate;
+    }
+
+    let mandatory = server_min_version
+        .and_then(parse_semver)
+        .is_some_and(|min| cur < min);
+    let target_version = latest_version.trim().trim_start_matches('v').to_owned();
+
+    if !install_dir_writable {
+        return UpdateDecision::ManualUpdateRequired {
+            target_version,
+            mandatory,
+        };
+    }
+    if in_battle {
+        return UpdateDecision::DeferredUntilHangar {
+            target_version,
+            mandatory,
+        };
+    }
+    UpdateDecision::ReadyToApply {
+        target_version,
+        mandatory,
+    }
+}
+
+/// Verifies a raw `manifest.json` payload against a 64-byte Ed25519 signature and 32-byte public key.
+pub fn verify_manifest_signature(
+    manifest_bytes: &[u8],
+    sig_bytes: &[u8],
+    public_key_bytes: &[u8; 32],
+) -> Result<UpdateManifest, String> {
+    let verifying_key = VerifyingKey::from_bytes(public_key_bytes)
+        .map_err(|err| format!("invalid embedded Ed25519 public key: {err}"))?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| format!("invalid Ed25519 signature length: {}", sig_bytes.len()))?;
+    let signature = Signature::from_bytes(&sig_arr);
+    verifying_key
+        .verify(manifest_bytes, &signature)
+        .map_err(|_| "manifest Ed25519 signature verification failed".to_owned())?;
+    serde_json::from_slice(manifest_bytes)
+        .map_err(|err| format!("signed manifest JSON is invalid: {err}"))
+}
+
+/// Computes lowercase hex SHA-256 of arbitrary bytes.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Resolves the target key inside `manifest.targets` for the current OS / package type.
+pub fn current_target_key() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "windows-x86_64"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty()) {
+            "linux-x86_64-appimage"
+        } else {
+            "linux-x86_64"
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        "unsupported"
+    }
+}
+
+/// Resolves the real executable path to replace (honoring Linux `APPIMAGE` env var).
+pub fn resolve_replaceable_binary_path() -> std::io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if let Some(appimage) = std::env::var_os("APPIMAGE")
+        && !appimage.is_empty()
+    {
+        return Ok(PathBuf::from(appimage));
+    }
+    std::env::current_exe()
+}
+
+/// Checks whether the parent directory of the running binary accepts writes.
+pub fn is_install_dir_writable(exe_path: &Path) -> bool {
+    let Some(parent) = exe_path.parent() else {
+        return false;
+    };
+    let probe = parent.join(format!(".wtbot-overlay-write-test-{}", std::process::id()));
+    if fs::write(&probe, b"ok").is_ok() {
+        let _ = fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
+/// Removes leftover `.old` files left behind by a Windows self-replace cycle.
+pub fn cleanup_old_binary() {
+    if let Ok(exe) = resolve_replaceable_binary_path() {
+        let old = PathBuf::from(format!("{}.old", exe.display()));
+        let _ = fs::remove_file(old);
+    }
+}
+
+/// Builds GitHub Releases download URLs for `manifest.json` and `manifest.json.sig`.
+pub fn github_manifest_urls(github_repo: &str) -> (String, String) {
+    let slug = github_repo.trim().trim_matches('/');
+    let base = format!("https://github.com/{slug}/releases/latest/download");
+    (
+        format!("{base}/manifest.json"),
+        format!("{base}/manifest.json.sig"),
+    )
+}
+
+/// Downloads and cryptographically verifies `manifest.json` from GitHub Releases.
+pub async fn fetch_signed_manifest(
+    github_repo: &str,
+    public_key: &[u8; 32],
+) -> Result<UpdateManifest, String> {
+    let (manifest_url, sig_url) = github_manifest_urls(github_repo);
+    let http = Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent(concat!("wtbot-overlay/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|err| format!("failed to build updater client: {err}"))?;
+
+    let (m_res, s_res) = tokio::join!(http.get(&manifest_url).send(), http.get(&sig_url).send());
+    let manifest_bytes = m_res
+        .map_err(|err| format!("failed to download manifest.json: {err}"))?
+        .error_for_status()
+        .map_err(|err| format!("manifest.json HTTP error: {err}"))?
+        .bytes()
+        .await
+        .map_err(|err| format!("failed to read manifest.json: {err}"))?;
+    let sig_bytes = s_res
+        .map_err(|err| format!("failed to download manifest.json.sig: {err}"))?
+        .error_for_status()
+        .map_err(|err| format!("manifest.json.sig HTTP error: {err}"))?
+        .bytes()
+        .await
+        .map_err(|err| format!("failed to read manifest.json.sig: {err}"))?;
+
+    verify_manifest_signature(&manifest_bytes, &sig_bytes, public_key)
+}
+
+/// Downloads the target release binary over HTTPS, verifies its SHA-256, and replaces the current executable.
+///
+/// `is_in_battle` is checked both before downloading and again immediately before
+/// touching the binary on disk so an update can never replace the process mid-battle.
+pub async fn download_and_replace_binary(
+    asset: &ReleaseTargetAsset,
+    is_in_battle: impl Fn() -> bool + Send + 'static,
+) -> Result<(), String> {
+    if is_in_battle() {
+        return Err("refusing to apply self-update during an active battle".to_owned());
+    }
+    if !asset.url.trim().starts_with("https://") {
+        return Err("refusing to download update from non-HTTPS URL".to_owned());
+    }
+    let exe_path = resolve_replaceable_binary_path()
+        .map_err(|err| format!("failed to resolve current binary path: {err}"))?;
+    if !is_install_dir_writable(&exe_path) {
+        return Err(format!(
+            "installation directory is not writable: {}",
+            exe_path.display()
+        ));
+    }
+
+    let http = Client::builder()
+        .timeout(Duration::from_secs(120))
+        .user_agent(concat!("wtbot-overlay/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|err| format!("failed to build updater download client: {err}"))?;
+    let bytes = http
+        .get(asset.url.trim())
+        .send()
+        .await
+        .map_err(|err| format!("failed to download update binary: {err}"))?
+        .error_for_status()
+        .map_err(|err| format!("update download HTTP error: {err}"))?
+        .bytes()
+        .await
+        .map_err(|err| format!("failed to read update binary: {err}"))?;
+
+    let actual_sha = sha256_hex(&bytes);
+    if !actual_sha.eq_ignore_ascii_case(asset.sha256.trim()) {
+        return Err(format!(
+            "SHA-256 mismatch: expected {}, got {actual_sha}",
+            asset.sha256
+        ));
+    }
+
+    if is_in_battle() {
+        return Err("battle started during download; update deferred until hangar".to_owned());
+    }
+
+    let payload = bytes.to_vec();
+    tokio::task::spawn_blocking(move || {
+        if is_in_battle() {
+            return Err("battle started before replace; update deferred until hangar".to_owned());
+        }
+        let staged = PathBuf::from(format!("{}.new", exe_path.display()));
+        fs::write(&staged, &payload)
+            .map_err(|err| format!("failed to write staged binary {}: {err}", staged.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(err) = fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)) {
+                let _ = fs::remove_file(&staged);
+                return Err(format!("failed to chmod staged binary: {err}"));
+            }
+        }
+
+        // For Linux AppImage, atomically rename over `$APPIMAGE`; otherwise use `self_replace`.
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty()) {
+            return fs::rename(&staged, &exe_path).map_err(|err| {
+                let _ = fs::remove_file(&staged);
+                format!("failed to replace AppImage: {err}")
+            });
+        }
+
+        let replace_result = self_replace::self_replace(&staged)
+            .map_err(|err| format!("failed to replace running binary: {err}"));
+        let _ = fs::remove_file(&staged);
+        replace_result
+    })
+    .await
+    .map_err(|err| format!("updater worker task failed: {err}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use ed25519_dalek::{Signer, SigningKey};
+
+    use super::*;
+
+    #[test]
+    fn never_applies_update_mid_battle() {
+        let decision = evaluate_update("0.1.0", "0.2.0", Some("0.2.0"), true, true);
+        assert_eq!(
+            decision,
+            UpdateDecision::DeferredUntilHangar {
+                target_version: "0.2.0".to_owned(),
+                mandatory: true,
+            }
+        );
+
+        let hangar = evaluate_update("0.1.0", "0.2.0", Some("0.2.0"), false, true);
+        assert_eq!(
+            hangar,
+            UpdateDecision::ReadyToApply {
+                target_version: "0.2.0".to_owned(),
+                mandatory: true,
+            }
+        );
+    }
+
+    #[test]
+    fn detects_read_only_system_installs() {
+        let decision = evaluate_update("0.1.0", "0.2.0", None, false, false);
+        assert_eq!(
+            decision,
+            UpdateDecision::ManualUpdateRequired {
+                target_version: "0.2.0".to_owned(),
+                mandatory: false,
+            }
+        );
+    }
+
+    #[test]
+    fn ed25519_signature_verification_accepts_valid_and_rejects_tampered() {
+        let signing = SigningKey::from_bytes(&[7_u8; 32]);
+        let verifying_bytes = signing.verifying_key().to_bytes();
+        let manifest_json = br#"{
+            "version": "0.2.0",
+            "minProtocolVersion": 1,
+            "releasedAt": "2026-12-20T00:00:00Z",
+            "notes": "Signed test release",
+            "targets": {}
+        }"#;
+        let sig = signing.sign(manifest_json);
+
+        let verified = verify_manifest_signature(manifest_json, &sig.to_bytes(), &verifying_bytes)
+            .expect("valid signature");
+        assert_eq!(verified.version, "0.2.0");
+
+        let mut tampered = manifest_json.to_vec();
+        tampered[15] = b'9';
+        assert!(verify_manifest_signature(&tampered, &sig.to_bytes(), &verifying_bytes).is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_non_https_update_urls() {
+        let asset = ReleaseTargetAsset {
+            url: "http://example.com/wtbot-overlay".to_owned(),
+            sha256: "00".repeat(32),
+        };
+        let err = download_and_replace_binary(&asset, || false)
+            .await
+            .expect_err("must reject non-HTTPS update URL");
+        assert!(err.contains("HTTPS"));
+    }
+}

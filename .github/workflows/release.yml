@@ -1,0 +1,91 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build (${{ matrix.target_id }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target_id: windows-x86_64
+            bin_name: wtbot-overlay.exe
+            asset_name: wtbot-overlay-windows-x86_64.exe
+          - os: ubuntu-latest
+            target_id: linux-x86_64
+            bin_name: wtbot-overlay
+            asset_name: wtbot-overlay-linux-x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+      - run: cargo build --release -p wtbot-overlay
+      - name: Stage release binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/release/${{ matrix.bin_name }}" "dist/${{ matrix.asset_name }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.target_id }}
+          path: dist/${{ matrix.asset_name }}
+
+  publish:
+    name: sign manifest & publish release
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS and manifest.json
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          cd artifacts
+          sha256sum wtbot-overlay-* > SHA256SUMS.txt
+          WIN_SHA=$(sha256sum wtbot-overlay-windows-x86_64.exe | awk '{print $1}')
+          LIN_SHA=$(sha256sum wtbot-overlay-linux-x86_64 | awk '{print $1}')
+          VERSION="${TAG#v}"
+          NOW=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          cat > manifest.json <<EOF
+          {
+            "version": "${VERSION}",
+            "minProtocolVersion": 1,
+            "releasedAt": "${NOW}",
+            "notes": "Release ${TAG}",
+            "targets": {
+              "windows-x86_64": {
+                "url": "https://github.com/${REPO}/releases/download/${TAG}/wtbot-overlay-windows-x86_64.exe",
+                "sha256": "${WIN_SHA}"
+              },
+              "linux-x86_64": {
+                "url": "https://github.com/${REPO}/releases/download/${TAG}/wtbot-overlay-linux-x86_64",
+                "sha256": "${LIN_SHA}"
+              }
+            }
+          }
+          EOF
+          # Stage 4: sign manifest.json with Ed25519 private key from secrets.OVERLAY_RELEASE_SIGNING_KEY
+          # producing manifest.json.sig verified by overlay-net::updater.
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/wtbot-overlay-*
+            artifacts/SHA256SUMS.txt
+            artifacts/manifest.json

@@ -1,0 +1,168 @@
+# ==============================================================================
+# Rust / Cargo / Native Build Artifacts
+# ==============================================================================
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+*.dSYM/
+*.exe
+*.dll
+*.so
+*.so.*
+*.dylib
+*.a
+*.lib
+*.o
+*.obj
+*.AppImage
+AppDir/
+dist/
+artifacts/
+release/
+
+# Profiling, benchmarks, and coverage output
+*.profraw
+*.profdata
+lcov.info
+coverage/
+tarpaulin-report.*
+flamegraph.svg
+perf.data
+perf.data.old
+
+# ==============================================================================
+# Local Configuration, Tokens, Secrets & Signing Keys (PUBLIC REPO!)
+# ==============================================================================
+config.toml
+config.local.toml
+*.local.toml
+!config.example.toml
+
+.env
+.env.*
+!.env.example
+
+# Private Ed25519 signing keys, certificates, and credentials
+*.key
+*.pem
+*.p12
+*.pfx
+*.jks
+*.priv
+*.secret
+*signing-key*
+*ed25519*
+*.token
+
+# In-app updater scratch files and locally built release manifests
+*.old
+*.new
+*.sig
+*.sig.tmp
+manifest.json
+SHA256SUMS.txt
+
+# ==============================================================================
+# Runtime Captures, Telemetry Dumps, Databases & Logs
+# ==============================================================================
+# Scoreboard captures and debug frames (never commit player screens)
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.bmp
+*.ppm
+*.pgm
+captures/
+screenshots/
+dumps/
+telemetry/
+
+# Logs and process state
+logs/
+*.log
+*.pid
+*.pid.lock
+
+# Local SQLite / state / caches
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-journal
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-shm
+*.sqlite3-wal
+.cache/
+
+# Temporary files and scratch output
+tmp/
+temp/
+.tmp/
+output/
+*.tmp
+*.temp
+*~
+
+# ==============================================================================
+# Local Transfer Archives
+# ==============================================================================
+*.zip
+*.tar.gz
+*.tgz
+*.tar.xz
+*.tar.zst
+*.7z
+*.rar
+
+# ==============================================================================
+# Non-Release Docs, Agent Notes & Local Tooling (keep only README.md + release)
+# ==============================================================================
+# Ignore all Markdown files except root README.md (ROADMAP.md, AGENTS.md,
+# CHANGELOG.md, CONTRIBUTING.md, SECURITY.md, plans, audits, PR templates, etc.)
+*.md
+!/README.md
+
+# Internal documentation and AI/agent workspace directories
+/docs/
+/.agents/
+/.claude/
+/.cursor/
+/.gemini/
+/.windsurf/
+
+# Non-release repository/editor helper configs
+/deny.toml
+/.editorconfig
+/.github/dependabot.yml
+/.github/pull_request_template.md
+
+# ==============================================================================
+# Editors, IDEs & OS Metadata
+# ==============================================================================
+/.idea/
+/.vscode/
+*.iml
+*.suo
+*.user
+*.sln
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.sw?
+*#
+.#*
+
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.Trash-*

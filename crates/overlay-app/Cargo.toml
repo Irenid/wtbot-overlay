@@ -1,0 +1,41 @@
+[package]
+name = "wtbot-overlay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Cross-platform external Rust overlay binary for War Thunder squadron battles"
+
+[[bin]]
+name = "wtbot-overlay"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+overlay-core.workspace = true
+overlay-net.workspace = true
+png.workspace = true
+raw-window-handle.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd.workspace = true
+evdev.workspace = true
+libc.workspace = true
+smithay-client-toolkit.workspace = true
+wayland-client.workspace = true
+x11rb.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true
+
+[lints]
+workspace = true
