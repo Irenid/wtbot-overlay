@@ -8,9 +8,11 @@
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SRCCOPY, SelectObject,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HGDIOBJ, ReleaseDC, SRCCOPY,
+    SelectObject,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PW_RENDERFULLCONTENT, PrintWindow};
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PW_RENDERFULLCONTENT};
 
 use crate::platform::win32::find_war_thunder_hwnd;
 
@@ -54,7 +56,7 @@ pub(crate) fn capture_windows_rgba(require_wt_focus: bool) -> Result<(u32, u32, 
             let _ = ReleaseDC(HWND::default(), hdc_screen);
             return Err("CreateCompatibleBitmap failed".to_owned());
         }
-        let old = SelectObject(hdc_mem, hbm);
+        let old = SelectObject(hdc_mem, HGDIOBJ(hbm.0));
 
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -75,19 +77,20 @@ pub(crate) fn capture_windows_rgba(require_wt_focus: bool) -> Result<(u32, u32, 
             .ok_or_else(|| "window dimensions overflow buffer size".to_owned())?;
         let mut bgra = vec![0_u8; buf_len];
 
-        let mut scanlines = if PrintWindow(hwnd, hdc_mem, PW_RENDERFULLCONTENT).as_bool() {
-            GetDIBits(
-                hdc_mem,
-                hbm,
-                0,
-                height_u32,
-                Some(bgra.as_mut_ptr().cast()),
-                &mut bmi,
-                DIB_RGB_COLORS,
-            )
-        } else {
-            0
-        };
+        let mut scanlines =
+            if PrintWindow(hwnd, hdc_mem, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool() {
+                GetDIBits(
+                    hdc_mem,
+                    hbm,
+                    0,
+                    height_u32,
+                    Some(bgra.as_mut_ptr().cast()),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                )
+            } else {
+                0
+            };
 
         // DX12/Vulkan borderless War Thunder can return all-black from PrintWindow; fall back to
         // desktop BitBlt at War Thunder's exact window coordinates.
@@ -109,7 +112,7 @@ pub(crate) fn capture_windows_rgba(require_wt_focus: bool) -> Result<(u32, u32, 
         }
 
         let _ = SelectObject(hdc_mem, old);
-        let _ = DeleteObject(hbm);
+        let _ = DeleteObject(HGDIOBJ(hbm.0));
         let _ = DeleteDC(hdc_mem);
         let _ = ReleaseDC(HWND::default(), hdc_screen);
 

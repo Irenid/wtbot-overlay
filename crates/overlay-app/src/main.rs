@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use overlay_core::config::{ClientConfig, ConfigStore, OverlayBackend, normalize_server_url};
+#[cfg(unix)]
 use overlay_core::permissions::Capability;
 use overlay_core::protocol::ScoutState;
 use overlay_core::state::{AppSnapshot, ConnectionState, StateStore};

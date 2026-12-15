@@ -120,6 +120,23 @@ pub(crate) fn is_war_thunder_foreground() -> bool {
     hwnd_is_war_thunder(hwnd)
 }
 
+unsafe extern "system" fn enum_war_thunder_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: read-only Win32 window visibility/title queries and writing to the caller's stack HWND.
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        if hwnd_is_war_thunder(hwnd) {
+            let out = lparam.0 as *mut HWND;
+            if !out.is_null() {
+                *out = hwnd;
+            }
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+}
+
 /// Finds War Thunder's visible non-minimized window (`HWND`), optionally requiring foreground focus.
 pub(crate) fn find_war_thunder_hwnd(require_foreground: bool) -> Result<HWND, String> {
     // SAFETY: read-only Win32 window enumeration.
@@ -133,22 +150,10 @@ pub(crate) fn find_war_thunder_hwnd(require_foreground: bool) -> Result<HWND, St
         }
 
         let mut found = HWND::default();
-        unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            unsafe {
-                if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-                    return BOOL(1);
-                }
-                if hwnd_is_war_thunder(hwnd) {
-                    let out = lparam.0 as *mut HWND;
-                    if !out.is_null() {
-                        *out = hwnd;
-                    }
-                    return BOOL(0);
-                }
-                BOOL(1)
-            }
-        }
-        let _ = EnumWindows(Some(enum_cb), LPARAM((&raw mut found) as isize));
+        let _ = EnumWindows(
+            Some(enum_war_thunder_windows_cb),
+            LPARAM((&raw mut found) as isize),
+        );
         if found.0.is_null() {
             Err("War Thunder window not found (is the game running and unminimized?)".to_owned())
         } else {

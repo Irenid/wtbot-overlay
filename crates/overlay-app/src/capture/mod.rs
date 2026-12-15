@@ -11,6 +11,7 @@ pub(crate) mod linux_x11;
 #[cfg(target_os = "windows")]
 pub(crate) mod win_wgc;
 
+#[cfg(target_os = "linux")]
 use std::io::Cursor;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -75,6 +76,7 @@ pub(crate) fn now_unix_ms() -> u64 {
 }
 
 /// Decodes a lossless PNG into RGBA bytes for fast local `edge_profile` verification.
+#[cfg(target_os = "linux")]
 pub(crate) fn decode_png_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
