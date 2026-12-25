@@ -68,7 +68,19 @@ pub(crate) fn render_hud(
 
             let t = &snap.telemetry;
             if !snap.in_battle || !t.valid {
-                if let Some(obj) = &snap.mission_objective {
+                if snap.in_battle && snap.webui_hud_degraded {
+                    ui.colored_label(
+                        COLOR_WARN,
+                        RichText::new("8111 HUD uninitialized (reload race)")
+                            .strong()
+                            .size(11.0),
+                    );
+                    ui.label(
+                        RichText::new("Open WT Assistant QR or restart game with overlay")
+                            .color(COLOR_MUTED)
+                            .size(10.5),
+                    );
+                } else if let Some(obj) = &snap.mission_objective {
                     ui.label(
                         RichText::new(truncate(obj, 46))
                             .color(COLOR_MUTED)
@@ -191,6 +203,62 @@ pub(crate) fn render_hud(
                             COLOR_OK
                         };
                         ui.colored_label(color, RichText::new(format!("{cur}/{tot}")).strong());
+                        ui.end_row();
+                    }
+
+                    if let Some(ammo) = t.first_stage_ammo {
+                        ui.label(RichText::new("1ST").color(COLOR_MUTED).size(11.5));
+                        let color = if ammo == 0 {
+                            COLOR_DANGER
+                        } else if ammo <= 3 {
+                            COLOR_WARN
+                        } else {
+                            COLOR_OK
+                        };
+                        ui.colored_label(color, RichText::new(format!("{ammo} rds")).strong());
+                        ui.end_row();
+                    }
+
+                    if t.stabilizer.is_some() || t.lws.is_some() || t.ircm.is_some() {
+                        ui.label(RichText::new("SYS").color(COLOR_MUTED).size(11.5));
+                        ui.horizontal(|ui| {
+                            if let Some(stab) = t.stabilizer {
+                                let c = if stab { COLOR_OK } else { COLOR_MUTED };
+                                ui.colored_label(c, RichText::new("STAB").strong().size(11.0));
+                            }
+                            if let Some(lws) = t.lws {
+                                let c = if lws { COLOR_DANGER } else { COLOR_MUTED };
+                                ui.colored_label(c, RichText::new("LWS").strong().size(11.0));
+                            }
+                            if let Some(ircm) = t.ircm {
+                                let c = if ircm { COLOR_ACCENT } else { COLOR_MUTED };
+                                ui.colored_label(c, RichText::new("IRCM").strong().size(11.0));
+                            }
+                        });
+                        ui.end_row();
+                    }
+
+                    if t.burns || !t.damaged_modules.is_empty() || t.is_repairing {
+                        ui.label(RichText::new("DMG").color(COLOR_DANGER).size(11.5));
+                        let mut parts: Vec<String> = Vec::new();
+                        if t.burns {
+                            parts.push("FIRE".to_owned());
+                        }
+                        parts.extend(t.damaged_modules.iter().cloned());
+                        if t.is_repairing {
+                            if let Some(sec) = t.repair_time_sec {
+                                parts.push(format!("REP {sec:.0}s"));
+                            } else {
+                                parts.push("REP".to_owned());
+                            }
+                        }
+                        let color = if t.burns { COLOR_DANGER } else { COLOR_WARN };
+                        ui.colored_label(
+                            color,
+                            RichText::new(truncate(&parts.join(" "), 26))
+                                .strong()
+                                .size(11.0),
+                        );
                         ui.end_row();
                     }
                 });

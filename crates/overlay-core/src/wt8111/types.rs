@@ -28,6 +28,16 @@ pub struct LocalVehicleTelemetry {
     pub max_fuel_kg: Option<f32>,
     pub crew_current: Option<u8>,
     pub crew_total: Option<u8>,
+    pub first_stage_ammo: Option<u16>,
+    pub stabilizer: Option<bool>,
+    pub lws: Option<bool>,
+    pub ircm: Option<bool>,
+    pub burns: bool,
+    pub is_repairing: bool,
+    pub repair_time_sec: Option<f32>,
+    pub damaged_modules: Vec<String>,
+    pub cruise_control: Option<i8>,
+    pub has_speed_warning: Option<bool>,
     pub compass_deg: Option<f32>,
     pub map_pos: Option<NormalizedMapPos>,
 }
@@ -99,14 +109,31 @@ pub struct LocalMapObject {
     pub icon: String,
     pub color: String,
     pub color_rgb: Option<[u8; 3]>,
+    pub blink: i32,
+    pub zone_id: Option<i32>,
     pub zone_label: Option<String>,
+    pub zone_label_code: Option<i32>,
     /// Normalized `[0..1]` image coordinates on `map.img`.
     pub x: f64,
     pub y: f64,
+    pub dx: Option<f64>,
+    pub dy: Option<f64>,
     pub sx: Option<f64>,
     pub sy: Option<f64>,
     pub ex: Option<f64>,
     pub ey: Option<f64>,
+}
+
+/// Locale-independent `capture_zone` state extracted from `/map_obj.json`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalCaptureZone {
+    pub zone_id: Option<i32>,
+    pub label: Option<String>,
+    pub color: String,
+    pub color_rgb: Option<[u8; 3]>,
+    pub blink: i32,
+    pub x: f64,
+    pub y: f64,
 }
 
 /// Which War Thunder `/hudmsg` sub-stream emitted a message (`events` and `damage`
@@ -226,9 +253,15 @@ pub fn parse_map_objects_json(raw: &str) -> Vec<LocalMapObject> {
         let icon = clean_string(obj.get("icon"), 64).unwrap_or_default();
         let color = clean_string(obj.get("color"), 24).unwrap_or_default();
         let color_rgb = parse_rgb_array(obj.get("color[]"));
+        #[allow(clippy::cast_possible_truncation)]
+        let blink = as_f64(obj.get("blink")).map_or(0, |v| v.round() as i32);
+        #[allow(clippy::cast_possible_truncation)]
+        let zone_id = as_f64(obj.get("zone_id")).map(|v| v.round() as i32);
         let zone_label = clean_string(obj.get("zone_label"), 16)
             .or_else(|| clean_string(obj.get("label"), 16))
             .or_else(|| clean_string(obj.get("name"), 16));
+        #[allow(clippy::cast_possible_truncation)]
+        let zone_label_code = as_f64(obj.get("zone_label_code")).map(|v| v.round() as i32);
         let x = as_f64(obj.get("x")).unwrap_or(-1.0);
         let y = as_f64(obj.get("y")).unwrap_or(-1.0);
         out.push(LocalMapObject {
@@ -236,9 +269,14 @@ pub fn parse_map_objects_json(raw: &str) -> Vec<LocalMapObject> {
             icon,
             color,
             color_rgb,
+            blink,
+            zone_id,
             zone_label,
+            zone_label_code,
             x,
             y,
+            dx: as_f64(obj.get("dx")),
+            dy: as_f64(obj.get("dy")),
             sx: as_f64(obj.get("sx")),
             sy: as_f64(obj.get("sy")),
             ex: as_f64(obj.get("ex")),
@@ -277,6 +315,54 @@ pub fn extract_player_map_pos(objects: &[LocalMapObject]) -> Option<NormalizedMa
     None
 }
 
+/// Extracts normalized `capture_zone` states (`color` + `blink` + `zone_label`) from `/map_obj.json`.
+pub fn extract_capture_zones(objects: &[LocalMapObject]) -> Vec<LocalCaptureZone> {
+    let mut zones = Vec::new();
+    for obj in objects {
+        if (obj.kind == "capture_zone" || obj.icon.eq_ignore_ascii_case("capture_zone"))
+            && (0.0..=1.0).contains(&obj.x)
+            && (0.0..=1.0).contains(&obj.y)
+        {
+            zones.push(LocalCaptureZone {
+                zone_id: obj.zone_id,
+                label: obj.zone_label.clone(),
+                color: obj.color.clone(),
+                color_rgb: obj.color_rgb,
+                blink: obj.blink,
+                x: obj.x,
+                y: obj.y,
+            });
+            if zones.len() >= 32 {
+                break;
+            }
+        }
+    }
+    zones
+}
+
+const TANK_MODULE_DAMAGE_KEYS: [(&str, &str); 14] = [
+    ("barrel_dead", "BARREL"),
+    ("barrel_broken", "BARREL"),
+    ("barrel_damaged", "BARREL"),
+    ("breach_dead", "BREECH"),
+    ("breech_broken", "BREECH"),
+    ("breech_damaged", "BREECH"),
+    ("h_drive_dead", "H-DRV"),
+    ("h_drive_broken", "H-DRV"),
+    ("v_drive_broken", "V-DRV"),
+    ("engine_dead", "ENG"),
+    ("engine_broken", "ENG"),
+    ("transmission_broken", "TRANS"),
+    ("track_broken", "TRACK"),
+    ("rocket_launcher_damaged", "RL"),
+];
+
+/// Tristate indicator decoder: `< 0` (`-1`) means not equipped (`None`), `0` = `false`, `> 0.5` = `true`.
+fn indicator_flag(obj: &serde_json::Map<String, Value>, key: &str) -> Option<bool> {
+    let v = as_f64(obj.get(key))?;
+    if v < 0.0 { None } else { Some(v > 0.5) }
+}
+
 /// Merges `/state` and `/indicators` JSON payloads into `LocalVehicleTelemetry`.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn parse_vehicle_telemetry_json(
@@ -304,8 +390,15 @@ pub fn parse_vehicle_telemetry_json(
         out.throttle_pct =
             as_f32(obj.get("throttle 1, %")).or_else(|| as_f32(obj.get("throttle, %")));
         out.rpm = as_f32(obj.get("RPM 1")).or_else(|| as_f32(obj.get("rpm")));
-        out.water_temp_c = as_f32(obj.get("water 1, C")).or_else(|| as_f32(obj.get("water, C")));
-        out.oil_temp_c = as_f32(obj.get("oil 1, C")).or_else(|| as_f32(obj.get("oil, C")));
+        // Real `/state` emits `"water temp 1, C"` and `"oil temp 1, C"`; keep legacy fallback keys.
+        out.water_temp_c = as_f32(obj.get("water temp 1, C"))
+            .or_else(|| as_f32(obj.get("water temp, C")))
+            .or_else(|| as_f32(obj.get("water 1, C")))
+            .or_else(|| as_f32(obj.get("water, C")));
+        out.oil_temp_c = as_f32(obj.get("oil temp 1, C"))
+            .or_else(|| as_f32(obj.get("oil temp, C")))
+            .or_else(|| as_f32(obj.get("oil 1, C")))
+            .or_else(|| as_f32(obj.get("oil, C")));
         out.fuel_kg = as_f32(obj.get("Mfuel, kg"));
         out.max_fuel_kg = as_f32(obj.get("Mfuel0, kg"));
     }
@@ -341,10 +434,39 @@ pub fn parse_vehicle_telemetry_json(
             if out.rpm.is_none() {
                 out.rpm = as_f32(obj.get("rpm"));
             }
-            out.gear = as_f64(obj.get("gear")).map(|g| g.round() as i32);
+            if out.water_temp_c.is_none() {
+                out.water_temp_c = as_f32(obj.get("water_temp"));
+            }
+            if out.oil_temp_c.is_none() {
+                out.oil_temp_c = as_f32(obj.get("oil_temp"));
+            }
+            let gear_neutral = as_f64(obj.get("gear_neutral")).map(|g| g.round() as i32);
+            out.gear = as_f64(obj.get("gear")).map(|g| {
+                let raw = g.round() as i32;
+                gear_neutral.map_or(raw, |neutral| raw - neutral)
+            });
             out.compass_deg = as_f32(obj.get("compass"));
             out.crew_current = as_f64(obj.get("crew_current")).map(|v| v.clamp(0.0, 32.0) as u8);
             out.crew_total = as_f64(obj.get("crew_total")).map(|v| v.clamp(0.0, 32.0) as u8);
+            out.first_stage_ammo =
+                as_f64(obj.get("first_stage_ammo")).map(|v| v.clamp(0.0, 9999.0).round() as u16);
+            out.stabilizer = indicator_flag(obj, "stabilizer");
+            out.lws = indicator_flag(obj, "lws");
+            out.ircm = indicator_flag(obj, "ircm");
+            out.burns = as_f64(obj.get("burns")).is_some_and(|v| v > 0.5);
+            out.is_repairing = as_f64(obj.get("is_repairing")).is_some_and(|v| v > 0.5)
+                || as_f64(obj.get("is_repairing_auto")).is_some_and(|v| v > 0.5);
+            out.repair_time_sec = as_f32(obj.get("repair_time")).filter(|v| *v > 0.0);
+            for (key, label) in TANK_MODULE_DAMAGE_KEYS {
+                if as_f64(obj.get(key)).is_some_and(|v| v > 0.5)
+                    && !out.damaged_modules.iter().any(|m| m == label)
+                {
+                    out.damaged_modules.push(label.to_owned());
+                }
+            }
+            out.cruise_control =
+                as_f64(obj.get("cruise_control")).map(|v| v.clamp(-16.0, 16.0).round() as i8);
+            out.has_speed_warning = indicator_flag(obj, "has_speed_warning");
         }
     }
 
@@ -481,6 +603,8 @@ mod tests {
             "Vy, m/s": 24.5,
             "Ny": 4.2,
             "throttle 1, %": 100.0,
+            "water temp 1, C": 96.0,
+            "oil temp 1, C": 84.0,
             "Mfuel, kg": 1800.0,
             "Mfuel0, kg": 3000.0
         }"#;
@@ -490,13 +614,58 @@ mod tests {
         assert_eq!(t.vehicle_name.as_deref(), Some("su_27sm"));
         assert_eq!(t.fuel_pct(), Some(60));
         assert_eq!(t.resolved_vehicle_kind(), "air");
+        assert!((t.water_temp_c.expect("air water temp") - 96.0).abs() < 0.01);
+        assert!((t.oil_temp_c.expect("air oil temp") - 84.0).abs() < 0.01);
 
-        let tank_ind = r#"{"valid": true, "army": "tank", "type": "ussr_t_80bvm", "speed": 48.0, "rpm": 1450.0, "gear": 4, "crew_current": 3, "crew_total": 3}"#;
+        let tank_ind = r#"{
+            "valid": true,
+            "army": "tank",
+            "type": "tankModels/us_hstv_l",
+            "speed": 48.0,
+            "rpm": 1450.0,
+            "gear": 6,
+            "gear_neutral": 2,
+            "water_temp": 91.0,
+            "oil_temp": 79.0,
+            "crew_current": 2,
+            "crew_total": 3,
+            "first_stage_ammo": 22,
+            "stabilizer": 1,
+            "lws": -1,
+            "ircm": 0,
+            "engine_dead": 1,
+            "h_drive_dead": 1,
+            "burns": 1,
+            "is_repairing": 1,
+            "repair_time": 12.5
+        }"#;
         let tank = parse_vehicle_telemetry_json(Some(r#"{"valid": false}"#), Some(tank_ind), None);
         assert!(tank.valid);
         assert_eq!(tank.resolved_vehicle_kind(), "tank");
         assert!((tank.ground_speed_kmh.expect("tank speed") - 48.0).abs() < 0.01);
-        assert_eq!(tank.gear, Some(4));
+        assert_eq!(tank.gear, Some(4)); // 6 - 2 neutral offset = G4
+        assert!((tank.water_temp_c.expect("tank water temp") - 91.0).abs() < 0.01);
+        assert!((tank.oil_temp_c.expect("tank oil temp") - 79.0).abs() < 0.01);
+        assert_eq!(tank.first_stage_ammo, Some(22));
+        assert_eq!(tank.stabilizer, Some(true));
+        assert_eq!(tank.lws, None); // -1 means not equipped
+        assert_eq!(tank.ircm, Some(false));
+        assert!(tank.burns);
+        assert!(tank.is_repairing);
+        assert!((tank.repair_time_sec.expect("repair time") - 12.5).abs() < 0.01);
+        assert_eq!(
+            tank.damaged_modules,
+            vec!["H-DRV".to_owned(), "ENG".to_owned()]
+        );
+
+        let objs = parse_map_objects_json(
+            r#"[{"type":"capture_zone","icon":"capture_zone","color":"#174dff","color[]":[23,77,255],"blink":1,"zone_id":2,"zone_label":"A","zone_label_code":65,"x":0.5,"y":0.5}]"#,
+        );
+        let zones = extract_capture_zones(&objs);
+        assert_eq!(zones.len(), 1);
+        assert_eq!(zones[0].label.as_deref(), Some("A"));
+        assert_eq!(zones[0].blink, 1);
+        assert_eq!(zones[0].zone_id, Some(2));
 
         assert_eq!(
             sanitize_mission_text("Capture points \u{2578}, \u{2579}, \u{257A}"),

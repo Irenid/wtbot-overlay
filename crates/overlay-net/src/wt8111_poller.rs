@@ -10,12 +10,22 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use overlay_core::config::ConfigStore;
 use overlay_core::state::StateStore;
 use overlay_core::wt8111::{
-    LocalHudMessage, LocalMapInfo, LocalVehicleTelemetry, MatchDetector, MatchTransition,
-    ScoutLocalMapEvidence, build_local_map_evidence, extract_player_map_pos, parse_hudmsg_json,
-    parse_map_info_json, parse_map_objects_json, parse_mission_json, parse_vehicle_telemetry_json,
+    LocalCaptureZone, LocalHudMessage, LocalMapInfo, LocalVehicleTelemetry, MatchDetector,
+    MatchTransition, ScoutLocalMapEvidence, build_local_map_evidence, extract_capture_zones,
+    extract_player_map_pos, parse_hudmsg_json, parse_map_info_json, parse_map_objects_json,
+    parse_mission_json, parse_vehicle_telemetry_json,
 };
 use reqwest::{Client, Url};
 use tokio::sync::mpsc;
+
+/// Official War Thunder Mongoose fallback port chain (`8111 -> 9222 -> 10333`).
+pub const WT_FALLBACK_PORTS: [u16; 3] = [8111, 9222, 10333];
+/// Fast startup pre-warm cadence while waiting for War Thunder so the first GET
+/// triggers lazy `WebUIHud` initialization before any hotfix `webUi.vromfs.bin` reload.
+const PREWARM_POLL_MAX_MS: u64 = 400;
+/// Consecutive in-battle map polls with empty `/map_obj.json` and invalid `/indicators`
+/// before surfacing the `WebUIHud` reload-race diagnostic hint.
+const DEGRADED_HUD_POLL_THRESHOLD: u8 = 8;
 
 /// Event emitted from the local War Thunder poller to the squadron room sync task.
 #[derive(Debug, Clone)]
@@ -63,41 +73,71 @@ pub fn validate_loopback_wt_url(raw: &str) -> Result<String, String> {
     Ok(format!("http://{host}{port}"))
 }
 
+/// Builds deduplicated loopback candidate URLs covering the `8111 -> 9222 -> 10333` fallback chain.
+pub fn fallback_wt_urls(configured_base: &str) -> Result<Vec<String>, String> {
+    let primary = validate_loopback_wt_url(configured_base)?;
+    let host = Url::parse(&primary)
+        .map_err(|err| format!("invalid War Thunder local API URL: {err}"))?
+        .host_str()
+        .unwrap_or("127.0.0.1")
+        .to_owned();
+    let mut urls = vec![primary];
+    for port in WT_FALLBACK_PORTS {
+        let candidate = format!("http://{host}:{port}");
+        if !urls.iter().any(|u| u == &candidate) {
+            urls.push(candidate);
+        }
+    }
+    Ok(urls)
+}
+
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// Single one-shot probe of `http://127.0.0.1:8111` (used by `--probe-8111` and live checks).
+/// Single one-shot probe of `http://127.0.0.1:{8111,9222,10333}` (used by `--probe-8111` and live checks).
 #[derive(Debug, Clone)]
 pub struct Wt8111ProbeSnapshot {
     pub connected: bool,
+    pub active_url: Option<String>,
+    pub webui_hud_degraded: bool,
     pub in_battle: bool,
     pub map_info: Option<LocalMapInfo>,
     pub local_map: Option<ScoutLocalMapEvidence>,
+    pub capture_zones: Vec<LocalCaptureZone>,
     pub mission_status: Option<String>,
     pub primary_objective: Option<String>,
     pub telemetry: LocalVehicleTelemetry,
     pub hud_messages: Vec<LocalHudMessage>,
 }
 
-/// Fetches a complete one-shot snapshot from War Thunder's local `8111` API.
+/// Fetches a complete one-shot snapshot from War Thunder's local WebUI (`8111 -> 9222 -> 10333`).
 pub async fn probe_once(local_api_url: &str) -> Result<Wt8111ProbeSnapshot, String> {
-    let base = validate_loopback_wt_url(local_api_url)?;
+    let candidates = fallback_wt_urls(local_api_url)?;
     let http = Client::builder()
         .timeout(Duration::from_millis(1_500))
         .no_proxy()
         .build()
         .map_err(|err| format!("failed to build local HTTP client: {err}"))?;
 
-    let map_info_raw = fetch_text(&http, &format!("{base}/map_info.json")).await;
-    let Some(map_info_raw) = map_info_raw else {
+    let mut found: Option<(String, String)> = None;
+    for candidate in candidates {
+        if let Some(raw) = fetch_text(&http, &format!("{candidate}/map_info.json")).await {
+            found = Some((candidate, raw));
+            break;
+        }
+    }
+    let Some((base, map_info_raw)) = found else {
         return Ok(Wt8111ProbeSnapshot {
             connected: false,
+            active_url: None,
+            webui_hud_degraded: false,
             in_battle: false,
             map_info: None,
             local_map: None,
+            capture_zones: Vec::new(),
             mission_status: None,
             primary_objective: None,
             telemetry: LocalVehicleTelemetry::default(),
@@ -121,16 +161,19 @@ pub async fn probe_once(local_api_url: &str) -> Result<Wt8111ProbeSnapshot, Stri
         fetch_text(&http, &hud_url),
     );
 
+    let map_obj_empty = map_obj_raw.as_deref().is_some_and(|s| s.trim().is_empty());
     let objects = map_obj_raw
         .as_deref()
         .map(parse_map_objects_json)
         .unwrap_or_default();
+    let capture_zones = extract_capture_zones(&objects);
     let map_pos = extract_player_map_pos(&objects);
     let local_map = map_info
         .as_ref()
         .and_then(|info| build_local_map_evidence(info, &objects, now_unix_ms()));
     let telemetry =
         parse_vehicle_telemetry_json(state_raw.as_deref(), indicators_raw.as_deref(), map_pos);
+    let webui_hud_degraded = in_battle && map_obj_empty && !telemetry.valid;
     let mission = mission_raw.as_deref().and_then(parse_mission_json);
     let mut last_evt = 0;
     let mut last_dmg = 0;
@@ -141,9 +184,12 @@ pub async fn probe_once(local_api_url: &str) -> Result<Wt8111ProbeSnapshot, Stri
 
     Ok(Wt8111ProbeSnapshot {
         connected: true,
+        active_url: Some(base),
+        webui_hud_degraded,
         in_battle,
         map_info,
         local_map,
+        capture_zones,
         mission_status: mission.as_ref().map(|m| m.status.clone()),
         primary_objective: mission.and_then(|m| m.primary_objective),
         telemetry,
@@ -179,8 +225,8 @@ pub async fn run_wt8111_poller(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let initial_url = config_store.load().war_thunder.local_api_url.clone();
-    let base = match validate_loopback_wt_url(&initial_url) {
-        Ok(base) => base,
+    let candidate_bases = match fallback_wt_urls(&initial_url) {
+        Ok(bases) => bases,
         Err(err) => {
             eprintln!("[wt8111] {err}");
             store.update(|s| s.status_banner = Some(err));
@@ -200,12 +246,7 @@ pub async fn run_wt8111_poller(
         }
     };
 
-    let map_info_url = format!("{base}/map_info.json");
-    let map_obj_url = format!("{base}/map_obj.json");
-    let mission_url = format!("{base}/mission.json");
-    let state_url = format!("{base}/state");
-    let indicators_url = format!("{base}/indicators");
-
+    let mut active_base = candidate_bases[0].clone();
     let mut detector = MatchDetector::default();
     let mut last_evt: u64 = 0;
     let mut last_dmg: u64 = 0;
@@ -213,7 +254,10 @@ pub async fn run_wt8111_poller(
     let mut slow_tick: u64 = 0;
     let mut cached_map_pos = None;
     let mut cached_objective: Option<String> = None;
+    let mut cached_capture_zones: Vec<LocalCaptureZone> = Vec::new();
     let mut invalid_telemetry_streak: u8 = 0;
+    let mut degraded_hud_streak: u8 = 0;
+    let mut last_map_obj_empty = false;
 
     loop {
         if *shutdown.borrow() {
@@ -221,12 +265,29 @@ pub async fn run_wt8111_poller(
         }
 
         let in_battle_before = detector.in_battle();
-        // Poll `/map_info.json` every tick in hangar, and every 5th tick (~250 ms) in battle.
+        // Poll `/map_info.json` every tick in hangar/disconnected (pre-warmer), and every 5th tick (~250 ms) in battle.
         let should_poll_map = !in_battle_before || slow_tick.is_multiple_of(5);
         let mut wt_connected = store.load().wt_connected;
 
         if should_poll_map {
-            if let Some(raw) = fetch_text(&http, &map_info_url).await {
+            let mut map_info_raw = fetch_text(&http, &format!("{active_base}/map_info.json")).await;
+            if map_info_raw.is_none() {
+                // Probe fallback ports (`8111 -> 9222 -> 10333`) when the active port stops answering.
+                for candidate in &candidate_bases {
+                    if candidate == &active_base {
+                        continue;
+                    }
+                    if let Some(raw) =
+                        fetch_text(&http, &format!("{candidate}/map_info.json")).await
+                    {
+                        active_base.clone_from(candidate);
+                        map_info_raw = Some(raw);
+                        break;
+                    }
+                }
+            }
+
+            if let Some(raw) = map_info_raw {
                 wt_connected = true;
                 let map_info = parse_map_info_json(&raw);
                 let transition = detector.observe(
@@ -239,7 +300,10 @@ pub async fn run_wt8111_poller(
                         last_dmg = 0;
                         sent_map_gen = None;
                         cached_objective = None;
+                        cached_capture_zones.clear();
                         invalid_telemetry_streak = 0;
+                        degraded_hud_streak = 0;
+                        last_map_obj_empty = false;
                         if !send_reliable_event(
                             &event_tx,
                             Wt8111Event::BattleStarted {
@@ -258,7 +322,10 @@ pub async fn run_wt8111_poller(
                         last_dmg = 0;
                         sent_map_gen = None;
                         cached_objective = None;
+                        cached_capture_zones.clear();
                         invalid_telemetry_streak = 0;
+                        degraded_hud_streak = 0;
+                        last_map_obj_empty = false;
                         if !send_reliable_event(
                             &event_tx,
                             Wt8111Event::BattleSwitched {
@@ -278,7 +345,10 @@ pub async fn run_wt8111_poller(
                         sent_map_gen = None;
                         cached_map_pos = None;
                         cached_objective = None;
+                        cached_capture_zones.clear();
                         invalid_telemetry_streak = 0;
+                        degraded_hud_streak = 0;
+                        last_map_obj_empty = false;
                         if !send_reliable_event(&event_tx, Wt8111Event::BattleEnded, &mut shutdown)
                             .await
                         {
@@ -289,8 +359,15 @@ pub async fn run_wt8111_poller(
                 }
 
                 if let Some(info) = map_info {
-                    if let Some(obj_raw) = fetch_text(&http, &map_obj_url).await {
+                    if let Some(obj_raw) =
+                        fetch_text(&http, &format!("{active_base}/map_obj.json")).await
+                    {
+                        last_map_obj_empty = obj_raw.trim().is_empty();
                         let objects = parse_map_objects_json(&obj_raw);
+                        if !objects.is_empty() {
+                            degraded_hud_streak = 0;
+                        }
+                        cached_capture_zones = extract_capture_zones(&objects);
                         cached_map_pos = extract_player_map_pos(&objects);
                         if sent_map_gen != Some(info.map_generation)
                             && !objects.is_empty()
@@ -311,7 +388,8 @@ pub async fn run_wt8111_poller(
                         }
                     }
                     if cached_objective.is_none()
-                        && let Some(m_raw) = fetch_text(&http, &mission_url).await
+                        && let Some(m_raw) =
+                            fetch_text(&http, &format!("{active_base}/mission.json")).await
                     {
                         cached_objective =
                             parse_mission_json(&m_raw).and_then(|m| m.primary_objective);
@@ -319,12 +397,15 @@ pub async fn run_wt8111_poller(
                 }
             } else {
                 wt_connected = false;
+                degraded_hud_streak = 0;
+                last_map_obj_empty = false;
                 if let MatchTransition::BattleEnded { .. } = detector.observe(false, None) {
                     last_evt = 0;
                     last_dmg = 0;
                     sent_map_gen = None;
                     cached_map_pos = None;
                     cached_objective = None;
+                    cached_capture_zones.clear();
                     invalid_telemetry_streak = 0;
                     if !send_reliable_event(&event_tx, Wt8111Event::BattleEnded, &mut shutdown)
                         .await
@@ -337,7 +418,9 @@ pub async fn run_wt8111_poller(
 
         if detector.in_battle() {
             let poll_hud = slow_tick.is_multiple_of(4);
-            let hud_url = format!("{base}/hudmsg?lastEvt={last_evt}&lastDmg={last_dmg}");
+            let state_url = format!("{active_base}/state");
+            let indicators_url = format!("{active_base}/indicators");
+            let hud_url = format!("{active_base}/hudmsg?lastEvt={last_evt}&lastDmg={last_dmg}");
             let (state_raw, ind_raw, hud_raw) = tokio::join!(
                 fetch_text(&http, &state_url),
                 fetch_text(&http, &indicators_url),
@@ -367,6 +450,13 @@ pub async fn run_wt8111_poller(
                 ind_raw.as_deref(),
                 cached_map_pos,
             );
+            if parsed_telemetry.valid {
+                degraded_hud_streak = 0;
+            } else if should_poll_map && last_map_obj_empty {
+                degraded_hud_streak = degraded_hud_streak.saturating_add(1);
+            }
+            let webui_hud_degraded = degraded_hud_streak >= DEGRADED_HUD_POLL_THRESHOLD;
+
             let prev = store.load();
             // Absorb 1-2 tick transient 8111 timeouts so the WTRTI HUD never flickers blank.
             let telemetry = if parsed_telemetry.valid {
@@ -384,29 +474,46 @@ pub async fn run_wt8111_poller(
                 parsed_telemetry
             };
 
+            let active_url_opt = wt_connected.then(|| active_base.clone());
             let changed = prev.wt_connected != wt_connected
+                || prev.wt_active_url != active_url_opt
+                || prev.webui_hud_degraded != webui_hud_degraded
                 || !prev.in_battle
                 || prev.map_generation != detector.active_generation()
+                || prev.capture_zones != cached_capture_zones
                 || prev.telemetry != telemetry
                 || prev.mission_objective != cached_objective;
             if changed {
                 store.update(|s| {
                     s.wt_connected = wt_connected;
+                    s.wt_active_url.clone_from(&active_url_opt);
+                    s.webui_hud_degraded = webui_hud_degraded;
                     s.in_battle = true;
                     s.map_generation = detector.active_generation();
                     s.mission_objective.clone_from(&cached_objective);
+                    s.capture_zones.clone_from(&cached_capture_zones);
                     s.telemetry = telemetry;
                 });
                 on_repaint();
             }
         } else {
+            let active_url_opt = wt_connected.then(|| active_base.clone());
             let prev = store.load();
-            if prev.wt_connected != wt_connected || prev.in_battle || prev.telemetry.valid {
+            if prev.wt_connected != wt_connected
+                || prev.wt_active_url != active_url_opt
+                || prev.webui_hud_degraded
+                || prev.in_battle
+                || !prev.capture_zones.is_empty()
+                || prev.telemetry.valid
+            {
                 store.update(|s| {
                     s.wt_connected = wt_connected;
+                    s.wt_active_url = active_url_opt;
+                    s.webui_hud_degraded = false;
                     s.in_battle = false;
                     s.map_generation = None;
                     s.mission_objective = None;
+                    s.capture_zones.clear();
                     s.telemetry = LocalVehicleTelemetry::default();
                 });
                 on_repaint();
@@ -417,8 +524,12 @@ pub async fn run_wt8111_poller(
         let cfg = config_store.load();
         let delay = if detector.in_battle() {
             Duration::from_millis(cfg.war_thunder.battle_poll_ms)
-        } else {
+        } else if wt_connected {
             Duration::from_millis(cfg.war_thunder.hangar_poll_ms)
+        } else {
+            // Pre-warm War Thunder faster while disconnected so the first HTTP GET arrives
+            // before `on_vroms_reload("webUi.vromfs.bin")` during game launch.
+            Duration::from_millis(cfg.war_thunder.hangar_poll_ms.min(PREWARM_POLL_MAX_MS))
         };
         tokio::select! {
             () = tokio::time::sleep(delay) => {}
@@ -445,5 +556,25 @@ mod tests {
         assert!(validate_loopback_wt_url("https://127.0.0.1:8111").is_err());
         assert!(validate_loopback_wt_url("http://127.0.0.1:8111@evil.example").is_err());
         assert!(validate_loopback_wt_url("http://127.0.0.1:8111?foo=bar").is_err());
+    }
+
+    #[test]
+    fn builds_8111_9222_10333_fallback_chain() {
+        assert_eq!(
+            fallback_wt_urls("http://127.0.0.1:8111/"),
+            Ok(vec![
+                "http://127.0.0.1:8111".to_owned(),
+                "http://127.0.0.1:9222".to_owned(),
+                "http://127.0.0.1:10333".to_owned(),
+            ])
+        );
+        assert_eq!(
+            fallback_wt_urls("http://localhost:9222"),
+            Ok(vec![
+                "http://localhost:9222".to_owned(),
+                "http://localhost:8111".to_owned(),
+                "http://localhost:10333".to_owned(),
+            ])
+        );
     }
 }

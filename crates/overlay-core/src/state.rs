@@ -6,7 +6,7 @@ use arc_swap::ArcSwap;
 
 use crate::permissions::Permissions;
 use crate::protocol::{AllyStatus, MemberSessionInfo, OverlayScoutView, ScoutState};
-use crate::wt8111::LocalVehicleTelemetry;
+use crate::wt8111::{LocalCaptureZone, LocalVehicleTelemetry};
 
 /// Connection health to the configured `/api/overlay/v1/*` server.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -24,9 +24,12 @@ pub enum ConnectionState {
 #[derive(Debug, Clone)]
 pub struct AppSnapshot {
     pub wt_connected: bool,
+    pub wt_active_url: Option<String>,
+    pub webui_hud_degraded: bool,
     pub in_battle: bool,
     pub map_generation: Option<u64>,
     pub mission_objective: Option<String>,
+    pub capture_zones: Vec<LocalCaptureZone>,
     pub telemetry: LocalVehicleTelemetry,
     pub connection: ConnectionState,
     pub member: Option<MemberSessionInfo>,
@@ -51,9 +54,12 @@ impl Default for AppSnapshot {
     fn default() -> Self {
         Self {
             wt_connected: false,
+            wt_active_url: None,
+            webui_hud_degraded: false,
             in_battle: false,
             map_generation: None,
             mission_objective: None,
+            capture_zones: Vec::new(),
             telemetry: LocalVehicleTelemetry::default(),
             connection: ConnectionState::Disconnected,
             member: None,

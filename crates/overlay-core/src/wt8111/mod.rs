@@ -10,7 +10,8 @@ pub use map_evidence::{
 };
 pub use match_detector::{MatchDetector, MatchTransition};
 pub use types::{
-    HudMsgStream, LocalHudMessage, LocalMapInfo, LocalMapObject, LocalMissionSummary,
-    LocalVehicleTelemetry, extract_player_map_pos, parse_hudmsg_json, parse_map_info_json,
-    parse_map_objects_json, parse_mission_json, parse_vehicle_telemetry_json,
+    HudMsgStream, LocalCaptureZone, LocalHudMessage, LocalMapInfo, LocalMapObject,
+    LocalMissionSummary, LocalVehicleTelemetry, extract_capture_zones, extract_player_map_pos,
+    parse_hudmsg_json, parse_map_info_json, parse_map_objects_json, parse_mission_json,
+    parse_vehicle_telemetry_json,
 };

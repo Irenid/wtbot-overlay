@@ -191,9 +191,15 @@ fn parse_release_pubkey() -> Option<[u8; 32]> {
 async fn run_probe_8111(local_api_url: &str) -> ExitCode {
     match probe_once(local_api_url).await {
         Ok(snap) => {
-            println!("War Thunder 8111 ({local_api_url}):");
+            let active = snap.active_url.as_deref().unwrap_or(local_api_url);
+            println!("War Thunder 8111 ({active}):");
             println!("  connected : {}", snap.connected);
             println!("  in_battle : {}", snap.in_battle);
+            if snap.webui_hud_degraded {
+                println!(
+                    "  warning   : WebUIHud uninitialized (map_obj empty & indicators invalid — open WT Assistant QR or start overlay before game)"
+                );
+            }
             if let Some(info) = &snap.map_info {
                 println!(
                     "  map_info  : gen={} min=[{:.0},{:.0}] max=[{:.0},{:.0}] grid_steps=[{:.0},{:.0}]",
@@ -205,6 +211,21 @@ async fn run_probe_8111(local_api_url: &str) -> ExitCode {
                     info.grid_steps.0,
                     info.grid_steps.1
                 );
+            }
+            if !snap.capture_zones.is_empty() {
+                let zones_str: Vec<String> = snap
+                    .capture_zones
+                    .iter()
+                    .map(|z| {
+                        format!(
+                            "{}(color={},blink={})",
+                            z.label.as_deref().unwrap_or("?"),
+                            z.color,
+                            z.blink
+                        )
+                    })
+                    .collect();
+                println!("  zones     : {}", zones_str.join(", "));
             }
             if let Some(ev) = &snap.local_map {
                 println!(
