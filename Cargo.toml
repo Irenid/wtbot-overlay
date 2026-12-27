@@ -74,3 +74,6 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 struct_excessive_bools = "allow"
 too_many_lines = "allow"
+
+[profile.release]
+strip = "symbols"
