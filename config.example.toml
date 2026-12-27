@@ -31,6 +31,8 @@ hide_when_unfocused = true
 ui_scale = 1.0
 # Panel background opacity (0.15 .. 0.95).
 opacity = 0.78
+# Automatically switch transparent HUD panel positions across Air / Heli / Ground presets.
+per_vehicle_presets = false
 
 [hud]
 # Local WTRTI-style HUD widgets (never uploaded to server).

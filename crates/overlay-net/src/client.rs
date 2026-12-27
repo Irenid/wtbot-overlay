@@ -6,8 +6,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use overlay_core::config::normalize_server_url;
 use overlay_core::protocol::{
-    CommanderActionRequest, HeartbeatPayload, HudMsgBatch, MAX_SCOUT_IMAGE_BYTES, MeResponse,
-    OverlayCommanderPingView, OverlayScoutView, ScoutState, ScoutUploadMeta,
+    CommanderActionRequest, ConfirmSetupLoadoutsRequest, HeartbeatPayload, HudMsgBatch,
+    MAX_SCOUT_IMAGE_BYTES, MeResponse, OverlayCommanderPingView, OverlayScoutView,
+    RecordSetupHoldRequest, ScoutState, ScoutUploadMeta,
 };
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -118,6 +119,14 @@ impl ApiEndpoints {
 
     pub fn room_reset(&self) -> String {
         format!("{}/api/overlay/v1/room/reset", self.base)
+    }
+
+    pub fn setup_confirm_loadouts(&self) -> String {
+        format!("{}/api/overlay/v1/setup/confirm-loadouts", self.base)
+    }
+
+    pub fn setup_holds(&self) -> String {
+        format!("{}/api/overlay/v1/setup/holds", self.base)
     }
 }
 
@@ -507,6 +516,37 @@ impl OverlayApiClient {
         } else {
             Err(format!("POST /room/reset returned HTTP {}", resp.status()))
         }
+    }
+
+    pub async fn confirm_setup_loadouts(
+        &self,
+        req: &ConfirmSetupLoadoutsRequest,
+    ) -> Result<(), String> {
+        let auth = self.require_bearer()?;
+        let resp = self
+            .http
+            .post(self.endpoints.setup_confirm_loadouts())
+            .header("authorization", auth)
+            .json(req)
+            .send()
+            .await
+            .map_err(|err| format!("POST /setup/confirm-loadouts failed: {err}"))?;
+        let _: serde_json::Value = decode_json(resp, "POST /setup/confirm-loadouts").await?;
+        Ok(())
+    }
+
+    pub async fn record_setup_hold(&self, req: &RecordSetupHoldRequest) -> Result<(), String> {
+        let auth = self.require_bearer()?;
+        let resp = self
+            .http
+            .post(self.endpoints.setup_holds())
+            .header("authorization", auth)
+            .json(req)
+            .send()
+            .await
+            .map_err(|err| format!("POST /setup/holds failed: {err}"))?;
+        let _: serde_json::Value = decode_json(resp, "POST /setup/holds").await?;
+        Ok(())
     }
 }
 

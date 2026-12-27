@@ -19,8 +19,9 @@ use std::time::Duration;
 
 use egui::{Color32, RichText, ViewportId};
 use egui_wgpu::ScreenDescriptor;
-use overlay_core::config::{ClientConfig, ConfigStore, OverlaySection};
+use overlay_core::config::{ClientConfig, ConfigStore, HudLayoutPreset, OverlaySection};
 use overlay_core::state::AppSnapshot;
+use overlay_core::wt8111::HudVehiclePreset;
 
 use crate::platform::InteractiveRect;
 use commander_bar::CommanderBarState;
@@ -64,6 +65,7 @@ pub(crate) struct OverlayRenderer {
     minimap: MiniMapState,
     commander_bar: CommanderBarState,
     pending_reset_layout: bool,
+    last_active_layout_preset: Option<HudVehiclePreset>,
     draft_ui_scale: Option<f32>,
 }
 
@@ -171,6 +173,7 @@ impl OverlayRenderer {
             minimap: MiniMapState::new(),
             commander_bar: CommanderBarState::default(),
             pending_reset_layout: false,
+            last_active_layout_preset: None,
             draft_ui_scale: None,
         })
     }
@@ -232,7 +235,16 @@ impl OverlayRenderer {
             && (snap.capture_hidden
                 || !snap.overlay_visible
                 || (cfg.overlay.hide_when_unfocused && !snap.edit_mode && !snap.wt_focused));
-        let reset_layout = std::mem::take(&mut self.pending_reset_layout);
+        let active_preset = if snap.edit_mode {
+            snap.edit_layout_preset
+        } else if cfg.overlay.per_vehicle_presets && snap.in_battle && snap.telemetry.valid {
+            Some(snap.telemetry.hud_preset())
+        } else {
+            None
+        };
+        let preset_switched = active_preset != self.last_active_layout_preset;
+        self.last_active_layout_preset = active_preset;
+        let reset_layout = std::mem::take(&mut self.pending_reset_layout) || preset_switched;
         if !snap.edit_mode {
             self.draft_ui_scale = None;
         }
@@ -260,6 +272,7 @@ impl OverlayRenderer {
                     ctx,
                     snap,
                     &mut cfg,
+                    active_preset,
                     &mut draft_scale,
                     reset_layout,
                     &mut result,
@@ -269,23 +282,31 @@ impl OverlayRenderer {
         self.draft_ui_scale = draft_scale;
         result.platform_output = full_output.platform_output;
 
-        result.actions.retain(|action| {
-            if matches!(action, UiAction::ResetLayout) {
+        result.actions.retain(|action| match action {
+            UiAction::ResetLayout => {
                 let defaults = OverlaySection::default();
-                cfg.overlay.hud_pos = defaults.hud_pos;
-                cfg.overlay.force_bar_pos = defaults.force_bar_pos;
-                cfg.overlay.scout_pos = defaults.scout_pos;
-                cfg.overlay.squad_pos = defaults.squad_pos;
-                cfg.overlay.toast_pos = defaults.toast_pos;
-                cfg.overlay.hangar_pos = defaults.hangar_pos;
-                cfg.overlay.ui_scale = defaults.ui_scale;
-                cfg.overlay.opacity = defaults.opacity;
-                self.draft_ui_scale = None;
+                if let Some(preset) = active_preset {
+                    cfg.overlay.clear_preset(preset);
+                } else {
+                    cfg.overlay.hud_pos = defaults.hud_pos;
+                    cfg.overlay.force_bar_pos = defaults.force_bar_pos;
+                    cfg.overlay.scout_pos = defaults.scout_pos;
+                    cfg.overlay.squad_pos = defaults.squad_pos;
+                    cfg.overlay.toast_pos = defaults.toast_pos;
+                    cfg.overlay.hangar_pos = defaults.hangar_pos;
+                    cfg.overlay.ui_scale = defaults.ui_scale;
+                    cfg.overlay.opacity = defaults.opacity;
+                    self.draft_ui_scale = None;
+                }
                 self.pending_reset_layout = true;
                 false
-            } else {
-                true
             }
+            UiAction::ClearVehicleLayoutPreset(preset) => {
+                cfg.overlay.clear_preset(*preset);
+                self.pending_reset_layout = true;
+                false
+            }
+            _ => true,
         });
 
         let changed = ui_config_changed(&initial_cfg, &cfg);
@@ -304,6 +325,14 @@ impl OverlayRenderer {
                 live.overlay.squad_pos = cfg.overlay.squad_pos;
                 live.overlay.toast_pos = cfg.overlay.toast_pos;
                 live.overlay.hangar_pos = cfg.overlay.hangar_pos;
+                live.overlay.per_vehicle_presets = cfg.overlay.per_vehicle_presets;
+                live.overlay.air_preset.clone_from(&cfg.overlay.air_preset);
+                live.overlay
+                    .heli_preset
+                    .clone_from(&cfg.overlay.heli_preset);
+                live.overlay
+                    .ground_preset
+                    .clone_from(&cfg.overlay.ground_preset);
                 live.hud = cfg.hud.clone();
                 live.squadron = cfg.squadron.clone();
                 live.audio = cfg.audio.clone();
@@ -515,40 +544,53 @@ fn render_transparent_overlay(
     ctx: &egui::Context,
     snap: &AppSnapshot,
     cfg: &mut ClientConfig,
+    active_preset: Option<HudVehiclePreset>,
     draft_scale: &mut Option<f32>,
     reset_layout: bool,
     result: &mut FrameResult,
 ) {
     let ui_scale = cfg.overlay.ui_scale.clamp(0.75, 2.0);
-    if let Some(r) = hud_wtrti::render_hud(ctx, snap, cfg, reset_layout) {
-        cfg.overlay.hud_pos = [r.min.x, r.min.y];
+    let base_layout = cfg.overlay.layout_for(active_preset);
+    let mut working_cfg = cfg.clone();
+    working_cfg.overlay.hud_pos = base_layout.hud_pos;
+    working_cfg.overlay.force_bar_pos = base_layout.force_bar_pos;
+    working_cfg.overlay.scout_pos = base_layout.scout_pos;
+    working_cfg.overlay.squad_pos = base_layout.squad_pos;
+    working_cfg.overlay.toast_pos = base_layout.toast_pos;
+
+    let mut next_layout = base_layout.clone();
+    if let Some(r) = hud_wtrti::render_hud(ctx, snap, &working_cfg, reset_layout) {
+        next_layout.hud_pos = [r.min.x, r.min.y];
         if snap.edit_mode {
             result.interactive_rects.push(to_logical_rect(r, ui_scale));
         }
     }
-    if let Some(r) = force_bar::render_force_bar(ctx, snap, cfg, reset_layout) {
-        cfg.overlay.force_bar_pos = [r.min.x, r.min.y];
+    if let Some(r) = force_bar::render_force_bar(ctx, snap, &working_cfg, reset_layout) {
+        next_layout.force_bar_pos = [r.min.x, r.min.y];
         if snap.edit_mode {
             result.interactive_rects.push(to_logical_rect(r, ui_scale));
         }
     }
-    if let Some(r) = scout_panel::render_scout_panel(ctx, snap, cfg, reset_layout) {
-        cfg.overlay.scout_pos = [r.min.x, r.min.y];
+    if let Some(r) = scout_panel::render_scout_panel(ctx, snap, &working_cfg, reset_layout) {
+        next_layout.scout_pos = [r.min.x, r.min.y];
         if snap.edit_mode {
             result.interactive_rects.push(to_logical_rect(r, ui_scale));
         }
     }
-    if let Some(r) = squad_panel::render_squad_panel(ctx, snap, cfg, reset_layout) {
-        cfg.overlay.squad_pos = [r.min.x, r.min.y];
+    if let Some(r) = squad_panel::render_squad_panel(ctx, snap, &working_cfg, reset_layout) {
+        next_layout.squad_pos = [r.min.x, r.min.y];
         if snap.edit_mode {
             result.interactive_rects.push(to_logical_rect(r, ui_scale));
         }
     }
-    if let Some(r) = tactical_toast::render_tactical_toasts(ctx, snap, cfg, reset_layout) {
-        cfg.overlay.toast_pos = [r.min.x, r.min.y];
+    if let Some(r) = tactical_toast::render_tactical_toasts(ctx, snap, &working_cfg, reset_layout) {
+        next_layout.toast_pos = [r.min.x, r.min.y];
         if snap.edit_mode {
             result.interactive_rects.push(to_logical_rect(r, ui_scale));
         }
+    }
+    if snap.edit_mode && layout_changed(&base_layout, &next_layout) {
+        cfg.overlay.set_layout_for(active_preset, next_layout);
     }
     if let Some(r) =
         hangar_panel::render_hangar_panel(ctx, snap, cfg, reset_layout, &mut result.actions)
@@ -560,6 +602,22 @@ fn render_transparent_overlay(
     }
     if let Some(r) = edit_mode::render_edit_mode(ctx, snap, cfg, draft_scale, &mut result.actions) {
         result.interactive_rects.push(to_logical_rect(r, ui_scale));
+    }
+}
+
+fn layout_changed(a: &HudLayoutPreset, b: &HudLayoutPreset) -> bool {
+    pos_changed(a.hud_pos, b.hud_pos)
+        || pos_changed(a.force_bar_pos, b.force_bar_pos)
+        || pos_changed(a.scout_pos, b.scout_pos)
+        || pos_changed(a.squad_pos, b.squad_pos)
+        || pos_changed(a.toast_pos, b.toast_pos)
+}
+
+fn opt_layout_changed(a: Option<&HudLayoutPreset>, b: Option<&HudLayoutPreset>) -> bool {
+    match (a, b) {
+        (None, None) => false,
+        (Some(x), Some(y)) => layout_changed(x, y),
+        _ => true,
     }
 }
 
@@ -581,6 +639,16 @@ fn ui_config_changed(a: &ClientConfig, b: &ClientConfig) -> bool {
         || pos_changed(a.overlay.squad_pos, b.overlay.squad_pos)
         || pos_changed(a.overlay.toast_pos, b.overlay.toast_pos)
         || pos_changed(a.overlay.hangar_pos, b.overlay.hangar_pos)
+        || a.overlay.per_vehicle_presets != b.overlay.per_vehicle_presets
+        || opt_layout_changed(a.overlay.air_preset.as_ref(), b.overlay.air_preset.as_ref())
+        || opt_layout_changed(
+            a.overlay.heli_preset.as_ref(),
+            b.overlay.heli_preset.as_ref(),
+        )
+        || opt_layout_changed(
+            a.overlay.ground_preset.as_ref(),
+            b.overlay.ground_preset.as_ref(),
+        )
         || a.hud.enabled != b.hud.enabled
         || a.hud.show_speed != b.hud.show_speed
         || a.hud.show_altitude != b.hud.show_altitude

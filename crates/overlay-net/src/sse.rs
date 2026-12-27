@@ -8,9 +8,9 @@ use futures_util::StreamExt;
 use overlay_core::permissions::Permissions;
 use overlay_core::protocol::{
     AlliesUpdateEvent, HangarChecklistView, MemberSessionInfo, OverlayBattleStateView,
-    OverlayCommanderPingView, OverlayPostBattleDebriefView, PermissionsUpdatedEvent,
-    RoomSnapshotEvent, ScoutPayloadEvent, ScoutState, ScoutStateEvent, SessionRevokedEvent,
-    SseEventKind, TacticalAdviceView, TacticalSeverity, WtLinkVerifiedEvent,
+    OverlayCommanderPingView, OverlayPostBattleDebriefView, OverlaySetupHintsView,
+    PermissionsUpdatedEvent, RoomSnapshotEvent, ScoutPayloadEvent, ScoutState, ScoutStateEvent,
+    SessionRevokedEvent, SseEventKind, TacticalAdviceView, TacticalSeverity, WtLinkVerifiedEvent,
 };
 use overlay_core::state::{ConnectionState, StateStore};
 
@@ -269,6 +269,9 @@ pub fn apply_sse_frame_with_alerts(
                         if snap.hangar_checklist.is_some() {
                             s.hangar_checklist = snap.hangar_checklist;
                         }
+                        if snap.setup_hints.is_some() {
+                            s.setup_hints = snap.setup_hints;
+                        }
                         if let Some(member) = s.member.as_mut() {
                             member.permissions = perms;
                             member.access_blocked_reason = None;
@@ -368,6 +371,20 @@ pub fn apply_sse_frame_with_alerts(
                 Err(err) => eprintln!("[overlay-sse] failed parsing hangar_checklist: {err}"),
             }
         }
+        SseEventKind::SetupHints => {
+            if frame.data.trim() == "null" {
+                store.update(|s| s.setup_hints = None);
+            } else {
+                match serde_json::from_str::<OverlaySetupHintsView>(&frame.data) {
+                    Ok(hints) => {
+                        store.update(|s| {
+                            s.setup_hints = Some(hints);
+                        });
+                    }
+                    Err(err) => eprintln!("[overlay-sse] failed parsing setup_hints: {err}"),
+                }
+            }
+        }
         SseEventKind::PostBattleDebrief => {
             match serde_json::from_str::<OverlayPostBattleDebriefView>(&frame.data) {
                 Ok(debrief) => {
@@ -391,6 +408,7 @@ pub fn apply_sse_frame_with_alerts(
                         s.scout_view = ev.scout;
                         s.allies = ev.allies;
                         s.tactical_advice = ev.tactical_advice;
+                        s.setup_hints = ev.setup_hints;
                     });
                 }
                 Err(err) => eprintln!("[overlay-sse] failed parsing permissions_updated: {err}"),
@@ -433,6 +451,7 @@ pub fn apply_sse_frame_with_alerts(
                 s.battle_state = None;
                 s.tactical_advice = None;
                 s.last_commander_ping = None;
+                s.setup_hints = None;
                 s.status_banner = Some(format!("Overlay access revoked: {reason}"));
             });
             return (
@@ -457,6 +476,7 @@ pub fn apply_sse_frame_with_alerts(
                 s.battle_state = None;
                 s.tactical_advice = None;
                 s.last_commander_ping = None;
+                s.setup_hints = None;
             });
         }
         SseEventKind::Ping | SseEventKind::Unknown => {}
@@ -767,6 +787,22 @@ mod tests {
                 .as_ref()
                 .map(|d| d.replay_timestamp_sec),
             Some(Some(115))
+        );
+
+        let setup_hints_frame = SseFrame {
+            id: Some("22".to_owned()),
+            event: "setup_hints".to_owned(),
+            kind: SseEventKind::SetupHints,
+            data: r#"{"decisionId":"11111111-2222-4333-8444-555555555555","mode":"MAX_WIN","maxBr":11.7,"expectedWinProb":0.62,"seats":[{"wtUserId":"7001","nick":"Ace","role":"air","vehicleId":"ussr_su_27sm","vehicleName":"Su-27SM","isReserve":false}],"reslotHints":[],"playbookGateB":"URBAN -> MBT","playbookGateC":"Enemy >=3A -> SAM","updatedAtMs":500}"#.to_owned(),
+        };
+        apply_sse_frame_with_alerts(&store, &setup_hints_frame, &mut alerts);
+        assert_eq!(
+            store
+                .load()
+                .setup_hints
+                .as_ref()
+                .map(|h| (h.mode.as_str(), h.seats.len())),
+            Some(("MAX_WIN", 1))
         );
     }
 

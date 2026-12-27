@@ -27,7 +27,10 @@ use overlay_core::config::{
 };
 #[cfg(unix)]
 use overlay_core::permissions::Capability;
-use overlay_core::protocol::{CommanderActionRequest, ScoutState};
+use overlay_core::protocol::{
+    CommanderActionRequest, ConfirmLoadoutEntry, ConfirmLoadoutVehicle,
+    ConfirmSetupLoadoutsRequest, RecordSetupHoldRequest, ScoutState,
+};
 use overlay_core::state::{AppSnapshot, ConnectionState, StateStore};
 use overlay_net::auth::{login_via_discord_oauth, poll_discord_link_code, start_discord_link_code};
 use overlay_net::client::OverlayApiClient;
@@ -944,6 +947,7 @@ async fn run_coordinator(
                             s.tactical_advice = None;
                             s.last_commander_ping = None;
                             s.hangar_checklist = None;
+                            s.setup_hints = None;
                             s.active_link_code = None;
                             s.active_wt_verify_code = None;
                             s.status_banner = Some(match save_warn {
@@ -1064,6 +1068,97 @@ async fn run_coordinator(
                             }
                             task_repaint();
                         });
+                    }
+                    UiAction::ConfirmOwnLoadout {
+                        decision_id,
+                        vehicle_id,
+                        ground_rb_br,
+                    } => {
+                        let client = {
+                            let guard = session_slot.lock().await;
+                            guard.as_ref().map(|s| s.client.clone())
+                        };
+                        if let Some(client) = client {
+                            let task_store = store.clone();
+                            let task_repaint = on_repaint.clone();
+                            tokio::spawn(async move {
+                                let req = ConfirmSetupLoadoutsRequest {
+                                    decision_id,
+                                    loadouts: vec![ConfirmLoadoutEntry {
+                                        wt_user_id: None,
+                                        source: Some("overlay".to_owned()),
+                                        vehicles: vec![ConfirmLoadoutVehicle {
+                                            id: vehicle_id.clone(),
+                                            ground_rb_br,
+                                            scout_uav: None,
+                                        }],
+                                    }],
+                                };
+                                match client.confirm_setup_loadouts(&req).await {
+                                    Ok(()) => {
+                                        task_store.update(|s| {
+                                            s.status_banner = Some(format!(
+                                                "Confirmed pre-battle loadout: {vehicle_id}"
+                                            ));
+                                        });
+                                    }
+                                    Err(err) => {
+                                        task_store.update(|s| {
+                                            s.status_banner =
+                                                Some(format!("Confirm loadout failed: {err}"));
+                                        });
+                                    }
+                                }
+                                task_repaint();
+                            });
+                        }
+                    }
+                    UiAction::LogOwnReserveHold {
+                        decision_id,
+                        subrole,
+                        reason,
+                    } => {
+                        let client = {
+                            let guard = session_slot.lock().await;
+                            guard.as_ref().map(|s| s.client.clone())
+                        };
+                        if let Some(client) = client {
+                            let task_store = store.clone();
+                            let task_repaint = on_repaint.clone();
+                            let now_sec = (now_unix_ms() / 1_000).max(1);
+                            tokio::spawn(async move {
+                                let req = RecordSetupHoldRequest {
+                                    decision_id,
+                                    wt_user_id: None,
+                                    subrole,
+                                    hold_started_at: now_sec,
+                                    observed_at: None,
+                                    released_at: None,
+                                    reason,
+                                    propensity: None,
+                                    spawned_vehicle_id: None,
+                                };
+                                match client.record_setup_hold(&req).await {
+                                    Ok(()) => {
+                                        task_store.update(|s| {
+                                            s.status_banner =
+                                                Some("Reserve hold logged for DR-OPE.".to_owned());
+                                        });
+                                    }
+                                    Err(err) => {
+                                        task_store.update(|s| {
+                                            s.status_banner =
+                                                Some(format!("Reserve hold log failed: {err}"));
+                                        });
+                                    }
+                                }
+                                task_repaint();
+                            });
+                        }
+                    }
+                    UiAction::SelectEditLayoutPreset(preset) => {
+                        store.update(|s| s.edit_layout_preset = preset);
+                        on_repaint();
                     }
                     UiAction::ToggleAudioMute => {
                         store.update(|s| s.audio_muted = !s.audio_muted);
@@ -1217,7 +1312,7 @@ async fn run_coordinator(
                             task_repaint();
                         });
                     }
-                    UiAction::ResetLayout => {}
+                    UiAction::ResetLayout | UiAction::ClearVehicleLayoutPreset(_) => {}
                     UiAction::CloseEditMode => {
                         store.update(|s| s.edit_mode = false);
                         on_repaint();

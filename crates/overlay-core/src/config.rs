@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 
+use crate::wt8111::HudVehiclePreset;
+
 /// Default War Thunder official local HTTP telemetry endpoint.
 pub const DEFAULT_LOCAL_API_URL: &str = "http://127.0.0.1:8111";
 
@@ -124,6 +126,40 @@ impl Default for WarThunderSection {
     }
 }
 
+/// Per-vehicle HUD panel position layout (`Air`, `Heli`, or `Ground`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HudLayoutPreset {
+    pub hud_pos: [f32; 2],
+    pub force_bar_pos: [f32; 2],
+    pub scout_pos: [f32; 2],
+    pub squad_pos: [f32; 2],
+    pub toast_pos: [f32; 2],
+}
+
+impl Default for HudLayoutPreset {
+    fn default() -> Self {
+        Self {
+            hud_pos: [18.0, 18.0],
+            force_bar_pos: [580.0, 14.0],
+            scout_pos: [18.0, 260.0],
+            squad_pos: [18.0, 620.0],
+            toast_pos: [1340.0, 18.0],
+        }
+    }
+}
+
+impl HudLayoutPreset {
+    fn clamp(&mut self) {
+        let d = Self::default();
+        sanitize_pos(&mut self.hud_pos, d.hud_pos);
+        sanitize_pos(&mut self.force_bar_pos, d.force_bar_pos);
+        sanitize_pos(&mut self.scout_pos, d.scout_pos);
+        sanitize_pos(&mut self.squad_pos, d.squad_pos);
+        sanitize_pos(&mut self.toast_pos, d.toast_pos);
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OverlaySection {
@@ -139,6 +175,13 @@ pub struct OverlaySection {
     pub squad_pos: [f32; 2],
     pub toast_pos: [f32; 2],
     pub hangar_pos: [f32; 2],
+    pub per_vehicle_presets: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub air_preset: Option<HudLayoutPreset>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heli_preset: Option<HudLayoutPreset>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ground_preset: Option<HudLayoutPreset>,
 }
 
 impl Default for OverlaySection {
@@ -156,6 +199,60 @@ impl Default for OverlaySection {
             squad_pos: [18.0, 620.0],
             toast_pos: [1340.0, 18.0],
             hangar_pos: [340.0, 260.0],
+            per_vehicle_presets: false,
+            air_preset: None,
+            heli_preset: None,
+            ground_preset: None,
+        }
+    }
+}
+
+impl OverlaySection {
+    /// Returns the base (default) panel layout positions.
+    pub fn default_layout(&self) -> HudLayoutPreset {
+        HudLayoutPreset {
+            hud_pos: self.hud_pos,
+            force_bar_pos: self.force_bar_pos,
+            scout_pos: self.scout_pos,
+            squad_pos: self.squad_pos,
+            toast_pos: self.toast_pos,
+        }
+    }
+
+    /// Resolves effective battle-HUD positions for `preset`, falling back to base layout
+    /// whenever `per_vehicle_presets` is disabled or that preset has not been customized.
+    pub fn layout_for(&self, preset: Option<HudVehiclePreset>) -> HudLayoutPreset {
+        let selected = match preset {
+            Some(HudVehiclePreset::Air) => self.air_preset.as_ref(),
+            Some(HudVehiclePreset::Heli) => self.heli_preset.as_ref(),
+            Some(HudVehiclePreset::Ground) => self.ground_preset.as_ref(),
+            None => None,
+        };
+        selected.cloned().unwrap_or_else(|| self.default_layout())
+    }
+
+    /// Updates either a specific vehicle layout preset or the base layout.
+    pub fn set_layout_for(&mut self, preset: Option<HudVehiclePreset>, layout: HudLayoutPreset) {
+        match preset {
+            Some(HudVehiclePreset::Air) => self.air_preset = Some(layout),
+            Some(HudVehiclePreset::Heli) => self.heli_preset = Some(layout),
+            Some(HudVehiclePreset::Ground) => self.ground_preset = Some(layout),
+            None => {
+                self.hud_pos = layout.hud_pos;
+                self.force_bar_pos = layout.force_bar_pos;
+                self.scout_pos = layout.scout_pos;
+                self.squad_pos = layout.squad_pos;
+                self.toast_pos = layout.toast_pos;
+            }
+        }
+    }
+
+    /// Clears a saved vehicle layout preset so it reverts cleanly to the base layout.
+    pub fn clear_preset(&mut self, preset: HudVehiclePreset) {
+        match preset {
+            HudVehiclePreset::Air => self.air_preset = None,
+            HudVehiclePreset::Heli => self.heli_preset = None,
+            HudVehiclePreset::Ground => self.ground_preset = None,
         }
     }
 }
@@ -361,6 +458,15 @@ impl ClientConfig {
         sanitize_pos(&mut self.overlay.squad_pos, defaults.squad_pos);
         sanitize_pos(&mut self.overlay.toast_pos, defaults.toast_pos);
         sanitize_pos(&mut self.overlay.hangar_pos, defaults.hangar_pos);
+        if let Some(p) = &mut self.overlay.air_preset {
+            p.clamp();
+        }
+        if let Some(p) = &mut self.overlay.heli_preset {
+            p.clamp();
+        }
+        if let Some(p) = &mut self.overlay.ground_preset {
+            p.clamp();
+        }
         self.audio.volume = if self.audio.volume.is_finite() {
             self.audio.volume.clamp(0.0, 1.0)
         } else {
@@ -551,5 +657,43 @@ mod tests {
         );
         assert!(normalize_server_url("wtbot.example.com").is_err());
         assert!(normalize_server_url("https://user@evil.example").is_err());
+    }
+
+    #[test]
+    fn per_vehicle_hud_layout_presets_resolve_clamp_and_roundtrip() {
+        let mut cfg = ClientConfig::default();
+        cfg.overlay.per_vehicle_presets = true;
+        cfg.overlay.set_layout_for(
+            Some(HudVehiclePreset::Air),
+            HudLayoutPreset {
+                hud_pos: [120.0, 80.0],
+                force_bar_pos: [640.0, 20.0],
+                scout_pos: [40.0, 320.0],
+                squad_pos: [40.0, 700.0],
+                toast_pos: [1400.0, 40.0],
+            },
+        );
+        cfg.clamp();
+        assert_eq!(
+            cfg.overlay.layout_for(Some(HudVehiclePreset::Air)).hud_pos,
+            [120.0, 80.0]
+        );
+        // Uncustomized Ground preset cleanly inherits base layout
+        assert_eq!(
+            cfg.overlay
+                .layout_for(Some(HudVehiclePreset::Ground))
+                .hud_pos,
+            cfg.overlay.hud_pos
+        );
+        let toml_str = toml::to_string_pretty(&cfg).expect("serialize preset config");
+        let reparsed: ClientConfig = toml::from_str(&toml_str).expect("parse preset config");
+        assert!(reparsed.overlay.per_vehicle_presets);
+        assert_eq!(
+            reparsed
+                .overlay
+                .layout_for(Some(HudVehiclePreset::Air))
+                .hud_pos,
+            [120.0, 80.0]
+        );
     }
 }

@@ -3,6 +3,7 @@
 
 use egui::RichText;
 use overlay_core::config::ClientConfig;
+use overlay_core::permissions::Capability;
 use overlay_core::state::AppSnapshot;
 
 use super::edit_mode::UiAction;
@@ -119,12 +120,133 @@ pub(crate) fn render_hangar_panel_contents(
                 .wrap(),
             );
         }
-    } else if snap.post_battle_debrief.is_none() {
+    } else if snap.post_battle_debrief.is_none() && snap.setup_hints.is_none() {
         ui.label(
-            RichText::new("Pre-queue checklist & post-battle debrief appear here in hangar.")
+            RichText::new("Pre-queue checklist, setup hints & debrief appear here in hangar.")
                 .color(COLOR_MUTED)
                 .size(11.0),
         );
+    }
+
+    if snap.permissions().contains(Capability::ViewSetupHints)
+        && let Some(hints) = &snap.setup_hints
+    {
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!("PRE-BATTLE SETUP · {}", hints.mode))
+                    .color(COLOR_ACCENT)
+                    .strong()
+                    .size(11.0),
+            );
+            if let Some(wr) = hints.expected_win_prob {
+                ui.label(
+                    RichText::new(format!("WR {:.1}%", wr * 100.0))
+                        .color(COLOR_OK)
+                        .strong()
+                        .size(10.5),
+                );
+            }
+            if let Some(dpsr) = hints.expected_clan_psr_delta {
+                ui.label(
+                    RichText::new(format!("ΔPSR {dpsr:+.1}"))
+                        .color(COLOR_WARN)
+                        .size(10.5),
+                );
+            }
+        });
+        let own_wt_id = snap
+            .member
+            .as_ref()
+            .and_then(|m| m.wt_account.as_ref())
+            .map(|a| a.wt_user_id.as_str());
+        let mut own_seat = None;
+        for seat in hints.seats.iter().take(8) {
+            let is_self = own_wt_id.is_some() && seat.wt_user_id.as_deref() == own_wt_id;
+            if is_self {
+                own_seat = Some(seat);
+            }
+            let res_tag = if seat.is_reserve { " [RES]" } else { "" };
+            let line = format!(
+                "{} · [{}] {}{res_tag}",
+                seat.nick,
+                seat.role.to_ascii_uppercase(),
+                seat.vehicle_name
+            );
+            let col = if is_self {
+                COLOR_OK
+            } else if seat.is_reserve {
+                COLOR_WARN
+            } else {
+                super::theme::COLOR_TEXT
+            };
+            ui.add(egui::Label::new(RichText::new(line).color(col).size(10.5)).wrap());
+        }
+        for hint in hints.reslot_hints.iter().take(2) {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "0-SL re-slot {}: {} ({})",
+                        hint.nick, hint.backup_vehicle, hint.reason
+                    ))
+                    .color(COLOR_WARN)
+                    .size(10.0),
+                )
+                .wrap(),
+            );
+        }
+        if let Some(gb) = &hints.playbook_gate_b {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("Gate B: {gb}"))
+                        .color(COLOR_MUTED)
+                        .size(10.0),
+                )
+                .wrap(),
+            );
+        }
+        if let Some(gc) = &hints.playbook_gate_c {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("Gate C: {gc}"))
+                        .color(COLOR_MUTED)
+                        .size(10.0),
+                )
+                .wrap(),
+            );
+        }
+        if let Some(nash) = &hints.nash_mix_summary {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("Nash: {nash}"))
+                        .color(COLOR_ACCENT)
+                        .size(10.0),
+                )
+                .wrap(),
+            );
+        }
+        if interactive
+            && let Some(dec_id) = &hints.decision_id
+            && let Some(me_seat) = own_seat
+            && let Some(vid) = &me_seat.vehicle_id
+        {
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("Confirm My Loadout").clicked() {
+                    actions.push(UiAction::ConfirmOwnLoadout {
+                        decision_id: dec_id.clone(),
+                        vehicle_id: vid.clone(),
+                        ground_rb_br: hints.max_br,
+                    });
+                }
+                if me_seat.is_reserve && ui.small_button("Log Reserve Hold").clicked() {
+                    actions.push(UiAction::LogOwnReserveHold {
+                        decision_id: dec_id.clone(),
+                        subrole: me_seat.role.to_ascii_uppercase(),
+                        reason: "counter_wait".to_owned(),
+                    });
+                }
+            });
+        }
     }
 
     if let Some(debrief) = &snap.post_battle_debrief {
@@ -173,7 +295,11 @@ pub(crate) fn render_hangar_panel(
     if !config.squadron.show_hangar_panel || snap.in_battle {
         return None;
     }
-    if snap.hangar_checklist.is_none() && snap.post_battle_debrief.is_none() && !snap.edit_mode {
+    if snap.hangar_checklist.is_none()
+        && snap.setup_hints.is_none()
+        && snap.post_battle_debrief.is_none()
+        && !snap.edit_mode
+    {
         return None;
     }
 

@@ -6,6 +6,7 @@ use overlay_core::config::{ClientConfig, DisplayMode, GameLocale};
 use overlay_core::permissions::Capability;
 use overlay_core::protocol::{CommanderActionKind, ScoutState};
 use overlay_core::state::AppSnapshot;
+use overlay_core::wt8111::HudVehiclePreset;
 
 use super::theme::{COLOR_ACCENT, COLOR_DANGER, COLOR_MUTED, COLOR_OK, COLOR_WARN, panel_frame};
 
@@ -33,6 +34,18 @@ pub(crate) enum UiAction {
         session_id: String,
         timestamp_sec: Option<u32>,
     },
+    ConfirmOwnLoadout {
+        decision_id: String,
+        vehicle_id: String,
+        ground_rb_br: Option<f32>,
+    },
+    LogOwnReserveHold {
+        decision_id: String,
+        subrole: String,
+        reason: String,
+    },
+    SelectEditLayoutPreset(Option<HudVehiclePreset>),
+    ClearVehicleLayoutPreset(HudVehiclePreset),
     ToggleAudioMute,
     ToggleEditMode,
     ResetRoom,
@@ -248,6 +261,37 @@ pub(crate) fn render_edit_mode(
                         ui.checkbox(&mut config.audio.alert_commander_ping, "CMD Ping");
                     });
                 }
+
+                ui.separator();
+                ui.checkbox(
+                    &mut config.overlay.per_vehicle_presets,
+                    "Auto-switch HUD layout by vehicle (Air / Heli / Ground)",
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Edit preset:").color(COLOR_MUTED).size(11.0));
+                    let choices: [(Option<HudVehiclePreset>, &str); 4] = [
+                        (None, "Default"),
+                        (Some(HudVehiclePreset::Air), "Air"),
+                        (Some(HudVehiclePreset::Heli), "Heli"),
+                        (Some(HudVehiclePreset::Ground), "Ground"),
+                    ];
+                    for (preset, label) in choices {
+                        let selected = snap.edit_layout_preset == preset;
+                        if ui.selectable_label(selected, label).clicked() && !selected {
+                            actions.push(UiAction::SelectEditLayoutPreset(preset));
+                        }
+                    }
+                    if let Some(preset) = snap.edit_layout_preset {
+                        let has_custom = match preset {
+                            HudVehiclePreset::Air => config.overlay.air_preset.is_some(),
+                            HudVehiclePreset::Heli => config.overlay.heli_preset.is_some(),
+                            HudVehiclePreset::Ground => config.overlay.ground_preset.is_some(),
+                        };
+                        if has_custom && ui.small_button("Revert to Default").clicked() {
+                            actions.push(UiAction::ClearVehicleLayoutPreset(preset));
+                        }
+                    }
+                });
 
                 ui.separator();
                 ui.checkbox(

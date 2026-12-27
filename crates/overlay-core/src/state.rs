@@ -7,10 +7,12 @@ use arc_swap::ArcSwap;
 use crate::permissions::Permissions;
 use crate::protocol::{
     AllyStatus, HangarChecklistView, MemberSessionInfo, OverlayBattleStateView,
-    OverlayCommanderPingView, OverlayPostBattleDebriefView, OverlayScoutView, ScoutState,
-    TacticalAdviceView,
+    OverlayCommanderPingView, OverlayPostBattleDebriefView, OverlayScoutView,
+    OverlaySetupHintsView, ScoutState, TacticalAdviceView,
 };
-use crate::wt8111::{LocalCaptureZone, LocalVehicleTelemetry, ScoutLocalMapEvidence};
+use crate::wt8111::{
+    HudVehiclePreset, LocalCaptureZone, LocalVehicleTelemetry, ScoutLocalMapEvidence,
+};
 
 /// Connection health to the configured `/api/overlay/v1/*` server.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -52,7 +54,9 @@ pub struct AppSnapshot {
     pub tactical_advice: Option<TacticalAdviceView>,
     pub last_commander_ping: Option<OverlayCommanderPingView>,
     pub hangar_checklist: Option<HangarChecklistView>,
+    pub setup_hints: Option<OverlaySetupHintsView>,
     pub post_battle_debrief: Option<OverlayPostBattleDebriefView>,
+    pub edit_layout_preset: Option<HudVehiclePreset>,
     pub available_update_version: Option<String>,
     pub update_required: bool,
     pub status_banner: Option<String>,
@@ -95,7 +99,9 @@ impl Default for AppSnapshot {
             tactical_advice: None,
             last_commander_ping: None,
             hangar_checklist: None,
+            setup_hints: None,
             post_battle_debrief: None,
+            edit_layout_preset: None,
             available_update_version: None,
             update_required: false,
             status_banner: None,

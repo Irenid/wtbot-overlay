@@ -715,6 +715,105 @@ pub struct OverlayPostBattleDebriefView {
     pub at_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlaySetupHintSeat {
+    #[serde(default)]
+    pub wt_user_id: Option<String>,
+    pub nick: String,
+    pub role: String,
+    #[serde(default)]
+    pub vehicle_id: Option<String>,
+    pub vehicle_name: String,
+    #[serde(default)]
+    pub is_reserve: bool,
+    #[serde(default)]
+    pub hangar_state: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlaySetupReslotHint {
+    pub nick: String,
+    pub country: String,
+    pub primary_vehicle: String,
+    pub backup_vehicle: String,
+    pub backup_role: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlaySetupHintsView {
+    #[serde(default)]
+    pub decision_id: Option<String>,
+    pub mode: String,
+    #[serde(default)]
+    pub max_br: Option<f32>,
+    #[serde(default)]
+    pub expected_win_prob: Option<f32>,
+    #[serde(default)]
+    pub expected_clan_psr_delta: Option<f32>,
+    #[serde(default)]
+    pub seats: Vec<OverlaySetupHintSeat>,
+    #[serde(default)]
+    pub reslot_hints: Vec<OverlaySetupReslotHint>,
+    #[serde(default)]
+    pub playbook_gate_b: Option<String>,
+    #[serde(default)]
+    pub playbook_gate_c: Option<String>,
+    #[serde(default)]
+    pub nash_mix_summary: Option<String>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmLoadoutVehicle {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ground_rb_br: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scout_uav: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmLoadoutEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wt_user_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub vehicles: Vec<ConfirmLoadoutVehicle>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmSetupLoadoutsRequest {
+    pub decision_id: String,
+    pub loadouts: Vec<ConfirmLoadoutEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordSetupHoldRequest {
+    pub decision_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wt_user_id: Option<String>,
+    pub subrole: String,
+    pub hold_started_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub released_at: Option<u64>,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub propensity: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spawned_vehicle_id: Option<String>,
+}
+
 /// Known SSE event types pushed on `GET /api/overlay/v1/stream`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SseEventKind {
@@ -731,6 +830,7 @@ pub enum SseEventKind {
     TacticalAdvice,
     CommanderPing,
     HangarChecklist,
+    SetupHints,
     PostBattleDebrief,
     MatchEnded,
     Unknown,
@@ -752,6 +852,7 @@ impl SseEventKind {
             "tactical_advice" => Self::TacticalAdvice,
             "commander_ping" => Self::CommanderPing,
             "hangar_checklist" => Self::HangarChecklist,
+            "setup_hints" => Self::SetupHints,
             "post_battle_debrief" => Self::PostBattleDebrief,
             "match_ended" => Self::MatchEnded,
             _ => Self::Unknown,
@@ -784,6 +885,8 @@ pub struct RoomSnapshotEvent {
     pub last_commander_ping: Option<OverlayCommanderPingView>,
     #[serde(default)]
     pub hangar_checklist: Option<HangarChecklistView>,
+    #[serde(default)]
+    pub setup_hints: Option<OverlaySetupHintsView>,
     #[serde(default)]
     pub permissions: Vec<String>,
 }
@@ -831,6 +934,8 @@ pub struct PermissionsUpdatedEvent {
     pub allies: Vec<AllyStatus>,
     #[serde(default)]
     pub tactical_advice: Option<TacticalAdviceView>,
+    #[serde(default)]
+    pub setup_hints: Option<OverlaySetupHintsView>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
