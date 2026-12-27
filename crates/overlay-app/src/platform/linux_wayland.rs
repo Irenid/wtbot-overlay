@@ -71,7 +71,7 @@ struct WaylandOverlayState {
     seat_state: SeatState,
     output_state: OutputState,
     compositor_state: CompositorState,
-    layer_surface: LayerSurface,
+    layer_surface: Option<LayerSurface>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
     entered_outputs: Vec<wl_output::WlOutput>,
@@ -99,7 +99,9 @@ impl WaylandOverlayState {
         let clamped = new_factor.max(1);
         if self.scale_factor != clamped {
             self.scale_factor = clamped;
-            self.layer_surface.wl_surface().set_buffer_scale(clamped);
+            if let Some(ls) = &self.layer_surface {
+                ls.wl_surface().set_buffer_scale(clamped);
+            }
             self.needs_redraw = true;
         }
     }
@@ -155,23 +157,23 @@ impl WaylandOverlayState {
             self.last_input_rects.clear();
         }
 
+        let Some(ls) = &self.layer_surface else {
+            return;
+        };
         if interactive {
             // `OnDemand` lets the user click and type in Settings while still allowing normal
             // mouse/keyboard interaction with windows on a 2nd monitor or behind the overlay.
-            self.layer_surface
-                .set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
+            ls.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
             // Temporarily accept input until the first interactive frame supplies exact panel rects.
-            self.layer_surface.wl_surface().set_input_region(None);
+            ls.wl_surface().set_input_region(None);
         } else {
-            self.layer_surface
-                .set_keyboard_interactivity(KeyboardInteractivity::None);
+            ls.set_keyboard_interactivity(KeyboardInteractivity::None);
             if let Ok(empty_region) = Region::new(&self.compositor_state) {
-                self.layer_surface
-                    .wl_surface()
+                ls.wl_surface()
                     .set_input_region(Some(empty_region.wl_region()));
             }
         }
-        self.layer_surface.commit();
+        ls.commit();
     }
 
     fn sync_interactive_rects(&mut self, interactive: bool, rects: &[InteractiveRect]) {
@@ -199,14 +201,14 @@ impl WaylandOverlayState {
         if quantized == self.last_input_rects {
             return;
         }
-        if let Ok(region) = Region::new(&self.compositor_state) {
+        if let Some(ls) = &self.layer_surface
+            && let Ok(region) = Region::new(&self.compositor_state)
+        {
             for [x, y, w, h] in &quantized {
                 region.add(*x, *y, *w, *h);
             }
-            self.layer_surface
-                .wl_surface()
-                .set_input_region(Some(region.wl_region()));
-            self.layer_surface.commit();
+            ls.wl_surface().set_input_region(Some(region.wl_region()));
+            ls.commit();
             self.last_input_rects = quantized;
         }
     }
@@ -1006,40 +1008,13 @@ pub(crate) fn run_wayland_overlay(
     let preferred_monitor = resolve_preferred_monitor_name(&initial_cfg.overlay.monitor);
 
     let output_state = OutputState::new(&globals, &qh);
-    let target_output: Option<wl_output::WlOutput> =
-        preferred_monitor.as_deref().and_then(|name| {
-            output_state.outputs().into_iter().find(|out| {
-                output_state
-                    .info(out)
-                    .and_then(|info| info.name)
-                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
-            })
-        });
-
-    let wl_surface = compositor_state.create_surface(&qh);
-    let layer_surface = layer_shell.create_layer_surface(
-        &qh,
-        wl_surface,
-        Layer::Overlay,
-        Some("wtbot-overlay"),
-        target_output.as_ref(),
-    );
-    layer_surface.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
-    layer_surface.set_exclusive_zone(-1);
-    layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
-    if let Ok(empty_region) = Region::new(&compositor_state) {
-        layer_surface
-            .wl_surface()
-            .set_input_region(Some(empty_region.wl_region()));
-    }
-    layer_surface.commit();
 
     let mut state = WaylandOverlayState {
         registry_state: RegistryState::new(&globals),
         seat_state: SeatState::new(&globals, &qh),
         output_state,
         compositor_state,
-        layer_surface,
+        layer_surface: None,
         keyboard: None,
         pointer: None,
         entered_outputs: Vec::new(),
@@ -1061,6 +1036,42 @@ pub(crate) fn run_wayland_overlay(
         held_key: None,
         needs_redraw: true,
     };
+
+    // Roundtrip BEFORE creating the layer surface so `output_state` receives `wl_output` names
+    // (`DP-2`, `HDMI-A-1`, etc.) and anchors strictly to War Thunder's monitor.
+    event_queue
+        .roundtrip(&mut state)
+        .map_err(|err| format!("Wayland output discovery roundtrip failed: {err}"))?;
+
+    let target_output: Option<wl_output::WlOutput> =
+        preferred_monitor.as_deref().and_then(|name| {
+            state.output_state.outputs().into_iter().find(|out| {
+                state
+                    .output_state
+                    .info(out)
+                    .and_then(|info| info.name)
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            })
+        });
+
+    let wl_surface = state.compositor_state.create_surface(&qh);
+    let layer_surface = layer_shell.create_layer_surface(
+        &qh,
+        wl_surface,
+        Layer::Overlay,
+        Some("wtbot-overlay"),
+        target_output.as_ref(),
+    );
+    layer_surface.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+    layer_surface.set_exclusive_zone(-1);
+    layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
+    if let Ok(empty_region) = Region::new(&state.compositor_state) {
+        layer_surface
+            .wl_surface()
+            .set_input_region(Some(empty_region.wl_region()));
+    }
+    layer_surface.commit();
+    state.layer_surface = Some(layer_surface);
 
     // Wait for initial `configure` carrying the actual output dimensions & scale.
     while !state.configured && !state.exit && !exit_flag.load(Ordering::Acquire) {
@@ -1091,7 +1102,14 @@ pub(crate) fn run_wayland_overlay(
     });
 
     let display_ptr = conn.backend().display_ptr().cast();
-    let surface_ptr = state.layer_surface.wl_surface().id().as_ptr().cast();
+    let surface_ptr = state
+        .layer_surface
+        .as_ref()
+        .ok_or_else(|| "Wayland layer surface not initialized".to_owned())?
+        .wl_surface()
+        .id()
+        .as_ptr()
+        .cast();
     let raw_display_handle = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
         NonNull::new(display_ptr).ok_or_else(|| "null Wayland wl_display pointer".to_owned())?,
     ));
