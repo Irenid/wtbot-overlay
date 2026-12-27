@@ -312,7 +312,7 @@ unsafe extern "system" fn enum_monitors_cb(
 }
 
 fn enumerate_win32_monitors() -> Vec<Win32Monitor> {
-    let mut monitors = Vec::new();
+    let mut monitors: Vec<Win32Monitor> = Vec::new();
     // SAFETY: read-only monitor enumeration writing into stack-owned `monitors`.
     unsafe {
         let _ = EnumDisplayMonitors(
