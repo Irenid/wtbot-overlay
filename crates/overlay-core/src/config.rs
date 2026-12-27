@@ -24,6 +24,9 @@ pub const DEFAULT_TAB_HOLD_MS: u64 = 180;
 /// Default public GitHub repository slug (`owner/repo`) hosting signed releases.
 pub const DEFAULT_UPDATE_GITHUB_REPO: &str = "Irenid/wtbot-overlay";
 
+/// Default companion `/api/overlay/v1/*` server URL pre-filled for out-of-the-box setup.
+pub const DEFAULT_SERVER_URL: &str = "https://bot.epsti.site";
+
 /// Window presentation mode: compact transparent HUD over War Thunder vs standard
 /// dark workspace window for a 2nd monitor / GNOME Wayland / commander workstation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -99,11 +102,20 @@ impl GameLocale {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerSection {
     pub url: String,
     pub session_token: String,
+}
+
+impl Default for ServerSection {
+    fn default() -> Self {
+        Self {
+            url: DEFAULT_SERVER_URL.to_owned(),
+            session_token: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,12 +205,12 @@ impl Default for OverlaySection {
             hide_when_unfocused: true,
             ui_scale: 1.0,
             opacity: 0.78,
-            hud_pos: [18.0, 18.0],
-            force_bar_pos: [580.0, 14.0],
+            hud_pos: [18.0, 56.0],
+            force_bar_pos: [580.0, 56.0],
             scout_pos: [18.0, 260.0],
             squad_pos: [18.0, 620.0],
-            toast_pos: [1340.0, 18.0],
-            hangar_pos: [340.0, 260.0],
+            toast_pos: [1340.0, 56.0],
+            hangar_pos: [390.0, 260.0],
             per_vehicle_presets: false,
             air_preset: None,
             heli_preset: None,

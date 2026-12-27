@@ -126,7 +126,7 @@ pub(crate) fn render_edit_mode(
                     ui.label("Server URL:");
                     ui.add(
                         egui::TextEdit::singleline(&mut config.server.url)
-                            .hint_text("https://your-wtbot-server")
+                            .hint_text("https://bot.epsti.site")
                             .desired_width(295.0),
                     );
                 });
