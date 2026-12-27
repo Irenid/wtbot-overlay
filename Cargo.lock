@@ -2151,7 +2151,7 @@ dependencies = [
 
 [[package]]
 name = "overlay-core"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "arc-swap",
  "serde",
@@ -2161,7 +2161,7 @@ dependencies = [
 
 [[package]]
 name = "overlay-net"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -4205,8 +4205,9 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "wtbot-overlay"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
+ "arc-swap",
  "ashpd",
  "base64 0.22.1",
  "egui",
@@ -4222,6 +4223,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "sha2",
  "smithay-client-toolkit 0.19.2",
  "tokio",
  "toml",

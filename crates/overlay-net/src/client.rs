@@ -7,11 +7,12 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use overlay_core::config::normalize_server_url;
 use overlay_core::protocol::{
     CommanderActionRequest, ConfirmSetupLoadoutsRequest, HeartbeatPayload, HudMsgBatch,
-    MAX_SCOUT_IMAGE_BYTES, MeResponse, OverlayCommanderPingView, OverlayScoutView,
-    RecordSetupHoldRequest, ScoutState, ScoutUploadMeta,
+    MAX_SCOUT_IMAGE_BYTES, MeResponse, OverlayCommanderPingView, OverlayFontsManifest,
+    OverlayScoutView, RecordSetupHoldRequest, ScoutState, ScoutUploadMeta,
 };
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// Structured HTTP or transport error returned by `/api/overlay/v1/*` calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +128,14 @@ impl ApiEndpoints {
 
     pub fn setup_holds(&self) -> String {
         format!("{}/api/overlay/v1/setup/holds", self.base)
+    }
+
+    pub fn fonts_manifest(&self) -> String {
+        format!("{}/api/overlay/v1/fonts/manifest", self.base)
+    }
+
+    pub fn font_file(&self, id: &str) -> String {
+        format!("{}/api/overlay/v1/fonts/{id}", self.base)
     }
 }
 
@@ -548,6 +557,55 @@ impl OverlayApiClient {
         let _: serde_json::Value = decode_json(resp, "POST /setup/holds").await?;
         Ok(())
     }
+
+    /// Fetches the versioned War Thunder font manifest from `GET /api/overlay/v1/fonts/manifest`.
+    pub async fn fetch_fonts_manifest(&self) -> Result<OverlayFontsManifest, String> {
+        let resp = self
+            .http
+            .get(self.endpoints.fonts_manifest())
+            .send()
+            .await
+            .map_err(|err| format!("GET /fonts/manifest failed: {err}"))?;
+        decode_json(resp, "GET /fonts/manifest").await
+    }
+
+    /// Downloads one War Thunder TTF asset from `GET /api/overlay/v1/fonts/:id` and verifies its SHA-256 digest.
+    pub async fn download_font(&self, id: &str, expected_sha256: &str) -> Result<Vec<u8>, String> {
+        const MAX_FONT_BYTES: usize = 8 * 1024 * 1024;
+        if !matches!(id, "symbols" | "sans") {
+            return Err(format!("unsupported overlay font id: {id}"));
+        }
+        let resp = self
+            .http
+            .get(self.endpoints.font_file(id))
+            .send()
+            .await
+            .map_err(|err| format!("GET /fonts/{id} failed: {err}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("GET /fonts/{id} returned HTTP {status}"));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|err| format!("GET /fonts/{id} body error: {err}"))?;
+        if bytes.is_empty() || bytes.len() > MAX_FONT_BYTES {
+            return Err(format!(
+                "GET /fonts/{id} returned invalid size ({} bytes)",
+                bytes.len()
+            ));
+        }
+        let expected = expected_sha256.trim().to_ascii_lowercase();
+        if !expected.is_empty() {
+            let actual = sha256_hex(&bytes);
+            if actual != expected {
+                return Err(format!(
+                    "font {id} SHA-256 mismatch (expected {expected}, got {actual})"
+                ));
+            }
+        }
+        Ok(bytes.to_vec())
+    }
 }
 
 async fn decode_json<T: for<'de> Deserialize<'de>>(
@@ -616,4 +674,14 @@ fn truncate_error_text(raw: &str, max_chars: usize) -> String {
         out.push_str("...");
         out
     }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }

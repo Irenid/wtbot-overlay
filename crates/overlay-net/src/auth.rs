@@ -107,7 +107,19 @@ pub fn parse_oauth_loopback_query(query: &str, expected_state: &str) -> Result<S
         return Err("OAuth CSRF state mismatch".to_owned());
     }
     if let Some(err) = oauth_error {
-        return Err(format!("Discord authorization rejected ({err})"));
+        let friendly = match err.as_str() {
+            "oauth_not_configured" => {
+                "Discord OAuth2 is not enabled on this server — use 'Link Code (/overlay link)' instead."
+                    .to_owned()
+            }
+            "no_role_permission" => {
+                "Access denied: server overlay is not configured for your Discord role (ask an admin to run /overlay access config & role)."
+                    .to_owned()
+            }
+            "banned" => "Access denied: your account is banned from the overlay.".to_owned(),
+            _ => format!("Discord authorization rejected ({err})"),
+        };
+        return Err(friendly);
     }
     exchange.ok_or_else(|| "missing exchange code in loopback callback".to_owned())
 }
@@ -287,6 +299,13 @@ mod tests {
         let err = parse_oauth_loopback_query("error=access%20denied&state=nonce42", "nonce42")
             .expect_err("oauth error");
         assert!(err.contains("access denied"));
+    }
+
+    #[test]
+    fn oauth_not_configured_returns_actionable_link_code_hint() {
+        let err = parse_oauth_loopback_query("error=oauth_not_configured&state=nonce42", "nonce42")
+            .expect_err("oauth not configured");
+        assert!(err.contains("/overlay link"));
     }
 
     #[tokio::test]

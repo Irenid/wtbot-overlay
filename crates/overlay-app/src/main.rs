@@ -16,6 +16,7 @@ mod instance;
 mod platform;
 mod ui;
 mod web_fallback;
+mod wt_fonts;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -24,7 +25,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use overlay_core::config::{
-    ClientConfig, ConfigStore, DisplayMode, OverlayBackend, normalize_server_url,
+    ClientConfig, ConfigStore, DEFAULT_SERVER_URL, DisplayMode, OverlayBackend,
+    normalize_server_url,
 };
 #[cfg(unix)]
 use overlay_core::permissions::Capability;
@@ -325,13 +327,12 @@ async fn run_test_capture(backend: OverlayBackend, config: &ClientConfig) -> Exi
 }
 
 async fn run_cli_login_discord(config: &mut ClientConfig, config_path: &Path) -> ExitCode {
-    let Some(server_url) = config.server_url().map(str::to_owned) else {
-        eprintln!(
-            "Set [server].url in {} or pass --server <URL> first.",
-            config_path.display()
-        );
-        return ExitCode::FAILURE;
-    };
+    let server_url = config
+        .server_url()
+        .map_or_else(|| DEFAULT_SERVER_URL.to_owned(), str::to_owned);
+    if config.server.url.trim().is_empty() {
+        config.server.url.clone_from(&server_url);
+    }
     println!("Opening browser for Discord OAuth2 login at {server_url}...");
     match login_via_discord_oauth(&server_url, &device_hostname(), Duration::from_secs(180)).await {
         Ok(resp) => {
@@ -358,13 +359,12 @@ async fn run_cli_login_discord(config: &mut ClientConfig, config_path: &Path) ->
 }
 
 async fn run_cli_login_code(config: &mut ClientConfig, config_path: &Path) -> ExitCode {
-    let Some(server_url) = config.server_url().map(str::to_owned) else {
-        eprintln!(
-            "Set [server].url in {} or pass --server <URL> first.",
-            config_path.display()
-        );
-        return ExitCode::FAILURE;
-    };
+    let server_url = config
+        .server_url()
+        .map_or_else(|| DEFAULT_SERVER_URL.to_owned(), str::to_owned);
+    if config.server.url.trim().is_empty() {
+        config.server.url.clone_from(&server_url);
+    }
     let link = match start_discord_link_code(&server_url, &device_hostname()).await {
         Ok(link) => link,
         Err(err) => {
@@ -849,6 +849,73 @@ async fn run_coordinator(
     let last_flags_refresh_ms = Arc::new(AtomicU64::new(0));
     let update_in_flight = Arc::new(AtomicBool::new(false));
     let mut auth_abort: Option<AbortHandle> = None;
+
+    // Background War Thunder font sync: fetches symbols_skyquake.ttf & pt_sans from wtbot
+    // on startup, whenever /me advertises a new fontsVersion after a War Thunder patch,
+    // when server_url changes, and periodically every 6 hours while in hangar.
+    {
+        let font_cfg = config_store.clone();
+        let font_path = config_path.clone();
+        let font_store = store.clone();
+        let font_repaint = on_repaint.clone();
+        let mut font_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            const PERIODIC_SYNC_INTERVAL: Duration = Duration::from_secs(6 * 3_600);
+            const WATCH_TICK: Duration = Duration::from_secs(15);
+            let mut last_attempt_at: Option<Instant> = None;
+            let mut last_synced_url: Option<String> = None;
+            let mut last_synced_version: Option<String> =
+                wt_fonts::current_snapshot().version.clone();
+            let mut interval = tokio::time::interval(WATCH_TICK);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            loop {
+                tokio::select! {
+                    _ = font_shutdown.changed() => return,
+                    _ = interval.tick() => {
+                        let snap = font_store.load();
+                        let desired_url = font_cfg
+                            .load()
+                            .server_url()
+                            .and_then(|u| normalize_server_url(u).ok())
+                            .unwrap_or_else(|| DEFAULT_SERVER_URL.to_owned());
+                        let url_changed = last_synced_url.as_deref() != Some(desired_url.as_str());
+                        let version_changed = snap
+                            .server_fonts_version
+                            .as_ref()
+                            .is_some_and(|v| last_synced_version.as_deref() != Some(v.as_str()));
+                        let periodic_due = !snap.in_battle
+                            && last_attempt_at.is_none_or(|t| t.elapsed() >= PERIODIC_SYNC_INTERVAL);
+                        let initial_retry = last_synced_version.is_none()
+                            && last_attempt_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+
+                        if !(url_changed || version_changed || periodic_due || initial_retry) {
+                            continue;
+                        }
+                        last_attempt_at = Some(Instant::now());
+                        match wt_fonts::sync_fonts_from_server(&desired_url, &font_path).await {
+                            Ok(Some(loaded)) => {
+                                last_synced_version.clone_from(&loaded.version);
+                                last_synced_url = Some(desired_url);
+                                wt_fonts::publish_fonts(loaded);
+                                font_store.update(|s| s.wt_fonts_loaded = true);
+                                font_repaint();
+                            }
+                            Ok(None) => {
+                                last_synced_url = Some(desired_url);
+                                if let Some(v) = snap.server_fonts_version.clone() {
+                                    last_synced_version = Some(v);
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("[fonts] War Thunder font sync deferred ({desired_url}): {err}");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     if config_store.load().updater.check_on_startup {
         let upd_cfg = config_store.clone();
@@ -1599,8 +1666,16 @@ fn main() -> ExitCode {
             && !matches!(resolved_backend, OverlayBackend::NoOverlay)
             && config_store.load().session_token().is_none());
 
+    let wt_fonts_loaded = if let Some(cached_fonts) = wt_fonts::load_cached_fonts(&config_path) {
+        wt_fonts::publish_fonts(cached_fonts);
+        true
+    } else {
+        false
+    };
+
     let store = Arc::new(StateStore::new(AppSnapshot {
         edit_mode: auto_open_edit,
+        wt_fonts_loaded,
         ..AppSnapshot::default()
     }));
     let repaint_flag = Arc::new(AtomicBool::new(true));

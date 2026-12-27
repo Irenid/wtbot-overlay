@@ -24,16 +24,19 @@ use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Reg
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers};
-use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use smithay_client_toolkit::seat::pointer::{
+    CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer,
+};
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
     LayerSurfaceConfigure,
 };
+use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{
     delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
-    delegate_registry, delegate_seat, registry_handlers,
+    delegate_registry, delegate_seat, delegate_shm, registry_handlers,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UnixStream;
@@ -42,7 +45,7 @@ use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface};
 use wayland_client::{Connection, Proxy, QueueHandle};
 
-use crate::platform::{InteractiveRect, is_war_thunder_window_name};
+use crate::platform::is_war_thunder_window_name;
 use crate::ui::OverlayRenderer;
 use crate::ui::edit_mode::UiAction;
 
@@ -58,6 +61,153 @@ const RAW_KEY_F9: u32 = 67;
 
 const KEY_REPEAT_DELAY: Duration = Duration::from_millis(400);
 const KEY_REPEAT_INTERVAL: Duration = Duration::from_millis(35);
+const EXCLUSIVE_HANDOFF_TIMEOUT: Duration = Duration::from_millis(80);
+const FRAME_CALLBACK_FALLBACK_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// vblank frame-callback pacer for Wayland layer surfaces.
+///
+/// Prevents back-to-back `wgpu` presents within the same compositor refresh cycle (which happen
+/// whenever 20 Hz flight telemetry triggers an extra `egui` relayout frame and cause transparent
+/// surface flicker on NVIDIA Wayland WSI) while keeping a bounded fallback so occluded or DPMS-off
+/// outputs never stall forever.
+#[derive(Debug, Default, Clone, Copy)]
+struct WaylandFramePacer {
+    pending_since: Option<Instant>,
+    callback_armed: bool,
+}
+
+impl WaylandFramePacer {
+    fn can_present(&self, now: Instant) -> bool {
+        self.pending_since.is_none_or(|since| {
+            now.saturating_duration_since(since) >= FRAME_CALLBACK_FALLBACK_TIMEOUT
+        })
+    }
+
+    const fn should_request_callback(&self) -> bool {
+        !self.callback_armed
+    }
+
+    fn note_callback_armed(&mut self, now: Instant) {
+        self.callback_armed = true;
+        self.pending_since = Some(now);
+    }
+
+    fn note_present_started(&mut self, now: Instant) {
+        self.pending_since = Some(now);
+    }
+
+    fn note_present_skipped(&mut self) {
+        self.pending_since = None;
+    }
+
+    fn note_frame_done(&mut self) {
+        self.callback_armed = false;
+        self.pending_since = None;
+    }
+
+    fn remaining_wait(&self, now: Instant) -> Option<Duration> {
+        self.pending_since.map(|since| {
+            FRAME_CALLBACK_FALLBACK_TIMEOUT.saturating_sub(now.saturating_duration_since(since))
+        })
+    }
+}
+
+/// Two-phase Wayland keyboard-focus handoff for Edit Mode (`Alt+O`).
+///
+/// Fullscreen games such as War Thunder hold an active `zwp_pointer_constraints_v1` lock or
+/// confinement (`locked_pointer` in battle, `confined_pointer` in menus). Jumping directly from
+/// `KeyboardInteractivity::None` to `OnDemand` never revokes keyboard/pointer focus from the game,
+/// so compositors (e.g. Hyprland) keep routing pointer motion and clicks inside the active pointer
+/// constraint instead of hit-testing `Layer::Overlay`.
+///
+/// Phase 1 (`ExclusiveAcquire`) commits `KeyboardInteractivity::Exclusive` with a full-output
+/// input region (`None`) so the compositor immediately takes keyboard focus, clears the game's
+/// pointer focus/constraint, and delivers `wl_keyboard::enter` + `wl_pointer::enter` to the
+/// overlay. Once focus acquisition is confirmed (or after `EXCLUSIVE_HANDOFF_TIMEOUT` on
+/// keyboard-less seats), Phase 2 (`InteractiveOnDemand`) downgrades keyboard interactivity to
+/// `OnDemand` while keeping the full-output input region on War Thunder's monitor—preventing the
+/// game from re-locking the cursor across panel gaps while allowing normal mouse/keyboard input on
+/// secondary monitors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditFocusPhase {
+    ClickThrough,
+    ExclusiveAcquire {
+        started: Instant,
+        keyboard_entered: bool,
+    },
+    InteractiveOnDemand,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayerInputTransition {
+    None,
+    EnterExclusiveFullInput,
+    DowngradeToOnDemand,
+    LeaveToClickThrough,
+}
+
+impl EditFocusPhase {
+    fn sync_edit_mode(&mut self, interactive: bool, now: Instant) -> LayerInputTransition {
+        match (*self, interactive) {
+            (Self::ClickThrough, true) => {
+                *self = Self::ExclusiveAcquire {
+                    started: now,
+                    keyboard_entered: false,
+                };
+                LayerInputTransition::EnterExclusiveFullInput
+            }
+            (Self::ExclusiveAcquire { .. } | Self::InteractiveOnDemand, false) => {
+                *self = Self::ClickThrough;
+                LayerInputTransition::LeaveToClickThrough
+            }
+            _ => LayerInputTransition::None,
+        }
+    }
+
+    fn note_keyboard_enter(&mut self) {
+        if let Self::ExclusiveAcquire {
+            keyboard_entered, ..
+        } = self
+        {
+            *keyboard_entered = true;
+        }
+    }
+
+    fn poll_handoff(&mut self, now: Instant) -> LayerInputTransition {
+        if let Self::ExclusiveAcquire {
+            started,
+            keyboard_entered,
+        } = *self
+            && (keyboard_entered
+                || now.saturating_duration_since(started) >= EXCLUSIVE_HANDOFF_TIMEOUT)
+        {
+            *self = Self::InteractiveOnDemand;
+            return LayerInputTransition::DowngradeToOnDemand;
+        }
+        LayerInputTransition::None
+    }
+
+    fn remaining_handoff_wait(self, now: Instant) -> Option<Duration> {
+        match self {
+            Self::ExclusiveAcquire {
+                started,
+                keyboard_entered: false,
+            } => Some(
+                EXCLUSIVE_HANDOFF_TIMEOUT.saturating_sub(now.saturating_duration_since(started)),
+            ),
+            Self::ExclusiveAcquire {
+                keyboard_entered: true,
+                ..
+            } => Some(Duration::ZERO),
+            Self::ClickThrough | Self::InteractiveOnDemand => None,
+        }
+    }
+}
+
+enum WaylandPointer {
+    Themed(ThemedPointer),
+    Plain(wl_pointer::WlPointer),
+}
 
 struct HeldKey {
     raw_code: u32,
@@ -71,9 +221,10 @@ struct WaylandOverlayState {
     seat_state: SeatState,
     output_state: OutputState,
     compositor_state: CompositorState,
+    shm_state: Shm,
     layer_surface: Option<LayerSurface>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
-    pointer: Option<wl_pointer::WlPointer>,
+    pointer: Option<WaylandPointer>,
     entered_outputs: Vec<wl_output::WlOutput>,
     width: u32,
     height: u32,
@@ -83,7 +234,11 @@ struct WaylandOverlayState {
     exit: bool,
     evdev_active: bool,
     applied_edit_mode: Option<bool>,
-    last_input_rects: Vec<[i32; 4]>,
+    focus_phase: EditFocusPhase,
+    frame_pacer: WaylandFramePacer,
+    pointer_entered: bool,
+    desired_cursor_icon: CursorIcon,
+    applied_cursor_icon: Option<CursorIcon>,
     close_edit_requested: bool,
     toggle_visibility_requested: bool,
     manual_capture_requested: bool,
@@ -140,76 +295,93 @@ impl WaylandOverlayState {
         }
     }
 
+    fn is_layer_surface(&self, surface: &wl_surface::WlSurface) -> bool {
+        self.layer_surface
+            .as_ref()
+            .is_some_and(|ls| ls.wl_surface() == surface)
+    }
+
+    fn release_pointer(&mut self) {
+        if let Some(WaylandPointer::Plain(ptr)) = self.pointer.take() {
+            ptr.release();
+        }
+        self.pointer_entered = false;
+        self.applied_cursor_icon = None;
+    }
+
+    fn apply_cursor_icon(&mut self, conn: &Connection, icon: CursorIcon, force: bool) {
+        if !force && self.applied_cursor_icon == Some(icon) {
+            return;
+        }
+        if let Some(WaylandPointer::Themed(tp)) = &self.pointer
+            && tp.set_cursor(conn, icon).is_ok()
+        {
+            self.applied_cursor_icon = Some(icon);
+        }
+    }
+
+    fn apply_layer_transition(&self, conn: &Connection, transition: LayerInputTransition) {
+        let Some(ls) = &self.layer_surface else {
+            return;
+        };
+        match transition {
+            LayerInputTransition::None => return,
+            LayerInputTransition::EnterExclusiveFullInput => {
+                ls.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+                ls.wl_surface().set_input_region(None);
+            }
+            LayerInputTransition::DowngradeToOnDemand => {
+                // Keep the full-output input region on War Thunder's monitor so cursor travel
+                // across transparent space never re-arms the game's pointer lock/confinement, while
+                // `OnDemand` allows normal keyboard/mouse focus on secondary monitors.
+                ls.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
+            }
+            LayerInputTransition::LeaveToClickThrough => {
+                ls.set_keyboard_interactivity(KeyboardInteractivity::None);
+                if let Ok(empty_region) = Region::new(&self.compositor_state) {
+                    ls.wl_surface()
+                        .set_input_region(Some(empty_region.wl_region()));
+                }
+            }
+        }
+        ls.commit();
+        let _ = conn.flush();
+    }
+
     /// Updates Wayland input region + keyboard focus mode BEFORE rendering.
     ///
-    /// - Interactive Edit Mode (`true`): full-surface input (`None`) + `Exclusive` keyboard focus so
-    ///   dragging panels, sliding opacity/scale, and typing/pasting Server URL work smoothly
-    ///   without leaking clicks into War Thunder.
-    /// - Gameplay / Hidden Mode (`false`): empty `wl_region` + `None` keyboard interactivity so 100%
-    ///   of mouse/keyboard input passes straight through into War Thunder.
-    fn sync_input_mode(&mut self, interactive: bool) {
+    /// - Interactive Edit Mode (`true`): full-output input (`None`) + two-phase `Exclusive` ->
+    ///   `OnDemand` handoff so active game pointer constraints (`locked_pointer` /
+    ///   `confined_pointer`) are broken immediately on `Alt+O`, panel dragging & combo boxes work
+    ///   across the full game monitor without leaking clicks, and secondary monitors stay usable.
+    /// - Gameplay / Hidden Mode (`false`): empty `wl_region` + `None` keyboard interactivity so
+    ///   100% of mouse/keyboard input passes straight through into War Thunder.
+    fn sync_input_mode(&mut self, conn: &Connection, interactive: bool) {
+        let first_sync = self.applied_edit_mode.is_none();
         if self.applied_edit_mode == Some(interactive) {
             return;
         }
         self.applied_edit_mode = Some(interactive);
         if !interactive {
             self.held_key = None;
-            self.last_input_rects.clear();
+            self.applied_cursor_icon = None;
         }
 
-        let Some(ls) = &self.layer_surface else {
-            return;
-        };
-        if interactive {
-            // `OnDemand` lets the user click and type in Settings while still allowing normal
-            // mouse/keyboard interaction with windows on a 2nd monitor or behind the overlay.
-            ls.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
-            // Temporarily accept input until the first interactive frame supplies exact panel rects.
-            ls.wl_surface().set_input_region(None);
-        } else {
-            ls.set_keyboard_interactivity(KeyboardInteractivity::None);
-            if let Ok(empty_region) = Region::new(&self.compositor_state) {
-                ls.wl_surface()
-                    .set_input_region(Some(empty_region.wl_region()));
-            }
+        let transition = self.focus_phase.sync_edit_mode(interactive, Instant::now());
+        if transition != LayerInputTransition::None {
+            self.apply_layer_transition(conn, transition);
+        } else if first_sync && !interactive {
+            self.apply_layer_transition(conn, LayerInputTransition::LeaveToClickThrough);
         }
-        ls.commit();
     }
 
-    fn sync_interactive_rects(&mut self, interactive: bool, rects: &[InteractiveRect]) {
-        // Small padding keeps panel dragging smooth without swallowing clicks on empty screen space.
-        const PAD: i32 = 10;
-        if !interactive || rects.is_empty() {
+    fn poll_exclusive_handoff(&mut self, conn: &Connection, interactive: bool) {
+        if !interactive {
             return;
         }
-        #[allow(clippy::cast_possible_truncation)]
-        let mut quantized: Vec<[i32; 4]> = rects
-            .iter()
-            .filter(|r| r.width > 1.0 && r.height > 1.0)
-            .map(|r| {
-                let x = (r.x.floor() as i32 - PAD).max(0);
-                let y = (r.y.floor() as i32 - PAD).max(0);
-                let w = (r.width.ceil() as i32 + PAD * 2).max(1);
-                let h = (r.height.ceil() as i32 + PAD * 2).max(1);
-                [x, y, w, h]
-            })
-            .collect();
-        if quantized.is_empty() {
-            return;
-        }
-        quantized.sort_unstable();
-        if quantized == self.last_input_rects {
-            return;
-        }
-        if let Some(ls) = &self.layer_surface
-            && let Ok(region) = Region::new(&self.compositor_state)
-        {
-            for [x, y, w, h] in &quantized {
-                region.add(*x, *y, *w, *h);
-            }
-            ls.wl_surface().set_input_region(Some(region.wl_region()));
-            ls.commit();
-            self.last_input_rects = quantized;
+        let transition = self.focus_phase.poll_handoff(Instant::now());
+        if transition != LayerInputTransition::None {
+            self.apply_layer_transition(conn, transition);
         }
     }
 }
@@ -219,9 +391,12 @@ impl CompositorHandler for WaylandOverlayState {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         new_factor: i32,
     ) {
+        if !self.is_layer_surface(surface) {
+            return;
+        }
         self.apply_scale_factor(new_factor);
     }
 
@@ -238,18 +413,24 @@ impl CompositorHandler for WaylandOverlayState {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
+        if self.is_layer_surface(surface) {
+            self.frame_pacer.note_frame_done();
+        }
     }
 
     fn surface_enter(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         output: &wl_output::WlOutput,
     ) {
+        if !self.is_layer_surface(surface) {
+            return;
+        }
         if !self.entered_outputs.iter().any(|o| o == output) {
             self.entered_outputs.push(output.clone());
         }
@@ -260,11 +441,20 @@ impl CompositorHandler for WaylandOverlayState {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         output: &wl_output::WlOutput,
     ) {
+        if !self.is_layer_surface(surface) {
+            return;
+        }
         self.entered_outputs.retain(|o| o != output);
         self.refresh_entered_output_scale();
+    }
+}
+
+impl ShmHandler for WaylandOverlayState {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm_state
     }
 }
 
@@ -345,11 +535,18 @@ impl SeatHandler for WaylandOverlayState {
             }
         }
         if capability == Capability::Pointer {
-            if let Some(prev) = self.pointer.take() {
-                prev.release();
-            }
-            if let Ok(ptr) = self.seat_state.get_pointer(qh, &seat) {
-                self.pointer = Some(ptr);
+            self.release_pointer();
+            let cursor_surface = self.compositor_state.create_surface(qh);
+            if let Ok(tp) = self.seat_state.get_pointer_with_theme(
+                qh,
+                &seat,
+                self.shm_state.wl_shm(),
+                cursor_surface,
+                ThemeSpec::default(),
+            ) {
+                self.pointer = Some(WaylandPointer::Themed(tp));
+            } else if let Ok(ptr) = self.seat_state.get_pointer(qh, &seat) {
+                self.pointer = Some(WaylandPointer::Plain(ptr));
             }
         }
     }
@@ -367,10 +564,8 @@ impl SeatHandler for WaylandOverlayState {
             kb.release();
             self.held_key = None;
         }
-        if capability == Capability::Pointer
-            && let Some(ptr) = self.pointer.take()
-        {
-            ptr.release();
+        if capability == Capability::Pointer {
+            self.release_pointer();
         }
     }
 
@@ -383,11 +578,14 @@ impl KeyboardHandler for WaylandOverlayState {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
-        _: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         _: u32,
         _: &[u32],
         _: &[Keysym],
     ) {
+        if self.is_layer_surface(surface) {
+            self.focus_phase.note_keyboard_enter();
+        }
     }
 
     fn leave(
@@ -555,7 +753,7 @@ impl KeyboardHandler for WaylandOverlayState {
 impl PointerHandler for WaylandOverlayState {
     fn pointer_frame(
         &mut self,
-        _conn: &Connection,
+        conn: &Connection,
         _qh: &QueueHandle<Self>,
         _pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
@@ -569,11 +767,22 @@ impl PointerHandler for WaylandOverlayState {
             );
             self.pointer_pos = pos;
             match ev.kind {
-                PointerEventKind::Motion { .. } | PointerEventKind::Enter { .. } => {
+                PointerEventKind::Enter { .. } => {
+                    self.pointer_entered = true;
+                    self.applied_cursor_icon = None;
+                    // War Thunder hides the cursor in battle (`set_cursor(NULL)`); always apply
+                    // an explicit OS cursor shape on surface entry so the pointer is visible.
+                    self.apply_cursor_icon(conn, self.desired_cursor_icon, true);
+                    self.pending_events.push(egui::Event::PointerMoved(pos));
+                    self.needs_redraw = true;
+                }
+                PointerEventKind::Motion { .. } => {
                     self.pending_events.push(egui::Event::PointerMoved(pos));
                     self.needs_redraw = true;
                 }
                 PointerEventKind::Leave { .. } => {
+                    self.pointer_entered = false;
+                    self.applied_cursor_icon = None;
                     self.pending_events.push(egui::Event::PointerGone);
                     self.needs_redraw = true;
                 }
@@ -647,7 +856,48 @@ delegate_seat!(WaylandOverlayState);
 delegate_keyboard!(WaylandOverlayState);
 delegate_pointer!(WaylandOverlayState);
 delegate_layer!(WaylandOverlayState);
+delegate_shm!(WaylandOverlayState);
 delegate_registry!(WaylandOverlayState);
+
+const fn map_egui_cursor(icon: egui::CursorIcon) -> CursorIcon {
+    match icon {
+        // Never hide the cursor while interacting with the overlay in Edit Mode.
+        egui::CursorIcon::Default | egui::CursorIcon::None => CursorIcon::Default,
+        egui::CursorIcon::ContextMenu => CursorIcon::ContextMenu,
+        egui::CursorIcon::Help => CursorIcon::Help,
+        egui::CursorIcon::PointingHand => CursorIcon::Pointer,
+        egui::CursorIcon::Progress => CursorIcon::Progress,
+        egui::CursorIcon::Wait => CursorIcon::Wait,
+        egui::CursorIcon::Cell => CursorIcon::Cell,
+        egui::CursorIcon::Crosshair => CursorIcon::Crosshair,
+        egui::CursorIcon::Text => CursorIcon::Text,
+        egui::CursorIcon::VerticalText => CursorIcon::VerticalText,
+        egui::CursorIcon::Alias => CursorIcon::Alias,
+        egui::CursorIcon::Copy => CursorIcon::Copy,
+        egui::CursorIcon::Move => CursorIcon::Move,
+        egui::CursorIcon::NoDrop => CursorIcon::NoDrop,
+        egui::CursorIcon::NotAllowed => CursorIcon::NotAllowed,
+        egui::CursorIcon::Grab => CursorIcon::Grab,
+        egui::CursorIcon::Grabbing => CursorIcon::Grabbing,
+        egui::CursorIcon::AllScroll => CursorIcon::AllScroll,
+        egui::CursorIcon::ResizeHorizontal => CursorIcon::EwResize,
+        egui::CursorIcon::ResizeNeSw => CursorIcon::NeswResize,
+        egui::CursorIcon::ResizeNwSe => CursorIcon::NwseResize,
+        egui::CursorIcon::ResizeVertical => CursorIcon::NsResize,
+        egui::CursorIcon::ResizeEast => CursorIcon::EResize,
+        egui::CursorIcon::ResizeSouthEast => CursorIcon::SeResize,
+        egui::CursorIcon::ResizeSouth => CursorIcon::SResize,
+        egui::CursorIcon::ResizeSouthWest => CursorIcon::SwResize,
+        egui::CursorIcon::ResizeWest => CursorIcon::WResize,
+        egui::CursorIcon::ResizeNorthWest => CursorIcon::NwResize,
+        egui::CursorIcon::ResizeNorth => CursorIcon::NResize,
+        egui::CursorIcon::ResizeNorthEast => CursorIcon::NeResize,
+        egui::CursorIcon::ResizeColumn => CursorIcon::ColResize,
+        egui::CursorIcon::ResizeRow => CursorIcon::RowResize,
+        egui::CursorIcon::ZoomIn => CursorIcon::ZoomIn,
+        egui::CursorIcon::ZoomOut => CursorIcon::ZoomOut,
+    }
+}
 
 const fn map_linux_button(button: u32) -> Option<egui::PointerButton> {
     match button {
@@ -907,7 +1157,16 @@ pub(crate) async fn run_xdg_global_shortcuts(
                 let Some(activated) = item else { return };
                 match activated.shortcut_id() {
                     "toggle_edit" => {
-                        store.update(|s| s.edit_mode = !s.edit_mode);
+                        let opening = !store.load().edit_mode;
+                        store.update(|s| {
+                            s.edit_mode = opening;
+                            if opening {
+                                s.overlay_visible = true;
+                            }
+                        });
+                        if !opening {
+                            let _ = action_tx.try_send(UiAction::CloseEditMode);
+                        }
                         on_repaint();
                     }
                     "toggle_visibility" => {
@@ -997,6 +1256,7 @@ pub(crate) fn run_wayland_overlay(
 
     let compositor_state = CompositorState::bind(&globals, &qh)
         .map_err(|err| format!("wl_compositor unavailable: {err}"))?;
+    let shm_state = Shm::bind(&globals, &qh).map_err(|err| format!("wl_shm unavailable: {err}"))?;
     let layer_shell = LayerShell::bind(&globals, &qh).map_err(|err| {
         format!(
             "zwlr_layer_shell_v1 unavailable (GNOME Wayland? Use --no-overlay or Gamescope): {err}"
@@ -1014,6 +1274,7 @@ pub(crate) fn run_wayland_overlay(
         seat_state: SeatState::new(&globals, &qh),
         output_state,
         compositor_state,
+        shm_state,
         layer_surface: None,
         keyboard: None,
         pointer: None,
@@ -1026,7 +1287,11 @@ pub(crate) fn run_wayland_overlay(
         exit: false,
         evdev_active,
         applied_edit_mode: None,
-        last_input_rects: Vec::new(),
+        focus_phase: EditFocusPhase::ClickThrough,
+        frame_pacer: WaylandFramePacer::default(),
+        pointer_entered: false,
+        desired_cursor_icon: CursorIcon::Default,
+        applied_cursor_icon: None,
         close_edit_requested: false,
         toggle_visibility_requested: false,
         manual_capture_requested: false,
@@ -1178,25 +1443,43 @@ pub(crate) fn run_wayland_overlay(
 
         let snap = store.load();
         state.ui_scale = config_store.load().overlay.ui_scale.clamp(0.75, 2.0);
-        // Never keep exclusive keyboard/mouse grab while hidden (capture or Alt+H/SIGHUP).
+        // Never keep keyboard/mouse capture while hidden (capture or Alt+H/SIGHUP).
         let effective_edit_mode = snap.edit_mode && snap.overlay_visible && !snap.capture_hidden;
         if state.applied_edit_mode != Some(effective_edit_mode) {
+            // Apply focus/input-region transitions immediately without waiting for the next vblank.
+            state.sync_input_mode(&conn, effective_edit_mode);
             state.needs_redraw = true;
         }
+        state.poll_exclusive_handoff(&conn, effective_edit_mode);
 
-        let egui_due = next_egui_repaint.is_some_and(|t| Instant::now() >= t);
-        let dirty = repaint_flag.swap(false, Ordering::AcqRel) || state.needs_redraw || egui_due;
+        let now = Instant::now();
+        let egui_due = next_egui_repaint.is_some_and(|t| now >= t);
+        let has_pending_work =
+            state.needs_redraw || egui_due || repaint_flag.load(Ordering::Acquire);
 
-        if dirty {
+        if has_pending_work && state.frame_pacer.can_present(now) {
+            repaint_flag.store(false, Ordering::Release);
             state.needs_redraw = false;
             // Sync Wayland input region & keyboard interactivity BEFORE presenting the frame.
-            state.sync_input_mode(effective_edit_mode);
+            state.sync_input_mode(&conn, effective_edit_mode);
 
             let scale_u32 = u32::try_from(state.scale_factor.max(1)).unwrap_or(1);
             renderer.resize(
                 state.width.saturating_mul(scale_u32),
                 state.height.saturating_mul(scale_u32),
             );
+
+            // Arm a `wl_surface.frame` callback BEFORE `frame.present()` so Vulkan's surface
+            // commit registers vblank pacing atomically with the new buffer.
+            if state.frame_pacer.should_request_callback() {
+                if let Some(ls) = &state.layer_surface {
+                    let surf = ls.wl_surface();
+                    surf.frame(&qh, surf.clone());
+                    state.frame_pacer.note_callback_armed(now);
+                }
+            } else {
+                state.frame_pacer.note_present_started(now);
+            }
 
             let raw_input = egui::RawInput {
                 events: std::mem::take(&mut state.pending_events),
@@ -1208,7 +1491,14 @@ pub(crate) fn run_wayland_overlay(
             #[allow(clippy::cast_precision_loss)]
             match renderer.render(raw_input, scale_u32 as f32, &snap, config_store) {
                 Ok(frame) => {
-                    state.sync_interactive_rects(effective_edit_mode, &frame.interactive_rects);
+                    if !frame.presented {
+                        state.frame_pacer.note_present_skipped();
+                    }
+                    let cursor_icon = map_egui_cursor(frame.platform_output.cursor_icon);
+                    state.desired_cursor_icon = cursor_icon;
+                    if effective_edit_mode && state.pointer_entered {
+                        state.apply_cursor_icon(&conn, cursor_icon, false);
+                    }
                     handle_wayland_platform_output(frame.platform_output);
 
                     next_egui_repaint = if frame.repaint_after == Duration::MAX {
@@ -1228,6 +1518,7 @@ pub(crate) fn run_wayland_overlay(
                     }
                 }
                 Err(err) => {
+                    state.frame_pacer.note_present_skipped();
                     // Transient DPMS / hyprlock / output hotplug surface errors must not crash the overlay.
                     eprintln!("[wayland] transient render error (retrying): {err}");
                     next_egui_repaint = Some(Instant::now() + Duration::from_millis(200));
@@ -1236,26 +1527,37 @@ pub(crate) fn run_wayland_overlay(
         }
 
         // 2. Non-blocking poll on Wayland socket so background updates, 8111 telemetry,
-        //    SSE events, SIGUSR1, key repeat, and Ctrl+C wake the render loop promptly.
+        //    SSE events, SIGUSR1, frame callbacks, key repeat, and Ctrl+C wake promptly.
         let _ = conn.flush();
         let max_sleep_ms: u128 = if effective_edit_mode || snap.in_battle {
             16
         } else {
             40
         };
-        let mut timeout_ms: i32 = if state.needs_redraw || repaint_flag.load(Ordering::Acquire) {
+        let poll_now = Instant::now();
+        let can_present_now = state.frame_pacer.can_present(poll_now);
+        let work_waiting = state.needs_redraw
+            || repaint_flag.load(Ordering::Acquire)
+            || next_egui_repaint.is_some_and(|t| poll_now >= t);
+        let mut timeout_ms: i32 = if can_present_now && work_waiting {
             0
         } else {
             let mut rem_ms = max_sleep_ms;
-            if let Some(due) = next_egui_repaint {
-                rem_ms = rem_ms.min(due.saturating_duration_since(Instant::now()).as_millis());
+            if work_waiting && let Some(frame_rem) = state.frame_pacer.remaining_wait(poll_now) {
+                rem_ms = rem_ms.min(frame_rem.as_millis());
+            }
+            if can_present_now && let Some(due) = next_egui_repaint {
+                rem_ms = rem_ms.min(due.saturating_duration_since(poll_now).as_millis());
             }
             if let Some(held) = &state.held_key {
                 rem_ms = rem_ms.min(
                     held.next_repeat
-                        .saturating_duration_since(Instant::now())
+                        .saturating_duration_since(poll_now)
                         .as_millis(),
                 );
+            }
+            if let Some(handoff_rem) = state.focus_phase.remaining_handoff_wait(poll_now) {
+                rem_ms = rem_ms.min(handoff_rem.as_millis());
             }
             i32::try_from(rem_ms).unwrap_or(16)
         };
@@ -1276,4 +1578,118 @@ pub(crate) fn run_wayland_overlay(
 
     drop(renderer);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_focus_handoff_acquires_exclusive_then_downgrades_on_keyboard_enter() {
+        let t0 = Instant::now();
+        let mut phase = EditFocusPhase::ClickThrough;
+
+        assert_eq!(
+            phase.sync_edit_mode(true, t0),
+            LayerInputTransition::EnterExclusiveFullInput
+        );
+        assert_eq!(phase.poll_handoff(t0), LayerInputTransition::None);
+        assert!(phase.remaining_handoff_wait(t0).is_some());
+
+        phase.note_keyboard_enter();
+        assert_eq!(phase.remaining_handoff_wait(t0), Some(Duration::ZERO));
+        assert_eq!(
+            phase.poll_handoff(t0),
+            LayerInputTransition::DowngradeToOnDemand
+        );
+        assert_eq!(phase, EditFocusPhase::InteractiveOnDemand);
+        assert_eq!(phase.poll_handoff(t0), LayerInputTransition::None);
+        assert_eq!(phase.remaining_handoff_wait(t0), None);
+
+        assert_eq!(
+            phase.sync_edit_mode(false, t0),
+            LayerInputTransition::LeaveToClickThrough
+        );
+        assert_eq!(phase, EditFocusPhase::ClickThrough);
+    }
+
+    #[test]
+    fn edit_focus_handoff_falls_back_after_timeout_without_keyboard_enter() {
+        let t0 = Instant::now();
+        let mut phase = EditFocusPhase::ClickThrough;
+        assert_eq!(
+            phase.sync_edit_mode(true, t0),
+            LayerInputTransition::EnterExclusiveFullInput
+        );
+        assert_eq!(
+            phase.poll_handoff(t0 + Duration::from_millis(20)),
+            LayerInputTransition::None
+        );
+        assert_eq!(
+            phase.poll_handoff(t0 + EXCLUSIVE_HANDOFF_TIMEOUT),
+            LayerInputTransition::DowngradeToOnDemand
+        );
+        assert_eq!(phase, EditFocusPhase::InteractiveOnDemand);
+    }
+
+    #[test]
+    fn leaving_edit_mode_mid_acquire_cancels_handoff_cleanly() {
+        let t0 = Instant::now();
+        let mut phase = EditFocusPhase::ClickThrough;
+        assert_eq!(
+            phase.sync_edit_mode(true, t0),
+            LayerInputTransition::EnterExclusiveFullInput
+        );
+        assert_eq!(
+            phase.sync_edit_mode(false, t0 + Duration::from_millis(5)),
+            LayerInputTransition::LeaveToClickThrough
+        );
+        assert_eq!(
+            phase.poll_handoff(t0 + EXCLUSIVE_HANDOFF_TIMEOUT),
+            LayerInputTransition::None
+        );
+        assert_eq!(phase, EditFocusPhase::ClickThrough);
+    }
+
+    #[test]
+    fn frame_pacer_blocks_back_to_back_presents_until_vblank_or_fallback() {
+        let t0 = Instant::now();
+        let mut pacer = WaylandFramePacer::default();
+        assert!(pacer.can_present(t0));
+        assert!(pacer.should_request_callback());
+
+        pacer.note_callback_armed(t0);
+        assert!(!pacer.can_present(t0));
+        assert!(!pacer.can_present(t0 + Duration::from_millis(5)));
+        assert!(!pacer.should_request_callback());
+
+        // Compositor vblank frame callback immediately unlocks the next present.
+        pacer.note_frame_done();
+        assert!(pacer.can_present(t0 + Duration::from_millis(7)));
+        assert!(pacer.should_request_callback());
+
+        // Fallback timeout unlocks occluded/DPMS-off surfaces without re-arming duplicate callbacks.
+        pacer.note_callback_armed(t0);
+        assert!(pacer.can_present(t0 + FRAME_CALLBACK_FALLBACK_TIMEOUT));
+        assert!(!pacer.should_request_callback());
+
+        // Skipped present (e.g. SurfaceError::Timeout) unlocks immediately.
+        pacer.note_present_started(t0 + FRAME_CALLBACK_FALLBACK_TIMEOUT);
+        pacer.note_present_skipped();
+        assert!(pacer.can_present(t0 + FRAME_CALLBACK_FALLBACK_TIMEOUT));
+    }
+
+    #[test]
+    fn cursor_mapping_never_hides_pointer_in_edit_mode() {
+        assert_eq!(map_egui_cursor(egui::CursorIcon::None), CursorIcon::Default);
+        assert_eq!(
+            map_egui_cursor(egui::CursorIcon::PointingHand),
+            CursorIcon::Pointer
+        );
+        assert_eq!(map_egui_cursor(egui::CursorIcon::Text), CursorIcon::Text);
+        assert_eq!(
+            map_egui_cursor(egui::CursorIcon::Grabbing),
+            CursorIcon::Grabbing
+        );
+    }
 }

@@ -2,7 +2,7 @@
 //! verification, layout/display/audio controls, capture trigger, and signed self-updater.
 
 use egui::RichText;
-use overlay_core::config::{ClientConfig, DisplayMode, GameLocale};
+use overlay_core::config::{ClientConfig, DEFAULT_SERVER_URL, DisplayMode, GameLocale};
 use overlay_core::permissions::Capability;
 use overlay_core::protocol::{CommanderActionKind, ScoutState};
 use overlay_core::state::AppSnapshot;
@@ -105,6 +105,13 @@ pub(crate) fn render_edit_mode(
                         None => ("Local HUD only (not signed in)".to_owned(), COLOR_MUTED),
                     };
                     ui.label(RichText::new(acc_lbl).color(acc_col).size(11.0));
+                    ui.label(RichText::new("·").color(COLOR_MUTED).size(11.0));
+                    let (font_lbl, font_col) = if snap.wt_fonts_loaded {
+                        ("WT Font: OK", COLOR_OK)
+                    } else {
+                        ("WT Font: Default", COLOR_MUTED)
+                    };
+                    ui.label(RichText::new(font_lbl).color(font_col).size(11.0));
                 });
                 ui.label(
                     RichText::new("Alt+O Settings · Alt+H Hide/Show · F9 Capture Tab · Re-launch app to open Settings")
@@ -139,6 +146,9 @@ pub(crate) fn render_edit_mode(
                         )
                         .clicked()
                     {
+                        if config.server.url.trim().is_empty() {
+                            DEFAULT_SERVER_URL.clone_into(&mut config.server.url);
+                        }
                         actions.push(UiAction::StartDiscordOAuth {
                             server_url: config.server.url.clone(),
                         });
@@ -150,6 +160,9 @@ pub(crate) fn render_edit_mode(
                         )
                         .clicked()
                     {
+                        if config.server.url.trim().is_empty() {
+                            DEFAULT_SERVER_URL.clone_into(&mut config.server.url);
+                        }
                         actions.push(UiAction::StartLinkCode {
                             server_url: config.server.url.clone(),
                         });

@@ -37,6 +37,8 @@ pub(crate) struct FrameResult {
     pub(crate) actions: Vec<UiAction>,
     pub(crate) platform_output: egui::PlatformOutput,
     pub(crate) repaint_after: Duration,
+    #[allow(dead_code)]
+    pub(crate) presented: bool,
 }
 
 impl Default for FrameResult {
@@ -46,6 +48,7 @@ impl Default for FrameResult {
             actions: Vec::new(),
             platform_output: egui::PlatformOutput::default(),
             repaint_after: Duration::MAX,
+            presented: false,
         }
     }
 }
@@ -67,6 +70,7 @@ pub(crate) struct OverlayRenderer {
     pending_reset_layout: bool,
     last_active_layout_preset: Option<HudVehiclePreset>,
     draft_ui_scale: Option<f32>,
+    applied_font_generation: u64,
 }
 
 impl OverlayRenderer {
@@ -139,10 +143,17 @@ impl OverlayRenderer {
             fallback
         };
 
-        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-            wgpu::PresentMode::Mailbox
-        } else {
+        // Always prefer VSync-locked `Fifo` with a 3-image swapchain (`latency = 2`, clamped by
+        // wgpu to surface caps). `Mailbox` with `latency = 1` (only 2 images) races NVIDIA's
+        // Wayland Vulkan WSI on continuous 20 Hz flight-telemetry redraws and causes visible
+        // transparent-overlay blinking.
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
             wgpu::PresentMode::Fifo
+        } else {
+            caps.present_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::PresentMode::Fifo)
         };
 
         let surface_config = wgpu::SurfaceConfiguration {
@@ -153,12 +164,19 @@ impl OverlayRenderer {
             present_mode,
             alpha_mode,
             view_formats: vec![],
-            desired_maximum_frame_latency: 1,
+            desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &surface_config);
 
         let egui_ctx = egui::Context::default();
         theme::apply_hud_visuals(&egui_ctx);
+        let font_snap = crate::wt_fonts::current_snapshot();
+        let applied_font_generation = if let Some(fonts) = &font_snap.fonts {
+            egui_ctx.set_fonts(fonts.build_egui_font_definitions());
+            font_snap.generation
+        } else {
+            0
+        };
         egui_ctx.set_zoom_factor(initial_ui_scale.clamp(0.75, 2.0));
         let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
 
@@ -175,6 +193,7 @@ impl OverlayRenderer {
             pending_reset_layout: false,
             last_active_layout_preset: None,
             draft_ui_scale: None,
+            applied_font_generation,
         })
     }
 
@@ -202,6 +221,14 @@ impl OverlayRenderer {
         snap: &AppSnapshot,
         config_store: &ConfigStore,
     ) -> Result<FrameResult, String> {
+        let font_snap = crate::wt_fonts::current_snapshot();
+        if font_snap.generation != self.applied_font_generation
+            && let Some(fonts) = &font_snap.fonts
+        {
+            self.egui_ctx.set_fonts(fonts.build_egui_font_definitions());
+            self.applied_font_generation = font_snap.generation;
+        }
+
         let mut result = FrameResult::default();
         let initial_cfg = config_store.load();
         let mut cfg = (*initial_cfg).clone();
@@ -436,6 +463,7 @@ impl OverlayRenderer {
             self.egui_renderer.free_texture(id);
         }
         frame.present();
+        result.presented = true;
         Ok(result)
     }
 }

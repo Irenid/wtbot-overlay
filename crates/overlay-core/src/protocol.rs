@@ -134,6 +134,27 @@ pub struct RoomSummaryWire {
     pub active_room_count: u32,
 }
 
+/// One War Thunder UI/symbol font advertised by `GET /api/overlay/v1/fonts/manifest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayFontEntry {
+    pub id: String,
+    pub file: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+/// Versioned War Thunder font bundle manifest served by `GET /api/overlay/v1/fonts/manifest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayFontsManifest {
+    pub ok: bool,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub fonts: Vec<OverlayFontEntry>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeResponse {
@@ -142,6 +163,8 @@ pub struct MeResponse {
     #[serde(default)]
     pub protocol_minor: u32,
     pub min_client_version: String,
+    #[serde(default)]
+    pub fonts_version: Option<String>,
     #[serde(default)]
     pub oauth_enabled: bool,
     pub member: MemberSessionWire,

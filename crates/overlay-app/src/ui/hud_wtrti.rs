@@ -113,6 +113,7 @@ pub(crate) fn render_hud_contents(ui: &mut egui::Ui, snap: &AppSnapshot, config:
 
     egui::Grid::new("wtrti_metrics")
         .num_columns(2)
+        .min_col_width(42.0)
         .spacing([12.0, 2.0])
         .show(ui, |ui| {
             if config.hud.show_speed {
@@ -131,7 +132,9 @@ pub(crate) fn render_hud_contents(ui: &mut egui::Ui, snap: &AppSnapshot, config:
                     };
                     ui.colored_label(
                         spd_color,
-                        RichText::new(format!("{ias:.0} km/h{mach}{warn}")).strong(),
+                        RichText::new(format!("{ias:4.0} km/h{mach}{warn}"))
+                            .monospace()
+                            .strong(),
                     );
                     ui.end_row();
                 } else if let Some(spd) = t.ground_speed_kmh {
@@ -143,7 +146,11 @@ pub(crate) fn render_hud_contents(ui: &mut egui::Ui, snap: &AppSnapshot, config:
                         .cruise_control
                         .filter(|&c| c != 0)
                         .map_or_else(String::new, |c| format!("  CC{c:+}"));
-                    ui.label(RichText::new(format!("{spd:.0} km/h{gear}{cc}")).strong());
+                    ui.label(
+                        RichText::new(format!("{spd:3.0} km/h{gear}{cc}"))
+                            .monospace()
+                            .strong(),
+                    );
                     ui.end_row();
                 }
             }
@@ -153,7 +160,7 @@ pub(crate) fn render_hud_contents(ui: &mut egui::Ui, snap: &AppSnapshot, config:
                 && rpm > 0.0
             {
                 ui.label(RichText::new("RPM").color(COLOR_MUTED).size(11.5));
-                ui.label(RichText::new(format!("{rpm:.0}")).strong());
+                ui.label(RichText::new(format!("{rpm:4.0}")).monospace().strong());
                 ui.end_row();
             }
 
@@ -163,8 +170,12 @@ pub(crate) fn render_hud_contents(ui: &mut egui::Ui, snap: &AppSnapshot, config:
                 ui.label(RichText::new("ALT").color(COLOR_MUTED).size(11.5));
                 let vy = t
                     .climb_ms
-                    .map_or_else(String::new, |v| format!("  {v:+.0} m/s"));
-                ui.label(RichText::new(format!("{alt:.0} m{vy}")).strong());
+                    .map_or_else(String::new, |v| format!("  {v:+4.0} m/s"));
+                ui.label(
+                    RichText::new(format!("{alt:5.0} m{vy}"))
+                        .monospace()
+                        .strong(),
+                );
                 ui.end_row();
             }
 
@@ -179,7 +190,10 @@ pub(crate) fn render_hud_contents(ui: &mut egui::Ui, snap: &AppSnapshot, config:
                 } else {
                     super::theme::COLOR_TEXT
                 };
-                ui.colored_label(color, RichText::new(format!("{es:+.0} m/s")).strong());
+                ui.colored_label(
+                    color,
+                    RichText::new(format!("{es:+4.0} m/s")).monospace().strong(),
+                );
                 ui.end_row();
             }
 
@@ -194,13 +208,16 @@ pub(crate) fn render_hud_contents(ui: &mut egui::Ui, snap: &AppSnapshot, config:
                 } else {
                     COLOR_OK
                 };
-                ui.colored_label(g_color, RichText::new(format!("{g:+.1} G")).strong());
+                ui.colored_label(
+                    g_color,
+                    RichText::new(format!("{g:+5.1} G")).monospace().strong(),
+                );
                 ui.end_row();
             }
 
             if let Some(hdg) = t.compass_deg {
                 ui.label(RichText::new("HDG").color(COLOR_MUTED).size(11.5));
-                ui.label(RichText::new(format_compass(hdg)).strong());
+                ui.label(RichText::new(format_compass(hdg)).monospace().strong());
                 ui.end_row();
             }
 
@@ -211,7 +228,7 @@ pub(crate) fn render_hud_contents(ui: &mut egui::Ui, snap: &AppSnapshot, config:
                     "THR"
                 };
                 ui.label(RichText::new(lbl).color(COLOR_MUTED).size(11.5));
-                ui.label(RichText::new(format!("{thr:.0}%")).strong());
+                ui.label(RichText::new(format!("{thr:3.0}%")).monospace().strong());
                 ui.end_row();
             }
 
@@ -227,7 +244,7 @@ pub(crate) fn render_hud_contents(ui: &mut egui::Ui, snap: &AppSnapshot, config:
                 let hot = t.water_temp_c.is_some_and(|v| v >= 115.0)
                     || t.oil_temp_c.is_some_and(|v| v >= 115.0);
                 let color = if hot { COLOR_DANGER } else { COLOR_MUTED };
-                ui.colored_label(color, format!("{w} / {o} C"));
+                ui.colored_label(color, RichText::new(format!("{w} / {o} C")).monospace());
                 ui.end_row();
             }
 
@@ -246,7 +263,10 @@ pub(crate) fn render_hud_contents(ui: &mut egui::Ui, snap: &AppSnapshot, config:
                 let rtb = t.fuel_remaining_sec.map_or_else(String::new, |sec| {
                     format!("  (~{})", format_duration_mmss(sec.round() as u32))
                 });
-                ui.colored_label(color, RichText::new(format!("{pct}%{rtb}")).strong());
+                ui.colored_label(
+                    color,
+                    RichText::new(format!("{pct:3}%{rtb}")).monospace().strong(),
+                );
                 ui.end_row();
             }
 
@@ -259,7 +279,10 @@ pub(crate) fn render_hud_contents(ui: &mut egui::Ui, snap: &AppSnapshot, config:
                 } else {
                     COLOR_OK
                 };
-                ui.colored_label(color, RichText::new(format!("{cur}/{tot}")).strong());
+                ui.colored_label(
+                    color,
+                    RichText::new(format!("{cur}/{tot}")).monospace().strong(),
+                );
                 ui.end_row();
             }
 
@@ -272,7 +295,10 @@ pub(crate) fn render_hud_contents(ui: &mut egui::Ui, snap: &AppSnapshot, config:
                 } else {
                     COLOR_OK
                 };
-                ui.colored_label(color, RichText::new(format!("{ammo} rds")).strong());
+                ui.colored_label(
+                    color,
+                    RichText::new(format!("{ammo:3} rds")).monospace().strong(),
+                );
                 ui.end_row();
             }
 

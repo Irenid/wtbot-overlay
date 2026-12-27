@@ -321,10 +321,20 @@ async fn send_reliable_event(
     }
 }
 
+/// Minimum time window between speed samples for `Es` (`specific_excess_power_ms`) differentiation.
+/// War Thunder `/state` quantizes `TAS`/`IAS` to integer km/h, so a 50 ms raw difference causes
+/// ±100 m/s spikes and rapid HUD color strobing; sampling over 250 ms + EMA keeps `Es` smooth.
+const ES_SAMPLE_WINDOW_SEC: f32 = 0.25;
+const ES_EMA_ALPHA: f32 = 0.30;
+/// Maximum consecutive transient `8111` drops/partial blips smoothed before clearing telemetry.
+const TRANSIENT_TELEMETRY_HOLD_POLLS: u8 = 2;
+
 #[derive(Default)]
 struct KinematicsTracker {
+    vehicle_name: Option<String>,
     prev_speed_kmh: Option<f32>,
     prev_speed_at: Option<Instant>,
+    ema_es_ms: Option<f32>,
     prev_fuel_kg: Option<f32>,
     prev_fuel_at: Option<Instant>,
     ema_burn_kg_per_sec: Option<f32>,
@@ -336,17 +346,43 @@ impl KinematicsTracker {
     }
 
     fn enrich(&mut self, t: &mut LocalVehicleTelemetry, now: Instant) {
-        let speed = t.tas_kmh.or(t.ias_kmh);
-        if let (Some(prev_spd), Some(prev_at)) = (self.prev_speed_kmh, self.prev_speed_at) {
-            let dt = now.duration_since(prev_at).as_secs_f32();
-            t.specific_excess_power_ms =
-                compute_specific_excess_power_ms(t.climb_ms, Some(prev_spd), speed, dt);
-        } else {
-            t.specific_excess_power_ms = t.climb_ms;
+        if t.vehicle_name.is_some() && self.vehicle_name != t.vehicle_name {
+            self.reset();
+            self.vehicle_name.clone_from(&t.vehicle_name);
         }
-        if speed.is_some() {
-            self.prev_speed_kmh = speed;
-            self.prev_speed_at = Some(now);
+
+        let speed = t.tas_kmh.or(t.ias_kmh);
+        match (self.prev_speed_kmh, self.prev_speed_at, speed) {
+            (Some(prev_spd), Some(prev_at), Some(curr_spd)) => {
+                let dt = now.duration_since(prev_at).as_secs_f32();
+                if dt >= ES_SAMPLE_WINDOW_SEC {
+                    if let Some(raw_es) = compute_specific_excess_power_ms(
+                        t.climb_ms,
+                        Some(prev_spd),
+                        Some(curr_spd),
+                        dt,
+                    ) {
+                        self.ema_es_ms = Some(match self.ema_es_ms {
+                            Some(ema) => ema * (1.0 - ES_EMA_ALPHA) + raw_es * ES_EMA_ALPHA,
+                            None => raw_es,
+                        });
+                    }
+                    self.prev_speed_kmh = Some(curr_spd);
+                    self.prev_speed_at = Some(now);
+                }
+                t.specific_excess_power_ms = self.ema_es_ms.or(t.climb_ms);
+            }
+            (_, _, Some(curr_spd)) => {
+                self.prev_speed_kmh = Some(curr_spd);
+                self.prev_speed_at = Some(now);
+                t.specific_excess_power_ms = self.ema_es_ms.or(t.climb_ms);
+            }
+            _ => {
+                self.prev_speed_kmh = None;
+                self.prev_speed_at = None;
+                self.ema_es_ms = None;
+                t.specific_excess_power_ms = t.climb_ms;
+            }
         }
 
         if let Some(fuel) = t.fuel_kg.filter(|v| v.is_finite() && *v > 0.0) {
@@ -427,6 +463,7 @@ pub async fn run_wt8111_poller(
     let mut cached_local_map: Option<ScoutLocalMapEvidence> = None;
     let mut recent_hud_lines: Vec<String> = Vec::new();
     let mut invalid_telemetry_streak: u8 = 0;
+    let mut partial_telemetry_streak: u8 = 0;
     let mut degraded_hud_streak: u8 = 0;
     let mut last_map_obj_empty = false;
     let mut kinematics = KinematicsTracker::default();
@@ -477,6 +514,7 @@ pub async fn run_wt8111_poller(
                         cached_capture_zones.clear();
                         recent_hud_lines.clear();
                         invalid_telemetry_streak = 0;
+                        partial_telemetry_streak = 0;
                         degraded_hud_streak = 0;
                         last_map_obj_empty = false;
                         kinematics.reset();
@@ -495,6 +533,7 @@ pub async fn run_wt8111_poller(
                         cached_capture_zones.clear();
                         recent_hud_lines.clear();
                         invalid_telemetry_streak = 0;
+                        partial_telemetry_streak = 0;
                         degraded_hud_streak = 0;
                         last_map_obj_empty = false;
                         kinematics.reset();
@@ -514,6 +553,7 @@ pub async fn run_wt8111_poller(
                         cached_capture_zones.clear();
                         recent_hud_lines.clear();
                         invalid_telemetry_streak = 0;
+                        partial_telemetry_streak = 0;
                         degraded_hud_streak = 0;
                         last_map_obj_empty = false;
                         kinematics.reset();
@@ -585,6 +625,7 @@ pub async fn run_wt8111_poller(
                     cached_capture_zones.clear();
                     recent_hud_lines.clear();
                     invalid_telemetry_streak = 0;
+                    partial_telemetry_streak = 0;
                     kinematics.reset();
                     pending_transition_ev = Some(Wt8111Event::BattleEnded);
                 }
@@ -632,34 +673,30 @@ pub async fn run_wt8111_poller(
                 }
             }
 
-            let mut parsed_telemetry = parse_vehicle_telemetry_json(
+            let parsed_telemetry = parse_vehicle_telemetry_json(
                 state_raw.as_deref(),
                 ind_raw.as_deref(),
                 cached_map_pos,
             );
             if parsed_telemetry.valid {
                 degraded_hud_streak = 0;
-                kinematics.enrich(&mut parsed_telemetry, Instant::now());
             } else if should_poll_map && last_map_obj_empty {
                 degraded_hud_streak = degraded_hud_streak.saturating_add(1);
             }
             let webui_hud_degraded = degraded_hud_streak >= DEGRADED_HUD_POLL_THRESHOLD;
 
             let prev = store.load();
-            let telemetry = if parsed_telemetry.valid {
-                invalid_telemetry_streak = 0;
-                parsed_telemetry
-            } else if state_raw.is_none() && ind_raw.is_none() && prev.telemetry.valid {
-                invalid_telemetry_streak = invalid_telemetry_streak.saturating_add(1);
-                if invalid_telemetry_streak < 3 {
-                    prev.telemetry.clone()
-                } else {
-                    parsed_telemetry
-                }
-            } else {
-                invalid_telemetry_streak = 0;
-                parsed_telemetry
-            };
+            let (mut telemetry, should_enrich_kinematics) = stabilize_telemetry(
+                parsed_telemetry,
+                state_raw.is_some(),
+                ind_raw.is_some(),
+                &prev.telemetry,
+                &mut invalid_telemetry_streak,
+                &mut partial_telemetry_streak,
+            );
+            if should_enrich_kinematics {
+                kinematics.enrich(&mut telemetry, Instant::now());
+            }
 
             let active_url_opt = wt_connected.then(|| active_base.clone());
             let changed = prev.wt_connected != wt_connected
@@ -750,6 +787,117 @@ pub async fn run_wt8111_poller(
     }
 }
 
+/// Smooths transient 1–2 poll drops or single-endpoint timeouts on War Thunder's local
+/// single-threaded `8111` HTTP server so aviation HUD rows (which merge `/state` + `/indicators`)
+/// do not collapse or flip `Heli <-> Air` on a missed poll. Explicit spawn-screen transitions
+/// (`dummy_plane`) still apply immediately.
+fn stabilize_telemetry(
+    mut parsed: LocalVehicleTelemetry,
+    state_received: bool,
+    indicators_received: bool,
+    prev: &LocalVehicleTelemetry,
+    invalid_streak: &mut u8,
+    partial_streak: &mut u8,
+) -> (LocalVehicleTelemetry, bool) {
+    if parsed.is_dummy_plane {
+        *invalid_streak = 0;
+        *partial_streak = 0;
+        return (parsed, false);
+    }
+
+    if !parsed.valid {
+        if prev.valid && *invalid_streak < TRANSIENT_TELEMETRY_HOLD_POLLS {
+            *invalid_streak = invalid_streak.saturating_add(1);
+            return (prev.clone(), false);
+        }
+        *invalid_streak = 0;
+        *partial_streak = 0;
+        return (parsed, false);
+    }
+
+    *invalid_streak = 0;
+
+    let same_vehicle = parsed.vehicle_name.is_none()
+        || prev.vehicle_name.is_none()
+        || parsed.vehicle_name == prev.vehicle_name;
+
+    if prev.valid && same_vehicle && (state_received ^ indicators_received) {
+        if *partial_streak < TRANSIENT_TELEMETRY_HOLD_POLLS {
+            *partial_streak = partial_streak.saturating_add(1);
+            if !state_received {
+                // `/state` timed out while `/indicators` succeeded: keep flight metrics intact.
+                if prev.ias_kmh.is_some() {
+                    parsed.ias_kmh = prev.ias_kmh;
+                }
+                if parsed.tas_kmh.is_none() {
+                    parsed.tas_kmh = prev.tas_kmh;
+                }
+                if parsed.mach.is_none() {
+                    parsed.mach = prev.mach;
+                }
+                if parsed.altitude_m.is_none() {
+                    parsed.altitude_m = prev.altitude_m;
+                }
+                if parsed.climb_ms.is_none() {
+                    parsed.climb_ms = prev.climb_ms;
+                }
+                if parsed.specific_excess_power_ms.is_none() {
+                    parsed.specific_excess_power_ms = prev.specific_excess_power_ms;
+                }
+                if parsed.g_load.is_none() {
+                    parsed.g_load = prev.g_load;
+                }
+                if parsed.aoa_deg.is_none() {
+                    parsed.aoa_deg = prev.aoa_deg;
+                }
+                if parsed.throttle_pct.is_none() {
+                    parsed.throttle_pct = prev.throttle_pct;
+                }
+                if parsed.water_temp_c.is_none() {
+                    parsed.water_temp_c = prev.water_temp_c;
+                }
+                if parsed.oil_temp_c.is_none() {
+                    parsed.oil_temp_c = prev.oil_temp_c;
+                }
+                if parsed.fuel_kg.is_none() {
+                    parsed.fuel_kg = prev.fuel_kg;
+                }
+                if parsed.max_fuel_kg.is_none() {
+                    parsed.max_fuel_kg = prev.max_fuel_kg;
+                }
+                if parsed.fuel_remaining_sec.is_none() {
+                    parsed.fuel_remaining_sec = prev.fuel_remaining_sec;
+                }
+                return (parsed, false);
+            }
+            // `/indicators` timed out while `/state` succeeded: preserve identity & Heli preset.
+            if parsed.army.is_none() {
+                parsed.army.clone_from(&prev.army);
+            }
+            if parsed.vehicle_name.is_none() {
+                parsed.vehicle_name.clone_from(&prev.vehicle_name);
+            }
+            if parsed.vehicle_type.is_none() {
+                parsed.vehicle_type.clone_from(&prev.vehicle_type);
+            }
+            if prev.is_helicopter {
+                parsed.is_helicopter = true;
+            }
+            if parsed.compass_deg.is_none() {
+                parsed.compass_deg = prev.compass_deg;
+            }
+            if parsed.has_speed_warning.is_none() {
+                parsed.has_speed_warning = prev.has_speed_warning;
+            }
+            return (parsed, true);
+        }
+    } else {
+        *partial_streak = 0;
+    }
+
+    (parsed, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -817,5 +965,123 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[test]
+    fn kinematics_tracker_smooths_integer_tas_jitter_on_aviation() {
+        let mut tracker = KinematicsTracker::default();
+        let t0 = Instant::now();
+        let make_air = |tas: f32, vy: f32| LocalVehicleTelemetry {
+            valid: true,
+            army: Some("air".to_owned()),
+            vehicle_name: Some("fa_18e_block_2".to_owned()),
+            tas_kmh: Some(tas),
+            ias_kmh: Some(tas - 15.0),
+            climb_ms: Some(vy),
+            ..LocalVehicleTelemetry::default()
+        };
+
+        let mut s0 = make_air(500.0, 5.0);
+        tracker.enrich(&mut s0, t0);
+        assert_eq!(s0.specific_excess_power_ms, Some(5.0));
+
+        // 50 ms 1 km/h quantization tick must NOT spike Es before the 250 ms sample window.
+        let mut s1 = make_air(501.0, 5.0);
+        tracker.enrich(&mut s1, t0 + Duration::from_millis(50));
+        assert_eq!(s1.specific_excess_power_ms, Some(5.0));
+
+        // After 250 ms with steady climb and tiny speed gain, Es stays smooth and bounded.
+        let mut s2 = make_air(502.0, 5.0);
+        tracker.enrich(&mut s2, t0 + Duration::from_millis(260));
+        let es = s2.specific_excess_power_ms.expect("smoothed Es");
+        assert!(es > 5.0 && es < 50.0, "unexpected Es spike: {es}");
+    }
+
+    #[test]
+    fn stabilize_telemetry_holds_transient_drops_but_exits_immediately_on_dummy_plane() {
+        let prev = LocalVehicleTelemetry {
+            valid: true,
+            army: Some("air".to_owned()),
+            vehicle_name: Some("ah_64e".to_owned()),
+            vehicle_type: Some("ah_64e".to_owned()),
+            is_helicopter: true,
+            ias_kmh: Some(150.0),
+            altitude_m: Some(120.0),
+            g_load: Some(1.1),
+            fuel_kg: Some(330.0),
+            max_fuel_kg: Some(1100.0),
+            compass_deg: Some(270.0),
+            ..LocalVehicleTelemetry::default()
+        };
+        let mut invalid_streak = 0;
+        let mut partial_streak = 0;
+
+        // Transient single-tick `/indicators` miss keeps helicopter identity & compass intact.
+        let state_only = LocalVehicleTelemetry {
+            valid: true,
+            ias_kmh: Some(152.0),
+            altitude_m: Some(125.0),
+            ..LocalVehicleTelemetry::default()
+        };
+        let (merged, enrich) = stabilize_telemetry(
+            state_only,
+            true,
+            false,
+            &prev,
+            &mut invalid_streak,
+            &mut partial_streak,
+        );
+        assert!(enrich);
+        assert!(merged.is_helicopter);
+        assert_eq!(merged.vehicle_name.as_deref(), Some("ah_64e"));
+        assert_eq!(merged.compass_deg, Some(270.0));
+
+        // Transient invalid blip holds prev telemetry for 2 polls, then clears on the 3rd.
+        let invalid = LocalVehicleTelemetry::default();
+        let (h1, _) = stabilize_telemetry(
+            invalid.clone(),
+            true,
+            true,
+            &prev,
+            &mut invalid_streak,
+            &mut partial_streak,
+        );
+        assert!(h1.valid);
+        let (h2, _) = stabilize_telemetry(
+            invalid.clone(),
+            true,
+            true,
+            &prev,
+            &mut invalid_streak,
+            &mut partial_streak,
+        );
+        assert!(h2.valid);
+        let (cleared, _) = stabilize_telemetry(
+            invalid,
+            true,
+            true,
+            &prev,
+            &mut invalid_streak,
+            &mut partial_streak,
+        );
+        assert!(!cleared.valid);
+
+        // Explicit `dummy_plane` spawn screen clears immediately without waiting for hysteresis.
+        let dummy = LocalVehicleTelemetry {
+            valid: false,
+            is_dummy_plane: true,
+            in_spawn_screen: true,
+            ..LocalVehicleTelemetry::default()
+        };
+        let (spawn, _) = stabilize_telemetry(
+            dummy,
+            true,
+            true,
+            &prev,
+            &mut invalid_streak,
+            &mut partial_streak,
+        );
+        assert!(!spawn.valid);
+        assert!(spawn.in_spawn_screen);
     }
 }

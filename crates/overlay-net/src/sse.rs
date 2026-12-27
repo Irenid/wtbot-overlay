@@ -531,6 +531,9 @@ pub async fn run_sse_loop(
                     }
                     s.server_min_client_version = Some(me.min_client_version.clone());
                     s.update_required = update_required;
+                    if me.fonts_version.is_some() {
+                        s.server_fonts_version = me.fonts_version;
+                    }
                     if !can_connect {
                         s.connection = ConnectionState::Revoked {
                             reason: blocked

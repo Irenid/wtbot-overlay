@@ -747,6 +747,7 @@ pub fn sanitize_mission_text(raw: &str) -> String {
             '\u{2579}' => out.push_str("[B]"),
             '\u{257A}' => out.push_str("[C]"),
             '\u{257B}' => out.push_str("[D]"),
+            '\u{F059}' => out.push(ch),
             '\u{E000}'..='\u{F8FF}' => {}
             c if c.is_control() => {}
             c => out.push(c),
