@@ -316,19 +316,24 @@ pub async fn download_and_replace_binary(
             }
         }
 
-        // For Linux AppImage, atomically rename over `$APPIMAGE`; otherwise use `self_replace`.
+        // On Linux (both standalone binary and `$APPIMAGE`), atomic `rename` over `exe_path`
+        // safely replaces the executable even if the running process was already unlinked
+        // (`/proc/self/exe` ending with ` (deleted)`), where `self_replace` would fail with ENOENT.
         #[cfg(target_os = "linux")]
-        if std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty()) {
-            return fs::rename(&staged, &exe_path).map_err(|err| {
+        {
+            fs::rename(&staged, &exe_path).map_err(|err| {
                 let _ = fs::remove_file(&staged);
-                format!("failed to replace AppImage: {err}")
-            });
+                format!("failed to replace binary {}: {err}", exe_path.display())
+            })
         }
 
-        let replace_result = self_replace::self_replace(&staged)
-            .map_err(|err| format!("failed to replace running binary: {err}"));
-        let _ = fs::remove_file(&staged);
-        replace_result
+        #[cfg(not(target_os = "linux"))]
+        {
+            let replace_result = self_replace::self_replace(&staged)
+                .map_err(|err| format!("failed to replace running binary: {err}"));
+            let _ = fs::remove_file(&staged);
+            replace_result
+        }
     })
     .await
     .map_err(|err| format!("updater worker task failed: {err}"))?
