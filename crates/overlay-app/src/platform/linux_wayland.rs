@@ -1158,6 +1158,7 @@ pub(crate) fn run_wayland_overlay(
                     for action in frame.actions {
                         if matches!(action, UiAction::CloseEditMode) {
                             store.update(|s| s.edit_mode = false);
+                            let _ = action_tx.try_send(UiAction::CloseEditMode);
                             state.needs_redraw = true;
                         } else {
                             let _ = action_tx.try_send(action);

@@ -117,7 +117,16 @@ pub(crate) fn spawn_evdev_watcher(
                                         && alt_held
                                         && !ctrl_held =>
                                 {
-                                    store.update(|s| s.edit_mode = !s.edit_mode);
+                                    let opening = !store.load().edit_mode;
+                                    store.update(|s| {
+                                        s.edit_mode = opening;
+                                        if opening {
+                                            s.overlay_visible = true;
+                                        }
+                                    });
+                                    if !opening {
+                                        let _ = action_tx.try_send(UiAction::CloseEditMode);
+                                    }
                                     on_repaint();
                                 }
                                 KeyCode::KEY_H

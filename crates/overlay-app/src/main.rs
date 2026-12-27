@@ -1732,7 +1732,16 @@ fn main() -> ExitCode {
                 tokio::select! {
                     _ = sig_shutdown.changed() => return,
                     _ = usr1.recv() => {
-                        sig_store.update(|s| s.edit_mode = !s.edit_mode);
+                        let opening = !sig_store.load().edit_mode;
+                        sig_store.update(|s| {
+                            s.edit_mode = opening;
+                            if opening {
+                                s.overlay_visible = true;
+                            }
+                        });
+                        if !opening {
+                            let _ = sig_action_tx.try_send(UiAction::CloseEditMode);
+                        }
                         sig_repaint();
                     }
                     _ = usr2.recv() => {
