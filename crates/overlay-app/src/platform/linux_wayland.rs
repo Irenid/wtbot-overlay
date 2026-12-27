@@ -42,7 +42,7 @@ use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface};
 use wayland_client::{Connection, Proxy, QueueHandle};
 
-use crate::platform::is_war_thunder_window_name;
+use crate::platform::{InteractiveRect, is_war_thunder_window_name};
 use crate::ui::OverlayRenderer;
 use crate::ui::edit_mode::UiAction;
 
@@ -83,6 +83,7 @@ struct WaylandOverlayState {
     exit: bool,
     evdev_active: bool,
     applied_edit_mode: Option<bool>,
+    last_input_rects: Vec<[i32; 4]>,
     close_edit_requested: bool,
     toggle_visibility_requested: bool,
     manual_capture_requested: bool,
@@ -151,11 +152,15 @@ impl WaylandOverlayState {
         self.applied_edit_mode = Some(interactive);
         if !interactive {
             self.held_key = None;
+            self.last_input_rects.clear();
         }
 
         if interactive {
+            // `OnDemand` lets the user click and type in Settings while still allowing normal
+            // mouse/keyboard interaction with windows on a 2nd monitor or behind the overlay.
             self.layer_surface
-                .set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+                .set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
+            // Temporarily accept input until the first interactive frame supplies exact panel rects.
             self.layer_surface.wl_surface().set_input_region(None);
         } else {
             self.layer_surface
@@ -167,6 +172,43 @@ impl WaylandOverlayState {
             }
         }
         self.layer_surface.commit();
+    }
+
+    fn sync_interactive_rects(&mut self, interactive: bool, rects: &[InteractiveRect]) {
+        // Small padding keeps panel dragging smooth without swallowing clicks on empty screen space.
+        const PAD: i32 = 10;
+        if !interactive || rects.is_empty() {
+            return;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let mut quantized: Vec<[i32; 4]> = rects
+            .iter()
+            .filter(|r| r.width > 1.0 && r.height > 1.0)
+            .map(|r| {
+                let x = (r.x.floor() as i32 - PAD).max(0);
+                let y = (r.y.floor() as i32 - PAD).max(0);
+                let w = (r.width.ceil() as i32 + PAD * 2).max(1);
+                let h = (r.height.ceil() as i32 + PAD * 2).max(1);
+                [x, y, w, h]
+            })
+            .collect();
+        if quantized.is_empty() {
+            return;
+        }
+        quantized.sort_unstable();
+        if quantized == self.last_input_rects {
+            return;
+        }
+        if let Ok(region) = Region::new(&self.compositor_state) {
+            for [x, y, w, h] in &quantized {
+                region.add(*x, *y, *w, *h);
+            }
+            self.layer_surface
+                .wl_surface()
+                .set_input_region(Some(region.wl_region()));
+            self.layer_surface.commit();
+            self.last_input_rects = quantized;
+        }
     }
 }
 
@@ -1009,6 +1051,7 @@ pub(crate) fn run_wayland_overlay(
         exit: false,
         evdev_active,
         applied_edit_mode: None,
+        last_input_rects: Vec::new(),
         close_edit_requested: false,
         toggle_visibility_requested: false,
         manual_capture_requested: false,
@@ -1147,6 +1190,7 @@ pub(crate) fn run_wayland_overlay(
             #[allow(clippy::cast_precision_loss)]
             match renderer.render(raw_input, scale_u32 as f32, &snap, config_store) {
                 Ok(frame) => {
+                    state.sync_interactive_rects(effective_edit_mode, &frame.interactive_rects);
                     handle_wayland_platform_output(frame.platform_output);
 
                     next_egui_repaint = if frame.repaint_after == Duration::MAX {
