@@ -343,7 +343,7 @@ impl Default for CaptureSection {
         Self {
             auto_capture_tab: true,
             tab_hold_ms: DEFAULT_TAB_HOLD_MS,
-            wayland_evdev_tab: false,
+            wayland_evdev_tab: true,
             wayland_restore_token: String::new(),
         }
     }
@@ -379,7 +379,7 @@ impl Default for UpdaterSection {
     fn default() -> Self {
         Self {
             check_on_startup: true,
-            auto_apply_in_hangar: false,
+            auto_apply_in_hangar: true,
             github_repo: DEFAULT_UPDATE_GITHUB_REPO.to_owned(),
         }
     }

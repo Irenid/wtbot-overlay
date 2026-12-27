@@ -16,6 +16,11 @@ use tokio::sync::mpsc;
 
 use crate::ui::edit_mode::UiAction;
 
+/// Returns true when at least one readable keyboard input device is accessible via `/dev/input/event*`.
+pub(crate) fn has_readable_keyboard() -> bool {
+    !enumerate_keyboards().is_empty()
+}
+
 fn enumerate_keyboards() -> Vec<Device> {
     let mut keyboards: Vec<Device> = evdev::enumerate()
         .map(|(_, dev)| dev)

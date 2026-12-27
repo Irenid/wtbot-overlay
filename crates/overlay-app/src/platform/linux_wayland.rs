@@ -1095,6 +1095,7 @@ pub(crate) fn run_wayland_overlay(
         if state.close_edit_requested {
             state.close_edit_requested = false;
             store.update(|s| s.edit_mode = false);
+            let _ = action_tx.try_send(UiAction::CloseEditMode);
             state.needs_redraw = true;
         }
         if state.toggle_visibility_requested {

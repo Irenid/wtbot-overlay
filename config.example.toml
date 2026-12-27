@@ -67,8 +67,8 @@ alert_commander_ping = true
 auto_capture_tab = true
 # Minimum Tab hold duration (ms) before capturing so the scoreboard finishes rendering.
 tab_hold_ms = 180
-# Wayland only: optional read-only /dev/input/event* KEY_TAB listener (requires `input` group).
-wayland_evdev_tab = false
+# Wayland only: read-only /dev/input/event* listener for Tab + Alt+O/H/F9 (auto-activates if user is in `input` group).
+wayland_evdev_tab = true
 # Wayland XDG ScreenCast portal restore_token (populated automatically after first consent).
 wayland_restore_token = ""
 
@@ -83,7 +83,7 @@ toggle_visibility = "Alt+H"
 [updater]
 # Check GitHub Releases manifest.json + Ed25519 signature on startup and every 6 h in hangar.
 check_on_startup = true
-# Never restarts during an active battle; prompts or applies on next hangar start.
-auto_apply_in_hangar = false
+# Automatically download, verify (Ed25519 + SHA-256), and restart in hangar when a new release is available (never mid-battle).
+auto_apply_in_hangar = true
 # Public GitHub repository slug ("owner/repo") hosting signed releases.
 github_repo = "Irenid/wtbot-overlay"

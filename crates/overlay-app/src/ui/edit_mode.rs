@@ -51,6 +51,7 @@ pub(crate) enum UiAction {
     ResetRoom,
     SaveConfig,
     ResetLayout,
+    CheckForUpdates,
     ApplyUpdate,
     CloseEditMode,
 }
@@ -77,22 +78,47 @@ pub(crate) fn render_edit_mode(
                 ui.set_max_width(450.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("wtbot-overlay — Settings (Alt+O)")
-                            .color(COLOR_ACCENT)
-                            .strong()
-                            .size(14.0),
+                        RichText::new(format!(
+                            "wtbot-overlay v{} — Settings (Alt+O)",
+                            env!("CARGO_PKG_VERSION")
+                        ))
+                        .color(COLOR_ACCENT)
+                        .strong()
+                        .size(14.0),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Close (Esc)").clicked() {
+                        if ui.button("Close & Save (Esc)").clicked() {
                             actions.push(UiAction::CloseEditMode);
                         }
                     });
                 });
+                ui.horizontal_wrapped(|ui| {
+                    let (wt_lbl, wt_col) = if snap.wt_connected {
+                        ("War Thunder: Connected", COLOR_OK)
+                    } else {
+                        ("War Thunder: Waiting...", COLOR_WARN)
+                    };
+                    ui.label(RichText::new(wt_lbl).color(wt_col).size(11.0));
+                    ui.label(RichText::new("·").color(COLOR_MUTED).size(11.0));
+                    let (acc_lbl, acc_col) = match &snap.member {
+                        Some(m) => (format!("Signed in: {}", m.display_name), COLOR_OK),
+                        None => ("Local HUD only (not signed in)".to_owned(), COLOR_MUTED),
+                    };
+                    ui.label(RichText::new(acc_lbl).color(acc_col).size(11.0));
+                });
                 ui.label(
-                    RichText::new("Drag any panel to move | Esc or Close to resume game")
+                    RichText::new("Alt+O Settings · Alt+H Hide/Show · F9 Capture Tab · Re-launch app to open Settings")
                         .color(COLOR_MUTED)
-                        .size(10.5),
+                        .size(10.0),
                 );
+                #[cfg(target_os = "linux")]
+                if !snap.evdev_active {
+                    ui.label(
+                        RichText::new("Wayland tip: add user to 'input' group (re-login) or bind 'pkill -USR1 wtbot-overlay' for Alt+O")
+                            .color(COLOR_WARN)
+                            .size(10.0),
+                    );
+                }
                 ui.separator();
 
                 // Server URL + Auth buttons (Method A + Method B + WT IRC verify + Logout).
@@ -318,7 +344,11 @@ pub(crate) fn render_edit_mode(
                 #[cfg(target_os = "linux")]
                 ui.checkbox(
                     &mut config.capture.wayland_evdev_tab,
-                    "Wayland evdev Tab + Alt+O/F9 watcher (restart, requires input group)",
+                    "Wayland direct hotkeys & Tab watcher (evdev, auto if in input group)",
+                );
+                ui.checkbox(
+                    &mut config.updater.auto_apply_in_hangar,
+                    "Auto-update in hangar (verified Ed25519, never mid-battle)",
                 );
 
                 ui.separator();
@@ -354,6 +384,9 @@ pub(crate) fn render_edit_mode(
                     }
                     if ui.button("Save Config").clicked() {
                         actions.push(UiAction::SaveConfig);
+                    }
+                    if ui.button("Check Updates").clicked() {
+                        actions.push(UiAction::CheckForUpdates);
                     }
                 });
 

@@ -338,6 +338,7 @@ impl OverlayRenderer {
                 live.audio = cfg.audio.clone();
                 live.capture.auto_capture_tab = cfg.capture.auto_capture_tab;
                 live.capture.wayland_evdev_tab = cfg.capture.wayland_evdev_tab;
+                live.updater.auto_apply_in_hangar = cfg.updater.auto_apply_in_hangar;
             });
         }
 
@@ -473,6 +474,29 @@ fn render_windowed_workspace(
                     if ui.button(settings_lbl).clicked() {
                         result.actions.push(UiAction::ToggleEditMode);
                     }
+                    if let Some(ver) = &snap.available_update_version {
+                        let upd_lbl = if snap.in_battle {
+                            format!("v{ver} (in hangar)")
+                        } else if snap.update_required {
+                            format!("Update Required: v{ver}")
+                        } else {
+                            format!("Update v{ver}")
+                        };
+                        let upd_col = if snap.update_required {
+                            COLOR_DANGER
+                        } else {
+                            COLOR_ACCENT
+                        };
+                        if ui
+                            .add_enabled(
+                                !snap.in_battle,
+                                egui::Button::new(RichText::new(upd_lbl).color(upd_col)),
+                            )
+                            .clicked()
+                        {
+                            result.actions.push(UiAction::ApplyUpdate);
+                        }
+                    }
                     let mute_lbl = if snap.audio_muted {
                         "Audio: MUTED"
                     } else if cfg.audio.enabled {
@@ -600,6 +624,29 @@ fn render_transparent_overlay(
             result.interactive_rects.push(to_logical_rect(r, ui_scale));
         }
     }
+    if !snap.edit_mode
+        && !snap.in_battle
+        && let Some(ver) = &snap.available_update_version
+    {
+        let text = if snap.update_required {
+            format!("Required update v{ver} ready — press Alt+O to install")
+        } else {
+            format!("Update v{ver} available — press Alt+O to install")
+        };
+        let color = if snap.update_required {
+            COLOR_DANGER
+        } else {
+            COLOR_ACCENT
+        };
+        egui::Area::new(egui::Id::new("update_notice_banner"))
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 12.0])
+            .interactable(false)
+            .show(ctx, |ui| {
+                panel_frame(cfg.overlay.opacity.max(0.82)).show(ui, |ui| {
+                    ui.label(RichText::new(text).color(color).strong().size(12.0));
+                });
+            });
+    }
     if let Some(r) = edit_mode::render_edit_mode(ctx, snap, cfg, draft_scale, &mut result.actions) {
         result.interactive_rects.push(to_logical_rect(r, ui_scale));
     }
@@ -669,6 +716,7 @@ fn ui_config_changed(a: &ClientConfig, b: &ClientConfig) -> bool {
         || a.audio.alert_commander_ping != b.audio.alert_commander_ping
         || a.capture.auto_capture_tab != b.capture.auto_capture_tab
         || a.capture.wayland_evdev_tab != b.capture.wayland_evdev_tab
+        || a.updater.auto_apply_in_hangar != b.updater.auto_apply_in_hangar
 }
 
 fn to_logical_rect(r: egui::Rect, ui_scale: f32) -> InteractiveRect {

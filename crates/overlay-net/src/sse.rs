@@ -529,6 +529,7 @@ pub async fn run_sse_loop(
                     if me.room.match_fingerprint.is_some() {
                         s.match_fingerprint = me.room.match_fingerprint;
                     }
+                    s.server_min_client_version = Some(me.min_client_version.clone());
                     s.update_required = update_required;
                     if !can_connect {
                         s.connection = ConnectionState::Revoked {

@@ -12,6 +12,7 @@
 
 mod audio;
 mod capture;
+mod instance;
 mod platform;
 mod ui;
 mod web_fallback;
@@ -42,7 +43,8 @@ use overlay_net::sync::{
 use overlay_net::updater::{
     CURRENT_VERSION, DEFAULT_RELEASE_PUBKEY_HEX, UpdateDecision, cleanup_old_binary,
     current_target_key, download_and_replace_binary, evaluate_update, fetch_signed_manifest,
-    is_install_dir_writable, parse_ed25519_pubkey_hex, resolve_replaceable_binary_path,
+    is_install_dir_writable, parse_ed25519_pubkey_hex, relaunch_updated_binary,
+    resolve_replaceable_binary_path,
 };
 use overlay_net::wt8111_poller::{
     Wt8111Event, probe_once, run_wt8111_poller, trigger_local_replay_jump,
@@ -605,36 +607,207 @@ async fn attempt_capture_and_queue(
     }
 }
 
-async fn check_for_updates_once(
+fn spawn_apply_verified_update(
     config_store: &ConfigStore,
-    store: &StateStore,
+    store: Arc<StateStore>,
+    on_repaint: Arc<dyn Fn() + Send + Sync>,
+    update_in_flight: Arc<AtomicBool>,
+    exit_flag: Arc<AtomicBool>,
+) {
+    if store.load().in_battle {
+        store.update(|s| {
+            s.status_banner = Some("Wait until hangar to apply update.".to_owned());
+        });
+        on_repaint();
+        return;
+    }
+    let repo = config_store.load().updater.github_repo.trim().to_owned();
+    if repo.is_empty() {
+        store.update(|s| {
+            s.status_banner = Some("Updater repository not configured.".to_owned());
+        });
+        on_repaint();
+        return;
+    }
+    let Some(pubkey) = parse_release_pubkey() else {
+        store.update(|s| {
+            s.status_banner = Some("Release public key not configured in this build.".to_owned());
+        });
+        on_repaint();
+        return;
+    };
+    if update_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    store.update(|s| {
+        s.status_banner = Some("Downloading verified update...".to_owned());
+    });
+    on_repaint();
+
+    tokio::spawn(async move {
+        match fetch_signed_manifest(&repo, &pubkey).await {
+            Ok(manifest) => {
+                let target = current_target_key();
+                if let Some(asset) = manifest.targets.get(target) {
+                    let battle_check_store = store.clone();
+                    match download_and_replace_binary(asset, move || {
+                        battle_check_store.load().in_battle
+                    })
+                    .await
+                    {
+                        Ok(()) => {
+                            let version = manifest.version.clone();
+                            match relaunch_updated_binary() {
+                                Ok(()) => {
+                                    store.update(|s| {
+                                        s.available_update_version = None;
+                                        s.update_required = false;
+                                        s.status_banner =
+                                            Some(format!("Updated to v{version} — restarting..."));
+                                    });
+                                    on_repaint();
+                                    exit_flag.store(true, Ordering::Release);
+                                }
+                                Err(err) => {
+                                    store.update(|s| {
+                                        s.available_update_version = None;
+                                        s.update_required = false;
+                                        s.status_banner = Some(format!(
+                                            "Updated to v{version} — restart wtbot-overlay ({err})."
+                                        ));
+                                    });
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            store.update(|s| {
+                                s.status_banner = Some(format!("Update failed: {err}"));
+                            });
+                        }
+                    }
+                } else {
+                    store.update(|s| {
+                        s.status_banner = Some(format!("No release asset for {target}."));
+                    });
+                }
+            }
+            Err(err) => {
+                store.update(|s| {
+                    s.status_banner = Some(format!("Manifest verify failed: {err}"));
+                });
+            }
+        }
+        update_in_flight.store(false, Ordering::Release);
+        on_repaint();
+    });
+}
+
+async fn check_for_updates_once(
+    config_store: &Arc<ConfigStore>,
+    store: &Arc<StateStore>,
     on_repaint: &Arc<dyn Fn() + Send + Sync>,
+    update_in_flight: &Arc<AtomicBool>,
+    exit_flag: &Arc<AtomicBool>,
+    allow_auto_apply: bool,
+    manual_feedback: bool,
 ) {
     let cfg = config_store.load();
     let repo = cfg.updater.github_repo.trim().to_owned();
     if repo.is_empty() {
+        if manual_feedback {
+            store.update(|s| {
+                s.status_banner = Some("Updater repository not configured.".to_owned());
+            });
+            on_repaint();
+        }
         return;
     }
     let Some(pubkey) = parse_release_pubkey() else {
+        if manual_feedback {
+            store.update(|s| {
+                s.status_banner =
+                    Some("Release public key not configured in this build.".to_owned());
+            });
+            on_repaint();
+        }
         return;
     };
-    if let Ok(manifest) = fetch_signed_manifest(&repo, &pubkey).await {
-        let writable = resolve_replaceable_binary_path().is_ok_and(|p| is_install_dir_writable(&p));
-        let in_battle = store.load().in_battle;
-        match evaluate_update(
-            CURRENT_VERSION,
-            &manifest.version,
-            None,
-            in_battle,
-            writable,
-        ) {
-            UpdateDecision::ReadyToApply { target_version, .. }
-            | UpdateDecision::DeferredUntilHangar { target_version, .. }
-            | UpdateDecision::ManualUpdateRequired { target_version, .. } => {
-                store.update(|s| s.available_update_version = Some(target_version));
+    match fetch_signed_manifest(&repo, &pubkey).await {
+        Ok(manifest) => {
+            let writable =
+                resolve_replaceable_binary_path().is_ok_and(|p| is_install_dir_writable(&p));
+            let snap = store.load();
+            match evaluate_update(
+                CURRENT_VERSION,
+                &manifest.version,
+                snap.server_min_client_version.as_deref(),
+                snap.in_battle,
+                writable,
+            ) {
+                UpdateDecision::ReadyToApply {
+                    target_version,
+                    mandatory,
+                } => {
+                    store.update(|s| {
+                        s.available_update_version = Some(target_version.clone());
+                        if mandatory {
+                            s.update_required = true;
+                        }
+                        if manual_feedback {
+                            s.status_banner = Some(format!("Update v{target_version} available."));
+                        }
+                    });
+                    on_repaint();
+                    if allow_auto_apply && cfg.updater.auto_apply_in_hangar {
+                        spawn_apply_verified_update(
+                            config_store,
+                            store.clone(),
+                            on_repaint.clone(),
+                            update_in_flight.clone(),
+                            exit_flag.clone(),
+                        );
+                    }
+                }
+                UpdateDecision::DeferredUntilHangar {
+                    target_version,
+                    mandatory,
+                }
+                | UpdateDecision::ManualUpdateRequired {
+                    target_version,
+                    mandatory,
+                } => {
+                    store.update(|s| {
+                        s.available_update_version = Some(target_version.clone());
+                        if mandatory {
+                            s.update_required = true;
+                        }
+                        if manual_feedback {
+                            s.status_banner = Some(format!("Update v{target_version} available."));
+                        }
+                    });
+                    on_repaint();
+                }
+                UpdateDecision::UpToDate => {
+                    store.update(|s| {
+                        s.available_update_version = None;
+                        if manual_feedback {
+                            s.status_banner = Some(format!("Up to date (v{CURRENT_VERSION})."));
+                        }
+                    });
+                    on_repaint();
+                }
+            }
+        }
+        Err(err) => {
+            if manual_feedback {
+                store.update(|s| {
+                    s.status_banner = Some(format!("Update check failed: {err}"));
+                });
                 on_repaint();
             }
-            UpdateDecision::UpToDate => {}
         }
     }
 }
@@ -647,6 +820,7 @@ async fn run_coordinator(
     store: Arc<StateStore>,
     on_repaint: Arc<dyn Fn() + Send + Sync>,
     on_audio: Arc<dyn Fn(SseAudioCue) + Send + Sync>,
+    exit_flag: Arc<AtomicBool>,
     mut wt_rx: mpsc::Receiver<Wt8111Event>,
     mut action_rx: mpsc::Receiver<UiAction>,
     mut tab_rx: mpsc::Receiver<()>,
@@ -671,9 +845,20 @@ async fn run_coordinator(
         let upd_cfg = config_store.clone();
         let upd_store = store.clone();
         let upd_repaint = on_repaint.clone();
+        let upd_flag = update_in_flight.clone();
+        let upd_exit = exit_flag.clone();
         let mut upd_shutdown = shutdown.clone();
         tokio::spawn(async move {
-            check_for_updates_once(&upd_cfg, &upd_store, &upd_repaint).await;
+            check_for_updates_once(
+                &upd_cfg,
+                &upd_store,
+                &upd_repaint,
+                &upd_flag,
+                &upd_exit,
+                true,
+                false,
+            )
+            .await;
             let mut interval = tokio::time::interval(Duration::from_secs(6 * 3_600));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval.tick().await;
@@ -682,7 +867,16 @@ async fn run_coordinator(
                     _ = upd_shutdown.changed() => return,
                     _ = interval.tick() => {
                         if !upd_store.load().in_battle {
-                            check_for_updates_once(&upd_cfg, &upd_store, &upd_repaint).await;
+                            check_for_updates_once(
+                                &upd_cfg,
+                                &upd_store,
+                                &upd_repaint,
+                                &upd_flag,
+                                &upd_exit,
+                                true,
+                                false,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -715,6 +909,17 @@ async fn run_coordinator(
                         Wt8111Event::BattleEnded => {
                             *ctx = InitialBattleContext::default();
                             last_flags_refresh_ms.store(0, Ordering::Release);
+                            if config_store.load().updater.auto_apply_in_hangar
+                                && store.load().available_update_version.is_some()
+                            {
+                                spawn_apply_verified_update(
+                                    &config_store,
+                                    store.clone(),
+                                    on_repaint.clone(),
+                                    update_in_flight.clone(),
+                                    exit_flag.clone(),
+                                );
+                            }
                         }
                         Wt8111Event::LocalMapReady(map) => {
                             ctx.local_map = Some(map.clone());
@@ -1165,7 +1370,11 @@ async fn run_coordinator(
                         on_repaint();
                     }
                     UiAction::ToggleEditMode => {
-                        store.update(|s| s.edit_mode = !s.edit_mode);
+                        let closing = store.load().edit_mode;
+                        store.update(|s| s.edit_mode = !closing);
+                        if closing {
+                            let _ = config_store.load().save(&config_path);
+                        }
                         on_repaint();
                     }
                     UiAction::ResetRoom => {
@@ -1232,89 +1441,42 @@ async fn run_coordinator(
                         }
                         on_repaint();
                     }
-                    UiAction::ApplyUpdate => {
-                        if store.load().in_battle {
-                            store.update(|s| {
-                                s.status_banner = Some("Wait until hangar to apply update.".to_owned());
-                            });
-                            on_repaint();
-                            continue;
-                        }
-                        let repo = config_store.load().updater.github_repo.trim().to_owned();
-                        if repo.is_empty() {
-                            store.update(|s| {
-                                s.status_banner = Some("Updater repository not configured.".to_owned());
-                            });
-                            on_repaint();
-                            continue;
-                        }
-                        let Some(pubkey) = parse_release_pubkey() else {
-                            store.update(|s| {
-                                s.status_banner = Some("Release public key not configured in this build.".to_owned());
-                            });
-                            on_repaint();
-                            continue;
-                        };
-                        if update_in_flight
-                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                            .is_err()
-                        {
-                            continue;
-                        }
+                    UiAction::CheckForUpdates => {
                         store.update(|s| {
-                            s.status_banner = Some("Downloading verified update...".to_owned());
+                            s.status_banner = Some("Checking for updates...".to_owned());
                         });
                         on_repaint();
-
-                        let task_store = store.clone();
-                        let task_repaint = on_repaint.clone();
-                        let task_flag = update_in_flight.clone();
+                        let upd_cfg = config_store.clone();
+                        let upd_store = store.clone();
+                        let upd_repaint = on_repaint.clone();
+                        let upd_flag = update_in_flight.clone();
+                        let upd_exit = exit_flag.clone();
                         tokio::spawn(async move {
-                            match fetch_signed_manifest(&repo, &pubkey).await {
-                                Ok(manifest) => {
-                                    let target = current_target_key();
-                                    if let Some(asset) = manifest.targets.get(target) {
-                                        let battle_check_store = task_store.clone();
-                                        match download_and_replace_binary(asset, move || {
-                                            battle_check_store.load().in_battle
-                                        })
-                                        .await
-                                        {
-                                            Ok(()) => {
-                                                task_store.update(|s| {
-                                                    s.available_update_version = None;
-                                                    s.update_required = false;
-                                                    s.status_banner = Some(format!(
-                                                        "Updated to v{} — restart wtbot-overlay.",
-                                                        manifest.version
-                                                    ));
-                                                });
-                                            }
-                                            Err(err) => {
-                                                task_store.update(|s| {
-                                                    s.status_banner = Some(format!("Update failed: {err}"));
-                                                });
-                                            }
-                                        }
-                                    } else {
-                                        task_store.update(|s| {
-                                            s.status_banner = Some(format!("No release asset for {target}."));
-                                        });
-                                    }
-                                }
-                                Err(err) => {
-                                    task_store.update(|s| {
-                                        s.status_banner = Some(format!("Manifest verify failed: {err}"));
-                                    });
-                                }
-                            }
-                            task_flag.store(false, Ordering::Release);
-                            task_repaint();
+                            check_for_updates_once(
+                                &upd_cfg,
+                                &upd_store,
+                                &upd_repaint,
+                                &upd_flag,
+                                &upd_exit,
+                                false,
+                                true,
+                            )
+                            .await;
                         });
+                    }
+                    UiAction::ApplyUpdate => {
+                        spawn_apply_verified_update(
+                            &config_store,
+                            store.clone(),
+                            on_repaint.clone(),
+                            update_in_flight.clone(),
+                            exit_flag.clone(),
+                        );
                     }
                     UiAction::ResetLayout | UiAction::ClearVehicleLayoutPreset(_) => {}
                     UiAction::CloseEditMode => {
                         store.update(|s| s.edit_mode = false);
+                        let _ = config_store.load().save(&config_path);
                         on_repaint();
                     }
                 }
@@ -1410,6 +1572,16 @@ fn main() -> ExitCode {
         return rt.block_on(run_cli_login_code(&mut config, &config_path));
     }
 
+    if opts.duration_secs.is_none()
+        && !matches!(resolved_backend, OverlayBackend::NoOverlay)
+        && instance::try_activate_existing(&config_path)
+    {
+        println!(
+            "wtbot-overlay is already running — opened Settings panel in the running instance."
+        );
+        return ExitCode::SUCCESS;
+    }
+
     let config_store = Arc::new(ConfigStore::new(config));
 
     let auto_open_edit = opts.start_edit_mode
@@ -1478,6 +1650,18 @@ fn main() -> ExitCode {
     let config_path_display = config_path.display().to_string();
 
     // Spawn session, room sync, Tab capture, and UI action coordinator.
+    let _instance_guard =
+        if opts.duration_secs.is_none() && !matches!(resolved_backend, OverlayBackend::NoOverlay) {
+            rt.block_on(instance::start_instance_server(
+                &config_path,
+                store.clone(),
+                on_repaint.clone(),
+                shutdown_rx.clone(),
+            ))
+        } else {
+            None
+        };
+
     rt.spawn(run_coordinator(
         config_store.clone(),
         config_path,
@@ -1485,6 +1669,7 @@ fn main() -> ExitCode {
         store.clone(),
         on_repaint.clone(),
         on_audio,
+        exit_flag.clone(),
         wt_rx,
         action_rx,
         tab_rx,
@@ -1504,9 +1689,11 @@ fn main() -> ExitCode {
 
     #[cfg(target_os = "linux")]
     let evdev_active = config_store.load().capture.wayland_evdev_tab
-        && !matches!(resolved_backend, OverlayBackend::LinuxX11);
+        && !matches!(resolved_backend, OverlayBackend::LinuxX11)
+        && platform::linux_evdev::has_readable_keyboard();
     #[cfg(not(target_os = "linux"))]
     let evdev_active = false;
+    store.update(|s| s.evdev_active = evdev_active);
 
     // On Linux Wayland without `evdev`, register native XDG Desktop Portal GlobalShortcuts
     // (`Alt+O`, `F9`, `Alt+H`) for zero-root global hotkeys on Hyprland & KDE Plasma.

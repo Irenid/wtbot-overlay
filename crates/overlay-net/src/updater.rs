@@ -321,6 +321,41 @@ pub async fn download_and_replace_binary(
     .map_err(|err| format!("updater worker task failed: {err}"))?
 }
 
+/// Filters CLI arguments for a clean post-update relaunch (dropping one-shot flags and
+/// ensuring `--cleanup-old` is passed once).
+pub fn build_relaunch_args<I, S>(original_args: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = vec!["--cleanup-old".to_owned()];
+    let mut iter = original_args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let a = arg.as_ref();
+        match a {
+            "--cleanup-old" | "--edit" => {}
+            "--duration" => {
+                let _ = iter.next();
+            }
+            _ => out.push(a.to_owned()),
+        }
+    }
+    out
+}
+
+/// Spawns the newly replaced executable with `--cleanup-old` so the updated version
+/// starts immediately without requiring a manual restart.
+pub fn relaunch_updated_binary() -> Result<(), String> {
+    let exe_path = resolve_replaceable_binary_path()
+        .map_err(|err| format!("failed to resolve updated binary path: {err}"))?;
+    let args = build_relaunch_args(std::env::args());
+    std::process::Command::new(&exe_path)
+        .args(&args)
+        .spawn()
+        .map_err(|err| format!("failed to relaunch {}: {err}", exe_path.display()))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use ed25519_dalek::{Signer, SigningKey};
@@ -436,5 +471,28 @@ mod tests {
             .await
             .expect_err("must reject non-HTTPS update URL");
         assert!(err.contains("HTTPS"));
+    }
+
+    #[test]
+    fn relaunch_args_strip_one_shot_flags_and_add_cleanup_old() {
+        let args = build_relaunch_args([
+            "wtbot-overlay",
+            "--windowed",
+            "--edit",
+            "--cleanup-old",
+            "--duration",
+            "5",
+            "--server",
+            "https://example.com",
+        ]);
+        assert_eq!(
+            args,
+            vec![
+                "--cleanup-old",
+                "--windowed",
+                "--server",
+                "https://example.com",
+            ]
+        );
     }
 }
