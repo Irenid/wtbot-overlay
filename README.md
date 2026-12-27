@@ -16,23 +16,42 @@ RAM, <1% CPU):
    positions, and a compact ally status bar—governed by server-enforced
    Discord-role RBAC and live squadron roster checks.
 
+## Key Features
+
+- **Tabbed Control Center (`Alt+O`):** organized into 5 clean tabs
+  (`Overview`, `HUD & Layout`, `Battle & Audio`, `Display & Startup`,
+  `Updates`), plus a 3-tab `--windowed` 2nd-monitor workspace (`Battle`,
+  `Hangar & Setup`, `Telemetry & Feed`).
+- **Automatic War Thunder monitor anchoring:** strictly identifies real War
+  Thunder windows (rejecting browsers, Discord, Steam, and launchers) and
+  dynamically anchors the overlay onto War Thunder's active monitor/viewport
+  across Windows, Linux X11, and Linux Wayland (Hyprland, Sway, Niri, KDE),
+  plus a live display picker in Settings.
+- **Auto-launch with War Thunder (`--watch-game`):** optional zero-GPU
+  background watcher (Windows `HKCU\...\Run`, Linux `systemd --user` + XDG
+  autostart) that detects **all** War Thunder clients (Steam, Gaijin Launcher,
+  Proton, Gamescope, Wine/Lutris, Flatpak, direct `aces`/`aces.exe`) and
+  launches the overlay automatically when the game starts.
+- **Signed automatic updates:** checks GitHub Releases on startup and
+  periodically (default every 15 minutes), verifies Ed25519 + SHA-256,
+  never restarts mid-battle, and automatically relaunches into the new version.
+
 ## Anti-Cheat & Safety Model
 
 - **100% external process:** no DLL injection, no game memory reading/writing,
   no unsigned Vulkan/DirectX hooks, and no synthetic keyboard/mouse input.
 - Uses only War Thunder's official `127.0.0.1:8111` endpoint and standard OS
-  window/capture APIs (Windows Graphics Capture, X11 `XShm`, Wayland PipeWire
-  `ScreenCast`).
+  window/capture APIs (Win32, X11 `XShm`, Wayland `grim` / XDG Portal).
 - Never asks for Gaijin passwords, 2FA codes, or session cookies.
 
 ## Platform Support
 
 | Platform / Session | Overlay Mode | `Tab` Capture Backend |
 |---|---|---|
-| **Windows 10 / 11** | Win32 transparent layered click-through (Borderless Fullscreen) | Windows Graphics Capture (`HWND`) |
-| **Linux X11** | ARGB transparent + `XShape` click-through | `XShmGetImage` (`Window ID`) |
-| **Linux Wayland** (KDE Plasma, Hyprland, Sway, Labwc, COSMIC, Gamescope) | Native `wlr-layer-shell` (`Layer::Overlay`) | XDG Portal `ScreenCast` + PipeWire (`restore_token`) |
-| **Linux GNOME Wayland** / 2nd monitor | `--no-overlay` companion mode (browser / Steam Overlay) or Gamescope | XDG Portal `ScreenCast` + PipeWire (`restore_token`) |
+| **Windows 10 / 11** | Win32 transparent layered click-through (Borderless & Windowed, auto-snaps to WT) | Win32 `HWND` capture |
+| **Linux X11** | ARGB transparent + `XShape` click-through (auto-snaps to WT) | `XShmGetImage` (`Window ID`) |
+| **Linux Wayland** (KDE Plasma, Hyprland, Sway, Niri, Labwc, COSMIC, Gamescope) | Native `wlr-layer-shell` (`Layer::Overlay`, live monitor re-anchoring) | Hyprland/Sway `grim` / XDG Portal |
+| **Linux GNOME Wayland** / 2nd monitor | `--windowed` companion workspace, `--no-overlay`, or Gamescope | XDG Portal |
 
 ## Workspace Layout
 
@@ -43,9 +62,7 @@ RAM, <1% CPU):
   IRC verification flows, `/hudmsg` deduplication, and Ed25519-signed in-app
   self-updater (`#![forbid(unsafe_code)]`).
 - `crates/overlay-app` — desktop binary (`egui` + `wgpu` HUD, Win32/X11/Wayland
-  overlay hosts, native screen capture, `--no-overlay` daemon).
-- `docs/` — architecture, public `/api/overlay/v1/*` protocol, platform capture
-  notes, and signed auto-updater specification.
+  overlay hosts, universal game watcher & OS autostart, native screen capture).
 
 ## Quick Start (Development)
 
@@ -57,9 +74,9 @@ cargo run -p wtbot-overlay -- --help
 
 ## Releases & Auto-Update
 
-Prebuilt single binaries for Windows (`.exe`) and Linux (binary + `.AppImage`)
-are published on GitHub Releases with an Ed25519-signed `manifest.json` so the
-app can verify and update itself safely between battles.
+Prebuilt single binaries for Windows (`.exe`) and Linux are published on GitHub
+Releases with an Ed25519-signed `manifest.json` so the app verifies, updates,
+and restarts itself automatically between battles.
 
 ## License
 

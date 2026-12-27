@@ -1,6 +1,6 @@
-//! Compact high-contrast HUD palette, painted status dots, and vehicle class colors.
+//! Compact high-contrast HUD palette, painted status dots, cards, tabs, and vehicle class colors.
 
-use egui::{Color32, CornerRadius, Stroke, Visuals};
+use egui::{Color32, CornerRadius, RichText, Stroke, Visuals};
 use overlay_core::protocol::{TacticalSeverity, VehicleClass, ZoneOwner};
 
 pub(crate) const COLOR_TEXT: Color32 = Color32::from_rgb(240, 244, 248);
@@ -28,6 +28,98 @@ pub(crate) fn panel_frame(opacity: f32) -> egui::Frame {
         ))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(egui::Margin::symmetric(10, 8))
+}
+
+/// Nested card container for structured settings tabs and windowed workspace cards.
+pub(crate) fn card_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(20, 27, 40, 220))
+        .stroke(Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(100, 116, 139, 85),
+        ))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+}
+
+/// Renders a compact rounded status badge (`[● label]`).
+pub(crate) fn status_pill(ui: &mut egui::Ui, dot_color: Color32, text: &str) {
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(30, 41, 59, 200))
+        .stroke(Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(148, 163, 184, 70),
+        ))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                paint_status_dot(ui, dot_color);
+                ui.label(RichText::new(text).color(COLOR_TEXT).size(11.0));
+            });
+        });
+}
+
+/// Renders a segmented tab button with optional notification badge dot.
+pub(crate) fn tab_button(
+    ui: &mut egui::Ui,
+    selected: bool,
+    label: &str,
+    badge_dot: Option<Color32>,
+) -> bool {
+    let fill = if selected {
+        Color32::from_rgba_unmultiplied(59, 130, 246, 70)
+    } else {
+        Color32::from_rgba_unmultiplied(22, 30, 44, 180)
+    };
+    let stroke = if selected {
+        Stroke::new(1.2_f32, COLOR_ACCENT)
+    } else {
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(100, 116, 139, 75))
+    };
+    let text_col = if selected { COLOR_TEXT } else { COLOR_MUTED };
+
+    let mut clicked = false;
+    let resp = egui::Frame::new()
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(egui::Margin::symmetric(9, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let text = if selected {
+                    RichText::new(label).color(text_col).strong().size(11.5)
+                } else {
+                    RichText::new(label).color(text_col).size(11.5)
+                };
+                let lbl_resp = ui.add(
+                    egui::Label::new(text)
+                        .selectable(false)
+                        .sense(egui::Sense::click()),
+                );
+                if lbl_resp.clicked() {
+                    clicked = true;
+                }
+                if let Some(dot_col) = badge_dot {
+                    let (rect, dot_resp) =
+                        ui.allocate_exact_size(egui::vec2(8.0, 10.0), egui::Sense::click());
+                    ui.painter().circle_filled(rect.center(), 3.5, dot_col);
+                    if dot_resp.clicked() {
+                        clicked = true;
+                    }
+                }
+            });
+        })
+        .response
+        .interact(egui::Sense::click());
+    clicked || resp.clicked()
+}
+
+pub(crate) fn section_heading(ui: &mut egui::Ui, title: &str) {
+    ui.label(RichText::new(title).color(COLOR_ACCENT).strong().size(11.5));
+    ui.add_space(3.0);
 }
 
 pub(crate) fn severity_color(sev: TacticalSeverity) -> Color32 {

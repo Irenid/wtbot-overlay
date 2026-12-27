@@ -3,8 +3,11 @@
 //! - Uses `winit`'s `set_cursor_hittest` plus `WS_EX_TOOLWINDOW`/`WS_EX_NOACTIVATE` toggling
 //!   so gameplay mode is 100% click-through and invisible to Alt+Tab, while `Alt+O` Edit Mode
 //!   removes `WS_EX_NOACTIVATE` and activates keyboard focus for typing/pasting Server URL.
+//! - Tracks War Thunder's real game `HWND` (`DagorWClass` / `aces.exe` / `aces-min-cpu.exe`,
+//!   strictly excluding browsers, Discord, Steam, and Gaijin Launcher) and dynamically snaps the
+//!   overlay onto War Thunder's exact screen/client bounds across multi-monitor & mixed-DPI setups.
 //! - Runs a passive read-only `GetAsyncKeyState` watcher for `Alt+O`, `Alt+H`, `F9`, `Esc`, and
-//!   `Tab` hold (only when `aces.exe` is foreground and Alt/Ctrl/Win are NOT held).
+//!   `Tab` hold (only when War Thunder is foreground and Alt/Ctrl/Win are NOT held).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,9 +16,13 @@ use std::time::{Duration, Instant};
 use overlay_core::config::ConfigStore;
 use overlay_core::permissions::Capability;
 use overlay_core::protocol::ScoutState;
-use overlay_core::state::StateStore;
+use overlay_core::state::{MonitorChoice, StateStore};
 use tokio::sync::mpsc;
-use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -23,24 +30,37 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_F9, VK_H, VK_LWIN, VK_MENU, VK_O, VK_RWIN, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowTextW,
-    GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindowVisible, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetClientRect, GetForegroundWindow, GetWindowLongPtrW,
+    GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindowVisible,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowLongPtrW,
+    SetWindowPos, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::PWSTR;
 use winit::application::ApplicationHandler;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
 
-use crate::platform::is_war_thunder_window_name;
+use crate::platform::wt_detect;
 use crate::ui::OverlayRenderer;
 use crate::ui::edit_mode::UiAction;
 
+const MONITORINFOF_PRIMARY: u32 = 1;
+
+#[derive(Debug, Clone)]
+struct Win32Monitor {
+    device_name: String,
+    label: String,
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+    is_primary: bool,
+}
+
 fn set_win32_overlay_styles(win: &Window, hwnd: HWND, click_through: bool) {
-    // Let winit manage `WS_EX_TRANSPARENT | WS_EX_LAYERED` consistently with DWM transparency.
     let _ = win.set_cursor_hittest(!click_through);
     // SAFETY: `hwnd` is owned by our live `winit::Window` on the UI thread.
     unsafe {
@@ -60,11 +80,30 @@ fn set_win32_overlay_styles(win: &Window, hwnd: HWND, click_through: bool) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
         );
     }
     if !click_through {
         win.focus_window();
+    }
+}
+
+fn snap_win32_overlay_rect(hwnd: HWND, rect: (i32, i32, i32, i32)) {
+    let (x, y, w, h) = rect;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    // SAFETY: `hwnd` is owned by our live `winit::Window` on the UI thread.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
     }
 }
 
@@ -73,19 +112,40 @@ fn is_vk_down(vk: u16) -> bool {
     unsafe { (GetAsyncKeyState(i32::from(vk)).cast_unsigned() & 0x8000) != 0 }
 }
 
-fn hwnd_is_war_thunder(hwnd: HWND) -> bool {
+fn hwnd_war_thunder_score(hwnd: HWND) -> u8 {
     if hwnd.0.is_null() {
-        return false;
+        return 0;
     }
-    // SAFETY: read-only Win32 process image & window title queries with guaranteed handle close.
+    // SAFETY: read-only Win32 class, process image, and window title queries with guaranteed handle close.
     unsafe {
+        let mut class_buf = [0_u16; 128];
+        let cls_n = GetClassNameW(hwnd, &mut class_buf);
+        let class_name = if let Ok(len) = usize::try_from(cls_n)
+            && len > 0
+        {
+            String::from_utf16_lossy(&class_buf[..len.min(class_buf.len())])
+        } else {
+            String::new()
+        };
+
+        let mut title_buf = [0_u16; 256];
+        let ttl_n = GetWindowTextW(hwnd, &mut title_buf);
+        let title = if let Ok(len) = usize::try_from(ttl_n)
+            && len > 0
+        {
+            String::from_utf16_lossy(&title_buf[..len.min(title_buf.len())])
+        } else {
+            String::new()
+        };
+
+        let mut verified_exe: Option<bool> = None;
         let mut pid = 0_u32;
         let _ = GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
         if pid != 0
             && let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
         {
-            let mut buf = [0_u16; 260];
-            let mut len = u32::try_from(buf.len()).unwrap_or(260);
+            let mut buf = [0_u16; 512];
+            let mut len = u32::try_from(buf.len()).unwrap_or(512);
             let ok = QueryFullProcessImageNameW(
                 handle,
                 PROCESS_NAME_WIN32,
@@ -96,42 +156,70 @@ fn hwnd_is_war_thunder(hwnd: HWND) -> bool {
             let _ = CloseHandle(handle);
             if ok {
                 let path = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
-                if path.to_ascii_lowercase().ends_with("aces.exe") {
-                    return true;
+                if wt_detect::is_war_thunder_exe_name(&path) {
+                    verified_exe = Some(true);
+                } else {
+                    verified_exe = Some(false);
                 }
             }
         }
-        let mut title_buf = [0_u16; 128];
-        let n = GetWindowTextW(hwnd, &mut title_buf);
-        if let Ok(len) = usize::try_from(n)
-            && len > 0
-        {
-            let title = String::from_utf16_lossy(&title_buf[..len.min(title_buf.len())]);
-            return is_war_thunder_window_name("", &title);
+
+        let score = wt_detect::war_thunder_window_score(&class_name, "", &title, verified_exe);
+        if score == 0 {
+            return 0;
         }
-        false
+        // Ignore invisible 0x0 helper/message windows owned by `aces.exe`.
+        let mut client = RECT::default();
+        if GetClientRect(hwnd, &raw mut client).is_ok() {
+            let w = client.right - client.left;
+            let h = client.bottom - client.top;
+            if w < 160 || h < 120 {
+                return 0;
+            }
+        }
+        score
     }
 }
 
-/// Checks whether the active foreground window belongs to War Thunder (`aces.exe`).
+fn hwnd_is_war_thunder(hwnd: HWND) -> bool {
+    hwnd_war_thunder_score(hwnd) > 0
+}
+
+/// Checks whether the active foreground window belongs to War Thunder (`aces.exe` / `DagorWClass`).
 pub(crate) fn is_war_thunder_foreground() -> bool {
     // SAFETY: read-only Win32 foreground query.
     let hwnd = unsafe { GetForegroundWindow() };
     hwnd_is_war_thunder(hwnd)
 }
 
+struct EnumWtBest {
+    hwnd: HWND,
+    score: u8,
+    area: i64,
+}
+
 unsafe extern "system" fn enum_war_thunder_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    // SAFETY: read-only Win32 window visibility/title queries and writing to the caller's stack HWND.
+    // SAFETY: read-only Win32 window queries and writing to caller's stack `EnumWtBest`.
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             return BOOL(1);
         }
-        if hwnd_is_war_thunder(hwnd) {
-            let out = lparam.0 as *mut HWND;
-            if !out.is_null() {
-                *out = hwnd;
+        let score = hwnd_war_thunder_score(hwnd);
+        if score > 0 {
+            let mut client = RECT::default();
+            let area = if GetClientRect(hwnd, &raw mut client).is_ok() {
+                i64::from(client.right - client.left) * i64::from(client.bottom - client.top)
+            } else {
+                0
+            };
+            let out = lparam.0 as *mut EnumWtBest;
+            if !out.is_null()
+                && (score > (*out).score || (score == (*out).score && area > (*out).area))
+            {
+                (*out).hwnd = hwnd;
+                (*out).score = score;
+                (*out).area = area;
             }
-            return BOOL(0);
         }
         BOOL(1)
     }
@@ -149,25 +237,178 @@ pub(crate) fn find_war_thunder_hwnd(require_foreground: bool) -> Result<HWND, St
             return Err("War Thunder is not the active foreground window".to_owned());
         }
 
-        let mut found = HWND::default();
+        let mut best = EnumWtBest {
+            hwnd: HWND::default(),
+            score: 0,
+            area: 0,
+        };
         let _ = EnumWindows(
             Some(enum_war_thunder_windows_cb),
-            LPARAM((&raw mut found) as isize),
+            LPARAM((&raw mut best) as isize),
         );
-        if found.0.is_null() {
+        if best.hwnd.0.is_null() {
             Err("War Thunder window not found (is the game running and unminimized?)".to_owned())
         } else {
-            Ok(found)
+            Ok(best.hwnd)
         }
     }
 }
 
+fn monitor_info_from_hmonitor(hmon: HMONITOR) -> Option<Win32Monitor> {
+    if hmon.0.is_null() {
+        return None;
+    }
+    // SAFETY: `MONITORINFOEXW` begins with `MONITORINFO` (`#[repr(C)]`) with `cbSize` set.
+    unsafe {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = u32::try_from(std::mem::size_of::<MONITORINFOEXW>()).unwrap_or(0);
+        if !GetMonitorInfoW(hmon, (&raw mut info).cast::<MONITORINFO>()).as_bool() {
+            return None;
+        }
+        let end = info
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(info.szDevice.len());
+        let device_name = String::from_utf16_lossy(&info.szDevice[..end]);
+        let r = info.monitorInfo.rcMonitor;
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        let is_primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
+        let short = device_name
+            .strip_prefix(r"\\.\")
+            .unwrap_or(&device_name)
+            .to_owned();
+        let primary_tag = if is_primary { " [Primary]" } else { "" };
+        let label = format!("{short} ({w}x{h}){primary_tag}");
+        Some(Win32Monitor {
+            device_name,
+            label,
+            left: r.left,
+            top: r.top,
+            width: w,
+            height: h,
+            is_primary,
+        })
+    }
+}
+
+unsafe extern "system" fn enum_monitors_cb(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    // SAFETY: `lparam` points to caller's `Vec<Win32Monitor>` for the duration of `EnumDisplayMonitors`.
+    unsafe {
+        let list = lparam.0 as *mut Vec<Win32Monitor>;
+        if !list.is_null()
+            && let Some(mon) = monitor_info_from_hmonitor(hmon)
+        {
+            (*list).push(mon);
+        }
+        BOOL(1)
+    }
+}
+
+fn enumerate_win32_monitors() -> Vec<Win32Monitor> {
+    let mut monitors = Vec::new();
+    // SAFETY: read-only monitor enumeration writing into stack-owned `monitors`.
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(enum_monitors_cb),
+            LPARAM((&raw mut monitors) as isize),
+        );
+    }
+    monitors.sort_by(|a, b| a.device_name.cmp(&b.device_name));
+    monitors
+}
+
+/// Resolves War Thunder's screen client bounds `(x, y, width, height)` and owning monitor name.
+fn war_thunder_target_rect_and_monitor(wt_hwnd: HWND) -> Option<([i32; 4], Option<String>)> {
+    // SAFETY: read-only Win32 geometry & monitor queries.
+    unsafe {
+        let hmon = MonitorFromWindow(wt_hwnd, MONITOR_DEFAULTTONEAREST);
+        let mon_info = monitor_info_from_hmonitor(hmon);
+        let mon_name = mon_info.as_ref().map(|m| m.device_name.clone());
+
+        let mut client = RECT::default();
+        let mut origin = POINT { x: 0, y: 0 };
+        if GetClientRect(wt_hwnd, &raw mut client).is_ok()
+            && ClientToScreen(wt_hwnd, &raw mut origin).as_bool()
+        {
+            let w = client.right - client.left;
+            let h = client.bottom - client.top;
+            if w >= 320 && h >= 240 {
+                return Some(([origin.x, origin.y, w, h], mon_name));
+            }
+        }
+        mon_info.map(|m| ([m.left, m.top, m.width, m.height], Some(m.device_name)))
+    }
+}
+
+struct Win32ResolvedTarget {
+    rect: Option<(i32, i32, i32, i32)>,
+    active_monitor: Option<String>,
+    wt_monitor: Option<String>,
+}
+
+fn resolve_desired_win32_target(
+    configured_monitor: &str,
+    monitors: &[Win32Monitor],
+) -> Win32ResolvedTarget {
+    let wt_target = find_war_thunder_hwnd(false)
+        .ok()
+        .and_then(war_thunder_target_rect_and_monitor);
+    let wt_monitor = wt_target.as_ref().and_then(|(_, mon)| mon.clone());
+
+    let trimmed = configured_monitor.trim();
+    if !trimmed.is_empty()
+        && let Some(mon) = monitors.iter().find(|m| {
+            m.device_name.eq_ignore_ascii_case(trimmed)
+                || m.device_name
+                    .strip_prefix(r"\\.\")
+                    .is_some_and(|s| s.eq_ignore_ascii_case(trimmed))
+        })
+    {
+        return Win32ResolvedTarget {
+            rect: Some((mon.left, mon.top, mon.width, mon.height)),
+            active_monitor: Some(mon.device_name.clone()),
+            wt_monitor,
+        };
+    }
+
+    if let Some(([x, y, w, h], mon_name)) = wt_target {
+        return Win32ResolvedTarget {
+            rect: Some((x, y, w, h)),
+            active_monitor: mon_name.clone(),
+            wt_monitor: mon_name,
+        };
+    }
+
+    if let Some(primary) = monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| monitors.first())
+    {
+        return Win32ResolvedTarget {
+            rect: Some((primary.left, primary.top, primary.width, primary.height)),
+            active_monitor: Some(primary.device_name.clone()),
+            wt_monitor: None,
+        };
+    }
+
+    Win32ResolvedTarget {
+        rect: None,
+        active_monitor: None,
+        wt_monitor: None,
+    }
+}
+
 /// Spawns a passive read-only Win32 `GetAsyncKeyState` watcher for `Alt+O`, `Alt+H`, `F9`, `Esc`,
-/// and `Tab` hold (only when `aces.exe` is foreground and Alt/Ctrl/Win are NOT held).
-///
-/// When `handle_overlay_hotkeys == false` (`--windowed` mode), skips `Alt+O`/`Alt+H`/`Esc` so
-/// the companion window's own `winit` keyboard handler never double-toggles edit mode, and only
-/// fires global `F9` while War Thunder is the foreground window.
+/// and `Tab` hold (only when War Thunder is foreground and Alt/Ctrl/Win are NOT held).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_win32_input_watcher(
     config_store: Arc<ConfigStore>,
@@ -194,7 +435,16 @@ pub(crate) fn spawn_win32_input_watcher(
             if handle_overlay_hotkeys {
                 let alt_o = alt && !ctrl && is_vk_down(VK_O.0);
                 if alt_o && !prev_alt_o {
-                    store.update(|s| s.edit_mode = !s.edit_mode);
+                    let opening = !store.load().edit_mode;
+                    store.update(|s| {
+                        s.edit_mode = opening;
+                        if opening {
+                            s.overlay_visible = true;
+                        }
+                    });
+                    if !opening {
+                        let _ = action_tx.try_send(UiAction::CloseEditMode);
+                    }
                     on_repaint();
                 }
                 prev_alt_o = alt_o;
@@ -209,6 +459,7 @@ pub(crate) fn spawn_win32_input_watcher(
                 let esc = is_vk_down(VK_ESCAPE.0);
                 if esc && !prev_esc && store.load().edit_mode {
                     store.update(|s| s.edit_mode = false);
+                    let _ = action_tx.try_send(UiAction::CloseEditMode);
                     on_repaint();
                 }
                 prev_esc = esc;
@@ -259,12 +510,14 @@ struct Win32OverlayApp {
     max_duration: Option<Duration>,
     started: Instant,
     last_focus_poll: Instant,
+    last_geom_poll: Instant,
     // Drop GPU renderer & egui state BEFORE the Win32 window handle.
     renderer: Option<OverlayRenderer>,
     egui_winit: Option<egui_winit::State>,
     window: Option<Arc<Window>>,
     hwnd: Option<HWND>,
     last_interactive: Option<bool>,
+    last_applied_rect: Option<(i32, i32, i32, i32)>,
     next_egui_repaint: Option<Instant>,
     init_error: Option<String>,
 }
@@ -279,6 +532,40 @@ impl Win32OverlayApp {
             set_win32_overlay_styles(win, hwnd, !interactive);
         }
     }
+
+    fn sync_monitor_and_geometry(&mut self) {
+        let monitors = enumerate_win32_monitors();
+        let choices: Vec<MonitorChoice> = monitors
+            .iter()
+            .map(|m| MonitorChoice {
+                name: m.device_name.clone(),
+                label: m.label.clone(),
+            })
+            .collect();
+        let cfg = self.config_store.load();
+        let target = resolve_desired_win32_target(&cfg.overlay.monitor, &monitors);
+
+        let cur = self.store.load();
+        if cur.available_monitors != choices
+            || cur.active_monitor_name != target.active_monitor
+            || cur.wt_monitor_name != target.wt_monitor
+        {
+            self.store.update(|s| {
+                s.available_monitors = choices;
+                s.active_monitor_name = target.active_monitor;
+                s.wt_monitor_name = target.wt_monitor;
+            });
+        }
+
+        if let Some(rect) = target.rect
+            && self.last_applied_rect != Some(rect)
+            && let Some(hwnd) = self.hwnd
+        {
+            snap_win32_overlay_rect(hwnd, rect);
+            self.last_applied_rect = Some(rect);
+            self.repaint_flag.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl ApplicationHandler for Win32OverlayApp {
@@ -286,18 +573,47 @@ impl ApplicationHandler for Win32OverlayApp {
         if self.window.is_some() {
             return;
         }
+
+        let monitors = enumerate_win32_monitors();
+        let cfg = self.config_store.load();
+        let target = resolve_desired_win32_target(&cfg.overlay.monitor, &monitors);
+        let initial_rect = target.rect;
+        let choices: Vec<MonitorChoice> = monitors
+            .iter()
+            .map(|m| MonitorChoice {
+                name: m.device_name.clone(),
+                label: m.label.clone(),
+            })
+            .collect();
+        self.store.update(|s| {
+            s.available_monitors = choices;
+            s.active_monitor_name = target.active_monitor;
+            s.wt_monitor_name = target.wt_monitor;
+        });
+
         let mut attrs = WindowAttributes::default()
             .with_title("wtbot-overlay")
             .with_decorations(false)
             .with_transparent(true)
             .with_window_level(WindowLevel::AlwaysOnTop);
-        if let Some(monitor) = event_loop.primary_monitor() {
+        if let Some((x, y, w, h)) = initial_rect
+            && w > 0
+            && h > 0
+        {
+            attrs = attrs
+                .with_position(PhysicalPosition::new(x, y))
+                .with_inner_size(PhysicalSize::new(
+                    u32::try_from(w).unwrap_or(1920),
+                    u32::try_from(h).unwrap_or(1080),
+                ));
+        } else if let Some(monitor) = event_loop.primary_monitor() {
             attrs = attrs
                 .with_position(monitor.position())
                 .with_inner_size(monitor.size());
         } else {
             attrs = attrs.with_maximized(true);
         }
+
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(err) => {
@@ -309,7 +625,12 @@ impl ApplicationHandler for Win32OverlayApp {
         if let Ok(handle) = window.window_handle()
             && let RawWindowHandle::Win32(win32) = handle.as_raw()
         {
-            self.hwnd = Some(HWND(win32.hwnd.get() as *mut core::ffi::c_void));
+            let hwnd = HWND(win32.hwnd.get() as *mut core::ffi::c_void);
+            self.hwnd = Some(hwnd);
+            if let Some(rect) = initial_rect {
+                snap_win32_overlay_rect(hwnd, rect);
+                self.last_applied_rect = Some(rect);
+            }
         }
         let size = window.inner_size();
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
@@ -395,6 +716,7 @@ impl ApplicationHandler for Win32OverlayApp {
                     for action in frame.actions {
                         if matches!(action, UiAction::CloseEditMode) {
                             self.store.update(|s| s.edit_mode = false);
+                            let _ = self.action_tx.try_send(UiAction::CloseEditMode);
                             closed_edit = true;
                         } else {
                             let _ = self.action_tx.try_send(action);
@@ -431,6 +753,10 @@ impl ApplicationHandler for Win32OverlayApp {
                 self.store.update(|s| s.wt_focused = focused);
                 self.repaint_flag.store(true, Ordering::Release);
             }
+        }
+        if self.last_geom_poll.elapsed() >= Duration::from_millis(300) {
+            self.last_geom_poll = Instant::now();
+            self.sync_monitor_and_geometry();
         }
         let due = self.next_egui_repaint.is_some_and(|t| Instant::now() >= t);
         if (self.repaint_flag.swap(false, Ordering::AcqRel) || due)
@@ -472,11 +798,13 @@ pub(crate) fn run_win32_overlay(
         max_duration,
         started: Instant::now(),
         last_focus_poll: Instant::now(),
+        last_geom_poll: Instant::now(),
         window: None,
         hwnd: None,
         renderer: None,
         egui_winit: None,
         last_interactive: None,
+        last_applied_rect: None,
         next_egui_repaint: None,
         init_error: None,
     };

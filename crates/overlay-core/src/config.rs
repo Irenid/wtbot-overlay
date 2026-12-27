@@ -21,6 +21,9 @@ pub const DEFAULT_HANGAR_POLL_MS: u64 = 1_000;
 /// Default minimum `Tab` hold time before capturing a scoreboard screenshot.
 pub const DEFAULT_TAB_HOLD_MS: u64 = 180;
 
+/// Default periodic update-check interval in minutes.
+pub const DEFAULT_UPDATE_CHECK_INTERVAL_MINUTES: u64 = 15;
+
 /// Default public GitHub repository slug (`owner/repo`) hosting signed releases.
 pub const DEFAULT_UPDATE_GITHUB_REPO: &str = "Irenid/wtbot-overlay";
 
@@ -379,10 +382,33 @@ impl Default for HotkeysSection {
     }
 }
 
+/// Automatic game-launch watcher & OS login autostart configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StartupSection {
+    /// Register a lightweight zero-GPU background watcher at OS login that launches the
+    /// overlay automatically whenever any War Thunder client starts.
+    pub auto_launch_with_game: bool,
+    /// When launched automatically by the watcher, close the GPU overlay window after
+    /// War Thunder exits and return to the dormant zero-GPU watcher.
+    pub auto_close_with_game: bool,
+}
+
+impl Default for StartupSection {
+    fn default() -> Self {
+        Self {
+            auto_launch_with_game: false,
+            auto_close_with_game: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpdaterSection {
     pub check_on_startup: bool,
+    /// Background periodic update check interval in minutes (`5..=1440`, default `15`).
+    pub check_interval_minutes: u64,
     pub auto_apply_in_hangar: bool,
     pub github_repo: String,
 }
@@ -391,6 +417,7 @@ impl Default for UpdaterSection {
     fn default() -> Self {
         Self {
             check_on_startup: true,
+            check_interval_minutes: DEFAULT_UPDATE_CHECK_INTERVAL_MINUTES,
             auto_apply_in_hangar: true,
             github_repo: DEFAULT_UPDATE_GITHUB_REPO.to_owned(),
         }
@@ -409,6 +436,7 @@ pub struct ClientConfig {
     pub audio: AudioSection,
     pub capture: CaptureSection,
     pub hotkeys: HotkeysSection,
+    pub startup: StartupSection,
     pub updater: UpdaterSection,
 }
 
@@ -485,6 +513,7 @@ impl ClientConfig {
             AudioSection::default().volume
         };
         self.capture.tab_hold_ms = self.capture.tab_hold_ms.clamp(100, 1_500);
+        self.updater.check_interval_minutes = self.updater.check_interval_minutes.clamp(5, 1_440);
     }
 
     pub fn server_url(&self) -> Option<&str> {
@@ -624,17 +653,23 @@ mod tests {
         cfg.overlay.opacity = 5.0;
         cfg.overlay.ui_scale = 0.1;
         cfg.audio.volume = 3.0;
+        cfg.updater.check_interval_minutes = 1;
+        cfg.startup.auto_launch_with_game = true;
         cfg.clamp();
         assert_eq!(cfg.war_thunder.battle_poll_ms, 33);
         assert!((cfg.overlay.opacity - 0.95).abs() < f32::EPSILON);
         assert!((cfg.overlay.ui_scale - 0.75).abs() < f32::EPSILON);
         assert!((cfg.audio.volume - 1.0).abs() < f32::EPSILON);
+        assert_eq!(cfg.updater.check_interval_minutes, 5);
 
         let serialized = toml::to_string_pretty(&cfg).expect("serialize toml");
         let reparsed: ClientConfig = toml::from_str(&serialized).expect("parse toml");
         assert_eq!(reparsed.war_thunder.battle_poll_ms, 33);
         assert_eq!(reparsed.overlay.backend, OverlayBackend::Auto);
         assert_eq!(reparsed.overlay.display_mode, DisplayMode::Overlay);
+        assert!(reparsed.startup.auto_launch_with_game);
+        assert!(reparsed.startup.auto_close_with_game);
+        assert_eq!(reparsed.updater.check_interval_minutes, 5);
     }
 
     #[test]
@@ -647,6 +682,12 @@ mod tests {
         assert_eq!(parsed.overlay.backend, OverlayBackend::Auto);
         assert_eq!(parsed.capture.tab_hold_ms, DEFAULT_TAB_HOLD_MS);
         assert_eq!(parsed.updater.github_repo, DEFAULT_UPDATE_GITHUB_REPO);
+        assert_eq!(
+            parsed.updater.check_interval_minutes,
+            DEFAULT_UPDATE_CHECK_INTERVAL_MINUTES
+        );
+        assert!(!parsed.startup.auto_launch_with_game);
+        assert!(parsed.startup.auto_close_with_game);
     }
 
     #[test]
@@ -656,12 +697,14 @@ mod tests {
         cfg.overlay.opacity = f32::INFINITY;
         cfg.overlay.hud_pos = [f32::NAN, -50.0];
         cfg.audio.volume = f32::NAN;
+        cfg.updater.check_interval_minutes = 99_999;
         cfg.clamp();
         assert!((cfg.overlay.ui_scale - 1.0).abs() < f32::EPSILON);
         assert!((cfg.overlay.opacity - 0.78).abs() < f32::EPSILON);
         assert!((cfg.overlay.hud_pos[0] - 18.0).abs() < f32::EPSILON);
         assert!((cfg.overlay.hud_pos[1] - 0.0).abs() < f32::EPSILON);
         assert!((cfg.audio.volume - 0.55).abs() < f32::EPSILON);
+        assert_eq!(cfg.updater.check_interval_minutes, 1_440);
 
         assert_eq!(
             normalize_server_url("https://wtbot.example.com/"),

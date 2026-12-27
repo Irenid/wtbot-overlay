@@ -11,6 +11,7 @@ pub(crate) mod linux_x11;
 #[cfg(target_os = "windows")]
 pub(crate) mod win32;
 pub(crate) mod windowed;
+pub(crate) mod wt_detect;
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -32,18 +33,12 @@ pub(crate) struct InteractiveRect {
     pub(crate) height: f32,
 }
 
-/// Identifies War Thunder windows across native Linux Vulkan (`aces`), Steam Proton
-/// (`steam_app_236390`), Wine (`aces.exe`), and Windows titles.
+/// Identifies real War Thunder game windows across native Linux Vulkan (`aces`), Steam Proton
+/// (`steam_app_236390`), Wine (`aces.exe`), Gamescope, and Windows (`DagorWClass`), rejecting
+/// browsers, Discord, Steam, launchers, and editors.
 #[allow(dead_code)]
 pub(crate) fn is_war_thunder_window_name(class: &str, title: &str) -> bool {
-    let cls = class.trim().to_ascii_lowercase();
-    let ttl = title.trim().to_ascii_lowercase();
-    cls == "aces"
-        || cls == "aces.exe"
-        || cls == "steam_app_236390"
-        || cls.contains("war thunder")
-        || cls.contains("warthunder")
-        || ttl.contains("war thunder")
+    wt_detect::war_thunder_window_score(class, "", title, None) > 0
 }
 
 /// Resolves `OverlayBackend::Auto` + `DisplayMode` to a concrete host backend.
@@ -310,6 +305,8 @@ mod tests {
             "aces.exe",
             "War Thunder (Vulkan)"
         ));
+        assert!(!is_war_thunder_window_name("firefox", "War Thunder Wiki"));
+        assert!(!is_war_thunder_window_name("launcher", "War Thunder"));
         assert!(!is_war_thunder_window_name("firefox", "Discord"));
         assert!(!is_war_thunder_window_name("", ""));
     }

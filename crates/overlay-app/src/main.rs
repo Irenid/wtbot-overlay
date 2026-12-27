@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions), not(test)),
+    windows_subsystem = "windows"
+)]
+
 //! `wtbot-overlay` desktop binary entry point.
 //!
 //! Orchestrates:
@@ -6,22 +11,25 @@
 //!   SSE live battle/tactical/hangar/debrief sync, 1 Hz ally telemetry heartbeat, 400 ms `/hudmsg` batching,
 //!   2-phase passive Tab flags refresh, and commander actions;
 //! - native `Tab` scoreboard capture (Hyprland `grim` / XDG Portal / X11 / Win32) + PNG verification;
-//! - dual-mode GUI host: transparent click-through overlay (Wayland `wlr-layer-shell` / X11 `XShape` / Win32)
-//!   or dark `windowed` 2nd-monitor / commander workspace (`--windowed`);
-//! - optional pure-Rust local audio alerts and Ed25519 + SHA-256 in-app self-updater (never restarting mid-battle).
+//! - dual-mode GUI host: transparent click-through overlay with dynamic multi-monitor War Thunder anchoring
+//!   (Wayland `wlr-layer-shell` / X11 `XShape` / Win32) or tabbed dark `windowed` 2nd-monitor workspace;
+//! - zero-GPU background War Thunder auto-launch watcher (`--watch-game`) across all War Thunder clients;
+//! - optional pure-Rust local audio alerts and Ed25519 + SHA-256 in-app self-updater with race-free relaunch.
 
 mod audio;
+mod autostart;
 mod capture;
 mod instance;
 mod platform;
 mod ui;
+mod watcher;
 mod web_fallback;
 mod wt_fonts;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use overlay_core::config::{
@@ -44,9 +52,9 @@ use overlay_net::sync::{
 };
 use overlay_net::updater::{
     CURRENT_VERSION, DEFAULT_RELEASE_PUBKEY_HEX, UpdateDecision, cleanup_old_binary,
-    current_target_key, download_and_replace_binary, evaluate_update, fetch_signed_manifest,
-    is_install_dir_writable, parse_ed25519_pubkey_hex, relaunch_binary_at,
-    resolve_replaceable_binary_path,
+    current_target_key, download_and_replace_binary, evaluate_update, exec_or_spawn_relaunch,
+    fetch_signed_manifest, github_releases_page_url, is_install_dir_writable,
+    parse_ed25519_pubkey_hex, parse_semver, resolve_replaceable_binary_path,
 };
 use overlay_net::wt8111_poller::{
     Wt8111Event, probe_once, run_wt8111_poller, trigger_local_replay_jump,
@@ -55,6 +63,7 @@ use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::AbortHandle;
 
 use crate::audio::AudioAlertPlayer;
+use crate::instance::InstanceKind;
 use crate::ui::edit_mode::UiAction;
 
 #[derive(Debug, Default)]
@@ -65,6 +74,9 @@ struct CliOptions {
     server_override: Option<String>,
     token_override: Option<String>,
     start_edit_mode: bool,
+    watch_game: bool,
+    managed_by_watcher: bool,
+    after_update: bool,
     duration_secs: Option<u64>,
     probe_8111: bool,
     test_capture: bool,
@@ -73,6 +85,12 @@ struct CliOptions {
     cleanup_old: bool,
     show_help: bool,
     show_version: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PendingRelaunch {
+    exe_path: PathBuf,
+    reopen_edit: bool,
 }
 
 fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliOptions, String> {
@@ -84,6 +102,9 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliOptions, Strin
             "--overlay" => opts.display_mode_override = Some(DisplayMode::Overlay),
             "--no-overlay" => opts.backend_override = Some(OverlayBackend::NoOverlay),
             "--edit" => opts.start_edit_mode = true,
+            "--watch-game" => opts.watch_game = true,
+            "--managed-by-watcher" => opts.managed_by_watcher = true,
+            "--after-update" => opts.after_update = true,
             "--probe-8111" => opts.probe_8111 = true,
             "--test-capture" => opts.test_capture = true,
             "--login-discord" => opts.login_discord = true,
@@ -158,9 +179,10 @@ OPTIONS:
     --overlay            Shorthand for --mode overlay
     --backend <MODE>     Host backend: auto | win32 | x11 | wayland | windowed | no-overlay
     --no-overlay         Run headless companion mode (console only)
+    --watch-game         Run lightweight zero-GPU background watcher that launches overlay with War Thunder
     --server <URL>       Override server base URL for this run
     --token <TOKEN>      Override overlay session token (or set WTBOT_OVERLAY_TOKEN)
-    --edit               Start in interactive Alt+O layout/login edit mode
+    --edit               Start in interactive Alt+O tabbed Settings & layout mode
     --duration <SECS>    Exit cleanly after <SECS> seconds (useful for smoke tests)
     --probe-8111         Probe http://127.0.0.1:{{8111,9222,10333}} once and print live telemetry
     --test-capture       Capture War Thunder window once as lossless PNG and verify scoreboard detection
@@ -170,6 +192,24 @@ OPTIONS:
     -V, --version        Print version
     -h, --help           Print help"
     );
+}
+
+#[cfg(target_os = "windows")]
+fn attach_parent_console_if_cli(opts: &CliOptions) {
+    let wants_console = opts.show_help
+        || opts.show_version
+        || opts.probe_8111
+        || opts.test_capture
+        || opts.login_discord
+        || opts.login_code
+        || matches!(opts.backend_override, Some(OverlayBackend::NoOverlay));
+    if wants_console {
+        use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        // SAFETY: Attaching to an existing parent console is a safe Win32 call; fails harmlessly if none exists.
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
 }
 
 fn default_config_path() -> PathBuf {
@@ -456,8 +496,6 @@ fn spawn_session_tasks(
     })
 }
 
-/// RAII guard guaranteeing `capture_in_flight`, `capture_hidden`, and `capture_in_progress`
-/// are ALWAYS restored even if the capture task returns early or is cancelled.
 struct CaptureGuard {
     in_flight: Arc<AtomicBool>,
     store: Arc<StateStore>,
@@ -524,8 +562,6 @@ async fn attempt_capture_and_queue(
             return;
         };
 
-    // Temporarily hide our own overlay surface so `grim` / X11 / BitBlt capture never occludes
-    // War Thunder's top-left mission header or enemy rows.
     store.update(|s| {
         s.capture_hidden = true;
         s.capture_in_progress = true;
@@ -537,7 +573,6 @@ async fn attempt_capture_and_queue(
     let capture_res =
         capture::capture_war_thunder_png(backend, &cfg_snapshot, require_wt_focus, false).await;
 
-    // Reveal the overlay as soon as the frame has been grabbed.
     store.update(|s| s.capture_hidden = false);
     on_repaint();
 
@@ -607,12 +642,18 @@ async fn attempt_capture_and_queue(
     }
 }
 
+/// Downloads, cryptographically verifies, and atomically replaces the running executable,
+/// then schedules a race-free relaunch AFTER the GUI host, GPU surface, and `.instance` lock
+/// are completely torn down at the end of `main()`.
+#[allow(clippy::too_many_arguments)]
 fn spawn_apply_verified_update(
     config_store: &ConfigStore,
     store: Arc<StateStore>,
     on_repaint: Arc<dyn Fn() + Send + Sync>,
     update_in_flight: Arc<AtomicBool>,
     exit_flag: Arc<AtomicBool>,
+    pending_relaunch: Arc<StdMutex<Option<PendingRelaunch>>>,
+    reopen_edit: bool,
 ) {
     if store.load().in_battle {
         store.update(|s| {
@@ -643,6 +684,7 @@ fn spawn_apply_verified_update(
         return;
     }
     store.update(|s| {
+        s.update_apply_in_progress = true;
         s.status_banner = Some("Downloading verified update...".to_owned());
     });
     on_repaint();
@@ -652,59 +694,52 @@ fn spawn_apply_verified_update(
             Ok(manifest) => {
                 let target = current_target_key();
                 if let Some(asset) = manifest.targets.get(target) {
-                    let relaunch_path = resolve_replaceable_binary_path().ok();
                     let battle_check_store = store.clone();
                     match download_and_replace_binary(asset, move || {
                         battle_check_store.load().in_battle
                     })
                     .await
                     {
-                        Ok(()) => {
+                        Ok(replaced_path) => {
                             let version = manifest.version.clone();
-                            let relaunch_res = match relaunch_path.as_deref() {
-                                Some(p) => relaunch_binary_at(p),
-                                None => resolve_replaceable_binary_path()
-                                    .map_err(|err| {
-                                        format!("failed to resolve updated binary path: {err}")
-                                    })
-                                    .and_then(|p| relaunch_binary_at(&p)),
-                            };
-                            match relaunch_res {
-                                Ok(()) => {
-                                    store.update(|s| {
-                                        s.available_update_version = None;
-                                        s.update_required = false;
-                                        s.status_banner =
-                                            Some(format!("Updated to v{version} — restarting..."));
-                                    });
-                                    on_repaint();
-                                    exit_flag.store(true, Ordering::Release);
-                                }
-                                Err(err) => {
-                                    store.update(|s| {
-                                        s.available_update_version = None;
-                                        s.update_required = false;
-                                        s.status_banner = Some(format!(
-                                            "Updated to v{version} — restart wtbot-overlay ({err})."
-                                        ));
-                                    });
-                                }
+                            {
+                                let mut slot = pending_relaunch
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                *slot = Some(PendingRelaunch {
+                                    exe_path: replaced_path,
+                                    reopen_edit,
+                                });
                             }
+                            store.update(|s| {
+                                s.update_apply_in_progress = false;
+                                s.available_update_version = None;
+                                s.available_update_notes = None;
+                                s.update_required = false;
+                                s.status_banner =
+                                    Some(format!("Updated to v{version} — restarting..."));
+                            });
+                            on_repaint();
+                            // Signal main loop to tear down GPU + `.instance`, then relaunch cleanly.
+                            exit_flag.store(true, Ordering::Release);
                         }
                         Err(err) => {
                             store.update(|s| {
+                                s.update_apply_in_progress = false;
                                 s.status_banner = Some(format!("Update failed: {err}"));
                             });
                         }
                     }
                 } else {
                     store.update(|s| {
+                        s.update_apply_in_progress = false;
                         s.status_banner = Some(format!("No release asset for {target}."));
                     });
                 }
             }
             Err(err) => {
                 store.update(|s| {
+                    s.update_apply_in_progress = false;
                     s.status_banner = Some(format!("Manifest verify failed: {err}"));
                 });
             }
@@ -714,15 +749,17 @@ fn spawn_apply_verified_update(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn check_for_updates_once(
     config_store: &Arc<ConfigStore>,
     store: &Arc<StateStore>,
     on_repaint: &Arc<dyn Fn() + Send + Sync>,
     update_in_flight: &Arc<AtomicBool>,
     exit_flag: &Arc<AtomicBool>,
+    pending_relaunch: &Arc<StdMutex<Option<PendingRelaunch>>>,
     allow_auto_apply: bool,
     manual_feedback: bool,
-) {
+) -> bool {
     let cfg = config_store.load();
     let repo = cfg.updater.github_repo.trim().to_owned();
     if repo.is_empty() {
@@ -732,7 +769,7 @@ async fn check_for_updates_once(
             });
             on_repaint();
         }
-        return;
+        return false;
     }
     let Some(pubkey) = parse_release_pubkey() else {
         if manual_feedback {
@@ -742,13 +779,21 @@ async fn check_for_updates_once(
             });
             on_repaint();
         }
-        return;
+        return false;
     };
-    match fetch_signed_manifest(&repo, &pubkey).await {
+
+    store.update(|s| s.update_check_in_progress = true);
+    on_repaint();
+
+    let result = fetch_signed_manifest(&repo, &pubkey).await;
+    let checked_ms = now_unix_ms();
+
+    match result {
         Ok(manifest) => {
             let writable =
                 resolve_replaceable_binary_path().is_ok_and(|p| is_install_dir_writable(&p));
             let snap = store.load();
+            let notes = (!manifest.notes.trim().is_empty()).then_some(manifest.notes.clone());
             match evaluate_update(
                 CURRENT_VERSION,
                 &manifest.version,
@@ -761,7 +806,10 @@ async fn check_for_updates_once(
                     mandatory,
                 } => {
                     store.update(|s| {
+                        s.update_check_in_progress = false;
+                        s.last_update_check_ms = Some(checked_ms);
                         s.available_update_version = Some(target_version.clone());
+                        s.available_update_notes = notes;
                         if mandatory {
                             s.update_required = true;
                         }
@@ -771,12 +819,15 @@ async fn check_for_updates_once(
                     });
                     on_repaint();
                     if allow_auto_apply && cfg.updater.auto_apply_in_hangar {
+                        let reopen_edit = store.load().edit_mode;
                         spawn_apply_verified_update(
                             config_store,
                             store.clone(),
                             on_repaint.clone(),
                             update_in_flight.clone(),
                             exit_flag.clone(),
+                            pending_relaunch.clone(),
+                            reopen_edit,
                         );
                     }
                 }
@@ -789,7 +840,10 @@ async fn check_for_updates_once(
                     mandatory,
                 } => {
                     store.update(|s| {
+                        s.update_check_in_progress = false;
+                        s.last_update_check_ms = Some(checked_ms);
                         s.available_update_version = Some(target_version.clone());
+                        s.available_update_notes = notes;
                         if mandatory {
                             s.update_required = true;
                         }
@@ -801,7 +855,10 @@ async fn check_for_updates_once(
                 }
                 UpdateDecision::UpToDate => {
                     store.update(|s| {
+                        s.update_check_in_progress = false;
+                        s.last_update_check_ms = Some(checked_ms);
                         s.available_update_version = None;
+                        s.available_update_notes = None;
                         if manual_feedback {
                             s.status_banner = Some(format!("Up to date (v{CURRENT_VERSION})."));
                         }
@@ -809,14 +866,17 @@ async fn check_for_updates_once(
                     on_repaint();
                 }
             }
+            true
         }
         Err(err) => {
-            if manual_feedback {
-                store.update(|s| {
+            store.update(|s| {
+                s.update_check_in_progress = false;
+                if manual_feedback {
                     s.status_banner = Some(format!("Update check failed: {err}"));
-                });
-                on_repaint();
-            }
+                }
+            });
+            on_repaint();
+            false
         }
     }
 }
@@ -825,11 +885,14 @@ async fn check_for_updates_once(
 async fn run_coordinator(
     config_store: Arc<ConfigStore>,
     config_path: PathBuf,
+    custom_config_path: Option<PathBuf>,
     backend: OverlayBackend,
     store: Arc<StateStore>,
     on_repaint: Arc<dyn Fn() + Send + Sync>,
     on_audio: Arc<dyn Fn(SseAudioCue) + Send + Sync>,
     exit_flag: Arc<AtomicBool>,
+    pending_idle_close: Arc<AtomicBool>,
+    pending_relaunch: Arc<StdMutex<Option<PendingRelaunch>>>,
     mut wt_rx: mpsc::Receiver<Wt8111Event>,
     mut action_rx: mpsc::Receiver<UiAction>,
     mut tab_rx: mpsc::Receiver<()>,
@@ -917,43 +980,88 @@ async fn run_coordinator(
         });
     }
 
-    if config_store.load().updater.check_on_startup {
+    // Smart adaptive auto-updater loop:
+    // - checks immediately on startup (with fast 30s / 120s retry if offline at boot);
+    // - re-checks periodically at the user's configured interval (default 15 minutes);
+    // - reacts immediately when `/api/overlay/v1/me` advertises a newer `minClientVersion`.
+    {
         let upd_cfg = config_store.clone();
         let upd_store = store.clone();
         let upd_repaint = on_repaint.clone();
         let upd_flag = update_in_flight.clone();
         let upd_exit = exit_flag.clone();
+        let upd_relaunch = pending_relaunch.clone();
         let mut upd_shutdown = shutdown.clone();
         tokio::spawn(async move {
-            check_for_updates_once(
-                &upd_cfg,
-                &upd_store,
-                &upd_repaint,
-                &upd_flag,
-                &upd_exit,
-                true,
-                false,
-            )
-            .await;
-            let mut interval = tokio::time::interval(Duration::from_secs(6 * 3_600));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            interval.tick().await;
+            let mut last_attempt: Option<Instant> = None;
+            let mut last_ok = false;
+            let mut fail_streak: u8 = 0;
+            let mut triggered_min_ver: Option<String> = None;
+            let mut tick = tokio::time::interval(Duration::from_secs(20));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
             loop {
                 tokio::select! {
                     _ = upd_shutdown.changed() => return,
-                    _ = interval.tick() => {
-                        if !upd_store.load().in_battle {
-                            check_for_updates_once(
-                                &upd_cfg,
-                                &upd_store,
-                                &upd_repaint,
-                                &upd_flag,
-                                &upd_exit,
-                                true,
-                                false,
-                            )
-                            .await;
+                    _ = tick.tick() => {
+                        let cfg = upd_cfg.load();
+                        let snap = upd_store.load();
+
+                        let server_forces_check = snap
+                            .server_min_client_version
+                            .as_ref()
+                            .is_some_and(|min_v| {
+                                let newer_than_cur = parse_semver(CURRENT_VERSION)
+                                    .zip(parse_semver(min_v))
+                                    .is_some_and(|(cur, min)| cur < min);
+                                newer_than_cur && triggered_min_ver.as_deref() != Some(min_v.as_str())
+                            });
+
+                        if !cfg.updater.check_on_startup && !server_forces_check {
+                            continue;
                         }
+                        if snap.in_battle && !server_forces_check && last_attempt.is_some() {
+                            continue;
+                        }
+
+                        let interval = Duration::from_secs(
+                            cfg.updater.check_interval_minutes.clamp(5, 1_440) * 60,
+                        );
+                        let retry_delay = match fail_streak {
+                            1 => Duration::from_secs(30),
+                            2 => Duration::from_secs(120),
+                            _ => interval,
+                        };
+                        let due = server_forces_check
+                            || last_attempt.is_none()
+                            || last_attempt.is_some_and(|t| {
+                                t.elapsed() >= if last_ok { interval } else { retry_delay }
+                            });
+                        if !due {
+                            continue;
+                        }
+
+                        if server_forces_check {
+                            triggered_min_ver.clone_from(&snap.server_min_client_version);
+                        }
+                        last_attempt = Some(Instant::now());
+                        let ok = check_for_updates_once(
+                            &upd_cfg,
+                            &upd_store,
+                            &upd_repaint,
+                            &upd_flag,
+                            &upd_exit,
+                            &upd_relaunch,
+                            true,
+                            false,
+                        )
+                        .await;
+                        last_ok = ok;
+                        fail_streak = if ok {
+                            0
+                        } else {
+                            fail_streak.saturating_add(1)
+                        };
                     }
                 }
             }
@@ -985,8 +1093,10 @@ async fn run_coordinator(
                         Wt8111Event::BattleEnded => {
                             *ctx = InitialBattleContext::default();
                             last_flags_refresh_ms.store(0, Ordering::Release);
-                            if config_store.load().updater.auto_apply_in_hangar
-                                && store.load().available_update_version.is_some()
+                            let cfg_now = config_store.load();
+                            let snap_now = store.load();
+                            if cfg_now.updater.auto_apply_in_hangar
+                                && snap_now.available_update_version.is_some()
                             {
                                 spawn_apply_verified_update(
                                     &config_store,
@@ -994,7 +1104,36 @@ async fn run_coordinator(
                                     on_repaint.clone(),
                                     update_in_flight.clone(),
                                     exit_flag.clone(),
+                                    pending_relaunch.clone(),
+                                    snap_now.edit_mode,
                                 );
+                            } else if cfg_now.updater.check_on_startup {
+                                let interval_ms =
+                                    cfg_now.updater.check_interval_minutes.clamp(5, 1_440) * 60_000;
+                                let stale = snap_now.last_update_check_ms.is_none_or(|ts| {
+                                    now_unix_ms().saturating_sub(ts) >= interval_ms
+                                });
+                                if stale {
+                                    let u_cfg = config_store.clone();
+                                    let u_store = store.clone();
+                                    let u_repaint = on_repaint.clone();
+                                    let u_flag = update_in_flight.clone();
+                                    let u_exit = exit_flag.clone();
+                                    let u_relaunch = pending_relaunch.clone();
+                                    tokio::spawn(async move {
+                                        let _ = check_for_updates_once(
+                                            &u_cfg,
+                                            &u_store,
+                                            &u_repaint,
+                                            &u_flag,
+                                            &u_exit,
+                                            &u_relaunch,
+                                            true,
+                                            false,
+                                        )
+                                        .await;
+                                    });
+                                }
                             }
                         }
                         Wt8111Event::LocalMapReady(map) => {
@@ -1445,13 +1584,113 @@ async fn run_coordinator(
                         store.update(|s| s.audio_muted = !s.audio_muted);
                         on_repaint();
                     }
+                    UiAction::ToggleOverlayVisibility => {
+                        store.update(|s| s.overlay_visible = !s.overlay_visible);
+                        on_repaint();
+                    }
                     UiAction::ToggleEditMode => {
                         let closing = store.load().edit_mode;
                         store.update(|s| s.edit_mode = !closing);
                         if closing {
                             let _ = config_store.load().save(&config_path);
+                            if pending_idle_close.swap(false, Ordering::AcqRel) {
+                                exit_flag.store(true, Ordering::Release);
+                            }
                         }
                         on_repaint();
+                    }
+                    UiAction::SetAutoLaunchWithGame(enable) => {
+                        let cfg_path_clone = config_path.clone();
+                        let save_path = config_path.clone();
+                        let custom_cfg_clone = custom_config_path.clone();
+                        let cfg_store_clone = config_store.clone();
+                        let task_store = store.clone();
+                        let task_repaint = on_repaint.clone();
+                        tokio::spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                let exe = resolve_replaceable_binary_path()
+                                    .map_err(|e| format!("failed to resolve binary path: {e}"))?;
+                                let status = autostart::sync_autostart(
+                                    enable,
+                                    &exe,
+                                    custom_cfg_clone.as_deref(),
+                                )?;
+                                let watcher_active = if enable {
+                                    autostart::ensure_background_watcher_running(
+                                        &exe,
+                                        &cfg_path_clone,
+                                        custom_cfg_clone.as_deref(),
+                                    )?
+                                } else {
+                                    let _ = instance::request_stop_instance(
+                                        &cfg_path_clone,
+                                        InstanceKind::Watcher,
+                                    );
+                                    false
+                                };
+                                Ok::<_, String>((status, watcher_active))
+                            })
+                            .await;
+
+                            match res {
+                                Ok(Ok((status, watcher_active))) => {
+                                    let saved = cfg_store_clone.update(|c| {
+                                        c.startup.auto_launch_with_game = enable;
+                                    });
+                                    let _ = saved.save(&save_path);
+                                    task_store.update(|s| {
+                                        s.autostart_registered = status.enabled;
+                                        s.autostart_status.clone_from(&status.detail);
+                                        s.watcher_active = watcher_active;
+                                        s.status_banner = Some(if enable {
+                                            format!(
+                                                "Auto-launch enabled ({}) — game watcher active.",
+                                                status.detail
+                                            )
+                                        } else {
+                                            "Auto-launch disabled and game watcher stopped."
+                                                .to_owned()
+                                        });
+                                    });
+                                }
+                                Ok(Err(err)) => {
+                                    task_store.update(|s| {
+                                        s.status_banner = Some(format!("Auto-launch error: {err}"));
+                                    });
+                                }
+                                Err(err) => {
+                                    task_store.update(|s| {
+                                        s.status_banner =
+                                            Some(format!("Auto-launch task error: {err}"));
+                                    });
+                                }
+                            }
+                            task_repaint();
+                        });
+                    }
+                    UiAction::StopBackgroundWatcher => {
+                        let cfg_path_clone = config_path.clone();
+                        let task_store = store.clone();
+                        let task_repaint = on_repaint.clone();
+                        tokio::spawn(async move {
+                            let stopped = tokio::task::spawn_blocking(move || {
+                                instance::request_stop_instance(
+                                    &cfg_path_clone,
+                                    InstanceKind::Watcher,
+                                )
+                            })
+                            .await
+                            .unwrap_or(false);
+                            task_store.update(|s| {
+                                s.watcher_active = false;
+                                s.status_banner = Some(if stopped {
+                                    "Background game watcher stopped.".to_owned()
+                                } else {
+                                    "Background game watcher was not running.".to_owned()
+                                });
+                            });
+                            task_repaint();
+                        });
                     }
                     UiAction::ResetRoom => {
                         let client = {
@@ -1527,13 +1766,15 @@ async fn run_coordinator(
                         let upd_repaint = on_repaint.clone();
                         let upd_flag = update_in_flight.clone();
                         let upd_exit = exit_flag.clone();
+                        let upd_relaunch = pending_relaunch.clone();
                         tokio::spawn(async move {
-                            check_for_updates_once(
+                            let _ = check_for_updates_once(
                                 &upd_cfg,
                                 &upd_store,
                                 &upd_repaint,
                                 &upd_flag,
                                 &upd_exit,
+                                &upd_relaunch,
                                 false,
                                 true,
                             )
@@ -1541,18 +1782,34 @@ async fn run_coordinator(
                         });
                     }
                     UiAction::ApplyUpdate => {
+                        let reopen_edit = store.load().edit_mode;
                         spawn_apply_verified_update(
                             &config_store,
                             store.clone(),
                             on_repaint.clone(),
                             update_in_flight.clone(),
                             exit_flag.clone(),
+                            pending_relaunch.clone(),
+                            reopen_edit,
                         );
+                    }
+                    UiAction::OpenReleasesPage => {
+                        let repo = config_store.load().updater.github_repo.clone();
+                        let url = github_releases_page_url(&repo);
+                        let _ = open::that_detached(&url);
                     }
                     UiAction::ResetLayout | UiAction::ClearVehicleLayoutPreset(_) => {}
                     UiAction::CloseEditMode => {
                         store.update(|s| s.edit_mode = false);
                         let _ = config_store.load().save(&config_path);
+                        if pending_idle_close.swap(false, Ordering::AcqRel) {
+                            exit_flag.store(true, Ordering::Release);
+                        }
+                        on_repaint();
+                    }
+                    UiAction::ExitOverlay => {
+                        let _ = config_store.load().save(&config_path);
+                        exit_flag.store(true, Ordering::Release);
                         on_repaint();
                     }
                 }
@@ -1570,6 +1827,9 @@ fn main() -> ExitCode {
         }
     };
 
+    #[cfg(target_os = "windows")]
+    attach_parent_console_if_cli(&opts);
+
     if opts.show_help {
         print_help();
         return ExitCode::SUCCESS;
@@ -1582,6 +1842,7 @@ fn main() -> ExitCode {
         cleanup_old_binary();
     }
 
+    let custom_config_path = opts.config_path.clone();
     let config_path = opts.config_path.unwrap_or_else(default_config_path);
     let first_run = !config_path.exists();
     let mut config = match ClientConfig::load_or_default(&config_path) {
@@ -1593,8 +1854,6 @@ fn main() -> ExitCode {
     };
     if let Some(mode) = opts.display_mode_override {
         config.overlay.display_mode = mode;
-        // CLI `--windowed` / `--overlay` overrides a stale explicit `[overlay].backend`
-        // unless `--backend` was also specified on this invocation.
         if opts.backend_override.is_none() {
             match mode {
                 DisplayMode::Windowed => config.overlay.backend = OverlayBackend::Windowed,
@@ -1635,6 +1894,41 @@ fn main() -> ExitCode {
         }
     };
 
+    // Delayed cleanup retry so Windows `.exe.old` handles released right after parent exit are purged.
+    if opts.cleanup_old {
+        rt.spawn(async {
+            for delay_ms in [600_u64, 2_500] {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let _ = tokio::task::spawn_blocking(cleanup_old_binary).await;
+            }
+        });
+    }
+
+    if opts.watch_game {
+        let max_duration = opts.duration_secs.map(Duration::from_secs);
+        let watch_res = rt.block_on(watcher::run_game_watcher(
+            config_path,
+            custom_config_path,
+            opts.after_update,
+            max_duration,
+        ));
+        rt.shutdown_timeout(Duration::from_secs(2));
+        return match watch_res {
+            Ok(Some(relaunch_exe)) => {
+                if let Err(err) = exec_or_spawn_relaunch(&relaunch_exe, &["--watch-game"]) {
+                    eprintln!("[watcher] post-update relaunch failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+                ExitCode::SUCCESS
+            }
+            Ok(None) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("[watcher] error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     if opts.probe_8111 {
         return rt.block_on(run_probe_8111(&config.war_thunder.local_api_url));
     }
@@ -1648,21 +1942,48 @@ fn main() -> ExitCode {
         return rt.block_on(run_cli_login_code(&mut config, &config_path));
     }
 
-    if opts.duration_secs.is_none()
-        && !matches!(resolved_backend, OverlayBackend::NoOverlay)
-        && instance::try_activate_existing(&config_path)
-    {
-        println!(
-            "wtbot-overlay is already running — opened Settings panel in the running instance."
-        );
-        return ExitCode::SUCCESS;
+    if opts.duration_secs.is_none() && !matches!(resolved_backend, OverlayBackend::NoOverlay) {
+        if opts.after_update {
+            // Never bail out as a duplicate after a self-update: wait for the old instance to
+            // finish shutting down and deleting `.instance`, then take over cleanly.
+            instance::wait_for_previous_instance_exit(
+                &config_path,
+                InstanceKind::Gui,
+                Duration::from_secs(4),
+            );
+        } else if instance::try_activate_existing(&config_path) {
+            println!(
+                "wtbot-overlay is already running — opened Settings panel in the running instance."
+            );
+            return ExitCode::SUCCESS;
+        }
     }
+
+    // Keep OS login autostart path & background watcher in sync if user enabled auto-launch.
+    if config.startup.auto_launch_with_game
+        && opts.duration_secs.is_none()
+        && let Ok(exe) = resolve_replaceable_binary_path()
+    {
+        let _ = autostart::sync_autostart(true, &exe, custom_config_path.as_deref());
+        if !opts.managed_by_watcher {
+            let _ = autostart::ensure_background_watcher_running(
+                &exe,
+                &config_path,
+                custom_config_path.as_deref(),
+            );
+        }
+    }
+
+    let autostart_status = autostart::query_autostart_status();
+    let watcher_active = opts.managed_by_watcher
+        || instance::is_instance_running(&config_path, InstanceKind::Watcher);
 
     let config_store = Arc::new(ConfigStore::new(config));
 
     let auto_open_edit = opts.start_edit_mode
         || (first_run
             && opts.duration_secs.is_none()
+            && !opts.managed_by_watcher
             && !matches!(resolved_backend, OverlayBackend::NoOverlay)
             && config_store.load().session_token().is_none());
 
@@ -1673,13 +1994,23 @@ fn main() -> ExitCode {
         false
     };
 
+    let initial_banner = opts
+        .after_update
+        .then(|| format!("Updated to v{CURRENT_VERSION}!"));
+
     let store = Arc::new(StateStore::new(AppSnapshot {
         edit_mode: auto_open_edit,
         wt_fonts_loaded,
+        autostart_registered: autostart_status.enabled,
+        autostart_status: autostart_status.detail,
+        watcher_active,
+        status_banner: initial_banner,
         ..AppSnapshot::default()
     }));
     let repaint_flag = Arc::new(AtomicBool::new(true));
     let exit_flag = Arc::new(AtomicBool::new(false));
+    let pending_idle_close = Arc::new(AtomicBool::new(false));
+    let pending_relaunch: Arc<StdMutex<Option<PendingRelaunch>>> = Arc::new(StdMutex::new(None));
     let on_repaint: Arc<dyn Fn() + Send + Sync> = {
         let flag = repaint_flag.clone();
         Arc::new(move || flag.store(true, Ordering::Release))
@@ -1690,7 +2021,6 @@ fn main() -> ExitCode {
         Arc::new(move |cue| player.play(cue))
     };
 
-    // Ensure Ctrl+C (SIGINT) and SIGTERM exit cleanly.
     {
         let flag = exit_flag.clone();
         rt.spawn(async move {
@@ -1722,7 +2052,6 @@ fn main() -> ExitCode {
     let (action_tx, action_rx) = mpsc::channel(32);
     let (tab_tx, tab_rx) = mpsc::channel(8);
 
-    // Spawn local 127.0.0.1:{8111,9222,10333} adaptive poller.
     rt.spawn(run_wt8111_poller(
         config_store.clone(),
         store.clone(),
@@ -1733,13 +2062,14 @@ fn main() -> ExitCode {
 
     let config_path_display = config_path.display().to_string();
 
-    // Spawn session, room sync, Tab capture, and UI action coordinator.
-    let _instance_guard =
+    let instance_guard =
         if opts.duration_secs.is_none() && !matches!(resolved_backend, OverlayBackend::NoOverlay) {
-            rt.block_on(instance::start_instance_server(
+            rt.block_on(instance::start_gui_instance_server(
                 &config_path,
                 store.clone(),
                 on_repaint.clone(),
+                exit_flag.clone(),
+                pending_idle_close.clone(),
                 shutdown_rx.clone(),
             ))
         } else {
@@ -1748,23 +2078,24 @@ fn main() -> ExitCode {
 
     rt.spawn(run_coordinator(
         config_store.clone(),
-        config_path,
+        config_path.clone(),
+        custom_config_path,
         resolved_backend,
         store.clone(),
         on_repaint.clone(),
         on_audio,
         exit_flag.clone(),
+        pending_idle_close,
+        pending_relaunch.clone(),
         wt_rx,
         action_rx,
         tab_rx,
         shutdown_rx.clone(),
     ));
 
-    // Spawn Hyprland real-time IPC focus watcher so `hide_when_unfocused` hides transparent overlay
-    // immediately when switching away from War Thunder.
     #[cfg(target_os = "linux")]
     if matches!(resolved_backend, OverlayBackend::LinuxWayland) {
-        rt.spawn(platform::linux_wayland::run_hyprland_focus_watcher(
+        rt.spawn(platform::linux_wayland::run_wayland_compositor_watcher(
             store.clone(),
             on_repaint.clone(),
             shutdown_rx.clone(),
@@ -1779,8 +2110,6 @@ fn main() -> ExitCode {
     let evdev_active = false;
     store.update(|s| s.evdev_active = evdev_active);
 
-    // On Linux Wayland without `evdev`, register native XDG Desktop Portal GlobalShortcuts
-    // (`Alt+O`, `F9`, `Alt+H`) for zero-root global hotkeys on Hyprland & KDE Plasma.
     #[cfg(target_os = "linux")]
     if matches!(resolved_backend, OverlayBackend::LinuxWayland) && !evdev_active {
         rt.spawn(platform::linux_wayland::run_xdg_global_shortcuts(
@@ -1791,10 +2120,6 @@ fn main() -> ExitCode {
         ));
     }
 
-    // Linux Wayland compositor-friendly signal controls (zero input-group permissions required):
-    //   SIGUSR1 -> toggle Alt+O interactive Edit Mode
-    //   SIGUSR2 -> trigger manual F9 Tab scoreboard capture
-    //   SIGHUP  -> toggle Alt+H overlay visibility
     #[cfg(unix)]
     {
         let sig_store = store.clone();
@@ -1913,12 +2238,39 @@ fn main() -> ExitCode {
         )
     };
 
+    // Completely release GUI host, single-instance `.instance` lock, IPC listener, and Tokio
+    // runtime BEFORE executing any post-update relaunch so the new process NEVER collides with
+    // the exiting instance.
     exit_flag.store(true, Ordering::Release);
     let _ = shutdown_tx.send(true);
+    drop(instance_guard);
     drop(action_tx);
     drop(tab_tx);
     drop(on_repaint);
     rt.shutdown_timeout(Duration::from_secs(2));
+
+    let scheduled_relaunch = pending_relaunch
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(relaunch) = scheduled_relaunch {
+        if opts.managed_by_watcher {
+            // Hand off cleanly to `--watch-game` supervisor so BOTH watcher and GUI upgrade!
+            return ExitCode::from(watcher::EXIT_CODE_RELAUNCH_UPDATED);
+        }
+        // If a standalone background watcher is also active, ask it to reload onto the new binary.
+        let _ = instance::request_watcher_relaunch_updated(&config_path);
+        let extra: &[&str] = if relaunch.reopen_edit {
+            &["--edit"]
+        } else {
+            &[]
+        };
+        if let Err(err) = exec_or_spawn_relaunch(&relaunch.exe_path, extra) {
+            eprintln!("post-update relaunch failed: {err}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
 
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -2,7 +2,12 @@
 //!
 //! Runs natively on Hyprland, KDE Plasma (`KWin`), Sway, Labwc, Wayfire, COSMIC,
 //! Niri, and Gamescope without `winit` `XWayland` fallbacks or `WebKitGTK`.
+//!
+//! Features dynamic multi-monitor re-anchoring: whenever War Thunder appears on or moves to
+//! another display (or the user selects a specific monitor in Settings), the layer surface and
+//! `wgpu` swapchain re-anchor live onto the exact target `wl_output` with zero restart.
 
+use std::collections::HashSet;
 use std::io::Write as _;
 use std::os::fd::{AsFd, AsRawFd};
 use std::process::{Command, Stdio};
@@ -16,10 +21,11 @@ use futures_util::StreamExt as _;
 use overlay_core::config::ConfigStore;
 use overlay_core::permissions::Capability as OverlayCapability;
 use overlay_core::protocol::ScoutState;
-use overlay_core::state::StateStore;
+use overlay_core::state::{MonitorChoice, StateStore};
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
+use serde::Deserialize;
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
@@ -43,9 +49,9 @@ use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface};
-use wayland_client::{Connection, Proxy, QueueHandle};
+use wayland_client::{Connection, EventQueue, Proxy, QueueHandle};
 
-use crate::platform::is_war_thunder_window_name;
+use crate::platform::wt_detect;
 use crate::ui::OverlayRenderer;
 use crate::ui::edit_mode::UiAction;
 
@@ -63,6 +69,7 @@ const KEY_REPEAT_DELAY: Duration = Duration::from_millis(400);
 const KEY_REPEAT_INTERVAL: Duration = Duration::from_millis(35);
 const EXCLUSIVE_HANDOFF_TIMEOUT: Duration = Duration::from_millis(80);
 const FRAME_CALLBACK_FALLBACK_TIMEOUT: Duration = Duration::from_millis(100);
+const CONFIGURE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// vblank frame-callback pacer for Wayland layer surfaces.
 ///
@@ -113,21 +120,6 @@ impl WaylandFramePacer {
 }
 
 /// Two-phase Wayland keyboard-focus handoff for Edit Mode (`Alt+O`).
-///
-/// Fullscreen games such as War Thunder hold an active `zwp_pointer_constraints_v1` lock or
-/// confinement (`locked_pointer` in battle, `confined_pointer` in menus). Jumping directly from
-/// `KeyboardInteractivity::None` to `OnDemand` never revokes keyboard/pointer focus from the game,
-/// so compositors (e.g. Hyprland) keep routing pointer motion and clicks inside the active pointer
-/// constraint instead of hit-testing `Layer::Overlay`.
-///
-/// Phase 1 (`ExclusiveAcquire`) commits `KeyboardInteractivity::Exclusive` with a full-output
-/// input region (`None`) so the compositor immediately takes keyboard focus, clears the game's
-/// pointer focus/constraint, and delivers `wl_keyboard::enter` + `wl_pointer::enter` to the
-/// overlay. Once focus acquisition is confirmed (or after `EXCLUSIVE_HANDOFF_TIMEOUT` on
-/// keyboard-less seats), Phase 2 (`InteractiveOnDemand`) downgrades keyboard interactivity to
-/// `OnDemand` while keeping the full-output input region on War Thunder's monitor—preventing the
-/// game from re-locking the cursor across panel gaps while allowing normal mouse/keyboard input on
-/// secondary monitors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditFocusPhase {
     ClickThrough,
@@ -226,6 +218,7 @@ struct WaylandOverlayState {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<WaylandPointer>,
     entered_outputs: Vec<wl_output::WlOutput>,
+    outputs_dirty: bool,
     width: u32,
     height: u32,
     scale_factor: i32,
@@ -270,6 +263,47 @@ impl WaylandOverlayState {
         {
             self.apply_scale_factor(scale);
         }
+    }
+
+    fn current_entered_output_name(&self) -> Option<String> {
+        self.entered_outputs
+            .iter()
+            .find_map(|out| self.output_state.info(out).and_then(|info| info.name))
+    }
+
+    fn collect_monitor_choices(&self) -> Vec<MonitorChoice> {
+        let mut choices = Vec::new();
+        for out in self.output_state.outputs() {
+            let Some(info) = self.output_state.info(&out) else {
+                continue;
+            };
+            let Some(name) = info.name.filter(|n| !n.trim().is_empty()) else {
+                continue;
+            };
+            let dims = info
+                .logical_size
+                .or_else(|| info.modes.iter().find(|m| m.current).map(|m| m.dimensions));
+            let label = match dims {
+                Some((w, h)) if w > 0 && h > 0 => format!("{name} ({w}x{h})"),
+                _ => name.clone(),
+            };
+            choices.push(MonitorChoice { name, label });
+        }
+        choices.sort_by(|a, b| a.name.cmp(&b.name));
+        choices
+    }
+
+    fn find_output_by_name(&self, target_name: &str) -> Option<wl_output::WlOutput> {
+        let target = target_name.trim();
+        if target.is_empty() {
+            return None;
+        }
+        self.output_state.outputs().into_iter().find(|out| {
+            self.output_state
+                .info(out)
+                .and_then(|info| info.name)
+                .is_some_and(|n| n.eq_ignore_ascii_case(target))
+        })
     }
 
     fn pump_key_repeat(&mut self) {
@@ -331,9 +365,6 @@ impl WaylandOverlayState {
                 ls.wl_surface().set_input_region(None);
             }
             LayerInputTransition::DowngradeToOnDemand => {
-                // Keep the full-output input region on War Thunder's monitor so cursor travel
-                // across transparent space never re-arms the game's pointer lock/confinement, while
-                // `OnDemand` allows normal keyboard/mouse focus on secondary monitors.
                 ls.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
             }
             LayerInputTransition::LeaveToClickThrough => {
@@ -348,14 +379,6 @@ impl WaylandOverlayState {
         let _ = conn.flush();
     }
 
-    /// Updates Wayland input region + keyboard focus mode BEFORE rendering.
-    ///
-    /// - Interactive Edit Mode (`true`): full-output input (`None`) + two-phase `Exclusive` ->
-    ///   `OnDemand` handoff so active game pointer constraints (`locked_pointer` /
-    ///   `confined_pointer`) are broken immediately on `Alt+O`, panel dragging & combo boxes work
-    ///   across the full game monitor without leaking clicks, and secondary monitors stay usable.
-    /// - Gameplay / Hidden Mode (`false`): empty `wl_region` + `None` keyboard interactivity so
-    ///   100% of mouse/keyboard input passes straight through into War Thunder.
     fn sync_input_mode(&mut self, conn: &Connection, interactive: bool) {
         let first_sync = self.applied_edit_mode.is_none();
         if self.applied_edit_mode == Some(interactive) {
@@ -463,6 +486,7 @@ impl OutputHandler for WaylandOverlayState {
         &mut self.output_state
     }
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        self.outputs_dirty = true;
         if self.entered_outputs.iter().any(|o| o == &output) {
             self.refresh_entered_output_scale();
         }
@@ -473,7 +497,7 @@ impl OutputHandler for WaylandOverlayState {
         _: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
-        // Only react to scale changes on outputs this layer surface actually occupies.
+        self.outputs_dirty = true;
         if self.entered_outputs.iter().any(|o| o == &output) {
             self.refresh_entered_output_scale();
         }
@@ -484,6 +508,7 @@ impl OutputHandler for WaylandOverlayState {
         _: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
+        self.outputs_dirty = true;
         self.entered_outputs.retain(|o| o != &output);
     }
 }
@@ -614,8 +639,6 @@ impl KeyboardHandler for WaylandOverlayState {
             self.needs_redraw = true;
             return;
         }
-        // When `evdev` is active, it already handles global `Alt+O`, `Alt+H`, and `F9`
-        // directly from `/dev/input/event*`; avoid double-toggling them here.
         if !self.evdev_active {
             if interactive
                 && self.modifiers.alt
@@ -649,7 +672,6 @@ impl KeyboardHandler for WaylandOverlayState {
             }
         }
 
-        // Standard Ctrl+V / Ctrl+C / Ctrl+X / Ctrl+A / Ctrl+Z shortcuts (layout-independent via raw_code).
         if self.modifiers.ctrl {
             if matches!(event.keysym, Keysym::v | Keysym::V) || event.raw_code == RAW_KEY_V {
                 if let Some(pasted) = read_wayland_clipboard() {
@@ -770,8 +792,6 @@ impl PointerHandler for WaylandOverlayState {
                 PointerEventKind::Enter { .. } => {
                     self.pointer_entered = true;
                     self.applied_cursor_icon = None;
-                    // War Thunder hides the cursor in battle (`set_cursor(NULL)`); always apply
-                    // an explicit OS cursor shape on surface entry so the pointer is visible.
                     self.apply_cursor_icon(conn, self.desired_cursor_icon, true);
                     self.pending_events.push(egui::Event::PointerMoved(pos));
                     self.needs_redraw = true;
@@ -861,7 +881,6 @@ delegate_registry!(WaylandOverlayState);
 
 const fn map_egui_cursor(icon: egui::CursorIcon) -> CursorIcon {
     match icon {
-        // Never hide the cursor while interacting with the overlay in Edit Mode.
         egui::CursorIcon::Default | egui::CursorIcon::None => CursorIcon::Default,
         egui::CursorIcon::ContextMenu => CursorIcon::ContextMenu,
         egui::CursorIcon::Help => CursorIcon::Help,
@@ -947,7 +966,6 @@ fn run_wl_paste_bounded(args: &[&str]) -> Option<String> {
         .spawn()
         .ok()?;
 
-    // Bound wait to 300 ms so a stalled clipboard owner can never hang the GUI thread.
     let deadline = Instant::now() + Duration::from_millis(300);
     loop {
         match child.try_wait() {
@@ -973,8 +991,6 @@ fn run_wl_paste_bounded(args: &[&str]) -> Option<String> {
 }
 
 fn read_wayland_clipboard() -> Option<String> {
-    // Auto-negotiate text MIME first so copies from Firefox/Discord/XWayland (`UTF8_STRING` /
-    // `text/plain`) paste cleanly instead of failing on strict `;charset=utf-8` matching.
     run_wl_paste_bounded(&["--no-newline"])
         .or_else(|| run_wl_paste_bounded(&["--no-newline", "--type", "text/plain"]))
 }
@@ -1017,7 +1033,6 @@ fn handle_wayland_platform_output(output: egui::PlatformOutput) {
     }
 }
 
-/// Non-blocking poll on the Wayland connection FD so the render loop NEVER freezes in click-through mode.
 fn poll_fd_readable(fd: std::os::fd::RawFd, timeout_ms: i32) -> bool {
     let mut pfd = libc::pollfd {
         fd,
@@ -1029,84 +1044,458 @@ fn poll_fd_readable(fd: std::os::fd::RawFd, timeout_ms: i32) -> bool {
     rc > 0 && (pfd.revents & libc::POLLIN) != 0
 }
 
-/// Runs a zero-polling event-driven Hyprland IPC focus watcher (`socket2.sock`) with auto-reconnect
-/// so `hide_when_unfocused` hides the overlay immediately when switching away from War Thunder.
-pub(crate) async fn run_hyprland_focus_watcher(
+/// Snapshot of War Thunder's focus and monitor placement reported by the Wayland compositor.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct CompositorWtState {
+    wt_focused: Option<bool>,
+    wt_monitor_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HyprWorkspaceRef {
+    id: i32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HyprMonitorInfo {
+    id: i64,
+    name: String,
+    active_workspace: Option<HyprWorkspaceRef>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HyprClientInfo {
+    #[serde(default)]
+    mapped: Option<bool>,
+    #[serde(default)]
+    hidden: bool,
+    #[serde(default)]
+    size: [i32; 2],
+    #[serde(default)]
+    monitor: i64,
+    #[serde(default)]
+    class: String,
+    #[serde(default)]
+    initial_class: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    pid: Option<i64>,
+    #[serde(default)]
+    focus_history_id: Option<i64>,
+    #[serde(default)]
+    workspace: Option<HyprWorkspaceRef>,
+}
+
+/// Pure Hyprland JSON parser picking the highest-confidence real War Thunder window and its
+/// monitor name (`DP-1`, `HDMI-A-1`, etc.) while ignoring browsers, Discord, Steam, and launchers.
+fn parse_hyprland_wt_state(
+    clients_json: &[u8],
+    monitors_json: &[u8],
+    active_json: Option<&[u8]>,
+    pid_check: impl Fn(u32) -> Option<bool>,
+) -> CompositorWtState {
+    let Ok(clients) = serde_json::from_slice::<Vec<HyprClientInfo>>(clients_json) else {
+        return CompositorWtState::default();
+    };
+    let Ok(monitors) = serde_json::from_slice::<Vec<HyprMonitorInfo>>(monitors_json) else {
+        return CompositorWtState::default();
+    };
+    let active_workspaces: HashSet<i32> = monitors
+        .iter()
+        .filter_map(|m| m.active_workspace.as_ref().map(|w| w.id))
+        .collect();
+
+    let mut best: Option<(u8, bool, i64, i64, i64)> = None; // (score, visible_ws, neg_focus_hist, area, monitor_id)
+    for c in &clients {
+        if c.mapped == Some(false) || c.hidden || c.size[0] <= 0 || c.size[1] <= 0 {
+            continue;
+        }
+        let pid_u32 = c.pid.and_then(|p| u32::try_from(p).ok()).filter(|&p| p > 0);
+        let verified = pid_u32.and_then(&pid_check);
+        let score =
+            wt_detect::war_thunder_window_score(&c.class, &c.initial_class, &c.title, verified);
+        if score == 0 {
+            continue;
+        }
+        let visible_ws = c
+            .workspace
+            .as_ref()
+            .is_some_and(|w| active_workspaces.contains(&w.id));
+        let focus_rank = -c.focus_history_id.unwrap_or(i64::MAX / 2);
+        let area = i64::from(c.size[0]) * i64::from(c.size[1]);
+        let key = (score, visible_ws, focus_rank, area, c.monitor);
+        if best.is_none_or(|b| key > b) {
+            best = Some(key);
+        }
+    }
+
+    let wt_monitor_name = best.and_then(|(_, _, _, _, mon_id)| {
+        monitors
+            .iter()
+            .find(|m| m.id == mon_id)
+            .map(|m| m.name.clone())
+    });
+
+    let wt_focused = active_json
+        .and_then(|bytes| serde_json::from_slice::<HyprClientInfo>(bytes).ok())
+        .map(|active| {
+            let pid_u32 = active
+                .pid
+                .and_then(|p| u32::try_from(p).ok())
+                .filter(|&p| p > 0);
+            let verified = pid_u32.and_then(&pid_check);
+            wt_detect::war_thunder_window_score(
+                &active.class,
+                &active.initial_class,
+                &active.title,
+                verified,
+            ) > 0
+        });
+
+    CompositorWtState {
+        wt_focused,
+        wt_monitor_name,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SwayWindowProps {
+    #[serde(default)]
+    class: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SwayNode {
+    #[serde(rename = "type", default)]
+    node_type: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    app_id: Option<String>,
+    #[serde(default)]
+    window_properties: Option<SwayWindowProps>,
+    #[serde(default)]
+    pid: Option<i64>,
+    #[serde(default)]
+    focused: bool,
+    #[serde(default)]
+    visible: Option<bool>,
+    #[serde(default)]
+    nodes: Vec<SwayNode>,
+    #[serde(default)]
+    floating_nodes: Vec<SwayNode>,
+}
+
+fn walk_sway_tree<'a>(
+    node: &'a SwayNode,
+    current_output: Option<&'a str>,
+    pid_check: &impl Fn(u32) -> Option<bool>,
+    best_mon: &mut Option<(u8, bool, bool, String)>,
+    focused_wt: &mut Option<bool>,
+) {
+    let output = if node.node_type == "output" {
+        node.name
+            .as_deref()
+            .filter(|n| !n.is_empty() && *n != "__i3")
+    } else {
+        current_output
+    };
+
+    if node.node_type == "con" || node.node_type == "floating_con" {
+        let class = node
+            .app_id
+            .as_deref()
+            .or_else(|| {
+                node.window_properties
+                    .as_ref()
+                    .and_then(|p| p.class.as_deref())
+            })
+            .unwrap_or("");
+        let title = node.name.as_deref().unwrap_or("");
+        let pid_u32 = node
+            .pid
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|&p| p > 0);
+        let verified = pid_u32.and_then(pid_check);
+        let score = wt_detect::war_thunder_window_score(class, "", title, verified);
+        if node.focused {
+            *focused_wt = Some(score > 0);
+        }
+        if score > 0
+            && let Some(out_name) = output
+        {
+            let visible = node.visible.unwrap_or(node.focused);
+            let candidate = (score, node.focused, visible, out_name.to_owned());
+            if best_mon.as_ref().is_none_or(|b| candidate > *b) {
+                *best_mon = Some(candidate);
+            }
+        }
+    }
+
+    for child in node.nodes.iter().chain(node.floating_nodes.iter()) {
+        walk_sway_tree(child, output, pid_check, best_mon, focused_wt);
+    }
+}
+
+fn parse_sway_wt_state(
+    tree_json: &[u8],
+    pid_check: impl Fn(u32) -> Option<bool>,
+) -> CompositorWtState {
+    let Ok(root) = serde_json::from_slice::<SwayNode>(tree_json) else {
+        return CompositorWtState::default();
+    };
+    let mut best_mon = None;
+    let mut focused_wt = None;
+    walk_sway_tree(&root, None, &pid_check, &mut best_mon, &mut focused_wt);
+    CompositorWtState {
+        wt_focused: focused_wt,
+        wt_monitor_name: best_mon.map(|(_, _, _, out)| out),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct NiriWindow {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    app_id: Option<String>,
+    #[serde(default)]
+    pid: Option<i64>,
+    #[serde(default)]
+    workspace_id: Option<u64>,
+    #[serde(default)]
+    is_focused: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct NiriWorkspace {
+    id: u64,
+    #[serde(default)]
+    output: Option<String>,
+    #[serde(default)]
+    is_active: bool,
+}
+
+fn parse_niri_wt_state(
+    windows_json: &[u8],
+    workspaces_json: &[u8],
+    pid_check: impl Fn(u32) -> Option<bool>,
+) -> CompositorWtState {
+    let Ok(windows) = serde_json::from_slice::<Vec<NiriWindow>>(windows_json) else {
+        return CompositorWtState::default();
+    };
+    let Ok(workspaces) = serde_json::from_slice::<Vec<NiriWorkspace>>(workspaces_json) else {
+        return CompositorWtState::default();
+    };
+
+    let mut best: Option<(u8, bool, bool, String)> = None;
+    let mut focused_wt = None;
+    for w in &windows {
+        let class = w.app_id.as_deref().unwrap_or("");
+        let title = w.title.as_deref().unwrap_or("");
+        let pid_u32 = w.pid.and_then(|p| u32::try_from(p).ok()).filter(|&p| p > 0);
+        let verified = pid_u32.and_then(&pid_check);
+        let score = wt_detect::war_thunder_window_score(class, "", title, verified);
+        if w.is_focused {
+            focused_wt = Some(score > 0);
+        }
+        if score > 0
+            && let Some(ws_id) = w.workspace_id
+            && let Some(ws) = workspaces.iter().find(|ws| ws.id == ws_id)
+            && let Some(out) = ws.output.as_deref().filter(|o| !o.is_empty())
+        {
+            let candidate = (score, w.is_focused, ws.is_active, out.to_owned());
+            if best.as_ref().is_none_or(|b| candidate > *b) {
+                best = Some(candidate);
+            }
+        }
+    }
+
+    CompositorWtState {
+        wt_focused: focused_wt,
+        wt_monitor_name: best.map(|(_, _, _, out)| out),
+    }
+}
+
+fn query_compositor_wt_state_sync() -> CompositorWtState {
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+        && let (Ok(clients), Ok(monitors)) = (
+            Command::new("hyprctl").args(["clients", "-j"]).output(),
+            Command::new("hyprctl").args(["monitors", "-j"]).output(),
+        )
+        && clients.status.success()
+        && monitors.status.success()
+    {
+        let active = Command::new("hyprctl")
+            .args(["activewindow", "-j"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success());
+        return parse_hyprland_wt_state(
+            &clients.stdout,
+            &monitors.stdout,
+            active.as_ref().map(|o| o.stdout.as_slice()),
+            wt_detect::check_linux_pid_is_war_thunder,
+        );
+    }
+
+    if std::env::var_os("SWAYSOCK").is_some()
+        && let Ok(tree) = Command::new("swaymsg").args(["-t", "get_tree"]).output()
+        && tree.status.success()
+    {
+        return parse_sway_wt_state(&tree.stdout, wt_detect::check_linux_pid_is_war_thunder);
+    }
+
+    if std::env::var_os("NIRI_SOCKET").is_some()
+        && let (Ok(wins), Ok(ws)) = (
+            Command::new("niri").args(["msg", "-j", "windows"]).output(),
+            Command::new("niri")
+                .args(["msg", "-j", "workspaces"])
+                .output(),
+        )
+        && wins.status.success()
+        && ws.status.success()
+    {
+        return parse_niri_wt_state(
+            &wins.stdout,
+            &ws.stdout,
+            wt_detect::check_linux_pid_is_war_thunder,
+        );
+    }
+
+    CompositorWtState::default()
+}
+
+async fn query_compositor_wt_state_async() -> CompositorWtState {
+    tokio::task::spawn_blocking(query_compositor_wt_state_sync)
+        .await
+        .unwrap_or_default()
+}
+
+fn apply_compositor_state(
+    store: &StateStore,
+    on_repaint: &Arc<dyn Fn() + Send + Sync>,
+    st: CompositorWtState,
+) {
+    let cur = store.load();
+    let focus_changed = st.wt_focused.is_some_and(|f| f != cur.wt_focused);
+    let mon_changed = st.wt_monitor_name != cur.wt_monitor_name;
+    if focus_changed || mon_changed {
+        store.update(|s| {
+            if let Some(f) = st.wt_focused {
+                s.wt_focused = f;
+            }
+            s.wt_monitor_name = st.wt_monitor_name;
+        });
+        on_repaint();
+    }
+}
+
+/// Runs a compositor-aware Wayland watcher tracking BOTH War Thunder focus (`wt_focused`) AND
+/// War Thunder's active display (`wt_monitor_name`) across Hyprland, Sway, and Niri.
+///
+/// - On Hyprland: event-driven `socket2.sock` (`activewindow`, `openwindow`, `closewindow`,
+///   `movewindow`, `movewindowv2`, `monitoradded`, `monitorremoved`) + 2 s reconcile.
+/// - On Sway / Niri: lightweight 1.5 s IPC poll.
+pub(crate) async fn run_wayland_compositor_watcher(
     store: Arc<StateStore>,
     on_repaint: Arc<dyn Fn() + Send + Sync>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let Ok(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE") else {
-        return;
-    };
-    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_owned());
-    let socket_path = format!("{runtime_dir}/hypr/{sig}/.socket2.sock");
+    if let Ok(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE") {
+        let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_owned());
+        let socket_path = format!("{runtime_dir}/hypr/{sig}/.socket2.sock");
 
-    loop {
-        if *shutdown.borrow() {
-            return;
-        }
-        let Ok(stream) = UnixStream::connect(&socket_path).await else {
-            // Never leave `wt_focused` stuck `false` if Hyprland IPC is unreachable.
+        loop {
+            if *shutdown.borrow() {
+                return;
+            }
+            let Ok(stream) = UnixStream::connect(&socket_path).await else {
+                if !store.load().wt_focused {
+                    store.update(|s| s.wt_focused = true);
+                    on_repaint();
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                    _ = shutdown.changed() => return,
+                }
+            };
+
+            apply_compositor_state(&store, &on_repaint, query_compositor_wt_state_async().await);
+
+            let mut lines = BufReader::new(stream).lines();
+            let mut reconcile = tokio::time::interval(Duration::from_secs(2));
+            reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            reconcile.tick().await;
+
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => return,
+                    _ = reconcile.tick() => {
+                        apply_compositor_state(
+                            &store,
+                            &on_repaint,
+                            query_compositor_wt_state_async().await,
+                        );
+                    }
+                    res = lines.next_line() => {
+                        let Ok(Some(line)) = res else { break };
+                        let needs_refresh = if let Some(rest) = line.strip_prefix("activewindow>>") {
+                            let (class, title) = rest.split_once(',').unwrap_or((rest, ""));
+                            let focused = wt_detect::war_thunder_window_score(class, "", title, None) > 0;
+                            if store.load().wt_focused != focused {
+                                store.update(|s| s.wt_focused = focused);
+                                on_repaint();
+                            }
+                            focused || class.trim().is_empty()
+                        } else {
+                            line.starts_with("openwindow>>")
+                                || line.starts_with("closewindow>>")
+                                || line.starts_with("movewindow>>")
+                                || line.starts_with("movewindowv2>>")
+                                || line.starts_with("monitoradded>>")
+                                || line.starts_with("monitorremoved>>")
+                        };
+                        if needs_refresh {
+                            apply_compositor_state(
+                                &store,
+                                &on_repaint,
+                                query_compositor_wt_state_async().await,
+                            );
+                        }
+                    }
+                }
+            }
+
             if !store.load().wt_focused {
                 store.update(|s| s.wt_focused = true);
                 on_repaint();
             }
             tokio::select! {
-                () = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                () = tokio::time::sleep(Duration::from_secs(2)) => {}
                 _ = shutdown.changed() => return,
             }
-        };
-
-        // Initial active-window check AFTER confirming IPC socket is live.
-        if let Ok(out) = tokio::process::Command::new("hyprctl")
-            .args(["activewindow", "-j"])
-            .output()
-            .await
-            && out.status.success()
-            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
-        {
-            let class = val
-                .get("class")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            let title = val
-                .get("title")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            let focused = is_war_thunder_window_name(class, title);
-            if store.load().wt_focused != focused {
-                store.update(|s| s.wt_focused = focused);
-                on_repaint();
-            }
         }
+    }
 
-        let mut lines = BufReader::new(stream).lines();
+    if std::env::var_os("SWAYSOCK").is_some() || std::env::var_os("NIRI_SOCKET").is_some() {
+        let mut interval = tokio::time::interval(Duration::from_millis(1_500));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = shutdown.changed() => return,
-                res = lines.next_line() => {
-                    let Ok(Some(line)) = res else { break };
-                    if let Some(rest) = line.strip_prefix("activewindow>>") {
-                        let (class, title) = rest.split_once(',').unwrap_or((rest, ""));
-                        let focused = is_war_thunder_window_name(class, title);
-                        if store.load().wt_focused != focused {
-                            store.update(|s| s.wt_focused = focused);
-                            on_repaint();
-                        }
-                    }
+                _ = interval.tick() => {
+                    apply_compositor_state(
+                        &store,
+                        &on_repaint,
+                        query_compositor_wt_state_async().await,
+                    );
                 }
             }
-        }
-
-        // Socket closed (e.g. compositor reload): fall back to visible until reconnected.
-        if !store.load().wt_focused {
-            store.update(|s| s.wt_focused = true);
-            on_repaint();
-        }
-        tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(2)) => {}
-            _ = shutdown.changed() => return,
         }
     }
 }
@@ -1188,54 +1577,133 @@ pub(crate) async fn run_xdg_global_shortcuts(
     }
 }
 
-/// Resolves the preferred Wayland monitor name (`DP-1`, `HDMI-A-1`, etc.) from explicit config
-/// or from Hyprland's active War Thunder window so multi-monitor setups anchor to the game display.
-fn resolve_preferred_monitor_name(configured: &str) -> Option<String> {
-    let trimmed = configured.trim();
-    if !trimmed.is_empty() {
-        return Some(trimmed.to_owned());
+/// Creates a `zwlr_layer_surface_v1` anchored to `target_output` (or compositor default when
+/// `None`), waits for initial `configure`, and constructs a matching `wgpu` `OverlayRenderer`.
+#[allow(clippy::too_many_arguments)]
+fn build_layer_and_renderer(
+    conn: &Connection,
+    qh: &QueueHandle<WaylandOverlayState>,
+    layer_shell: &LayerShell,
+    wgpu_instance: &wgpu::Instance,
+    event_queue: &mut EventQueue<WaylandOverlayState>,
+    state: &mut WaylandOverlayState,
+    target_output: Option<&wl_output::WlOutput>,
+    exit_flag: &AtomicBool,
+    initial_ui_scale: f32,
+) -> Result<Option<OverlayRenderer>, String> {
+    state.layer_surface = None;
+    state.configured = false;
+    state.entered_outputs.clear();
+    state.applied_edit_mode = None;
+    state.focus_phase = EditFocusPhase::ClickThrough;
+    state.frame_pacer = WaylandFramePacer::default();
+    state.pointer_entered = false;
+    state.applied_cursor_icon = None;
+    state.held_key = None;
+    let _ = conn.flush();
+
+    let wl_surface = state.compositor_state.create_surface(qh);
+    let layer_surface = layer_shell.create_layer_surface(
+        qh,
+        wl_surface,
+        Layer::Overlay,
+        Some("wtbot-overlay"),
+        target_output,
+    );
+    layer_surface.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+    layer_surface.set_exclusive_zone(-1);
+    layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
+    if let Ok(empty_region) = Region::new(&state.compositor_state) {
+        layer_surface
+            .wl_surface()
+            .set_input_region(Some(empty_region.wl_region()));
     }
-    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
-    let clients_out = Command::new("hyprctl")
-        .args(["clients", "-j"])
-        .output()
-        .ok()?;
-    if !clients_out.status.success() {
-        return None;
-    }
-    let clients: Vec<serde_json::Value> = serde_json::from_slice(&clients_out.stdout).ok()?;
-    let wt_monitor_id = clients.iter().find_map(|c| {
-        let class = c
-            .get("class")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        let title = c
-            .get("title")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        if is_war_thunder_window_name(class, title) {
-            c.get("monitor").and_then(serde_json::Value::as_i64)
-        } else {
-            None
+    layer_surface.commit();
+    let _ = conn.flush();
+    state.layer_surface = Some(layer_surface);
+
+    let wayland_fd = conn.as_fd().as_raw_fd();
+    let deadline = Instant::now() + CONFIGURE_WAIT_TIMEOUT;
+    while !state.configured
+        && !state.exit
+        && !exit_flag.load(Ordering::Acquire)
+        && Instant::now() < deadline
+    {
+        event_queue
+            .dispatch_pending(state)
+            .map_err(|err| format!("Wayland dispatch failed during configure: {err}"))?;
+        if state.configured || state.exit {
+            break;
         }
-    })?;
-    let monitors_out = Command::new("hyprctl")
-        .args(["monitors", "-j"])
-        .output()
-        .ok()?;
-    if !monitors_out.status.success() {
-        return None;
-    }
-    let monitors: Vec<serde_json::Value> = serde_json::from_slice(&monitors_out.stdout).ok()?;
-    monitors.iter().find_map(|m| {
-        if m.get("id").and_then(serde_json::Value::as_i64) == Some(wt_monitor_id) {
-            m.get("name")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        } else {
-            None
+        let _ = conn.flush();
+        if let Some(guard) = event_queue.prepare_read() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let ms = i32::try_from(rem.as_millis().min(50)).unwrap_or(50);
+            if poll_fd_readable(wayland_fd, ms) {
+                let _ = guard.read();
+            } else {
+                drop(guard);
+            }
         }
-    })
+    }
+    if state.exit || exit_flag.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+
+    if !state.entered_outputs.is_empty() {
+        state.refresh_entered_output_scale();
+    } else if let Some(out) = target_output
+        && let Some(info) = state.output_state.info(out)
+    {
+        state.apply_scale_factor(info.scale_factor);
+    } else if state.scale_factor == 1
+        && let Some(scale) = state
+            .output_state
+            .outputs()
+            .filter_map(|out| state.output_state.info(&out).map(|info| info.scale_factor))
+            .max()
+    {
+        state.apply_scale_factor(scale);
+    }
+
+    let display_ptr = conn.backend().display_ptr().cast();
+    let surface_ptr = state
+        .layer_surface
+        .as_ref()
+        .ok_or_else(|| "Wayland layer surface not initialized".to_owned())?
+        .wl_surface()
+        .id()
+        .as_ptr()
+        .cast();
+    let raw_display_handle = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+        NonNull::new(display_ptr).ok_or_else(|| "null Wayland wl_display pointer".to_owned())?,
+    ));
+    let raw_window_handle = RawWindowHandle::Wayland(WaylandWindowHandle::new(
+        NonNull::new(surface_ptr).ok_or_else(|| "null Wayland wl_surface pointer".to_owned())?,
+    ));
+
+    // SAFETY: `conn` and `state.layer_surface` outlive the returned `OverlayRenderer`
+    // (`renderer` is always dropped strictly before `state.layer_surface` is replaced or dropped).
+    let wgpu_surface = unsafe {
+        wgpu_instance
+            .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle,
+                raw_window_handle,
+            })
+            .map_err(|err| format!("wgpu Wayland surface creation failed: {err}"))?
+    };
+
+    let scale_u32 = u32::try_from(state.scale_factor.max(1)).unwrap_or(1);
+    let renderer = OverlayRenderer::new(
+        wgpu_instance,
+        wgpu_surface,
+        state.width.saturating_mul(scale_u32),
+        state.height.saturating_mul(scale_u32),
+        initial_ui_scale,
+        false,
+    )?;
+    state.needs_redraw = true;
+    Ok(Some(renderer))
 }
 
 /// Runs the native Wayland `wlr-layer-shell` transparent overlay loop until closed, signaled, or duration elapses.
@@ -1265,7 +1733,18 @@ pub(crate) fn run_wayland_overlay(
 
     let initial_cfg = config_store.load();
     let initial_scale = initial_cfg.overlay.ui_scale;
-    let preferred_monitor = resolve_preferred_monitor_name(&initial_cfg.overlay.monitor);
+    let initial_comp_state = query_compositor_wt_state_sync();
+    if initial_comp_state.wt_monitor_name.is_some() || initial_comp_state.wt_focused.is_some() {
+        store.update(|s| {
+            if let Some(f) = initial_comp_state.wt_focused {
+                s.wt_focused = f;
+            }
+            if initial_comp_state.wt_monitor_name.is_some() {
+                s.wt_monitor_name
+                    .clone_from(&initial_comp_state.wt_monitor_name);
+            }
+        });
+    }
 
     let output_state = OutputState::new(&globals, &qh);
 
@@ -1279,6 +1758,7 @@ pub(crate) fn run_wayland_overlay(
         keyboard: None,
         pointer: None,
         entered_outputs: Vec::new(),
+        outputs_dirty: true,
         width: 1920,
         height: 1080,
         scale_factor: 1,
@@ -1302,106 +1782,60 @@ pub(crate) fn run_wayland_overlay(
         needs_redraw: true,
     };
 
-    // Roundtrip BEFORE creating the layer surface so `output_state` receives `wl_output` names
-    // (`DP-2`, `HDMI-A-1`, etc.) and anchors strictly to War Thunder's monitor.
+    // Perform TWO roundtrips BEFORE creating the layer surface so both `wl_output` and
+    // `zxdg_output_v1` advertise output names (`DP-1`, `HDMI-A-1`, etc.) on every compositor.
     event_queue
         .roundtrip(&mut state)
-        .map_err(|err| format!("Wayland output discovery roundtrip failed: {err}"))?;
+        .map_err(|err| format!("Wayland output discovery roundtrip 1 failed: {err}"))?;
+    event_queue
+        .roundtrip(&mut state)
+        .map_err(|err| format!("Wayland output discovery roundtrip 2 failed: {err}"))?;
 
-    let target_output: Option<wl_output::WlOutput> =
-        preferred_monitor.as_deref().and_then(|name| {
-            state.output_state.outputs().into_iter().find(|out| {
-                state
-                    .output_state
-                    .info(out)
-                    .and_then(|info| info.name)
-                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
-            })
-        });
+    let choices = state.collect_monitor_choices();
+    state.outputs_dirty = false;
+    store.update(|s| s.available_monitors = choices);
 
-    let wl_surface = state.compositor_state.create_surface(&qh);
-    let layer_surface = layer_shell.create_layer_surface(
-        &qh,
-        wl_surface,
-        Layer::Overlay,
-        Some("wtbot-overlay"),
-        target_output.as_ref(),
-    );
-    layer_surface.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
-    layer_surface.set_exclusive_zone(-1);
-    layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
-    if let Ok(empty_region) = Region::new(&state.compositor_state) {
-        layer_surface
-            .wl_surface()
-            .set_input_region(Some(empty_region.wl_region()));
-    }
-    layer_surface.commit();
-    state.layer_surface = Some(layer_surface);
-
-    // Wait for initial `configure` carrying the actual output dimensions & scale.
-    while !state.configured && !state.exit && !exit_flag.load(Ordering::Acquire) {
-        event_queue
-            .blocking_dispatch(&mut state)
-            .map_err(|err| format!("Wayland dispatch failed during configure: {err}"))?;
-    }
-    if state.exit || exit_flag.load(Ordering::Acquire) {
-        return Ok(());
-    }
-    // Prefer scale factor from the output our layer surface actually entered; fall back to
-    // bound outputs only if `surface_enter` hasn't arrived yet.
-    if !state.entered_outputs.is_empty() {
-        state.refresh_entered_output_scale();
-    } else if state.scale_factor == 1
-        && let Some(scale) = state
-            .output_state
-            .outputs()
-            .filter_map(|out| state.output_state.info(&out).map(|info| info.scale_factor))
-            .max()
-    {
-        state.apply_scale_factor(scale);
-    }
+    let initial_target_name = if initial_cfg.overlay.monitor.trim().is_empty() {
+        initial_comp_state.wt_monitor_name
+    } else {
+        Some(initial_cfg.overlay.monitor.trim().to_owned())
+    };
+    let initial_target_output = initial_target_name
+        .as_deref()
+        .and_then(|name| state.find_output_by_name(name));
 
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
         ..Default::default()
     });
 
-    let display_ptr = conn.backend().display_ptr().cast();
-    let surface_ptr = state
-        .layer_surface
-        .as_ref()
-        .ok_or_else(|| "Wayland layer surface not initialized".to_owned())?
-        .wl_surface()
-        .id()
-        .as_ptr()
-        .cast();
-    let raw_display_handle = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
-        NonNull::new(display_ptr).ok_or_else(|| "null Wayland wl_display pointer".to_owned())?,
-    ));
-    let raw_window_handle = RawWindowHandle::Wayland(WaylandWindowHandle::new(
-        NonNull::new(surface_ptr).ok_or_else(|| "null Wayland wl_surface pointer".to_owned())?,
-    ));
-
-    // SAFETY: `conn` and `state.layer_surface` live on this stack frame and are strictly dropped
-    // AFTER `renderer` (and its `wgpu::Surface`) goes out of scope before returning.
-    let wgpu_surface = unsafe {
-        instance
-            .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                raw_display_handle,
-                raw_window_handle,
-            })
-            .map_err(|err| format!("wgpu Wayland surface creation failed: {err}"))?
+    let Some(mut renderer) = build_layer_and_renderer(
+        &conn,
+        &qh,
+        &layer_shell,
+        &instance,
+        &mut event_queue,
+        &mut state,
+        initial_target_output.as_ref(),
+        exit_flag,
+        initial_scale,
+    )?
+    else {
+        return Ok(());
     };
 
-    let scale_u32 = u32::try_from(state.scale_factor.max(1)).unwrap_or(1);
-    let mut renderer = OverlayRenderer::new(
-        &instance,
-        wgpu_surface,
-        state.width.saturating_mul(scale_u32),
-        state.height.saturating_mul(scale_u32),
-        initial_scale,
-        false,
-    )?;
+    let mut anchored_output_name: Option<String> =
+        state.current_entered_output_name().or_else(|| {
+            initial_target_output
+                .is_some()
+                .then_some(initial_target_name)
+                .flatten()
+        });
+    store.update(|s| s.active_monitor_name.clone_from(&anchored_output_name));
+    if let Some(name) = &anchored_output_name {
+        println!("[wayland] anchored overlay to output {name}");
+    }
+
     let started = Instant::now();
     let mut next_egui_repaint: Option<Instant> = Some(Instant::now());
     let wayland_fd = conn.as_fd().as_raw_fd();
@@ -1417,6 +1851,68 @@ pub(crate) fn run_wayland_overlay(
         event_queue
             .dispatch_pending(&mut state)
             .map_err(|err| format!("Wayland dispatch error: {err}"))?;
+
+        if state.outputs_dirty {
+            state.outputs_dirty = false;
+            let choices = state.collect_monitor_choices();
+            store.update(|s| s.available_monitors = choices);
+        }
+
+        if let Some(entered_name) = state.current_entered_output_name()
+            && anchored_output_name.as_deref() != Some(entered_name.as_str())
+        {
+            anchored_output_name = Some(entered_name.clone());
+            store.update(|s| s.active_monitor_name = Some(entered_name));
+        }
+
+        // Live dynamic re-anchoring: whenever War Thunder starts on or moves to another monitor
+        // (or the user picks a different monitor in Settings), move the layer surface seamlessly.
+        let cfg_now = config_store.load();
+        let snap_for_anchor = store.load();
+        let desired_output_name: Option<&str> = if cfg_now.overlay.monitor.trim().is_empty() {
+            snap_for_anchor.wt_monitor_name.as_deref()
+        } else {
+            Some(cfg_now.overlay.monitor.trim())
+        };
+        if let Some(desired) = desired_output_name
+            && !anchored_output_name
+                .as_deref()
+                .is_some_and(|cur| cur.eq_ignore_ascii_case(desired))
+            && let Some(new_output) = state.find_output_by_name(desired)
+        {
+            let saved_tabs = renderer.tabs();
+            let ui_scale_now = cfg_now.overlay.ui_scale;
+            drop(renderer);
+            match build_layer_and_renderer(
+                &conn,
+                &qh,
+                &layer_shell,
+                &instance,
+                &mut event_queue,
+                &mut state,
+                Some(&new_output),
+                exit_flag,
+                ui_scale_now,
+            ) {
+                Ok(Some(mut new_renderer)) => {
+                    new_renderer.set_tabs(saved_tabs);
+                    renderer = new_renderer;
+                    let resolved = state
+                        .current_entered_output_name()
+                        .unwrap_or_else(|| desired.to_owned());
+                    println!("[wayland] re-anchored overlay to output {resolved}");
+                    anchored_output_name = Some(resolved.clone());
+                    store.update(|s| s.active_monitor_name = Some(resolved));
+                    next_egui_repaint = Some(Instant::now());
+                }
+                Ok(None) => return Ok(()),
+                Err(err) => {
+                    return Err(format!(
+                        "Wayland monitor re-anchor to {desired} failed: {err}"
+                    ));
+                }
+            }
+        }
 
         if state.close_edit_requested {
             state.close_edit_requested = false;
@@ -1443,10 +1939,8 @@ pub(crate) fn run_wayland_overlay(
 
         let snap = store.load();
         state.ui_scale = config_store.load().overlay.ui_scale.clamp(0.75, 2.0);
-        // Never keep keyboard/mouse capture while hidden (capture or Alt+H/SIGHUP).
         let effective_edit_mode = snap.edit_mode && snap.overlay_visible && !snap.capture_hidden;
         if state.applied_edit_mode != Some(effective_edit_mode) {
-            // Apply focus/input-region transitions immediately without waiting for the next vblank.
             state.sync_input_mode(&conn, effective_edit_mode);
             state.needs_redraw = true;
         }
@@ -1460,7 +1954,6 @@ pub(crate) fn run_wayland_overlay(
         if has_pending_work && state.frame_pacer.can_present(now) {
             repaint_flag.store(false, Ordering::Release);
             state.needs_redraw = false;
-            // Sync Wayland input region & keyboard interactivity BEFORE presenting the frame.
             state.sync_input_mode(&conn, effective_edit_mode);
 
             let scale_u32 = u32::try_from(state.scale_factor.max(1)).unwrap_or(1);
@@ -1469,8 +1962,6 @@ pub(crate) fn run_wayland_overlay(
                 state.height.saturating_mul(scale_u32),
             );
 
-            // Arm a `wl_surface.frame` callback BEFORE `frame.present()` so Vulkan's surface
-            // commit registers vblank pacing atomically with the new buffer.
             if state.frame_pacer.should_request_callback() {
                 if let Some(ls) = &state.layer_surface {
                     let surf = ls.wl_surface();
@@ -1519,15 +2010,12 @@ pub(crate) fn run_wayland_overlay(
                 }
                 Err(err) => {
                     state.frame_pacer.note_present_skipped();
-                    // Transient DPMS / hyprlock / output hotplug surface errors must not crash the overlay.
                     eprintln!("[wayland] transient render error (retrying): {err}");
                     next_egui_repaint = Some(Instant::now() + Duration::from_millis(200));
                 }
             }
         }
 
-        // 2. Non-blocking poll on Wayland socket so background updates, 8111 telemetry,
-        //    SSE events, SIGUSR1, frame callbacks, key repeat, and Ctrl+C wake promptly.
         let _ = conn.flush();
         let max_sleep_ms: u128 = if effective_edit_mode || snap.in_battle {
             16
@@ -1565,8 +2053,6 @@ pub(crate) fn run_wayland_overlay(
             timeout_ms = 0;
         }
 
-        // If `prepare_read()` returns `None`, events are ALREADY queued in memory — dispatch
-        // immediately on the next loop iteration instead of sleeping!
         if let Some(guard) = event_queue.prepare_read() {
             if poll_fd_readable(wayland_fd, timeout_ms) {
                 let _ = guard.read();
@@ -1583,6 +2069,59 @@ pub(crate) fn run_wayland_overlay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hyprland_monitor_parser_picks_real_war_thunder_over_browser_and_launcher() {
+        let monitors = br#"[
+            {"id": 0, "name": "HDMI-A-1", "activeWorkspace": {"id": 2}},
+            {"id": 1, "name": "DP-1", "activeWorkspace": {"id": 1}}
+        ]"#;
+        let clients = br#"[
+            {"mapped": true, "hidden": false, "size": [1920, 1080], "monitor": 0, "class": "firefox", "initialClass": "firefox", "title": "War Thunder Wiki - Mozilla Firefox", "pid": 100, "focusHistoryID": 1, "workspace": {"id": 2}},
+            {"mapped": true, "hidden": false, "size": [900, 600], "monitor": 0, "class": "launcher", "initialClass": "launcher", "title": "War Thunder", "pid": 101, "focusHistoryID": 2, "workspace": {"id": 2}},
+            {"mapped": true, "hidden": false, "size": [2560, 1440], "monitor": 1, "class": "aces", "initialClass": "aces", "title": "War Thunder", "pid": 200, "focusHistoryID": 0, "workspace": {"id": 1}}
+        ]"#;
+        let active =
+            br#"{"class": "aces", "initialClass": "aces", "title": "War Thunder", "pid": 200}"#;
+
+        let parsed = parse_hyprland_wt_state(clients, monitors, Some(active), |pid| match pid {
+            200 => Some(true),
+            100 | 101 => Some(false),
+            _ => None,
+        });
+        assert_eq!(parsed.wt_monitor_name.as_deref(), Some("DP-1"));
+        assert_eq!(parsed.wt_focused, Some(true));
+    }
+
+    #[test]
+    fn sway_and_niri_monitor_parsers_locate_war_thunder_output() {
+        let sway_tree = br#"{
+            "type": "root",
+            "nodes": [
+                {"type": "output", "name": "HDMI-A-1", "nodes": [
+                    {"type": "con", "app_id": "firefox", "name": "War Thunder - YouTube", "focused": false, "visible": true, "pid": 10}
+                ]},
+                {"type": "output", "name": "DP-2", "nodes": [
+                    {"type": "con", "app_id": "steam_app_236390", "name": "War Thunder", "focused": true, "visible": true, "pid": 20}
+                ]}
+            ]
+        }"#;
+        let sway = parse_sway_wt_state(sway_tree, |pid| Some(pid == 20));
+        assert_eq!(sway.wt_monitor_name.as_deref(), Some("DP-2"));
+        assert_eq!(sway.wt_focused, Some(true));
+
+        let niri_windows = br#"[
+            {"app_id": "discord", "title": "War Thunder - Discord", "pid": 30, "workspace_id": 1, "is_focused": false},
+            {"app_id": "aces", "title": "War Thunder", "pid": 40, "workspace_id": 2, "is_focused": true}
+        ]"#;
+        let niri_workspaces = br#"[
+            {"id": 1, "output": "HDMI-A-1", "is_active": true},
+            {"id": 2, "output": "DP-3", "is_active": true}
+        ]"#;
+        let niri = parse_niri_wt_state(niri_windows, niri_workspaces, |pid| Some(pid == 40));
+        assert_eq!(niri.wt_monitor_name.as_deref(), Some("DP-3"));
+        assert_eq!(niri.wt_focused, Some(true));
+    }
 
     #[test]
     fn edit_focus_handoff_acquires_exclusive_then_downgrades_on_keyboard_enter() {
@@ -1663,17 +2202,14 @@ mod tests {
         assert!(!pacer.can_present(t0 + Duration::from_millis(5)));
         assert!(!pacer.should_request_callback());
 
-        // Compositor vblank frame callback immediately unlocks the next present.
         pacer.note_frame_done();
         assert!(pacer.can_present(t0 + Duration::from_millis(7)));
         assert!(pacer.should_request_callback());
 
-        // Fallback timeout unlocks occluded/DPMS-off surfaces without re-arming duplicate callbacks.
         pacer.note_callback_armed(t0);
         assert!(pacer.can_present(t0 + FRAME_CALLBACK_FALLBACK_TIMEOUT));
         assert!(!pacer.should_request_callback());
 
-        // Skipped present (e.g. SurfaceError::Timeout) unlocks immediately.
         pacer.note_present_started(t0 + FRAME_CALLBACK_FALLBACK_TIMEOUT);
         pacer.note_present_skipped();
         assert!(pacer.can_present(t0 + FRAME_CALLBACK_FALLBACK_TIMEOUT));

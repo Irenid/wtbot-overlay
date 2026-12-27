@@ -1,8 +1,11 @@
 //! Linux X11 transparent ARGB + `XShape` click-through overlay host (`winit` + `x11rb`).
 //!
-//! Includes passive `_NET_ACTIVE_WINDOW` focus tracking for `hide_when_unfocused`,
-//! passive `XQueryKeymap` global hotkeys (`Alt+O`, `Alt+H`, `F9`, `Esc`) and `Tab`
-//! hold detection, EWMH overlay hints, and native clipboard/cursor handling via `egui_winit`.
+//! Includes:
+//! - strict `_NET_ACTIVE_WINDOW` + `_NET_WM_PID` focus tracking for `hide_when_unfocused`;
+//! - dynamic `_NET_CLIENT_LIST` War Thunder window tracking so the overlay always snaps directly
+//!   onto War Thunder's monitor/viewport across multi-monitor setups (or onto an explicit monitor
+//!   selected in Settings);
+//! - passive `XQueryKeymap` global hotkeys (`Alt+O`, `Alt+H`, `F9`, `Esc`) and `Tab` hold detection.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,9 +14,10 @@ use std::time::{Duration, Instant};
 use overlay_core::config::ConfigStore;
 use overlay_core::permissions::Capability;
 use overlay_core::protocol::ScoutState;
-use overlay_core::state::StateStore;
+use overlay_core::state::{MonitorChoice, StateStore};
 use tokio::sync::mpsc;
 use winit::application::ApplicationHandler;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -21,11 +25,11 @@ use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::shape::{self, SK, SO};
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ClipOrdering, ConnectionExt as _, PropMode, Rectangle,
+    Atom, AtomEnum, ClipOrdering, ConnectionExt as _, MapState, PropMode, Rectangle,
 };
 use x11rb::rust_connection::RustConnection;
 
-use crate::platform::is_war_thunder_window_name;
+use crate::platform::wt_detect;
 use crate::ui::OverlayRenderer;
 use crate::ui::edit_mode::UiAction;
 
@@ -85,7 +89,6 @@ impl X11Keycodes {
             let Some(kc) = min_kc.checked_add(u8::try_from(idx).unwrap_or(u8::MAX)) else {
                 break;
             };
-            // Check base + shifted columns so Latin/Cyrillic secondary groups still match `o`/`h`.
             for &sym in chunk.iter().take(4) {
                 match sym {
                     XK_TAB => push_unique(&mut codes.tab, kc),
@@ -118,11 +121,23 @@ fn any_keycode_down(keymap: &[u8; 32], codes: &[u8]) -> bool {
     })
 }
 
+#[derive(Debug, Clone)]
+struct X11MonitorInfo {
+    name: String,
+    label: String,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
 struct X11Helper {
     conn: RustConnection,
     root: u32,
     xwin: u32,
     atom_active_window: Atom,
+    atom_client_list: Option<Atom>,
+    atom_wm_pid: Option<Atom>,
     atom_net_wm_name: Atom,
     atom_utf8_string: Atom,
     keycodes: X11Keycodes,
@@ -133,6 +148,8 @@ impl X11Helper {
         let (conn, screen_num) = x11rb::connect(None).ok()?;
         let root = conn.setup().roots.get(screen_num)?.root;
         let atom_active_window = intern_atom(&conn, b"_NET_ACTIVE_WINDOW")?;
+        let atom_client_list = intern_atom(&conn, b"_NET_CLIENT_LIST");
+        let atom_wm_pid = intern_atom(&conn, b"_NET_WM_PID");
         let atom_net_wm_name = intern_atom(&conn, b"_NET_WM_NAME")?;
         let atom_utf8_string = intern_atom(&conn, b"UTF8_STRING")?;
         let keycodes = X11Keycodes::load(&conn);
@@ -170,10 +187,66 @@ impl X11Helper {
             root,
             xwin,
             atom_active_window,
+            atom_client_list,
+            atom_wm_pid,
             atom_net_wm_name,
             atom_utf8_string,
             keycodes,
         })
+    }
+
+    fn window_wt_score(&self, win: u32) -> u8 {
+        if win == 0 || win == self.xwin {
+            return 0;
+        }
+        let pid = self.atom_wm_pid.and_then(|atom| {
+            self.conn
+                .get_property(false, win, atom, AtomEnum::CARDINAL, 0, 1)
+                .ok()?
+                .reply()
+                .ok()?
+                .value32()?
+                .next()
+                .filter(|&p| p > 0)
+        });
+        let class_parts: Vec<String> = self
+            .conn
+            .get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 128)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| {
+                r.value
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s).into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let instance_cls = class_parts.first().map_or("", String::as_str);
+        let wm_cls = class_parts.get(1).map_or(instance_cls, String::as_str);
+        let title_str = self
+            .conn
+            .get_property(
+                false,
+                win,
+                self.atom_net_wm_name,
+                self.atom_utf8_string,
+                0,
+                128,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .filter(|r| !r.value.is_empty())
+            .or_else(|| {
+                self.conn
+                    .get_property(false, win, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 128)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+            })
+            .map(|r| String::from_utf8_lossy(&r.value).into_owned())
+            .unwrap_or_default();
+
+        wt_detect::score_linux_window(wm_cls, instance_cls, &title_str, pid)
     }
 
     fn is_war_thunder_active(&self) -> Option<bool> {
@@ -194,56 +267,83 @@ impl X11Helper {
         if active_win == 0 {
             return Some(false);
         }
-        let class_str = self
+        Some(self.window_wt_score(active_win) > 0)
+    }
+
+    /// Locates War Thunder's visible X11 window and returns its root-relative `(x, y, width, height)`.
+    fn find_war_thunder_rect(&self) -> Option<(i32, i32, u32, u32)> {
+        type X11Candidate = (u8, bool, u64, (i32, i32, u32, u32));
+        let list_atom = self.atom_client_list?;
+        let reply = self
+            .conn
+            .get_property(false, self.root, list_atom, AtomEnum::WINDOW, 0, 512)
+            .ok()?
+            .reply()
+            .ok()?;
+        let active_win = self
             .conn
             .get_property(
                 false,
-                active_win,
-                AtomEnum::WM_CLASS,
-                AtomEnum::STRING,
+                self.root,
+                self.atom_active_window,
+                AtomEnum::WINDOW,
                 0,
-                128,
+                1,
             )
             .ok()
             .and_then(|c| c.reply().ok())
-            .map(|r| {
-                r.value
-                    .split(|&b| b == 0)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| String::from_utf8_lossy(s).into_owned())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .unwrap_or_default();
-        let title_str = self
-            .conn
-            .get_property(
-                false,
-                active_win,
-                self.atom_net_wm_name,
-                self.atom_utf8_string,
-                0,
-                128,
-            )
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .filter(|r| !r.value.is_empty())
-            .or_else(|| {
-                self.conn
-                    .get_property(
-                        false,
-                        active_win,
-                        AtomEnum::WM_NAME,
-                        AtomEnum::STRING,
-                        0,
-                        128,
-                    )
-                    .ok()
-                    .and_then(|c| c.reply().ok())
-            })
-            .map(|r| String::from_utf8_lossy(&r.value).into_owned())
-            .unwrap_or_default();
-        Some(is_war_thunder_window_name(&class_str, &title_str))
+            .and_then(|r| r.value32().and_then(|mut it| it.next()));
+
+        let mut best: Option<X11Candidate> = None;
+        for win in reply.value32()? {
+            let score = self.window_wt_score(win);
+            if score == 0 {
+                continue;
+            }
+            let Ok(attrs) = self
+                .conn
+                .get_window_attributes(win)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .ok_or(())
+            else {
+                continue;
+            };
+            if attrs.map_state != MapState::VIEWABLE {
+                continue;
+            }
+            let Ok(geom) = self
+                .conn
+                .get_geometry(win)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .ok_or(())
+            else {
+                continue;
+            };
+            let w = u32::from(geom.width);
+            let h = u32::from(geom.height);
+            if w < 320 || h < 240 {
+                continue;
+            }
+            let Ok(coords) = self
+                .conn
+                .translate_coordinates(win, self.root, 0, 0)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .ok_or(())
+            else {
+                continue;
+            };
+            let rect = (i32::from(coords.dst_x), i32::from(coords.dst_y), w, h);
+            let is_active = active_win == Some(win);
+            let area = u64::from(w) * u64::from(h);
+            let candidate = (score, is_active, area, rect);
+            if best.is_none_or(|b| (candidate.0, candidate.1, candidate.2) > (b.0, b.1, b.2)) {
+                best = Some(candidate);
+            }
+        }
+        best.map(|(_, _, _, rect)| rect)
     }
 
     fn query_keymap(&self) -> Option<[u8; 32]> {
@@ -283,6 +383,45 @@ fn intern_atom(conn: &RustConnection, name: &[u8]) -> Option<Atom> {
         .map(|r| r.atom)
 }
 
+fn collect_x11_monitors(event_loop: &ActiveEventLoop) -> Vec<X11MonitorInfo> {
+    let mut list = Vec::new();
+    for (idx, mon) in event_loop.available_monitors().enumerate() {
+        let pos = mon.position();
+        let size = mon.size();
+        let name = mon
+            .name()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| format!("Monitor-{}", idx + 1));
+        let label = format!("{name} ({}x{})", size.width, size.height);
+        list.push(X11MonitorInfo {
+            name,
+            label,
+            x: pos.x,
+            y: pos.y,
+            width: size.width,
+            height: size.height,
+        });
+    }
+    list.sort_by(|a, b| a.name.cmp(&b.name));
+    list
+}
+
+fn monitor_name_for_rect(
+    monitors: &[X11MonitorInfo],
+    rect: (i32, i32, u32, u32),
+) -> Option<String> {
+    let cx = rect.0 + i32::try_from(rect.2 / 2).unwrap_or(0);
+    let cy = rect.1 + i32::try_from(rect.3 / 2).unwrap_or(0);
+    monitors
+        .iter()
+        .find(|m| {
+            let right = m.x + i32::try_from(m.width).unwrap_or(i32::MAX);
+            let bottom = m.y + i32::try_from(m.height).unwrap_or(i32::MAX);
+            cx >= m.x && cx < right && cy >= m.y && cy < bottom
+        })
+        .map(|m| m.name.clone())
+}
+
 struct X11OverlayApp {
     config_store: Arc<ConfigStore>,
     store: Arc<StateStore>,
@@ -293,11 +432,14 @@ struct X11OverlayApp {
     max_duration: Option<Duration>,
     started: Instant,
     last_poll: Instant,
+    last_geom_poll: Instant,
     // Drop GPU renderer & egui state BEFORE the X11 window handle.
     renderer: Option<OverlayRenderer>,
     egui_winit: Option<egui_winit::State>,
     window: Option<Arc<Window>>,
     x11: Option<X11Helper>,
+    monitors: Vec<X11MonitorInfo>,
+    last_applied_rect: Option<(i32, i32, u32, u32)>,
     last_shape_state: Option<(bool, u32, u32)>,
     next_egui_repaint: Option<Instant>,
     prev_alt_o: bool,
@@ -327,6 +469,65 @@ impl X11OverlayApp {
         }
     }
 
+    fn sync_monitor_and_geometry(&mut self, event_loop: &ActiveEventLoop) {
+        self.monitors = collect_x11_monitors(event_loop);
+        let choices: Vec<MonitorChoice> = self
+            .monitors
+            .iter()
+            .map(|m| MonitorChoice {
+                name: m.name.clone(),
+                label: m.label.clone(),
+            })
+            .collect();
+
+        let cfg = self.config_store.load();
+        let wt_rect = self.x11.as_ref().and_then(X11Helper::find_war_thunder_rect);
+        let wt_mon = wt_rect.and_then(|r| monitor_name_for_rect(&self.monitors, r));
+
+        let trimmed = cfg.overlay.monitor.trim();
+        let (target_rect, active_mon) = if !trimmed.is_empty()
+            && let Some(mon) = self
+                .monitors
+                .iter()
+                .find(|m| m.name.eq_ignore_ascii_case(trimmed))
+        {
+            (
+                Some((mon.x, mon.y, mon.width, mon.height)),
+                Some(mon.name.clone()),
+            )
+        } else if let Some(r) = wt_rect {
+            (Some(r), wt_mon.clone())
+        } else {
+            (
+                None,
+                self.last_applied_rect
+                    .and_then(|r| monitor_name_for_rect(&self.monitors, r)),
+            )
+        };
+
+        let cur = self.store.load();
+        if cur.available_monitors != choices
+            || cur.active_monitor_name != active_mon
+            || cur.wt_monitor_name != wt_mon
+        {
+            self.store.update(|s| {
+                s.available_monitors = choices;
+                s.active_monitor_name = active_mon;
+                s.wt_monitor_name = wt_mon;
+            });
+        }
+
+        if let Some(rect) = target_rect
+            && self.last_applied_rect != Some(rect)
+            && let Some(win) = self.window.as_ref()
+        {
+            win.set_outer_position(PhysicalPosition::new(rect.0, rect.1));
+            let _ = win.request_inner_size(PhysicalSize::new(rect.2, rect.3));
+            self.last_applied_rect = Some(rect);
+            self.repaint_flag.store(true, Ordering::Release);
+        }
+    }
+
     fn poll_x11_focus_and_keys(&mut self) {
         let Some(x11) = self.x11.as_ref() else {
             return;
@@ -347,7 +548,16 @@ impl X11OverlayApp {
 
         let alt_o = alt && !ctrl && any_keycode_down(&keymap, &x11.keycodes.key_o);
         if alt_o && !self.prev_alt_o {
-            self.store.update(|s| s.edit_mode = !s.edit_mode);
+            let opening = !self.store.load().edit_mode;
+            self.store.update(|s| {
+                s.edit_mode = opening;
+                if opening {
+                    s.overlay_visible = true;
+                }
+            });
+            if !opening {
+                let _ = self.action_tx.try_send(UiAction::CloseEditMode);
+            }
             self.repaint_flag.store(true, Ordering::Release);
         }
         self.prev_alt_o = alt_o;
@@ -374,6 +584,7 @@ impl X11OverlayApp {
         let esc = any_keycode_down(&keymap, &x11.keycodes.escape);
         if esc && !self.prev_esc && self.store.load().edit_mode {
             self.store.update(|s| s.edit_mode = false);
+            let _ = self.action_tx.try_send(UiAction::CloseEditMode);
             self.repaint_flag.store(true, Ordering::Release);
         }
         self.prev_esc = esc;
@@ -400,18 +611,33 @@ impl ApplicationHandler for X11OverlayApp {
         if self.window.is_some() {
             return;
         }
+        self.monitors = collect_x11_monitors(event_loop);
+        let cfg = self.config_store.load();
+        let configured_mon = cfg.overlay.monitor.trim();
+
         let mut attrs = WindowAttributes::default()
             .with_title("wtbot-overlay")
             .with_decorations(false)
             .with_transparent(true)
             .with_window_level(WindowLevel::AlwaysOnTop);
-        if let Some(monitor) = event_loop.primary_monitor() {
+
+        if !configured_mon.is_empty()
+            && let Some(mon) = self
+                .monitors
+                .iter()
+                .find(|m| m.name.eq_ignore_ascii_case(configured_mon))
+        {
+            attrs = attrs
+                .with_position(PhysicalPosition::new(mon.x, mon.y))
+                .with_inner_size(PhysicalSize::new(mon.width, mon.height));
+        } else if let Some(monitor) = event_loop.primary_monitor() {
             attrs = attrs
                 .with_position(monitor.position())
                 .with_inner_size(monitor.size());
         } else {
             attrs = attrs.with_maximized(true);
         }
+
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(err) => {
@@ -475,6 +701,7 @@ impl ApplicationHandler for X11OverlayApp {
         self.window = Some(window);
         self.renderer = Some(renderer);
         self.egui_winit = Some(egui_state);
+        self.sync_monitor_and_geometry(event_loop);
         let snap = self.store.load();
         let interactive = snap.edit_mode && snap.overlay_visible && !snap.capture_hidden;
         self.sync_click_through(interactive, size.width, size.height);
@@ -526,6 +753,7 @@ impl ApplicationHandler for X11OverlayApp {
                     for action in frame.actions {
                         if matches!(action, UiAction::CloseEditMode) {
                             self.store.update(|s| s.edit_mode = false);
+                            let _ = self.action_tx.try_send(UiAction::CloseEditMode);
                             closed_edit = true;
                         } else {
                             let _ = self.action_tx.try_send(action);
@@ -558,6 +786,10 @@ impl ApplicationHandler for X11OverlayApp {
         if self.last_poll.elapsed() >= Duration::from_millis(35) {
             self.last_poll = Instant::now();
             self.poll_x11_focus_and_keys();
+        }
+        if self.last_geom_poll.elapsed() >= Duration::from_millis(350) {
+            self.last_geom_poll = Instant::now();
+            self.sync_monitor_and_geometry(event_loop);
         }
         let due = self.next_egui_repaint.is_some_and(|t| Instant::now() >= t);
         if (self.repaint_flag.swap(false, Ordering::AcqRel) || due)
@@ -601,10 +833,13 @@ pub(crate) fn run_x11_overlay(
         max_duration,
         started: Instant::now(),
         last_poll: Instant::now(),
+        last_geom_poll: Instant::now(),
         window: None,
         renderer: None,
         egui_winit: None,
         x11: None,
+        monitors: Vec::new(),
+        last_applied_rect: None,
         last_shape_state: None,
         next_egui_repaint: None,
         prev_alt_o: false,

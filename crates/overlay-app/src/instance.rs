@@ -1,28 +1,57 @@
-//! Single-instance local IPC guard so re-launching `wtbot-overlay` opens Settings
-//! in the already-running instance instead of spawning a duplicate overlay.
+//! Single-instance local loopback IPC guards for both the Overlay GUI (`.instance`)
+//! and the background War Thunder watcher (`.watcher.instance`).
+//!
+//! Keeping GUI and Watcher on separate instance files guarantees:
+//! - re-launching `wtbot-overlay` opens Settings in the running GUI instead of duplicating it;
+//! - duplicate OS login triggers (`systemd --user` + XDG autostart) deduplicate silently via `PING`;
+//! - post-update relaunches (`--after-update`) wait for the old instance to tear down rather than
+//!   accidentally signalling the dying process and exiting!
 
 use std::fs;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use overlay_core::state::StateStore;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader as AsyncBufReader};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-const INSTANCE_FILE_NAME: &str = ".instance";
-const CMD_OPEN_EDIT: &str = "OPEN_EDIT";
+const GUI_INSTANCE_FILE_NAME: &str = ".instance";
+const WATCHER_INSTANCE_FILE_NAME: &str = ".watcher.instance";
 
-/// Resolves the per-config instance lock/IPC file path.
-pub(crate) fn instance_file_path(config_path: &Path) -> PathBuf {
+const CMD_OPEN_EDIT: &str = "OPEN_EDIT";
+const CMD_PING: &str = "PING";
+const CMD_STOP: &str = "STOP";
+const CMD_SHUTDOWN_IF_IDLE: &str = "SHUTDOWN_IF_IDLE";
+const CMD_RELAUNCH_UPDATED: &str = "RELAUNCH_UPDATED";
+
+/// Which singleton role a local `.instance` file represents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InstanceKind {
+    Gui,
+    Watcher,
+}
+
+impl InstanceKind {
+    const fn file_name(self) -> &'static str {
+        match self {
+            Self::Gui => GUI_INSTANCE_FILE_NAME,
+            Self::Watcher => WATCHER_INSTANCE_FILE_NAME,
+        }
+    }
+}
+
+/// Resolves the per-config instance lock/IPC file path for `kind`.
+pub(crate) fn instance_file_path(config_path: &Path, kind: InstanceKind) -> PathBuf {
     let dir = config_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map_or_else(std::env::temp_dir, Path::to_path_buf);
-    dir.join(INSTANCE_FILE_NAME)
+    dir.join(kind.file_name())
 }
 
 fn generate_token() -> String {
@@ -43,36 +72,75 @@ fn parse_instance_file(content: &str) -> Option<(u16, String)> {
     Some((port, token))
 }
 
-/// Attempts to signal an already-running `wtbot-overlay` instance to open its Settings panel.
-///
-/// Returns `true` when an active instance acknowledged the request, meaning this new
-/// process should exit cleanly instead of spawning a duplicate overlay.
-pub(crate) fn try_activate_existing(config_path: &Path) -> bool {
-    let path = instance_file_path(config_path);
-    let Ok(content) = fs::read_to_string(&path) else {
-        return false;
-    };
-    let Some((port, token)) = parse_instance_file(&content) else {
-        return false;
-    };
+fn send_instance_command(config_path: &Path, kind: InstanceKind, cmd: &str) -> Option<String> {
+    let path = instance_file_path(config_path, kind);
+    let content = fs::read_to_string(&path).ok()?;
+    let (port, token) = parse_instance_file(&content)?;
 
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
-    if writeln!(stream, "{CMD_OPEN_EDIT} {token}").is_err() {
-        return false;
-    }
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(350)));
+    writeln!(stream, "{cmd} {token}").ok()?;
     let _ = stream.flush();
 
     let mut line = String::new();
     let mut reader = BufReader::new(stream);
-    reader.read_line(&mut line).is_ok() && line.trim() == "OK"
+    reader.read_line(&mut line).ok()?;
+    Some(line.trim().to_owned())
 }
 
-/// RAII guard that removes `.instance` when the primary overlay process exits.
+/// Attempts to signal an already-running GUI `wtbot-overlay` instance to open its Settings panel.
+///
+/// Returns `true` when an active GUI instance acknowledged the request, meaning this new
+/// process should exit cleanly instead of spawning a duplicate overlay.
+pub(crate) fn try_activate_existing(config_path: &Path) -> bool {
+    send_instance_command(config_path, InstanceKind::Gui, CMD_OPEN_EDIT)
+        .is_some_and(|reply| reply == "OK")
+}
+
+/// Checks whether a live instance of `kind` is currently responding without side effects.
+pub(crate) fn is_instance_running(config_path: &Path, kind: InstanceKind) -> bool {
+    send_instance_command(config_path, kind, CMD_PING)
+        .is_some_and(|reply| reply == "OK" || reply.starts_with("OK "))
+}
+
+/// Signals a running instance (`Gui` or `Watcher`) to exit cleanly.
+pub(crate) fn request_stop_instance(config_path: &Path, kind: InstanceKind) -> bool {
+    send_instance_command(config_path, kind, CMD_STOP).is_some_and(|reply| reply == "OK")
+}
+
+/// Signals a managed GUI instance to close when War Thunder exits (respecting open Settings).
+pub(crate) fn request_gui_shutdown_if_idle(config_path: &Path) -> bool {
+    send_instance_command(config_path, InstanceKind::Gui, CMD_SHUTDOWN_IF_IDLE)
+        .is_some_and(|reply| reply == "OK" || reply == "DEFERRED")
+}
+
+/// Signals the running background watcher to reload itself on the newly updated binary.
+pub(crate) fn request_watcher_relaunch_updated(config_path: &Path) -> bool {
+    send_instance_command(config_path, InstanceKind::Watcher, CMD_RELAUNCH_UPDATED)
+        .is_some_and(|reply| reply == "OK")
+}
+
+/// Waits briefly after a self-update relaunch (`--after-update`) for the previous instance of
+/// `kind` to finish closing its TCP listener and deleting its `.instance` file.
+///
+/// Never exits the newly updated process even if the previous instance took a moment to tear down.
+pub(crate) fn wait_for_previous_instance_exit(
+    config_path: &Path,
+    kind: InstanceKind,
+    max_wait: Duration,
+) {
+    let deadline = Instant::now() + max_wait;
+    while Instant::now() < deadline {
+        if !is_instance_running(config_path, kind) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// RAII guard that removes its `.instance` file when the owning process exits.
 pub(crate) struct InstanceGuard {
     path: PathBuf,
     expected_token: String,
@@ -88,23 +156,26 @@ impl Drop for InstanceGuard {
     }
 }
 
-/// Starts a loopback IPC listener so subsequent launches of `wtbot-overlay` pop open
-/// Settings (`edit_mode = true`, `overlay_visible = true`) in this running instance.
-pub(crate) async fn start_instance_server(
+/// Starts the GUI loopback IPC listener so subsequent launches of `wtbot-overlay` pop open
+/// Settings (`edit_mode = true`, `overlay_visible = true`), and the watcher can query or
+/// gracefully close an idle auto-launched GUI when War Thunder exits.
+pub(crate) async fn start_gui_instance_server(
     config_path: &Path,
     store: Arc<StateStore>,
     on_repaint: Arc<dyn Fn() + Send + Sync>,
+    exit_flag: Arc<AtomicBool>,
+    pending_idle_close: Arc<AtomicBool>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Option<InstanceGuard> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.ok()?;
     let port = listener.local_addr().ok()?.port();
     let token = generate_token();
-    let path = instance_file_path(config_path);
+    let path = instance_file_path(config_path, InstanceKind::Gui);
 
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let payload = format!("{port} {token}\n");
+    let payload = format!("{port} {token} gui\n");
     if fs::write(&path, payload).is_err() {
         return None;
     }
@@ -124,19 +195,126 @@ pub(crate) async fn start_instance_server(
                     let expected = token.clone();
                     let st = store.clone();
                     let repaint = on_repaint.clone();
+                    let exit = exit_flag.clone();
+                    let idle_close = pending_idle_close.clone();
                     tokio::spawn(async move {
                         let (reader, mut writer) = stream.into_split();
                         let mut line = String::new();
                         let mut buf = AsyncBufReader::new(reader);
                         if tokio::time::timeout(Duration::from_millis(300), buf.read_line(&mut line)).await.is_ok() {
                             let mut parts = line.split_whitespace();
-                            if parts.next() == Some(CMD_OPEN_EDIT) && parts.next() == Some(expected.as_str()) {
-                                st.update(|s| {
-                                    s.overlay_visible = true;
-                                    s.edit_mode = true;
-                                });
-                                repaint();
-                                let _ = writer.write_all(b"OK\n").await;
+                            let cmd = parts.next();
+                            let tok = parts.next();
+                            if tok != Some(expected.as_str()) {
+                                return;
+                            }
+                            match cmd {
+                                Some(CMD_OPEN_EDIT) => {
+                                    idle_close.store(false, Ordering::Release);
+                                    st.update(|s| {
+                                        s.overlay_visible = true;
+                                        s.edit_mode = true;
+                                    });
+                                    repaint();
+                                    let _ = writer.write_all(b"OK\n").await;
+                                }
+                                Some(CMD_PING) => {
+                                    let _ = writer.write_all(b"OK gui\n").await;
+                                }
+                                Some(CMD_STOP) => {
+                                    exit.store(true, Ordering::Release);
+                                    repaint();
+                                    let _ = writer.write_all(b"OK\n").await;
+                                }
+                                Some(CMD_SHUTDOWN_IF_IDLE) => {
+                                    if st.load().edit_mode {
+                                        idle_close.store(true, Ordering::Release);
+                                        let _ = writer.write_all(b"DEFERRED\n").await;
+                                    } else {
+                                        exit.store(true, Ordering::Release);
+                                        repaint();
+                                        let _ = writer.write_all(b"OK\n").await;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    Some(InstanceGuard {
+        path,
+        expected_token,
+    })
+}
+
+/// Control commands received by the `--watch-game` background watcher over `.watcher.instance`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WatcherCommand {
+    Stop,
+    RelaunchUpdated,
+}
+
+/// Starts the background watcher loopback IPC listener (`.watcher.instance`).
+pub(crate) async fn start_watcher_instance_server(
+    config_path: &Path,
+    cmd_tx: tokio::sync::mpsc::Sender<WatcherCommand>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Option<InstanceGuard> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.ok()?;
+    let port = listener.local_addr().ok()?.port();
+    let token = generate_token();
+    let path = instance_file_path(config_path, InstanceKind::Watcher);
+
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let payload = format!("{port} {token} watcher\n");
+    if fs::write(&path, payload).is_err() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+
+    let expected_token = token.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { continue };
+                    let expected = token.clone();
+                    let tx = cmd_tx.clone();
+                    tokio::spawn(async move {
+                        let (reader, mut writer) = stream.into_split();
+                        let mut line = String::new();
+                        let mut buf = AsyncBufReader::new(reader);
+                        if tokio::time::timeout(Duration::from_millis(300), buf.read_line(&mut line)).await.is_ok() {
+                            let mut parts = line.split_whitespace();
+                            let cmd = parts.next();
+                            let tok = parts.next();
+                            if tok != Some(expected.as_str()) {
+                                return;
+                            }
+                            match cmd {
+                                Some(CMD_PING) => {
+                                    let _ = writer.write_all(b"OK watcher\n").await;
+                                }
+                                Some(CMD_STOP) => {
+                                    let _ = tx.try_send(WatcherCommand::Stop);
+                                    let _ = writer.write_all(b"OK\n").await;
+                                }
+                                Some(CMD_RELAUNCH_UPDATED) => {
+                                    let _ = tx.try_send(WatcherCommand::RelaunchUpdated);
+                                    let _ = writer.write_all(b"OK\n").await;
+                                }
+                                _ => {}
                             }
                         }
                     });
@@ -156,12 +334,85 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_valid_instance_record() {
+    fn parses_valid_instance_record_with_or_without_role() {
         assert_eq!(
             parse_instance_file("42315 deadbeef\n"),
             Some((42315, "deadbeef".to_owned()))
         );
+        assert_eq!(
+            parse_instance_file("42315 deadbeef watcher\n"),
+            Some((42315, "deadbeef".to_owned()))
+        );
         assert!(parse_instance_file("0 deadbeef").is_none());
         assert!(parse_instance_file("notaport token").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gui_instance_handoff_and_after_update_wait_are_race_free() {
+        let dir = std::env::temp_dir().join(format!(
+            "wtbot-overlay-instance-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let cfg_path = dir.join("config.toml");
+
+        let store = Arc::new(StateStore::default());
+        let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let exit_flag = Arc::new(AtomicBool::new(false));
+        let pending_idle = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = watch::channel(false);
+
+        let guard = start_gui_instance_server(
+            &cfg_path,
+            store.clone(),
+            repaint,
+            exit_flag.clone(),
+            pending_idle.clone(),
+            rx,
+        )
+        .await
+        .expect("start gui instance server");
+
+        assert!(is_instance_running(&cfg_path, InstanceKind::Gui));
+        assert!(!is_instance_running(&cfg_path, InstanceKind::Watcher));
+
+        // OPEN_EDIT opens edit_mode cleanly.
+        assert!(try_activate_existing(&cfg_path));
+        assert!(store.load().edit_mode);
+
+        // SHUTDOWN_IF_IDLE while edit_mode is true defers instead of closing Settings.
+        assert!(request_gui_shutdown_if_idle(&cfg_path));
+        assert!(pending_idle.load(Ordering::Acquire));
+        assert!(!exit_flag.load(Ordering::Acquire));
+
+        // Dropping guard + signalling shutdown simulates old process exiting before relaunch.
+        let cfg_clone = cfg_path.clone();
+        let waiter = tokio::task::spawn_blocking(move || {
+            wait_for_previous_instance_exit(&cfg_clone, InstanceKind::Gui, Duration::from_secs(2));
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        drop(guard);
+        let _ = tx.send(true);
+        waiter.await.expect("waiter finished");
+        assert!(!is_instance_running(&cfg_path, InstanceKind::Gui));
+
+        // Also verify separate watcher instance server handles PING, RELAUNCH_UPDATED, and STOP
+        // independently of GUI `.instance`.
+        let (w_tx, mut w_rx) = tokio::sync::mpsc::channel(4);
+        let (w_shut_tx, w_shut_rx) = watch::channel(false);
+        let w_guard = start_watcher_instance_server(&cfg_path, w_tx, w_shut_rx)
+            .await
+            .expect("start watcher server");
+        assert!(is_instance_running(&cfg_path, InstanceKind::Watcher));
+        assert!(!is_instance_running(&cfg_path, InstanceKind::Gui));
+        assert!(request_watcher_relaunch_updated(&cfg_path));
+        assert_eq!(w_rx.recv().await, Some(WatcherCommand::RelaunchUpdated));
+        assert!(request_stop_instance(&cfg_path, InstanceKind::Watcher));
+        assert_eq!(w_rx.recv().await, Some(WatcherCommand::Stop));
+        drop(w_guard);
+        let _ = w_shut_tx.send(true);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

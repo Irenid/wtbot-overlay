@@ -1,4 +1,4 @@
-//! Signed in-app self-updater (Ed25519 manifest + SHA-256 + `self-replace` / `APPIMAGE`).
+//! Signed in-app self-updater (Ed25519 manifest + SHA-256 + atomic replace + race-free relaunch).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,6 +15,10 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Embedded Ed25519 public verifying key (32 bytes lowercase hex) for official signed releases.
 pub const DEFAULT_RELEASE_PUBKEY_HEX: &str =
     "ed7e18a37f33cb6345a90c4c314eaee3c6d07dc05ea88896da0ac71c77a684f7";
+
+/// Windows `CreateProcessW` flag to spawn background/relaunched processes with no console flash.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Decodes a 64-character hex-encoded Ed25519 verifying key into raw 32 bytes.
 pub fn parse_ed25519_pubkey_hex(hex: &str) -> Option<[u8; 32]> {
@@ -199,11 +203,32 @@ pub fn is_install_dir_writable(exe_path: &Path) -> bool {
     }
 }
 
-/// Removes leftover `.old` files left behind by a Windows self-replace cycle.
+/// Removes leftover `.old` and stale `.new*` files left behind by a self-replace cycle.
 pub fn cleanup_old_binary() {
     if let Ok(exe) = resolve_replaceable_binary_path() {
-        let old = PathBuf::from(format!("{}.old", exe.display()));
-        let _ = fs::remove_file(old);
+        cleanup_old_binary_at(&exe);
+    }
+}
+
+/// Removes leftover `.old` and stale `.new*` staging files next to `exe_path`.
+pub fn cleanup_old_binary_at(exe_path: &Path) {
+    let old = PathBuf::from(format!("{}.old", exe_path.display()));
+    let _ = fs::remove_file(old);
+    let legacy_new = PathBuf::from(format!("{}.new", exe_path.display()));
+    let _ = fs::remove_file(legacy_new);
+
+    if let (Some(parent), Some(base_name)) = (
+        exe_path.parent(),
+        exe_path.file_name().and_then(|s| s.to_str()),
+    ) && let Ok(entries) = fs::read_dir(parent)
+    {
+        let staged_prefix = format!("{base_name}.new.");
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|n| n.starts_with(&staged_prefix)) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 }
 
@@ -215,6 +240,12 @@ pub fn github_manifest_urls(github_repo: &str) -> (String, String) {
         format!("{base}/manifest.json"),
         format!("{base}/manifest.json.sig"),
     )
+}
+
+/// Builds the human-readable GitHub Releases page URL for manual updates.
+pub fn github_releases_page_url(github_repo: &str) -> String {
+    let slug = github_repo.trim().trim_matches('/');
+    format!("https://github.com/{slug}/releases/latest")
 }
 
 /// Downloads and cryptographically verifies `manifest.json` from GitHub Releases.
@@ -255,7 +286,7 @@ pub async fn fetch_signed_manifest(
 pub async fn download_and_replace_binary(
     asset: &ReleaseTargetAsset,
     is_in_battle: impl Fn() -> bool + Send + 'static,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     if is_in_battle() {
         return Err("refusing to apply self-update during an active battle".to_owned());
     }
@@ -300,81 +331,160 @@ pub async fn download_and_replace_binary(
     }
 
     let payload = bytes.to_vec();
-    tokio::task::spawn_blocking(move || {
-        if is_in_battle() {
-            return Err("battle started before replace; update deferred until hangar".to_owned());
-        }
-        let staged = PathBuf::from(format!("{}.new", exe_path.display()));
-        fs::write(&staged, &payload)
-            .map_err(|err| format!("failed to write staged binary {}: {err}", staged.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Err(err) = fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)) {
-                let _ = fs::remove_file(&staged);
-                return Err(format!("failed to chmod staged binary: {err}"));
-            }
-        }
+    let replaced_path = exe_path.clone();
+    tokio::task::spawn_blocking(move || replace_binary_bytes(&exe_path, &payload, is_in_battle))
+        .await
+        .map_err(|err| format!("updater worker task failed: {err}"))??;
+    Ok(replaced_path)
+}
 
-        // On Linux (both standalone binary and `$APPIMAGE`), atomic `rename` over `exe_path`
-        // safely replaces the executable even if the running process was already unlinked
-        // (`/proc/self/exe` ending with ` (deleted)`), where `self_replace` would fail with ENOENT.
-        #[cfg(target_os = "linux")]
-        {
-            fs::rename(&staged, &exe_path).map_err(|err| {
-                let _ = fs::remove_file(&staged);
-                format!("failed to replace binary {}: {err}", exe_path.display())
-            })
-        }
-
-        #[cfg(not(target_os = "linux"))]
-        {
-            let replace_result = self_replace::self_replace(&staged)
-                .map_err(|err| format!("failed to replace running binary: {err}"));
+/// Atomically stages and replaces `exe_path` with `payload` after verifying `is_in_battle() == false`.
+pub fn replace_binary_bytes(
+    exe_path: &Path,
+    payload: &[u8],
+    is_in_battle: impl Fn() -> bool,
+) -> Result<(), String> {
+    if is_in_battle() {
+        return Err("battle started before replace; update deferred until hangar".to_owned());
+    }
+    let staged = PathBuf::from(format!("{}.new.{}", exe_path.display(), std::process::id()));
+    fs::write(&staged, payload)
+        .map_err(|err| format!("failed to write staged binary {}: {err}", staged.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)) {
             let _ = fs::remove_file(&staged);
-            replace_result
+            return Err(format!("failed to chmod staged binary: {err}"));
         }
-    })
-    .await
-    .map_err(|err| format!("updater worker task failed: {err}"))?
+    }
+
+    // On Linux (both standalone binary and `$APPIMAGE`), atomic `rename` over `exe_path`
+    // safely replaces the executable even if the running process was already unlinked
+    // (`/proc/self/exe` ending with ` (deleted)`), where `self_replace` would fail with ENOENT.
+    #[cfg(target_os = "linux")]
+    {
+        fs::rename(&staged, exe_path).map_err(|err| {
+            let _ = fs::remove_file(&staged);
+            format!("failed to replace binary {}: {err}", exe_path.display())
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let replace_result = self_replace::self_replace(&staged)
+            .map_err(|err| format!("failed to replace running binary: {err}"));
+        let _ = fs::remove_file(&staged);
+        replace_result
+    }
 }
 
 /// Filters CLI arguments for a clean post-update relaunch (dropping one-shot flags and
-/// ensuring `--cleanup-old` is passed once).
-pub fn build_relaunch_args<I, S>(original_args: I) -> Vec<String>
+/// ensuring `--cleanup-old`, `--after-update`, and any `extra_flags` are passed once).
+pub fn build_relaunch_args_with_flags<I, S>(original_args: I, extra_flags: &[&str]) -> Vec<String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut out = vec!["--cleanup-old".to_owned()];
+    let mut out = vec!["--cleanup-old".to_owned(), "--after-update".to_owned()];
+    for &flag in extra_flags {
+        if !flag.is_empty() && !out.iter().any(|existing| existing == flag) {
+            out.push(flag.to_owned());
+        }
+    }
     let mut iter = original_args.into_iter().skip(1);
     while let Some(arg) = iter.next() {
         let a = arg.as_ref();
         match a {
-            "--cleanup-old" | "--edit" => {}
+            "--cleanup-old" | "--after-update" | "--edit" => {}
             "--duration" => {
                 let _ = iter.next();
             }
-            _ => out.push(a.to_owned()),
+            _ => {
+                if !out.iter().any(|existing| existing == a) {
+                    out.push(a.to_owned());
+                }
+            }
         }
     }
     out
 }
 
-/// Spawns the newly replaced executable at `exe_path` with `--cleanup-old` so the updated
-/// version starts immediately without requiring a manual restart.
+/// Filters CLI arguments for a clean post-update relaunch (dropping one-shot flags and
+/// ensuring `--cleanup-old` and `--after-update` are passed once).
+pub fn build_relaunch_args<I, S>(original_args: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    build_relaunch_args_with_flags(original_args, &[])
+}
+
+fn prepare_relaunch_command(clean_path: &Path, args: &[String]) -> std::process::Command {
+    let mut cmd = std::process::Command::new(clean_path);
+    cmd.args(args);
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty()) {
+        // Clear mount-specific AppImage env vars so the updated AppImage mounts its own squashfs.
+        cmd.env_remove("APPDIR")
+            .env_remove("APPIMAGE")
+            .env_remove("ARGV0")
+            .env_remove("OWD");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Replaces the current process in-place (`exec` on Unix) or spawns the newly replaced binary
+/// (on Windows) AFTER the caller has completely released GPU surfaces, single-instance locks,
+/// and background runtimes.
+///
+/// On Unix, a successful `exec` never returns. On Windows (or fallback), returns `Ok(())` once
+/// the new process has been launched so the caller can immediately exit.
+pub fn exec_or_spawn_relaunch(exe_path: &Path, extra_flags: &[&str]) -> Result<(), String> {
+    let clean_path = strip_linux_deleted_suffix(exe_path.to_path_buf());
+    let args = build_relaunch_args_with_flags(std::env::args(), extra_flags);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        let mut exec_cmd = prepare_relaunch_command(&clean_path, &args);
+        let exec_err = exec_cmd.exec();
+        // If `exec` returned, try spawning as a best-effort fallback before failing.
+        let mut spawn_cmd = prepare_relaunch_command(&clean_path, &args);
+        spawn_cmd.spawn().map_err(|spawn_err| {
+            format!(
+                "failed to relaunch {}: exec error ({exec_err}), spawn error ({spawn_err})",
+                clean_path.display()
+            )
+        })?;
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let mut cmd = prepare_relaunch_command(&clean_path, &args);
+        cmd.spawn()
+            .map_err(|err| format!("failed to relaunch {}: {err}", clean_path.display()))?;
+        Ok(())
+    }
+}
+
+/// Spawns the newly replaced executable at `exe_path` with `--cleanup-old --after-update`.
 pub fn relaunch_binary_at(exe_path: &Path) -> Result<(), String> {
     let clean_path = strip_linux_deleted_suffix(exe_path.to_path_buf());
     let args = build_relaunch_args(std::env::args());
-    std::process::Command::new(&clean_path)
-        .args(&args)
-        .spawn()
+    let mut cmd = prepare_relaunch_command(&clean_path, &args);
+    cmd.spawn()
         .map_err(|err| format!("failed to relaunch {}: {err}", clean_path.display()))?;
     Ok(())
 }
 
-/// Spawns the newly replaced executable with `--cleanup-old` so the updated version
-/// starts immediately without requiring a manual restart.
+/// Spawns the newly replaced executable with `--cleanup-old --after-update`.
 pub fn relaunch_updated_binary() -> Result<(), String> {
     let exe_path = resolve_replaceable_binary_path()
         .map_err(|err| format!("failed to resolve updated binary path: {err}"))?;
@@ -499,12 +609,13 @@ mod tests {
     }
 
     #[test]
-    fn relaunch_args_strip_one_shot_flags_and_add_cleanup_old() {
+    fn relaunch_args_strip_one_shot_flags_and_add_cleanup_and_after_update() {
         let args = build_relaunch_args([
             "wtbot-overlay",
             "--windowed",
             "--edit",
             "--cleanup-old",
+            "--after-update",
             "--duration",
             "5",
             "--server",
@@ -514,11 +625,37 @@ mod tests {
             args,
             vec![
                 "--cleanup-old",
+                "--after-update",
                 "--windowed",
                 "--server",
                 "https://example.com",
             ]
         );
+
+        let with_edit = build_relaunch_args_with_flags(["wtbot-overlay"], &["--edit"]);
+        assert_eq!(with_edit, vec!["--cleanup-old", "--after-update", "--edit"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn atomic_replace_and_cleanup_work_in_temp_dir() {
+        let dir =
+            std::env::temp_dir().join(format!("wtbot-overlay-updater-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let target = dir.join("wtbot-overlay");
+        fs::write(&target, b"old-binary").expect("write old");
+        fs::write(dir.join("wtbot-overlay.old"), b"stale").expect("write stale old");
+        fs::write(dir.join("wtbot-overlay.new.99999"), b"stale").expect("write stale new");
+
+        replace_binary_bytes(&target, b"new-binary-v2", || false).expect("replace binary");
+        assert_eq!(fs::read(&target).expect("read replaced"), b"new-binary-v2");
+
+        cleanup_old_binary_at(&target);
+        assert!(!dir.join("wtbot-overlay.old").exists());
+        assert!(!dir.join("wtbot-overlay.new.99999").exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "linux")]

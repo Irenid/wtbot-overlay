@@ -17,6 +17,7 @@ egui.workspace = true
 egui-wgpu.workspace = true
 egui-winit.workspace = true
 image.workspace = true
+open.workspace = true
 overlay-core.workspace = true
 overlay-net.workspace = true
 png.workspace = true

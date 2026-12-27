@@ -1,5 +1,5 @@
 //! Shared OS-independent `egui` + `wgpu` renderer supporting both transparent `overlay`
-//! HUD mode and dark `windowed` 2nd-monitor / commander workspace mode.
+//! HUD mode and dark tabbed `windowed` 2nd-monitor / commander workspace mode.
 
 pub(crate) mod commander_bar;
 pub(crate) mod edit_mode;
@@ -25,9 +25,25 @@ use overlay_core::wt8111::HudVehiclePreset;
 
 use crate::platform::InteractiveRect;
 use commander_bar::CommanderBarState;
-use edit_mode::UiAction;
+use edit_mode::{SettingsTab, UiAction};
 use minimap_panel::MiniMapState;
-use theme::{COLOR_ACCENT, COLOR_DANGER, COLOR_MUTED, COLOR_OK, panel_frame};
+use theme::{COLOR_ACCENT, COLOR_DANGER, COLOR_MUTED, COLOR_OK, panel_frame, tab_button};
+
+/// Active tab inside the dark `--windowed` companion workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum WorkspaceTab {
+    #[default]
+    Battle,
+    HangarSetup,
+    TelemetryLog,
+}
+
+/// Preserved UI tab selection (survives live Wayland monitor re-anchoring seamlessly).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct UiTabState {
+    pub(crate) settings_tab: SettingsTab,
+    pub(crate) workspace_tab: WorkspaceTab,
+}
 
 /// Output of one rendered overlay frame (interactive hit rects, clicked UI actions,
 /// egui platform output for clipboard/cursor/URL handling, and repaint schedule).
@@ -67,6 +83,7 @@ pub(crate) struct OverlayRenderer {
     windowed_mode: bool,
     minimap: MiniMapState,
     commander_bar: CommanderBarState,
+    tabs: UiTabState,
     pending_reset_layout: bool,
     last_active_layout_preset: Option<HudVehiclePreset>,
     draft_ui_scale: Option<f32>,
@@ -126,7 +143,6 @@ impl OverlayRenderer {
             .alpha_modes
             .contains(&wgpu::CompositeAlphaMode::Inherit)
         {
-            // Required by Mesa/NVIDIA X11 Vulkan drivers for ARGB transparent windows.
             wgpu::CompositeAlphaMode::Inherit
         } else {
             let fallback = caps
@@ -143,10 +159,6 @@ impl OverlayRenderer {
             fallback
         };
 
-        // Always prefer VSync-locked `Fifo` with a 3-image swapchain (`latency = 2`, clamped by
-        // wgpu to surface caps). `Mailbox` with `latency = 1` (only 2 images) races NVIDIA's
-        // Wayland Vulkan WSI on continuous 20 Hz flight-telemetry redraws and causes visible
-        // transparent-overlay blinking.
         let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
             wgpu::PresentMode::Fifo
         } else {
@@ -190,6 +202,7 @@ impl OverlayRenderer {
             windowed_mode,
             minimap: MiniMapState::new(),
             commander_bar: CommanderBarState::default(),
+            tabs: UiTabState::default(),
             pending_reset_layout: false,
             last_active_layout_preset: None,
             draft_ui_scale: None,
@@ -200,6 +213,16 @@ impl OverlayRenderer {
     #[allow(dead_code)]
     pub(crate) fn egui_ctx(&self) -> &egui::Context {
         &self.egui_ctx
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn tabs(&self) -> UiTabState {
+        self.tabs
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_tabs(&mut self, tabs: UiTabState) {
+        self.tabs = tabs;
     }
 
     pub(crate) fn resize(&mut self, width: u32, height: u32) {
@@ -280,6 +303,7 @@ impl OverlayRenderer {
         let windowed_mode = self.windowed_mode;
         let minimap = &mut self.minimap;
         let commander_bar = &mut self.commander_bar;
+        let tabs = &mut self.tabs;
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
             if should_hide {
                 return;
@@ -289,6 +313,7 @@ impl OverlayRenderer {
                     ctx,
                     snap,
                     &mut cfg,
+                    tabs,
                     &mut draft_scale,
                     minimap,
                     commander_bar,
@@ -300,6 +325,7 @@ impl OverlayRenderer {
                     snap,
                     &mut cfg,
                     active_preset,
+                    &mut tabs.settings_tab,
                     &mut draft_scale,
                     reset_layout,
                     &mut result,
@@ -364,7 +390,11 @@ impl OverlayRenderer {
                 live.squadron = cfg.squadron.clone();
                 live.audio = cfg.audio.clone();
                 live.capture.auto_capture_tab = cfg.capture.auto_capture_tab;
+                live.capture.tab_hold_ms = cfg.capture.tab_hold_ms;
                 live.capture.wayland_evdev_tab = cfg.capture.wayland_evdev_tab;
+                live.startup.auto_close_with_game = cfg.startup.auto_close_with_game;
+                live.updater.check_on_startup = cfg.updater.check_on_startup;
+                live.updater.check_interval_minutes = cfg.updater.check_interval_minutes;
                 live.updater.auto_apply_in_hangar = cfg.updater.auto_apply_in_hangar;
             });
         }
@@ -468,10 +498,12 @@ impl OverlayRenderer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_windowed_workspace(
     ctx: &egui::Context,
     snap: &AppSnapshot,
     cfg: &mut ClientConfig,
+    tabs: &mut UiTabState,
     draft_scale: &mut Option<f32>,
     minimap: &mut MiniMapState,
     commander_bar: &mut CommanderBarState,
@@ -492,7 +524,35 @@ fn render_windowed_workspace(
                         .size(14.0),
                 );
                 ui.separator();
+
+                if tab_button(
+                    ui,
+                    tabs.workspace_tab == WorkspaceTab::Battle,
+                    "Battle",
+                    snap.in_battle.then_some(COLOR_OK),
+                ) {
+                    tabs.workspace_tab = WorkspaceTab::Battle;
+                }
+                if tab_button(
+                    ui,
+                    tabs.workspace_tab == WorkspaceTab::HangarSetup,
+                    "Hangar & Setup",
+                    None,
+                ) {
+                    tabs.workspace_tab = WorkspaceTab::HangarSetup;
+                }
+                if tab_button(
+                    ui,
+                    tabs.workspace_tab == WorkspaceTab::TelemetryLog,
+                    "Telemetry & Feed",
+                    None,
+                ) {
+                    tabs.workspace_tab = WorkspaceTab::TelemetryLog;
+                }
+
+                ui.separator();
                 force_bar::render_force_bar_contents(ui, snap);
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let settings_lbl = if snap.edit_mode {
                         "Hide Settings"
@@ -547,56 +607,93 @@ fn render_windowed_workspace(
             commander_bar.render(ui, snap, &mut result.actions);
         });
 
-    egui::SidePanel::left("windowed_left_col")
-        .resizable(true)
-        .default_width(340.0)
-        .min_width(250.0)
-        .frame(dark_panel)
-        .show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                panel_frame(0.92).show(ui, |ui| {
-                    hud_wtrti::render_hud_contents(ui, snap, cfg);
-                });
-                ui.add_space(8.0);
-                panel_frame(0.92).show(ui, |ui| {
-                    squad_panel::render_squad_panel_contents(ui, snap);
-                });
-                ui.add_space(8.0);
-                panel_frame(0.92).show(ui, |ui| {
-                    hangar_panel::render_hangar_panel_contents(ui, snap, &mut result.actions, true);
-                });
-            });
-        });
-
     egui::CentralPanel::default()
         .frame(dark_panel)
-        .show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.columns(2, |cols| {
-                    panel_frame(0.92).show(&mut cols[0], |ui| {
-                        minimap.render(ui, snap, cfg);
-                    });
-                    cols[1].vertical(|ui| {
-                        panel_frame(0.92).show(ui, |ui| {
-                            scout_panel::render_scout_panel_contents(ui, snap, cfg);
+        .show(ctx, |ui| match tabs.workspace_tab {
+            WorkspaceTab::Battle => {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.columns(2, |cols| {
+                        cols[0].vertical(|ui| {
+                            panel_frame(0.92).show(ui, |ui| {
+                                minimap.render(ui, snap, cfg);
+                            });
+                            ui.add_space(8.0);
+                            panel_frame(0.92).show(ui, |ui| {
+                                squad_panel::render_squad_panel_contents(ui, snap);
+                            });
                         });
-                        ui.add_space(8.0);
-                        tactical_toast::render_tactical_toast_contents(ui, snap, 0.94, true);
+                        cols[1].vertical(|ui| {
+                            panel_frame(0.92).show(ui, |ui| {
+                                scout_panel::render_scout_panel_contents(ui, snap, cfg);
+                            });
+                            ui.add_space(8.0);
+                            tactical_toast::render_tactical_toast_contents(ui, snap, 0.94, true);
+                        });
                     });
                 });
-            });
+            }
+            WorkspaceTab::HangarSetup => {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    panel_frame(0.92).show(ui, |ui| {
+                        hangar_panel::render_hangar_panel_contents(
+                            ui,
+                            snap,
+                            &mut result.actions,
+                            true,
+                        );
+                    });
+                });
+            }
+            WorkspaceTab::TelemetryLog => {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.columns(2, |cols| {
+                        panel_frame(0.92).show(&mut cols[0], |ui| {
+                            hud_wtrti::render_hud_contents(ui, snap, cfg);
+                        });
+                        panel_frame(0.92).show(&mut cols[1], |ui| {
+                            ui.label(
+                                RichText::new("BATTLE FEED (/hudmsg)")
+                                    .color(COLOR_ACCENT)
+                                    .strong()
+                                    .size(11.5),
+                            );
+                            ui.add_space(4.0);
+                            if snap.recent_hud_lines.is_empty() {
+                                ui.label(
+                                    RichText::new("No kill-feed / battle messages yet.")
+                                        .color(COLOR_MUTED)
+                                        .size(11.0),
+                                );
+                            } else {
+                                for line in &snap.recent_hud_lines {
+                                    ui.add(egui::Label::new(RichText::new(line).size(11.0)).wrap());
+                                }
+                            }
+                        });
+                    });
+                });
+            }
         });
 
     if snap.edit_mode {
-        let _ = edit_mode::render_edit_mode(ctx, snap, cfg, draft_scale, &mut result.actions);
+        let _ = edit_mode::render_edit_mode(
+            ctx,
+            snap,
+            cfg,
+            &mut tabs.settings_tab,
+            draft_scale,
+            &mut result.actions,
+        );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_transparent_overlay(
     ctx: &egui::Context,
     snap: &AppSnapshot,
     cfg: &mut ClientConfig,
     active_preset: Option<HudVehiclePreset>,
+    settings_tab: &mut SettingsTab,
     draft_scale: &mut Option<f32>,
     reset_layout: bool,
     result: &mut FrameResult,
@@ -657,9 +754,9 @@ fn render_transparent_overlay(
         && let Some(ver) = &snap.available_update_version
     {
         let text = if snap.update_required {
-            format!("Required update v{ver} ready — press Alt+O to install")
+            format!("Required update v{ver} ready — press Alt+O -> Updates")
         } else {
-            format!("Update v{ver} available — press Alt+O to install")
+            format!("Update v{ver} available — press Alt+O -> Updates")
         };
         let color = if snap.update_required {
             COLOR_DANGER
@@ -675,7 +772,14 @@ fn render_transparent_overlay(
                 });
             });
     }
-    if let Some(r) = edit_mode::render_edit_mode(ctx, snap, cfg, draft_scale, &mut result.actions) {
+    if let Some(r) = edit_mode::render_edit_mode(
+        ctx,
+        snap,
+        cfg,
+        settings_tab,
+        draft_scale,
+        &mut result.actions,
+    ) {
         result.interactive_rects.push(to_logical_rect(r, ui_scale));
     }
 }
@@ -743,7 +847,11 @@ fn ui_config_changed(a: &ClientConfig, b: &ClientConfig) -> bool {
         || a.audio.alert_action != b.audio.alert_action
         || a.audio.alert_commander_ping != b.audio.alert_commander_ping
         || a.capture.auto_capture_tab != b.capture.auto_capture_tab
+        || a.capture.tab_hold_ms != b.capture.tab_hold_ms
         || a.capture.wayland_evdev_tab != b.capture.wayland_evdev_tab
+        || a.startup.auto_close_with_game != b.startup.auto_close_with_game
+        || a.updater.check_on_startup != b.updater.check_on_startup
+        || a.updater.check_interval_minutes != b.updater.check_interval_minutes
         || a.updater.auto_apply_in_hangar != b.updater.auto_apply_in_hangar
 }
 

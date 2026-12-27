@@ -14,6 +14,15 @@ use crate::wt8111::{
     HudVehiclePreset, LocalCaptureZone, LocalVehicleTelemetry, ScoutLocalMapEvidence,
 };
 
+/// Display/output discovered by the active platform host for the Settings monitor picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorChoice {
+    /// Stable OS monitor identifier stored in `[overlay].monitor` (e.g. `DP-1`, `\\.\DISPLAY1`).
+    pub name: String,
+    /// Human-readable label shown in the Settings dropdown (e.g. `DP-1 (2560x1440)`).
+    pub label: String,
+}
+
 /// Connection health to the configured `/api/overlay/v1/*` server.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ConnectionState {
@@ -57,9 +66,19 @@ pub struct AppSnapshot {
     pub setup_hints: Option<OverlaySetupHintsView>,
     pub post_battle_debrief: Option<OverlayPostBattleDebriefView>,
     pub edit_layout_preset: Option<HudVehiclePreset>,
+    pub available_monitors: Vec<MonitorChoice>,
+    pub active_monitor_name: Option<String>,
+    pub wt_monitor_name: Option<String>,
+    pub autostart_registered: bool,
+    pub autostart_status: String,
+    pub watcher_active: bool,
     pub available_update_version: Option<String>,
+    pub available_update_notes: Option<String>,
     pub server_min_client_version: Option<String>,
     pub update_required: bool,
+    pub update_check_in_progress: bool,
+    pub update_apply_in_progress: bool,
+    pub last_update_check_ms: Option<u64>,
     pub server_fonts_version: Option<String>,
     pub wt_fonts_loaded: bool,
     pub evdev_active: bool,
@@ -106,9 +125,19 @@ impl Default for AppSnapshot {
             setup_hints: None,
             post_battle_debrief: None,
             edit_layout_preset: None,
+            available_monitors: Vec::new(),
+            active_monitor_name: None,
+            wt_monitor_name: None,
+            autostart_registered: false,
+            autostart_status: "Off".to_owned(),
+            watcher_active: false,
             available_update_version: None,
+            available_update_notes: None,
             server_min_client_version: None,
             update_required: false,
+            update_check_in_progress: false,
+            update_apply_in_progress: false,
+            last_update_check_ms: None,
             server_fonts_version: None,
             wt_fonts_loaded: false,
             evdev_active: false,

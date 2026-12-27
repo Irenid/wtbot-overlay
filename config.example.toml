@@ -23,9 +23,9 @@ hangar_poll_ms = 1000
 display_mode = "overlay"
 # Backend selection: "auto", "win32", "linux_x11", "linux_wayland", "windowed", or "no_overlay".
 backend = "auto"
-# Optional Wayland output/monitor name (e.g. "DP-1", "HDMI-A-1"); leave empty to follow War Thunder's monitor.
+# Optional monitor/output name (e.g. "DP-1", "HDMI-A-1", "\\\\.\\DISPLAY1"); leave empty to automatically follow War Thunder's screen.
 monitor = ""
-# Hide transparent overlay automatically when War Thunder loses window focus (Win32 / X11 / Hyprland).
+# Hide transparent overlay automatically when War Thunder loses window focus (Win32 / X11 / Wayland).
 hide_when_unfocused = true
 # Global UI scale factor (0.75 .. 2.0).
 ui_scale = 1.0
@@ -80,9 +80,18 @@ manual_scout_capture = "F9"
 # Toggle visibility of the entire overlay.
 toggle_visibility = "Alt+H"
 
+[startup]
+# Automatically launch the overlay whenever any War Thunder client starts (Steam, Gaijin Launcher, Proton, Gamescope, direct aces).
+# Registers a zero-GPU background game watcher at OS login (Windows HKCU Run / Linux systemd user + XDG autostart).
+auto_launch_with_game = false
+# Automatically close the GPU overlay window when War Thunder exits and return to the dormant background watcher.
+auto_close_with_game = true
+
 [updater]
-# Check GitHub Releases manifest.json + Ed25519 signature on startup and every 6 h in hangar.
+# Check GitHub Releases manifest.json + Ed25519 signature on startup and periodically.
 check_on_startup = true
+# Background update check interval in minutes (5 .. 1440, default 15).
+check_interval_minutes = 15
 # Automatically download, verify (Ed25519 + SHA-256), and restart in hangar when a new release is available (never mid-battle).
 auto_apply_in_hangar = true
 # Public GitHub repository slug ("owner/repo") hosting signed releases.
