@@ -161,6 +161,19 @@ pub fn current_target_key() -> &'static str {
     }
 }
 
+/// Strips Linux `/proc/self/exe`'s trailing ` (deleted)` suffix after an in-place binary replace.
+pub fn strip_linux_deleted_suffix(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(s) = path.to_str()
+            && let Some(stripped) = s.strip_suffix(" (deleted)")
+        {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
 /// Resolves the real executable path to replace (honoring Linux `APPIMAGE` env var).
 pub fn resolve_replaceable_binary_path() -> std::io::Result<PathBuf> {
     #[cfg(target_os = "linux")]
@@ -169,7 +182,7 @@ pub fn resolve_replaceable_binary_path() -> std::io::Result<PathBuf> {
     {
         return Ok(PathBuf::from(appimage));
     }
-    std::env::current_exe()
+    std::env::current_exe().map(strip_linux_deleted_suffix)
 }
 
 /// Checks whether the parent directory of the running binary accepts writes.
@@ -343,17 +356,24 @@ where
     out
 }
 
+/// Spawns the newly replaced executable at `exe_path` with `--cleanup-old` so the updated
+/// version starts immediately without requiring a manual restart.
+pub fn relaunch_binary_at(exe_path: &Path) -> Result<(), String> {
+    let clean_path = strip_linux_deleted_suffix(exe_path.to_path_buf());
+    let args = build_relaunch_args(std::env::args());
+    std::process::Command::new(&clean_path)
+        .args(&args)
+        .spawn()
+        .map_err(|err| format!("failed to relaunch {}: {err}", clean_path.display()))?;
+    Ok(())
+}
+
 /// Spawns the newly replaced executable with `--cleanup-old` so the updated version
 /// starts immediately without requiring a manual restart.
 pub fn relaunch_updated_binary() -> Result<(), String> {
     let exe_path = resolve_replaceable_binary_path()
         .map_err(|err| format!("failed to resolve updated binary path: {err}"))?;
-    let args = build_relaunch_args(std::env::args());
-    std::process::Command::new(&exe_path)
-        .args(&args)
-        .spawn()
-        .map_err(|err| format!("failed to relaunch {}: {err}", exe_path.display()))?;
-    Ok(())
+    relaunch_binary_at(&exe_path)
 }
 
 #[cfg(test)]
@@ -493,6 +513,21 @@ mod tests {
                 "--server",
                 "https://example.com",
             ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn strips_linux_deleted_suffix_from_proc_self_exe() {
+        assert_eq!(
+            strip_linux_deleted_suffix(PathBuf::from(
+                "/home/user/.local/bin/wtbot-overlay (deleted)"
+            )),
+            PathBuf::from("/home/user/.local/bin/wtbot-overlay")
+        );
+        assert_eq!(
+            strip_linux_deleted_suffix(PathBuf::from("/home/user/.local/bin/wtbot-overlay")),
+            PathBuf::from("/home/user/.local/bin/wtbot-overlay")
         );
     }
 }

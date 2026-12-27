@@ -43,7 +43,7 @@ use overlay_net::sync::{
 use overlay_net::updater::{
     CURRENT_VERSION, DEFAULT_RELEASE_PUBKEY_HEX, UpdateDecision, cleanup_old_binary,
     current_target_key, download_and_replace_binary, evaluate_update, fetch_signed_manifest,
-    is_install_dir_writable, parse_ed25519_pubkey_hex, relaunch_updated_binary,
+    is_install_dir_writable, parse_ed25519_pubkey_hex, relaunch_binary_at,
     resolve_replaceable_binary_path,
 };
 use overlay_net::wt8111_poller::{
@@ -652,6 +652,7 @@ fn spawn_apply_verified_update(
             Ok(manifest) => {
                 let target = current_target_key();
                 if let Some(asset) = manifest.targets.get(target) {
+                    let relaunch_path = resolve_replaceable_binary_path().ok();
                     let battle_check_store = store.clone();
                     match download_and_replace_binary(asset, move || {
                         battle_check_store.load().in_battle
@@ -660,7 +661,15 @@ fn spawn_apply_verified_update(
                     {
                         Ok(()) => {
                             let version = manifest.version.clone();
-                            match relaunch_updated_binary() {
+                            let relaunch_res = match relaunch_path.as_deref() {
+                                Some(p) => relaunch_binary_at(p),
+                                None => resolve_replaceable_binary_path()
+                                    .map_err(|err| {
+                                        format!("failed to resolve updated binary path: {err}")
+                                    })
+                                    .and_then(|p| relaunch_binary_at(&p)),
+                            };
+                            match relaunch_res {
                                 Ok(()) => {
                                     store.update(|s| {
                                         s.available_update_version = None;
