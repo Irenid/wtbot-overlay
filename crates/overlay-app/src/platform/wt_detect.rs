@@ -97,6 +97,7 @@ pub(crate) fn is_known_non_game_exe(path_or_name: &str) -> bool {
 /// including Proton/Wine (`wine64-preloader Z:\...\win64\aces.exe`) and native Linux `linux64/aces`.
 ///
 /// Rejects shell scripts (`sh -c ...`), editors, grep, launchers, and `wtbot-overlay`.
+#[allow(dead_code)]
 pub(crate) fn is_war_thunder_cmdline(args: &[String]) -> bool {
     let Some(first) = args.first() else {
         return false;
