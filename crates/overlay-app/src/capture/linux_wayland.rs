@@ -1,9 +1,13 @@
-//! Linux Wayland scoreboard capture: Hyprland/wlroots `wlr-screencopy` (`grim`) + XDG Portal fallback.
+//! Linux Wayland scoreboard capture: Hyprland/Sway `wlr-screencopy` (`grim`) + XDG Portal fallback.
 //!
-//! - On Hyprland, verifies War Thunder (`aces` / `steam_app_236390` / `War Thunder`) is visible on
-//!   the active workspace before capturing its exact window geometry via `grim` (zero portal popups,
-//!   never leaks other workspaces such as Discord/browser/IDE).
-//! - Falls back to `ashpd` XDG Desktop Portal Screenshot if `grim` is missing or on KDE/GNOME.
+//! - On Hyprland and Sway, verifies War Thunder (`aces` / `steam_app_236390` / `War Thunder`) is
+//!   visible (and active when `require_wt_focus == true`) before capturing its exact window geometry
+//!   via `grim` (zero portal popups, never leaks hidden workspaces such as Discord/browser/IDE).
+//! - Falls back to `ashpd` XDG Desktop Portal Screenshot for explicit manual triggers (`F9` /
+//!   `--test-capture`) on KDE/GNOME or when `grim` is missing; refuses automatic capture when
+//!   window focus cannot be verified to preserve privacy during `Alt+Tab`.
+
+use std::collections::HashSet;
 
 use overlay_core::config::ClientConfig;
 use serde::Deserialize;
@@ -14,6 +18,12 @@ use crate::platform::is_war_thunder_window_name;
 #[derive(Debug, Deserialize)]
 struct HyprWorkspaceRef {
     id: i32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HyprMonitorRef {
+    active_workspace: Option<HyprWorkspaceRef>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -31,6 +41,34 @@ struct HyprClient {
 
 fn is_war_thunder_client(client: &HyprClient) -> bool {
     is_war_thunder_window_name(&client.class, &client.title)
+}
+
+async fn visible_hyprland_workspaces() -> Option<HashSet<i32>> {
+    if let Ok(out) = Command::new("hyprctl")
+        .args(["monitors", "-j"])
+        .output()
+        .await
+        && out.status.success()
+        && let Ok(monitors) = serde_json::from_slice::<Vec<HyprMonitorRef>>(&out.stdout)
+    {
+        let ids: HashSet<i32> = monitors
+            .into_iter()
+            .filter_map(|m| m.active_workspace.map(|ws| ws.id))
+            .collect();
+        if !ids.is_empty() {
+            return Some(ids);
+        }
+    }
+    let ws_out = Command::new("hyprctl")
+        .args(["activeworkspace", "-j"])
+        .output()
+        .await
+        .ok()?;
+    if !ws_out.status.success() {
+        return None;
+    }
+    let active_ws: HyprWorkspaceRef = serde_json::from_slice(&ws_out.stdout).ok()?;
+    Some(HashSet::from([active_ws.id]))
 }
 
 async fn find_hyprland_wt_geometry(require_active: bool) -> Result<Option<String>, String> {
@@ -64,18 +102,12 @@ async fn find_hyprland_wt_geometry(require_active: bool) -> Result<Option<String
         )));
     }
 
-    // Even for manual F9 / --test-capture, NEVER run `grim` unless War Thunder is on the
-    // currently visible active workspace (prevents accidentally capturing Discord/IDE/browser).
-    let ws_out = Command::new("hyprctl")
-        .args(["activeworkspace", "-j"])
-        .output()
-        .await
-        .map_err(|err| format!("hyprctl activeworkspace failed: {err}"))?;
-    if !ws_out.status.success() {
+    // Even for manual F9 / --test-capture, NEVER run `grim` unless War Thunder is visible on
+    // at least one monitor's active workspace (handles multi-monitor setups cleanly while never
+    // accidentally capturing hidden Discord/IDE/browser workspaces).
+    let Some(visible_ws) = visible_hyprland_workspaces().await else {
         return Ok(None);
-    }
-    let active_ws: HyprWorkspaceRef = serde_json::from_slice(&ws_out.stdout)
-        .map_err(|err| format!("hyprctl activeworkspace JSON error: {err}"))?;
+    };
 
     let out = Command::new("hyprctl")
         .args(["clients", "-j"])
@@ -93,13 +125,12 @@ async fn find_hyprland_wt_geometry(require_active: bool) -> Result<Option<String
             is_war_thunder_client(c)
                 && c.size[0] > 0
                 && c.size[1] > 0
-                && c.workspace.as_ref().is_some_and(|ws| ws.id == active_ws.id)
+                && c.workspace
+                    .as_ref()
+                    .is_some_and(|ws| visible_ws.contains(&ws.id))
         })
         .ok_or_else(|| {
-            format!(
-                "War Thunder is not visible on active workspace {} (switch to War Thunder first)",
-                active_ws.id
-            )
+            "War Thunder is not visible on any active monitor workspace (switch to War Thunder first)".to_owned()
         })?;
     Ok(Some(format!(
         "{},{} {}x{}",
@@ -107,13 +138,113 @@ async fn find_hyprland_wt_geometry(require_active: bool) -> Result<Option<String
     )))
 }
 
+#[derive(Debug, Deserialize)]
+struct SwayRect {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+#[derive(Debug, Deserialize)]
+struct SwayWindowProps {
+    #[serde(default)]
+    class: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SwayNode {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    app_id: Option<String>,
+    #[serde(default)]
+    window_properties: Option<SwayWindowProps>,
+    #[serde(default)]
+    focused: bool,
+    #[serde(default)]
+    visible: Option<bool>,
+    #[serde(default)]
+    rect: Option<SwayRect>,
+    #[serde(default)]
+    nodes: Vec<SwayNode>,
+    #[serde(default)]
+    floating_nodes: Vec<SwayNode>,
+}
+
+fn find_sway_wt_node(node: &SwayNode, require_active: bool) -> Option<String> {
+    let class = node
+        .app_id
+        .as_deref()
+        .or_else(|| {
+            node.window_properties
+                .as_ref()
+                .and_then(|p| p.class.as_deref())
+        })
+        .unwrap_or("");
+    let title = node.name.as_deref().unwrap_or("");
+    if let Some(rect) = &node.rect
+        && rect.width > 0
+        && rect.height > 0
+        && is_war_thunder_window_name(class, title)
+    {
+        let visible_ok = if require_active {
+            node.focused
+        } else {
+            node.visible.unwrap_or(node.focused)
+        };
+        if visible_ok {
+            return Some(format!(
+                "{},{} {}x{}",
+                rect.x, rect.y, rect.width, rect.height
+            ));
+        }
+    }
+    for child in node.nodes.iter().chain(node.floating_nodes.iter()) {
+        if let Some(geom) = find_sway_wt_node(child, require_active) {
+            return Some(geom);
+        }
+    }
+    None
+}
+
+async fn find_sway_wt_geometry(require_active: bool) -> Result<Option<String>, String> {
+    if std::env::var_os("SWAYSOCK").is_none() {
+        return Ok(None);
+    }
+    let out = Command::new("swaymsg")
+        .args(["-t", "get_tree"])
+        .output()
+        .await
+        .map_err(|err| format!("swaymsg get_tree failed: {err}"))?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let root: SwayNode = serde_json::from_slice(&out.stdout)
+        .map_err(|err| format!("swaymsg get_tree JSON error: {err}"))?;
+    find_sway_wt_node(&root, require_active).map_or_else(
+        || {
+            Err(if require_active {
+                "War Thunder is not the active Sway window".to_owned()
+            } else {
+                "War Thunder is not visible on any active Sway workspace".to_owned()
+            })
+        },
+        |geom| Ok(Some(geom)),
+    )
+}
+
 /// Captures the full War Thunder window on Wayland as lossless PNG bytes.
 pub(crate) async fn capture_wayland_png(
     _config: &ClientConfig,
     require_wt_focus: bool,
 ) -> Result<Vec<u8>, String> {
-    // Fast native wlroots/Hyprland path (`grim` over `wlr-screencopy-unstable-v1`, zero dialog).
-    if let Some(geometry) = find_hyprland_wt_geometry(require_wt_focus).await? {
+    // Fast native wlroots path (`grim` over `wlr-screencopy-unstable-v1`, zero dialog).
+    let geometry = match find_hyprland_wt_geometry(require_wt_focus).await? {
+        Some(geom) => Some(geom),
+        None => find_sway_wt_geometry(require_wt_focus).await?,
+    };
+    if let Some(geometry) = geometry {
         match Command::new("grim")
             .args(["-g", &geometry, "-t", "png", "-"])
             .output()
@@ -136,7 +267,16 @@ pub(crate) async fn capture_wayland_png(
         }
     }
 
-    // Fallback for KDE Plasma / GNOME Wayland (or Hyprland without `grim`) via XDG Portal Screenshot.
+    // Safety/privacy invariant: never fire an automatic full-desktop XDG Screenshot Portal capture
+    // when the compositor cannot verify that War Thunder is the active window.
+    if require_wt_focus {
+        return Err(
+            "Automatic Wayland Tab capture requires Hyprland/Sway window focus verification; use F9 while viewing the scoreboard"
+                .to_owned(),
+        );
+    }
+
+    // Fallback for KDE Plasma / GNOME Wayland (or wlroots without `grim`) via XDG Portal Screenshot.
     let response = ashpd::desktop::screenshot::Screenshot::request()
         .interactive(false)
         .send()

@@ -1,13 +1,16 @@
 //! `wtbot-overlay` desktop binary entry point.
 //!
 //! Orchestrates:
-//! - local `127.0.0.1:8111` adaptive War Thunder telemetry poller (20 Hz battle / 1 Hz hangar);
-//! - `/api/overlay/v1/*` Discord `OAuth2` (Method A), `/overlay link` (Method B), WT IRC verify (1),
-//!   SSE room sync, 1 Hz ally telemetry heartbeat, and 400 ms `/hudmsg` batching;
+//! - local `127.0.0.1:{8111,9222,10333}` adaptive War Thunder telemetry poller (20 Hz battle / 1 Hz hangar / 2.5 Hz pre-warmer);
+//! - `/api/overlay/v1/*` Protocol v1.1 Discord `OAuth2` (Method A), `/overlay link` (Method B), WT IRC verify,
+//!   SSE live battle/tactical/hangar/debrief sync, 1 Hz ally telemetry heartbeat, 400 ms `/hudmsg` batching,
+//!   2-phase passive Tab flags refresh, and commander actions;
 //! - native `Tab` scoreboard capture (Hyprland `grim` / XDG Portal / X11 / Win32) + PNG verification;
-//! - native transparent click-through overlay host (Wayland `wlr-layer-shell` / X11 `XShape` / Win32);
-//! - Ed25519 + SHA-256 in-app self-updater (never restarting mid-battle).
+//! - dual-mode GUI host: transparent click-through overlay (Wayland `wlr-layer-shell` / X11 `XShape` / Win32)
+//!   or dark `windowed` 2nd-monitor / commander workspace (`--windowed`);
+//! - optional pure-Rust local audio alerts and Ed25519 + SHA-256 in-app self-updater (never restarting mid-battle).
 
+mod audio;
 mod capture;
 mod platform;
 mod ui;
@@ -16,34 +19,41 @@ mod web_fallback;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use overlay_core::config::{ClientConfig, ConfigStore, OverlayBackend, normalize_server_url};
+use overlay_core::config::{
+    ClientConfig, ConfigStore, DisplayMode, OverlayBackend, normalize_server_url,
+};
 #[cfg(unix)]
 use overlay_core::permissions::Capability;
-use overlay_core::protocol::ScoutState;
+use overlay_core::protocol::{CommanderActionRequest, ScoutState};
 use overlay_core::state::{AppSnapshot, ConnectionState, StateStore};
 use overlay_net::auth::{login_via_discord_oauth, poll_discord_link_code, start_discord_link_code};
 use overlay_net::client::OverlayApiClient;
-use overlay_net::sse::run_sse_loop;
+use overlay_net::sse::{SseAudioCue, run_sse_loop};
 use overlay_net::sync::{
-    InitialBattleContext, TabUploadJob, run_sync_loop, should_attempt_tab_capture,
+    InitialBattleContext, TabUploadJob, TabUploadKind, run_sync_loop, should_attempt_flags_refresh,
+    should_attempt_tab_capture,
 };
 use overlay_net::updater::{
     CURRENT_VERSION, DEFAULT_RELEASE_PUBKEY_HEX, UpdateDecision, cleanup_old_binary,
     current_target_key, download_and_replace_binary, evaluate_update, fetch_signed_manifest,
     is_install_dir_writable, parse_ed25519_pubkey_hex, resolve_replaceable_binary_path,
 };
-use overlay_net::wt8111_poller::{Wt8111Event, probe_once, run_wt8111_poller};
+use overlay_net::wt8111_poller::{
+    Wt8111Event, probe_once, run_wt8111_poller, trigger_local_replay_jump,
+};
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::AbortHandle;
 
+use crate::audio::AudioAlertPlayer;
 use crate::ui::edit_mode::UiAction;
 
 #[derive(Debug, Default)]
 struct CliOptions {
     config_path: Option<PathBuf>,
+    display_mode_override: Option<DisplayMode>,
     backend_override: Option<OverlayBackend>,
     server_override: Option<String>,
     token_override: Option<String>,
@@ -63,6 +73,8 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliOptions, Strin
     let mut iter = args.into_iter().skip(1);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            "--windowed" => opts.display_mode_override = Some(DisplayMode::Windowed),
+            "--overlay" => opts.display_mode_override = Some(DisplayMode::Overlay),
             "--no-overlay" => opts.backend_override = Some(OverlayBackend::NoOverlay),
             "--edit" => opts.start_edit_mode = true,
             "--probe-8111" => opts.probe_8111 = true,
@@ -72,6 +84,15 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliOptions, Strin
             "--cleanup-old" => opts.cleanup_old = true,
             "-h" | "--help" => opts.show_help = true,
             "-V" | "--version" => opts.show_version = true,
+            "--mode" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --mode".to_owned())?;
+                opts.display_mode_override = Some(
+                    DisplayMode::parse(&value)
+                        .ok_or_else(|| format!("invalid --mode value: {value}"))?,
+                );
+            }
             "--backend" => {
                 let value = iter
                     .next()
@@ -118,20 +139,23 @@ fn print_help() {
     println!(
         "\
 wtbot-overlay {CURRENT_VERSION}
-External Rust desktop overlay for War Thunder squadron battles (WTRTI HUD + squadron scouting).
+External Rust desktop overlay & tactical companion for War Thunder squadron battles.
 
 USAGE:
     wtbot-overlay [OPTIONS]
 
 OPTIONS:
     --config <PATH>      Path to config.toml (default: ~/.config/wtbot-overlay/config.toml)
-    --backend <MODE>     Overlay backend: auto | win32 | x11 | wayland | no-overlay
-    --no-overlay         Run headless companion mode (GNOME Wayland / 2nd monitor / Steam Overlay)
+    --mode <MODE>        Display mode: overlay | windowed (2nd monitor / GNOME / commander)
+    --windowed           Shorthand for --mode windowed
+    --overlay            Shorthand for --mode overlay
+    --backend <MODE>     Host backend: auto | win32 | x11 | wayland | windowed | no-overlay
+    --no-overlay         Run headless companion mode (console only)
     --server <URL>       Override server base URL for this run
     --token <TOKEN>      Override overlay session token (or set WTBOT_OVERLAY_TOKEN)
     --edit               Start in interactive Alt+O layout/login edit mode
     --duration <SECS>    Exit cleanly after <SECS> seconds (useful for smoke tests)
-    --probe-8111         Probe http://127.0.0.1:8111 once and print live War Thunder telemetry
+    --probe-8111         Probe http://127.0.0.1:{{8111,9222,10333}} once and print live telemetry
     --test-capture       Capture War Thunder window once as lossless PNG and verify scoreboard detection
     --login-discord      Authenticate via browser Discord OAuth2 (Method A) and save token
     --login-code         Authenticate via /overlay link <code> (Method B) and save token
@@ -177,8 +201,13 @@ fn device_hostname() -> String {
         .unwrap_or_else(|_| format!("wtbot-overlay-{}", std::env::consts::OS))
 }
 
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 fn parse_release_pubkey() -> Option<[u8; 32]> {
-    // Optional env override for custom forks; otherwise use the embedded official release key.
     if let Ok(hex) = std::env::var("WTBOT_OVERLAY_PUBKEY_HEX") {
         let trimmed = hex.trim();
         if !trimmed.is_empty() {
@@ -218,9 +247,10 @@ async fn run_probe_8111(local_api_url: &str) -> ExitCode {
                     .iter()
                     .map(|z| {
                         format!(
-                            "{}(color={},blink={})",
+                            "{}(side={:?},p={:.0}%,blink={})",
                             z.label.as_deref().unwrap_or("?"),
-                            z.color,
+                            z.capturing_side,
+                            z.capture_progress * 100.0,
                             z.blink
                         )
                     })
@@ -246,7 +276,7 @@ async fn run_probe_8111(local_api_url: &str) -> ExitCode {
                 "  telemetry : valid={} kind={} vehicle={} speed={:?} alt={:?} g={:?} thr={:?} fuel_pct={:?} crew={:?}/{:?}",
                 t.valid,
                 t.resolved_vehicle_kind(),
-                t.vehicle_name.as_deref().unwrap_or("-"),
+                t.display_vehicle_name().as_deref().unwrap_or("-"),
                 t.primary_speed_kmh(),
                 t.altitude_m,
                 t.g_load,
@@ -382,6 +412,7 @@ fn spawn_session_tasks(
     config_store: Arc<ConfigStore>,
     store: Arc<StateStore>,
     on_repaint: Arc<dyn Fn() + Send + Sync>,
+    on_audio: Arc<dyn Fn(SseAudioCue) + Send + Sync>,
     initial_battle: InitialBattleContext,
 ) -> Option<ActiveSession> {
     let cfg = config_store.load();
@@ -397,6 +428,7 @@ fn spawn_session_tasks(
         client.clone(),
         store.clone(),
         on_repaint.clone(),
+        on_audio,
         shutdown_rx.clone(),
     ));
     tokio::spawn(run_sync_loop(
@@ -445,6 +477,7 @@ async fn attempt_capture_and_queue(
     store: Arc<StateStore>,
     session_slot: Arc<Mutex<Option<ActiveSession>>>,
     capture_in_flight: Arc<AtomicBool>,
+    last_flags_refresh_ms: Arc<AtomicU64>,
     on_repaint: Arc<dyn Fn() + Send + Sync>,
     require_wt_focus: bool,
     force_refresh: bool,
@@ -464,11 +497,27 @@ async fn attempt_capture_and_queue(
 
     let snap = store.load();
     let perms = snap.permissions();
-    if require_wt_focus
-        && !should_attempt_tab_capture(snap.in_battle, snap.scout_state, perms, force_refresh)
-    {
-        return;
-    }
+    let now_ms = now_unix_ms();
+
+    let upload_kind =
+        if should_attempt_tab_capture(snap.in_battle, snap.scout_state, perms, force_refresh) {
+            TabUploadKind::FullScout
+        } else if !force_refresh
+            && should_attempt_flags_refresh(
+                snap.in_battle,
+                snap.scout_state,
+                snap.wants_flags_refresh,
+                perms,
+                last_flags_refresh_ms.load(Ordering::Acquire),
+                now_ms,
+            )
+        {
+            TabUploadKind::FlagsRefresh
+        } else if !require_wt_focus {
+            TabUploadKind::FullScout
+        } else {
+            return;
+        };
 
     // Temporarily hide our own overlay surface so `grim` / X11 / BitBlt capture never occludes
     // War Thunder's top-left mission header or enemy rows.
@@ -502,24 +551,31 @@ async fn attempt_capture_and_queue(
                 return;
             }
 
+            if matches!(upload_kind, TabUploadKind::FlagsRefresh) {
+                last_flags_refresh_ms.store(now_unix_ms(), Ordering::Release);
+            }
+
             let upload_tx = {
                 let guard = session_slot.lock().await;
                 guard.as_ref().map(|s| s.upload_tx.clone())
             };
             if let Some(tx) = upload_tx {
                 match tx.try_send(TabUploadJob {
+                    kind: upload_kind,
                     png_bytes: frame.png_bytes,
                     captured_at_ms: frame.captured_at_ms,
                     force_refresh,
                     manual: !require_wt_focus,
                 }) {
                     Ok(()) => {
-                        store.update(|s| {
-                            s.status_banner = Some(format!(
-                                "Uploading {}x{} scoreboard PNG to squadron room...",
-                                frame.width, frame.height
-                            ));
-                        });
+                        if matches!(upload_kind, TabUploadKind::FullScout) {
+                            store.update(|s| {
+                                s.status_banner = Some(format!(
+                                    "Uploading {}x{} scoreboard PNG to squadron room...",
+                                    frame.width, frame.height
+                                ));
+                            });
+                        }
                     }
                     Err(_) => {
                         store.update(|s| {
@@ -587,6 +643,7 @@ async fn run_coordinator(
     backend: OverlayBackend,
     store: Arc<StateStore>,
     on_repaint: Arc<dyn Fn() + Send + Sync>,
+    on_audio: Arc<dyn Fn(SseAudioCue) + Send + Sync>,
     mut wt_rx: mpsc::Receiver<Wt8111Event>,
     mut action_rx: mpsc::Receiver<UiAction>,
     mut tab_rx: mpsc::Receiver<()>,
@@ -599,13 +656,14 @@ async fn run_coordinator(
             config_store.clone(),
             store.clone(),
             on_repaint.clone(),
+            on_audio.clone(),
             InitialBattleContext::default(),
         )));
     let capture_in_flight = Arc::new(AtomicBool::new(false));
+    let last_flags_refresh_ms = Arc::new(AtomicU64::new(0));
     let update_in_flight = Arc::new(AtomicBool::new(false));
     let mut auth_abort: Option<AbortHandle> = None;
 
-    // Periodic signed update check (on startup + every 6 hours while in hangar).
     if config_store.load().updater.check_on_startup {
         let upd_cfg = config_store.clone();
         let upd_store = store.clone();
@@ -641,7 +699,6 @@ async fn run_coordinator(
                 return;
             }
             Some(ev) = wt_rx.recv() => {
-                // Keep latest battle context so signing in mid-battle seeds the new session immediately.
                 {
                     let mut ctx = battle_ctx.lock().await;
                     match &ev {
@@ -650,9 +707,11 @@ async fn run_coordinator(
                             ctx.map_generation = Some(*map_generation);
                             ctx.started_at_ms = Some(*started_at_ms);
                             ctx.local_map = None;
+                            last_flags_refresh_ms.store(0, Ordering::Release);
                         }
                         Wt8111Event::BattleEnded => {
                             *ctx = InitialBattleContext::default();
+                            last_flags_refresh_ms.store(0, Ordering::Release);
                         }
                         Wt8111Event::LocalMapReady(map) => {
                             ctx.local_map = Some(map.clone());
@@ -677,6 +736,7 @@ async fn run_coordinator(
                         store.clone(),
                         session_slot.clone(),
                         capture_in_flight.clone(),
+                        last_flags_refresh_ms.clone(),
                         on_repaint.clone(),
                         true,
                         false,
@@ -709,6 +769,7 @@ async fn run_coordinator(
                         let task_path = config_path.clone();
                         let task_store = store.clone();
                         let task_repaint = on_repaint.clone();
+                        let task_audio = on_audio.clone();
                         let task_slot = session_slot.clone();
                         let task_battle = battle_ctx.clone();
                         let join = tokio::spawn(async move {
@@ -728,6 +789,7 @@ async fn run_coordinator(
                                         task_cfg,
                                         task_store.clone(),
                                         task_repaint.clone(),
+                                        task_audio,
                                         seed,
                                     );
                                     task_store.update(|s| {
@@ -774,6 +836,7 @@ async fn run_coordinator(
                         let task_path = config_path.clone();
                         let task_store = store.clone();
                         let task_repaint = on_repaint.clone();
+                        let task_audio = on_audio.clone();
                         let task_slot = session_slot.clone();
                         let task_battle = battle_ctx.clone();
                         let join = tokio::spawn(async move {
@@ -817,6 +880,7 @@ async fn run_coordinator(
                                         task_cfg,
                                         task_store.clone(),
                                         task_repaint.clone(),
+                                        task_audio,
                                         seed,
                                     );
                                     task_store.update(|s| {
@@ -869,10 +933,17 @@ async fn run_coordinator(
                             s.auth_in_progress = false;
                             s.connection = ConnectionState::Disconnected;
                             s.member = None;
+                            s.match_fingerprint = None;
                             s.scout_state = ScoutState::Needed;
                             s.scout_submitted_by = None;
+                            s.wants_flags_refresh = false;
+                            s.wants_flags_refresh_reason = None;
                             s.scout_view = None;
                             s.allies.clear();
+                            s.battle_state = None;
+                            s.tactical_advice = None;
+                            s.last_commander_ping = None;
+                            s.hangar_checklist = None;
                             s.active_link_code = None;
                             s.active_wt_verify_code = None;
                             s.status_banner = Some(match save_warn {
@@ -918,10 +989,89 @@ async fn run_coordinator(
                             store.clone(),
                             session_slot.clone(),
                             capture_in_flight.clone(),
+                            last_flags_refresh_ms.clone(),
                             on_repaint.clone(),
                             false,
                             force_refresh,
                         ));
+                    }
+                    UiAction::CommanderAction { action, sector, note } => {
+                        let client = {
+                            let guard = session_slot.lock().await;
+                            guard.as_ref().map(|s| s.client.clone())
+                        };
+                        if let Some(client) = client {
+                            let fp = store.load().match_fingerprint.clone();
+                            let task_store = store.clone();
+                            let task_repaint = on_repaint.clone();
+                            tokio::spawn(async move {
+                                let req = CommanderActionRequest {
+                                    action,
+                                    match_fingerprint: fp,
+                                    decision_id: None,
+                                    sector,
+                                    note,
+                                };
+                                match client.send_commander_action(&req).await {
+                                    Ok(resp) => {
+                                        task_store.update(|s| {
+                                            s.last_commander_ping = Some(resp.ping);
+                                            s.status_banner = Some("Commander action sent.".to_owned());
+                                        });
+                                    }
+                                    Err(err) => {
+                                        task_store.update(|s| {
+                                            s.status_banner = Some(format!("Commander action failed: {err}"));
+                                        });
+                                    }
+                                }
+                                task_repaint();
+                            });
+                        } else {
+                            store.update(|s| s.status_banner = Some("Sign in first.".to_owned()));
+                            on_repaint();
+                        }
+                    }
+                    UiAction::JumpReplay { session_id, timestamp_sec } => {
+                        let api_url = config_store.load().war_thunder.local_api_url.clone();
+                        let wt_uid = store
+                            .load()
+                            .member
+                            .as_ref()
+                            .and_then(|m| m.wt_account.as_ref())
+                            .map(|a| a.wt_user_id.clone());
+                        let task_store = store.clone();
+                        let task_repaint = on_repaint.clone();
+                        tokio::spawn(async move {
+                            match trigger_local_replay_jump(
+                                &api_url,
+                                &session_id,
+                                wt_uid.as_deref(),
+                                timestamp_sec,
+                            )
+                            .await
+                            {
+                                Ok(()) => {
+                                    task_store.update(|s| {
+                                        s.status_banner = Some(format!("Opened replay {session_id} in War Thunder."));
+                                    });
+                                }
+                                Err(err) => {
+                                    task_store.update(|s| {
+                                        s.status_banner = Some(format!("Replay jump failed: {err}"));
+                                    });
+                                }
+                            }
+                            task_repaint();
+                        });
+                    }
+                    UiAction::ToggleAudioMute => {
+                        store.update(|s| s.audio_muted = !s.audio_muted);
+                        on_repaint();
+                    }
+                    UiAction::ToggleEditMode => {
+                        store.update(|s| s.edit_mode = !s.edit_mode);
+                        on_repaint();
                     }
                     UiAction::ResetRoom => {
                         let client = {
@@ -952,7 +1102,6 @@ async fn run_coordinator(
                         let current_cfg = config_store.load();
                         match current_cfg.save(&config_path) {
                             Ok(()) => {
-                                // Restart session tasks if the configured server URL changed.
                                 let desired_url = current_cfg
                                     .server_url()
                                     .and_then(|u| normalize_server_url(u).ok());
@@ -974,6 +1123,7 @@ async fn run_coordinator(
                                         config_store.clone(),
                                         store.clone(),
                                         on_repaint.clone(),
+                                        on_audio.clone(),
                                         seed,
                                     );
                                 }
@@ -1100,6 +1250,7 @@ fn main() -> ExitCode {
     }
 
     let config_path = opts.config_path.unwrap_or_else(default_config_path);
+    let first_run = !config_path.exists();
     let mut config = match ClientConfig::load_or_default(&config_path) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -1107,6 +1258,21 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(mode) = opts.display_mode_override {
+        config.overlay.display_mode = mode;
+        // CLI `--windowed` / `--overlay` overrides a stale explicit `[overlay].backend`
+        // unless `--backend` was also specified on this invocation.
+        if opts.backend_override.is_none() {
+            match mode {
+                DisplayMode::Windowed => config.overlay.backend = OverlayBackend::Windowed,
+                DisplayMode::Overlay => {
+                    if matches!(config.overlay.backend, OverlayBackend::Windowed) {
+                        config.overlay.backend = OverlayBackend::Auto;
+                    }
+                }
+            }
+        }
+    }
     if let Some(backend) = opts.backend_override {
         config.overlay.backend = backend;
     }
@@ -1121,7 +1287,8 @@ fn main() -> ExitCode {
     }
     config.clamp();
 
-    let resolved_backend = platform::resolve_backend(config.overlay.backend);
+    let resolved_backend =
+        platform::resolve_backend(config.overlay.backend, config.overlay.display_mode);
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -1135,7 +1302,6 @@ fn main() -> ExitCode {
         }
     };
 
-    // One-shot utility / login subcommands.
     if opts.probe_8111 {
         return rt.block_on(run_probe_8111(&config.war_thunder.local_api_url));
     }
@@ -1151,8 +1317,14 @@ fn main() -> ExitCode {
 
     let config_store = Arc::new(ConfigStore::new(config));
 
+    let auto_open_edit = opts.start_edit_mode
+        || (first_run
+            && opts.duration_secs.is_none()
+            && !matches!(resolved_backend, OverlayBackend::NoOverlay)
+            && config_store.load().session_token().is_none());
+
     let store = Arc::new(StateStore::new(AppSnapshot {
-        edit_mode: opts.start_edit_mode,
+        edit_mode: auto_open_edit,
         ..AppSnapshot::default()
     }));
     let repaint_flag = Arc::new(AtomicBool::new(true));
@@ -1161,8 +1333,13 @@ fn main() -> ExitCode {
         let flag = repaint_flag.clone();
         Arc::new(move || flag.store(true, Ordering::Release))
     };
+    let audio_player = Arc::new(AudioAlertPlayer::new(config_store.clone(), store.clone()));
+    let on_audio: Arc<dyn Fn(SseAudioCue) + Send + Sync> = {
+        let player = audio_player.clone();
+        Arc::new(move |cue| player.play(cue))
+    };
 
-    // Ensure Ctrl+C (SIGINT) and SIGTERM exit the Wayland/X11/Win32 GUI host cleanly.
+    // Ensure Ctrl+C (SIGINT) and SIGTERM exit cleanly.
     {
         let flag = exit_flag.clone();
         rt.spawn(async move {
@@ -1194,7 +1371,7 @@ fn main() -> ExitCode {
     let (action_tx, action_rx) = mpsc::channel(32);
     let (tab_tx, tab_rx) = mpsc::channel(8);
 
-    // Spawn local 127.0.0.1:8111 adaptive poller.
+    // Spawn local 127.0.0.1:{8111,9222,10333} adaptive poller.
     rt.spawn(run_wt8111_poller(
         config_store.clone(),
         store.clone(),
@@ -1212,19 +1389,38 @@ fn main() -> ExitCode {
         resolved_backend,
         store.clone(),
         on_repaint.clone(),
+        on_audio,
         wt_rx,
         action_rx,
         tab_rx,
         shutdown_rx.clone(),
     ));
 
-    // Spawn Hyprland real-time IPC focus watcher so `hide_when_unfocused` hides the overlay
-    // immediately when switching to another workspace or window.
+    // Spawn Hyprland real-time IPC focus watcher so `hide_when_unfocused` hides transparent overlay
+    // immediately when switching away from War Thunder.
     #[cfg(target_os = "linux")]
     if matches!(resolved_backend, OverlayBackend::LinuxWayland) {
         rt.spawn(platform::linux_wayland::run_hyprland_focus_watcher(
             store.clone(),
             on_repaint.clone(),
+            shutdown_rx.clone(),
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    let evdev_active = config_store.load().capture.wayland_evdev_tab
+        && !matches!(resolved_backend, OverlayBackend::LinuxX11);
+    #[cfg(not(target_os = "linux"))]
+    let evdev_active = false;
+
+    // On Linux Wayland without `evdev`, register native XDG Desktop Portal GlobalShortcuts
+    // (`Alt+O`, `F9`, `Alt+H`) for zero-root global hotkeys on Hyprland & KDE Plasma.
+    #[cfg(target_os = "linux")]
+    if matches!(resolved_backend, OverlayBackend::LinuxWayland) && !evdev_active {
+        rt.spawn(platform::linux_wayland::run_xdg_global_shortcuts(
+            store.clone(),
+            on_repaint.clone(),
+            action_tx.clone(),
             shutdown_rx.clone(),
         ));
     }
@@ -1276,10 +1472,9 @@ fn main() -> ExitCode {
     #[cfg(not(unix))]
     let _ = shutdown_rx;
 
-    // Optional Linux read-only evdev watcher (when opted in via `capture.wayland_evdev_tab`).
-    // Keep `tab_tx` alive until shutdown so `tab_rx.recv()` never closes early in `tokio::select!`.
     #[cfg(target_os = "linux")]
-    if config_store.load().capture.wayland_evdev_tab {
+    if evdev_active {
+        let handle_global_hotkeys = !matches!(resolved_backend, OverlayBackend::Windowed);
         platform::linux_evdev::spawn_evdev_watcher(
             config_store.clone(),
             store.clone(),
@@ -1287,6 +1482,7 @@ fn main() -> ExitCode {
             exit_flag.clone(),
             tab_tx.clone(),
             action_tx.clone(),
+            handle_global_hotkeys,
         );
     }
     #[cfg(target_os = "windows")]
@@ -1297,6 +1493,7 @@ fn main() -> ExitCode {
         exit_flag.clone(),
         tab_tx.clone(),
         action_tx.clone(),
+        !matches!(resolved_backend, OverlayBackend::Windowed),
     );
 
     let max_duration = opts.duration_secs.map(Duration::from_secs);
@@ -1311,16 +1508,21 @@ fn main() -> ExitCode {
         Ok(())
     } else {
         println!(
-            "wtbot-overlay {CURRENT_VERSION} starting (config={}, backend={resolved_backend:?}, capture={:?}, edit_mode={})",
+            "wtbot-overlay {CURRENT_VERSION} starting (config={}, backend={resolved_backend:?}, capture={:?}, edit_mode={auto_open_edit})",
             config_path_display,
             capture::default_capture_backend(resolved_backend),
-            opts.start_edit_mode
         );
-        if matches!(resolved_backend, OverlayBackend::LinuxWayland)
-            && !config_store.load().capture.wayland_evdev_tab
+        if !auto_open_edit
+            && !matches!(resolved_backend, OverlayBackend::Windowed)
+            && config_store.load().overlay.hide_when_unfocused
         {
             println!(
-                "Wayland controls: SIGUSR1 (Settings), SIGUSR2 (Capture Tab), SIGHUP (Hide/Show), or launch with --edit"
+                "Overlay armed (auto-hides when War Thunder is not focused; press Alt+O or run with --edit to configure)"
+            );
+        }
+        if matches!(resolved_backend, OverlayBackend::LinuxWayland) && !evdev_active {
+            println!(
+                "Wayland controls: XDG GlobalShortcuts (Alt+O / F9 / Alt+H), SIGUSR1 (Settings), SIGUSR2 (Capture Tab), SIGHUP (Hide/Show), or --edit / --windowed"
             );
         }
         platform::run_overlay_host(
@@ -1331,6 +1533,7 @@ fn main() -> ExitCode {
             exit_flag.clone(),
             action_tx.clone(),
             tab_tx.clone(),
+            evdev_active,
             max_duration,
         )
     };

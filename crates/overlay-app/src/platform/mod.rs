@@ -1,6 +1,6 @@
-//! Platform-specific transparent click-through overlay hosts and input watchers.
+//! Platform-specific transparent click-through overlay hosts, dual-mode windowed host, and input watchers.
 //!
-//! All OS FFI and `unsafe` calls stay strictly encapsulated inside these submodules.
+//! All OS FFI and `unsafe` calls stay strictly encapsulated inside OS-specific submodules.
 
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_evdev;
@@ -10,12 +10,13 @@ pub(crate) mod linux_wayland;
 pub(crate) mod linux_x11;
 #[cfg(target_os = "windows")]
 pub(crate) mod win32;
+pub(crate) mod windowed;
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use overlay_core::config::{ConfigStore, OverlayBackend};
+use overlay_core::config::{ConfigStore, DisplayMode, OverlayBackend};
 use overlay_core::state::StateStore;
 use tokio::sync::mpsc;
 
@@ -45,10 +46,16 @@ pub(crate) fn is_war_thunder_window_name(class: &str, title: &str) -> bool {
         || ttl.contains("war thunder")
 }
 
-/// Resolves `OverlayBackend::Auto` to a concrete backend using OS and Linux session env vars.
-pub(crate) fn resolve_backend(requested: OverlayBackend) -> OverlayBackend {
+/// Resolves `OverlayBackend::Auto` + `DisplayMode` to a concrete host backend.
+pub(crate) fn resolve_backend(
+    requested: OverlayBackend,
+    display_mode: DisplayMode,
+) -> OverlayBackend {
     if !matches!(requested, OverlayBackend::Auto) {
         return requested;
+    }
+    if matches!(display_mode, DisplayMode::Windowed) {
+        return OverlayBackend::Windowed;
     }
 
     #[cfg(target_os = "windows")]
@@ -62,7 +69,9 @@ pub(crate) fn resolve_backend(requested: OverlayBackend) -> OverlayBackend {
             std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
             std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
             std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+            std::env::var("WAYLAND_SOCKET").ok().as_deref(),
             std::env::var("GAMESCOPE_WAYLAND_DISPLAY").ok().as_deref(),
+            std::env::var("DISPLAY").ok().as_deref(),
         )
     }
 
@@ -78,18 +87,32 @@ pub(crate) fn resolve_linux_backend(
     session_type: Option<&str>,
     current_desktop: Option<&str>,
     wayland_display: Option<&str>,
+    wayland_socket: Option<&str>,
     gamescope_display: Option<&str>,
+    x11_display: Option<&str>,
 ) -> OverlayBackend {
     let is_gamescope = gamescope_display.is_some_and(|v| !v.is_empty());
-    let is_wayland = session_type.is_some_and(|s| s.eq_ignore_ascii_case("wayland"))
-        || wayland_display.is_some_and(|v| !v.is_empty())
+    let has_wayland = wayland_display.is_some_and(|v| !v.is_empty())
+        || wayland_socket.is_some_and(|v| !v.is_empty())
         || is_gamescope;
+    let has_x11 = x11_display.is_some_and(|v| !v.is_empty());
+    let is_wayland = has_wayland
+        || (session_type.is_some_and(|s| s.eq_ignore_ascii_case("wayland")) && !has_x11);
 
     if !is_wayland {
-        return OverlayBackend::LinuxX11;
+        return if has_x11 {
+            OverlayBackend::LinuxX11
+        } else {
+            OverlayBackend::NoOverlay
+        };
     }
 
-    // GNOME Mutter intentionally omits zwlr_layer_shell_v1 unless running inside Gamescope.
+    if !has_wayland {
+        return OverlayBackend::NoOverlay;
+    }
+
+    // GNOME Mutter intentionally omits zwlr_layer_shell_v1 unless running inside Gamescope;
+    // users can run `--windowed` for a native dark 2nd-monitor window or `--no-overlay`.
     let is_gnome = current_desktop.is_some_and(|d| d.to_ascii_lowercase().contains("gnome"));
     if is_gnome && !is_gamescope {
         return OverlayBackend::NoOverlay;
@@ -98,7 +121,7 @@ pub(crate) fn resolve_linux_backend(
     OverlayBackend::LinuxWayland
 }
 
-/// Runs the selected native overlay GUI host on the current (main) thread.
+/// Runs the selected native overlay or windowed GUI host on the current (main) thread.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_overlay_host(
     backend: OverlayBackend,
@@ -108,9 +131,21 @@ pub(crate) fn run_overlay_host(
     exit_flag: Arc<AtomicBool>,
     action_tx: mpsc::Sender<UiAction>,
     tab_tx: mpsc::Sender<()>,
+    evdev_active: bool,
     max_duration: Option<Duration>,
 ) -> Result<(), String> {
     match backend {
+        OverlayBackend::Windowed => {
+            let _ = (tab_tx, evdev_active);
+            windowed::run_windowed_host(
+                config_store,
+                store,
+                repaint_flag,
+                exit_flag,
+                action_tx,
+                max_duration,
+            )
+        }
         OverlayBackend::LinuxWayland => {
             #[cfg(target_os = "linux")]
             {
@@ -121,6 +156,7 @@ pub(crate) fn run_overlay_host(
                     &repaint_flag,
                     &exit_flag,
                     &action_tx,
+                    evdev_active,
                     max_duration,
                 )
             }
@@ -133,6 +169,7 @@ pub(crate) fn run_overlay_host(
                     exit_flag,
                     action_tx,
                     tab_tx,
+                    evdev_active,
                     max_duration,
                 );
                 Err("Wayland overlay backend is only supported on Linux".to_owned())
@@ -141,6 +178,7 @@ pub(crate) fn run_overlay_host(
         OverlayBackend::LinuxX11 => {
             #[cfg(target_os = "linux")]
             {
+                let _ = evdev_active;
                 linux_x11::run_x11_overlay(
                     config_store,
                     store,
@@ -160,6 +198,7 @@ pub(crate) fn run_overlay_host(
                     exit_flag,
                     action_tx,
                     tab_tx,
+                    evdev_active,
                     max_duration,
                 );
                 Err("X11 overlay backend is only supported on Linux".to_owned())
@@ -168,7 +207,7 @@ pub(crate) fn run_overlay_host(
         OverlayBackend::Win32 => {
             #[cfg(target_os = "windows")]
             {
-                let _ = tab_tx;
+                let _ = (tab_tx, evdev_active);
                 win32::run_win32_overlay(
                     config_store,
                     store,
@@ -187,6 +226,7 @@ pub(crate) fn run_overlay_host(
                     exit_flag,
                     action_tx,
                     tab_tx,
+                    evdev_active,
                     max_duration,
                 );
                 Err("Win32 overlay backend is only supported on Windows".to_owned())
@@ -203,17 +243,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn linux_auto_detection_handles_kde_gnome_gamescope_and_x11() {
+    fn linux_auto_detection_handles_kde_gnome_gamescope_x11_and_headless() {
         assert_eq!(
-            resolve_linux_backend(Some("wayland"), Some("KDE"), Some("wayland-0"), None),
+            resolve_linux_backend(
+                Some("wayland"),
+                Some("KDE"),
+                Some("wayland-0"),
+                None,
+                None,
+                Some(":0")
+            ),
             OverlayBackend::LinuxWayland
         );
         assert_eq!(
-            resolve_linux_backend(Some("wayland"), Some("Hyprland"), Some("wayland-1"), None),
+            resolve_linux_backend(
+                Some("wayland"),
+                Some("Hyprland"),
+                Some("wayland-1"),
+                None,
+                None,
+                None
+            ),
             OverlayBackend::LinuxWayland
         );
         assert_eq!(
-            resolve_linux_backend(Some("wayland"), Some("GNOME"), Some("wayland-0"), None),
+            resolve_linux_backend(
+                Some("wayland"),
+                Some("GNOME"),
+                Some("wayland-0"),
+                None,
+                None,
+                Some(":0")
+            ),
             OverlayBackend::NoOverlay
         );
         assert_eq!(
@@ -221,13 +282,23 @@ mod tests {
                 Some("wayland"),
                 Some("GNOME"),
                 Some("wayland-0"),
-                Some("gamescope-0")
+                None,
+                Some("gamescope-0"),
+                None
             ),
             OverlayBackend::LinuxWayland
         );
         assert_eq!(
-            resolve_linux_backend(Some("x11"), Some("GNOME"), None, None),
+            resolve_linux_backend(Some("x11"), Some("GNOME"), None, None, None, Some(":0")),
             OverlayBackend::LinuxX11
+        );
+        assert_eq!(
+            resolve_linux_backend(Some("tty"), None, None, None, None, None),
+            OverlayBackend::NoOverlay
+        );
+        assert_eq!(
+            resolve_backend(OverlayBackend::Auto, DisplayMode::Windowed),
+            OverlayBackend::Windowed
         );
     }
 

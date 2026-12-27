@@ -1,4 +1,4 @@
-//! Room synchronization coordinator: 1 Hz heartbeat, `/hudmsg` batching and Tab PNG uploads.
+//! Room synchronization coordinator: 1 Hz heartbeat, `/hudmsg` batching, Tab PNG & 2-phase flags refresh.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -7,10 +7,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use overlay_core::config::ConfigStore;
 use overlay_core::permissions::{Capability, Permissions};
 use overlay_core::protocol::{
-    HeartbeatPayload, HeartbeatSelfStatus, HudMsgBatch, ScoutState, ScoutUploadMeta,
+    HeartbeatCaptureZone, HeartbeatPayload, HeartbeatSelfStatus, HudMsgBatch, ScoutState,
+    ScoutUploadMeta,
 };
 use overlay_core::state::{AppSnapshot, StateStore};
-use overlay_core::wt8111::{HudMsgStream, LocalVehicleTelemetry, ScoutLocalMapEvidence};
+use overlay_core::wt8111::{
+    HudMsgStream, LocalCaptureZone, LocalVehicleTelemetry, ScoutLocalMapEvidence,
+};
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
@@ -19,6 +22,9 @@ use crate::wt8111_poller::Wt8111Event;
 
 /// Maximum buffered `/hudmsg` lines per outgoing batch.
 pub const MAX_HUDMSG_BATCH_LINES: usize = 64;
+
+/// Minimum cooldown between 2-phase passive Tab flags-refresh uploads (12 s).
+pub const FLAGS_REFRESH_COOLDOWN_MS: u64 = 12_000;
 
 /// Initial battle state seeded into `run_sync_loop` when a user signs in mid-battle.
 #[derive(Debug, Clone, Default)]
@@ -90,7 +96,7 @@ impl HudMsgBatcher {
     }
 }
 
-/// Decides whether the client should capture and upload a `Tab` scoreboard right now.
+/// Decides whether the client should capture and upload a full `Tab` scoreboard right now.
 pub const fn should_attempt_tab_capture(
     in_battle: bool,
     scout_state: ScoutState,
@@ -107,9 +113,38 @@ pub const fn should_attempt_tab_capture(
     matches!(scout_state, ScoutState::Needed) && permissions.contains(Capability::SubmitScoutImage)
 }
 
+/// Decides whether the next natural `Tab` press should run 2-phase passive flags refresh
+/// (`POST /api/overlay/v1/flags-refresh`, 12 s cooldown, zero synthetic input).
+pub const fn should_attempt_flags_refresh(
+    in_battle: bool,
+    scout_state: ScoutState,
+    wants_flags_refresh: bool,
+    permissions: Permissions,
+    last_refresh_at_ms: u64,
+    now_ms: u64,
+) -> bool {
+    if !in_battle
+        || !wants_flags_refresh
+        || !matches!(scout_state, ScoutState::Ready)
+        || !permissions.contains(Capability::SubmitScoutImage)
+    {
+        return false;
+    }
+    last_refresh_at_ms == 0
+        || now_ms.saturating_sub(last_refresh_at_ms) >= FLAGS_REFRESH_COOLDOWN_MS
+}
+
+/// Target server upload endpoint for a captured `Tab` scoreboard frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabUploadKind {
+    FullScout,
+    FlagsRefresh,
+}
+
 /// Outgoing `Tab` PNG upload job queued by the capture module.
 #[derive(Debug, Clone)]
 pub struct TabUploadJob {
+    pub kind: TabUploadKind,
     pub png_bytes: Vec<u8>,
     pub captured_at_ms: u64,
     pub force_refresh: bool,
@@ -132,12 +167,23 @@ fn truncate_chars(raw: &str, max_chars: usize) -> String {
     raw.chars().take(max_chars).collect()
 }
 
-/// Builds a schema-safe `HeartbeatSelfStatus` matching `/api/overlay/v1/heartbeat` bounds.
+/// Builds a schema-safe `HeartbeatSelfStatus` matching `/api/overlay/v1/heartbeat` v1.1 bounds.
 pub fn build_heartbeat_self_status(t: &LocalVehicleTelemetry) -> HeartbeatSelfStatus {
+    let damaged_modules = if t.damaged_modules.is_empty() {
+        None
+    } else {
+        Some(
+            t.damaged_modules
+                .iter()
+                .take(24)
+                .map(|m| truncate_chars(m, 48))
+                .collect(),
+        )
+    };
     HeartbeatSelfStatus {
         alive: t.is_alive(),
         vehicle_type: truncate_chars(t.resolved_vehicle_kind(), 32),
-        vehicle_name: t.vehicle_name.as_deref().map(|n| truncate_chars(n, 96)),
+        vehicle_name: t.display_vehicle_name().map(|n| truncate_chars(&n, 96)),
         altitude_m: t
             .altitude_m
             .filter(|v| v.is_finite())
@@ -147,6 +193,15 @@ pub fn build_heartbeat_self_status(t: &LocalVehicleTelemetry) -> HeartbeatSelfSt
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(-200.0, 5_000.0)),
         fuel_pct: t.fuel_pct().map(|p| p.min(100)),
+        in_spawn_screen: Some(t.in_spawn_screen),
+        burns: Some(t.burns),
+        is_repairing: Some(t.is_repairing),
+        damaged_modules,
+        crew_current: t.crew_current.map(|v| v.min(20)),
+        crew_total: t.crew_total.map(|v| v.min(20)),
+        lws: t.lws,
+        ircm: t.ircm,
+        first_stage_ammo: t.first_stage_ammo.map(|v| v.min(200)),
         map_pos: t.map_pos.filter(|p| {
             p.x.is_finite()
                 && p.y.is_finite()
@@ -156,12 +211,42 @@ pub fn build_heartbeat_self_status(t: &LocalVehicleTelemetry) -> HeartbeatSelfSt
     }
 }
 
+fn build_heartbeat_capture_zones(zones: &[LocalCaptureZone]) -> Option<Vec<HeartbeatCaptureZone>> {
+    if zones.is_empty() {
+        return None;
+    }
+    let out: Vec<HeartbeatCaptureZone> = zones
+        .iter()
+        .take(16)
+        .filter(|z| z.x.is_finite() && z.y.is_finite())
+        .map(|z| HeartbeatCaptureZone {
+            zone_id: z.zone_id,
+            label: z.label.as_deref().map(|s| truncate_chars(s, 8)),
+            label_code: z.label_code,
+            color: (!z.color.is_empty()).then(|| truncate_chars(&z.color, 16)),
+            side: z.side,
+            blink: z.blink.clamp(0, 10),
+            capture_progress: if z.capture_progress.is_finite() {
+                z.capture_progress.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            capturing_side: z.capturing_side,
+            x: z.x,
+            y: z.y,
+        })
+        .collect();
+    if out.is_empty() { None } else { Some(out) }
+}
+
 async fn dispatch_heartbeat(
     client: &OverlayApiClient,
     config_store: &ConfigStore,
+    store: &StateStore,
     snap: &AppSnapshot,
     active_generation: Option<u64>,
     pending_local_map: &mut Option<ScoutLocalMapEvidence>,
+    on_repaint: &Arc<dyn Fn() + Send + Sync>,
 ) {
     if !snap.permissions().contains(Capability::SubmitTelemetry) {
         return;
@@ -178,6 +263,11 @@ async fn dispatch_heartbeat(
         None
     };
     let sent_map_gen = map_to_send.as_ref().map(|m| m.generation);
+    let capture_zones = if snap.in_battle {
+        build_heartbeat_capture_zones(&snap.capture_zones)
+    } else {
+        None
+    };
     let payload = HeartbeatPayload {
         in_battle: snap.in_battle,
         map_generation: if snap.in_battle {
@@ -194,20 +284,51 @@ async fn dispatch_heartbeat(
         },
         locale: cfg.war_thunder.locale,
         observed_at: now_unix_sec(),
+        match_fingerprint: if snap.in_battle && map_to_send.is_none() {
+            snap.match_fingerprint
+                .as_deref()
+                .filter(|fp| !fp.is_empty() && *fp != "primary")
+                .map(str::to_owned)
+        } else {
+            None
+        },
         local_map: map_to_send,
+        capture_zones,
         self_status,
     };
-    if client.send_heartbeat(&payload).await.is_ok()
-        && let Some(generation) = sent_map_gen
-        && pending_local_map
-            .as_ref()
-            .is_some_and(|m| m.generation == generation)
-    {
-        *pending_local_map = None;
+    if let Ok(resp) = client.send_heartbeat(&payload).await {
+        if let Some(generation) = sent_map_gen
+            && pending_local_map
+                .as_ref()
+                .is_some_and(|m| m.generation == generation)
+        {
+            *pending_local_map = None;
+        }
+        let next_fp = if resp.match_fingerprint.is_some() {
+            resp.match_fingerprint
+        } else if !snap.in_battle {
+            None
+        } else {
+            snap.match_fingerprint.clone()
+        };
+        let changed = snap.match_fingerprint != next_fp
+            || snap.wants_flags_refresh != resp.wants_flags_refresh
+            || snap.scout_state != resp.scout_state;
+        if changed {
+            store.update(|s| {
+                s.match_fingerprint = next_fp;
+                s.wants_flags_refresh = resp.wants_flags_refresh;
+                s.scout_state = resp.scout_state;
+                if matches!(resp.scout_state, ScoutState::Needed) {
+                    s.scout_view = None;
+                }
+            });
+            on_repaint();
+        }
     }
 }
 
-/// Runs the squadron room synchronization loop (1 Hz battle heartbeats, 400 ms `/hudmsg`, Tab PNG uploads).
+/// Runs the squadron room synchronization loop (1 Hz battle heartbeats, 400 ms `/hudmsg`, Tab PNG & flags refresh).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_sync_loop(
     config_store: Arc<ConfigStore>,
@@ -223,6 +344,7 @@ pub async fn run_sync_loop(
     let mut active_generation: Option<u64> = initial_battle.map_generation;
     let mut match_started_at_ms: u64 = initial_battle.started_at_ms.unwrap_or_else(now_unix_ms);
     let mut pending_local_map: Option<ScoutLocalMapEvidence> = initial_battle.local_map;
+    let mut last_flags_refresh_ms: u64 = 0;
     let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(1));
     heartbeat_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut hud_flush_tick = tokio::time::interval(Duration::from_millis(400));
@@ -239,24 +361,28 @@ pub async fn run_sync_loop(
                         active_generation = Some(map_generation);
                         match_started_at_ms = started_at_ms;
                         pending_local_map = None;
+                        last_flags_refresh_ms = 0;
                         batcher.reset();
                         hangar_hb_counter = 0;
+                        store.update(|s| s.match_fingerprint = None);
                         let snap = store.load();
-                        dispatch_heartbeat(&client, &config_store, &snap, active_generation, &mut pending_local_map).await;
+                        dispatch_heartbeat(&client, &config_store, &store, &snap, active_generation, &mut pending_local_map, &on_repaint).await;
                     }
                     Wt8111Event::BattleEnded => {
                         active_generation = None;
                         pending_local_map = None;
+                        last_flags_refresh_ms = 0;
                         batcher.reset();
                         hangar_hb_counter = 0;
+                        store.update(|s| s.match_fingerprint = None);
                         let snap = store.load();
-                        dispatch_heartbeat(&client, &config_store, &snap, None, &mut pending_local_map).await;
+                        dispatch_heartbeat(&client, &config_store, &store, &snap, None, &mut pending_local_map, &on_repaint).await;
                     }
                     Wt8111Event::LocalMapReady(map) => {
                         pending_local_map = Some(map);
                         let snap = store.load();
                         if snap.in_battle {
-                            dispatch_heartbeat(&client, &config_store, &snap, active_generation, &mut pending_local_map).await;
+                            dispatch_heartbeat(&client, &config_store, &store, &snap, active_generation, &mut pending_local_map, &on_repaint).await;
                         }
                     }
                     Wt8111Event::HudMessages { messages, .. } => {
@@ -269,22 +395,6 @@ pub async fn run_sync_loop(
             Some(job) = upload_rx.recv() => {
                 let snap = store.load();
                 let perms = snap.permissions();
-                if !should_attempt_tab_capture(snap.in_battle, snap.scout_state, perms, job.force_refresh) {
-                    if job.manual {
-                        let reason = if !snap.in_battle {
-                            "Scoreboard verified, but War Thunder is not in battle."
-                        } else if !perms.contains(Capability::SubmitScoutImage) {
-                            "Missing permission to upload scoreboard (submit_scout_image)."
-                        } else if job.force_refresh && !perms.contains(Capability::ForceRescout) {
-                            "Match already scouted (missing force_rescout permission)."
-                        } else {
-                            "Match already scouted by a teammate."
-                        };
-                        store.update(|s| s.status_banner = Some(reason.to_owned()));
-                        on_repaint();
-                    }
-                    continue;
-                }
                 let Some(map_generation) = active_generation.or(snap.map_generation) else {
                     if job.manual {
                         store.update(|s| {
@@ -301,33 +411,89 @@ pub async fn run_sync_loop(
                     captured_at: job.captured_at_ms.max(1),
                     started_at: match_started_at_ms.max(1),
                     force_refresh: job.force_refresh,
+                    match_fingerprint: snap.match_fingerprint.clone(),
                 };
-                match client.upload_scout_png(job.png_bytes, &meta).await {
-                    Ok(resp) if resp.accepted => {
-                        store.update(|s| {
-                            if let Some(view) = resp.scout {
-                                s.scout_state = ScoutState::Ready;
-                                s.scout_view = Some(view);
-                            }
-                            s.status_banner = Some(match resp.revision {
-                                Some(rev) => format!("Scoreboard scouted (rev {rev})."),
-                                None => "Scoreboard uploaded to squadron room.".to_owned(),
-                            });
-                        });
-                    }
-                    Ok(resp) => {
-                        if job.manual || resp.reason.as_deref() != Some("already_scouted") {
-                            let reason = resp.reason.as_deref().unwrap_or("rejected");
-                            store.update(|s| {
-                                s.status_banner = Some(format!("Scoreboard not accepted ({reason})."));
-                            });
+
+                match job.kind {
+                    TabUploadKind::FlagsRefresh => {
+                        let now_ms = now_unix_ms();
+                        if !should_attempt_flags_refresh(
+                            snap.in_battle,
+                            snap.scout_state,
+                            snap.wants_flags_refresh,
+                            perms,
+                            last_flags_refresh_ms,
+                            now_ms,
+                        ) {
+                            continue;
                         }
+                        last_flags_refresh_ms = now_ms;
+                        match client.upload_flags_refresh_png(job.png_bytes, &meta).await {
+                            Ok(resp) if resp.accepted => {
+                                store.update(|s| {
+                                    s.wants_flags_refresh = false;
+                                    if let Some(view) = resp.scout {
+                                        s.scout_view = Some(view);
+                                    }
+                                    if let Some(caps) = resp.attributed_captures
+                                        && caps > 0
+                                    {
+                                        s.status_banner = Some(format!(
+                                            "Tab refresh: attributed {caps} capture(s)."
+                                        ));
+                                    }
+                                });
+                            }
+                            Ok(_) | Err(_) => {}
+                        }
+                        on_repaint();
                     }
-                    Err(err) => {
-                        store.update(|s| s.status_banner = Some(format!("Tab upload failed: {err}")));
+                    TabUploadKind::FullScout => {
+                        if !should_attempt_tab_capture(snap.in_battle, snap.scout_state, perms, job.force_refresh) {
+                            if job.manual {
+                                let reason = if !snap.in_battle {
+                                    "Scoreboard verified, but War Thunder is not in battle."
+                                } else if !perms.contains(Capability::SubmitScoutImage) {
+                                    "Missing permission to upload scoreboard (submit_scout_image)."
+                                } else if job.force_refresh && !perms.contains(Capability::ForceRescout) {
+                                    "Match already scouted (missing force_rescout permission)."
+                                } else {
+                                    "Match already scouted by a teammate."
+                                };
+                                store.update(|s| s.status_banner = Some(reason.to_owned()));
+                                on_repaint();
+                            }
+                            continue;
+                        }
+                        match client.upload_scout_png(job.png_bytes, &meta).await {
+                            Ok(resp) if resp.accepted => {
+                                store.update(|s| {
+                                    if let Some(view) = resp.scout {
+                                        s.scout_state = ScoutState::Ready;
+                                        s.wants_flags_refresh = view.wants_flags_refresh;
+                                        s.scout_view = Some(view);
+                                    }
+                                    s.status_banner = Some(match resp.revision {
+                                        Some(rev) => format!("Scoreboard scouted (rev {rev})."),
+                                        None => "Scoreboard uploaded to squadron room.".to_owned(),
+                                    });
+                                });
+                            }
+                            Ok(resp) => {
+                                if job.manual || resp.reason.as_deref() != Some("already_scouted") {
+                                    let reason = resp.reason.as_deref().unwrap_or("rejected");
+                                    store.update(|s| {
+                                        s.status_banner = Some(format!("Scoreboard not accepted ({reason})."));
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                store.update(|s| s.status_banner = Some(format!("Tab upload failed: {err}")));
+                            }
+                        }
+                        on_repaint();
                     }
                 }
-                on_repaint();
             }
             _ = hud_flush_tick.tick() => {
                 let snap = store.load();
@@ -346,6 +512,7 @@ pub async fn run_sync_loop(
                     map_generation,
                     locale: cfg.war_thunder.locale,
                     captured_at: now_unix_ms(),
+                    match_fingerprint: snap.match_fingerprint.clone(),
                     lines: lines.clone(),
                 };
                 if client.send_hudmsg(&batch).await.is_err() {
@@ -365,7 +532,7 @@ pub async fn run_sync_loop(
                         continue;
                     }
                 }
-                dispatch_heartbeat(&client, &config_store, &snap, active_generation, &mut pending_local_map).await;
+                dispatch_heartbeat(&client, &config_store, &store, &snap, active_generation, &mut pending_local_map, &on_repaint).await;
             }
         }
     }
@@ -379,7 +546,6 @@ mod tests {
     #[test]
     fn batcher_deduplicates_events_and_damage_independently() {
         let mut batcher = HudMsgBatcher::new();
-        // Both streams can legitimately start at id 0 / 1 without dropping each other.
         batcher.push(HudMsgStream::Damage, 0, "Zero ID damage");
         batcher.push(HudMsgStream::Damage, 0, "Zero ID duplicate");
         batcher.push(HudMsgStream::Damage, 10, "Alpha (F-16C) shot down Beta");
@@ -398,7 +564,6 @@ mod tests {
         );
         assert_eq!(batcher.drain_batch(), Vec::<String>::new());
 
-        // Transiently failed batches restore in original order.
         batcher.requeue_front(vec!["First".to_owned(), "Second".to_owned()]);
         assert_eq!(
             batcher.drain_batch(),
@@ -407,7 +572,7 @@ mod tests {
     }
 
     #[test]
-    fn capture_gate_enforces_battle_state_and_rbac() {
+    fn capture_and_flags_refresh_gates_enforce_battle_state_rbac_and_cooldown() {
         let member = RolePreset::Member.permissions();
         let commander = RolePreset::Commander.permissions();
 
@@ -441,23 +606,59 @@ mod tests {
             commander,
             false
         ));
+
+        assert!(should_attempt_flags_refresh(
+            true,
+            ScoutState::Ready,
+            true,
+            member,
+            0,
+            20_000
+        ));
+        assert!(!should_attempt_flags_refresh(
+            true,
+            ScoutState::Ready,
+            true,
+            member,
+            15_000,
+            20_000
+        ));
+        assert!(should_attempt_flags_refresh(
+            true,
+            ScoutState::Ready,
+            true,
+            member,
+            15_000,
+            28_000
+        ));
     }
 
     #[test]
-    fn heartbeat_self_status_clamps_extreme_values_and_filters_dummy() {
+    fn heartbeat_self_status_clamps_extreme_values_and_includes_v1_1_fields() {
         let mut t = LocalVehicleTelemetry {
             valid: true,
-            army: Some("air".to_owned()),
-            vehicle_type: Some("su_27sm".to_owned()),
-            vehicle_name: Some("su_27sm".to_owned()),
-            ias_kmh: Some(9_999.0),
+            army: Some("tank".to_owned()),
+            vehicle_type: Some("tankModels/us_hstv_l".to_owned()),
+            vehicle_name: Some("tankModels/us_hstv_l".to_owned()),
+            ground_speed_kmh: Some(9_999.0),
             altitude_m: Some(-5_000.0),
+            burns: true,
+            is_repairing: true,
+            damaged_modules: vec!["ENG".to_owned()],
+            crew_current: Some(2),
+            crew_total: Some(3),
+            first_stage_ammo: Some(22),
             ..LocalVehicleTelemetry::default()
         };
         let status = build_heartbeat_self_status(&t);
         assert!(status.alive);
+        assert_eq!(status.vehicle_name.as_deref(), Some("us_hstv_l"));
         assert_eq!(status.ias_kmh, Some(5_000.0));
         assert_eq!(status.altitude_m, Some(-2_000.0));
+        assert_eq!(status.burns, Some(true));
+        assert_eq!(status.is_repairing, Some(true));
+        assert_eq!(status.crew_current, Some(2));
+        assert_eq!(status.first_stage_ammo, Some(22));
 
         t.crew_current = Some(0);
         assert!(!build_heartbeat_self_status(&t).alive);

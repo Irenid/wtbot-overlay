@@ -80,7 +80,7 @@ fn hwnd_is_war_thunder(hwnd: HWND) -> bool {
     // SAFETY: read-only Win32 process image & window title queries with guaranteed handle close.
     unsafe {
         let mut pid = 0_u32;
-        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let _ = GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
         if pid != 0
             && let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
         {
@@ -90,7 +90,7 @@ fn hwnd_is_war_thunder(hwnd: HWND) -> bool {
                 handle,
                 PROCESS_NAME_WIN32,
                 PWSTR(buf.as_mut_ptr()),
-                &mut len,
+                &raw mut len,
             )
             .is_ok();
             let _ = CloseHandle(handle);
@@ -164,6 +164,11 @@ pub(crate) fn find_war_thunder_hwnd(require_foreground: bool) -> Result<HWND, St
 
 /// Spawns a passive read-only Win32 `GetAsyncKeyState` watcher for `Alt+O`, `Alt+H`, `F9`, `Esc`,
 /// and `Tab` hold (only when `aces.exe` is foreground and Alt/Ctrl/Win are NOT held).
+///
+/// When `handle_overlay_hotkeys == false` (`--windowed` mode), skips `Alt+O`/`Alt+H`/`Esc` so
+/// the companion window's own `winit` keyboard handler never double-toggles edit mode, and only
+/// fires global `F9` while War Thunder is the foreground window.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_win32_input_watcher(
     config_store: Arc<ConfigStore>,
     store: Arc<StateStore>,
@@ -171,6 +176,7 @@ pub(crate) fn spawn_win32_input_watcher(
     exit_flag: Arc<AtomicBool>,
     tab_tx: mpsc::Sender<()>,
     action_tx: mpsc::Sender<UiAction>,
+    handle_overlay_hotkeys: bool,
 ) {
     std::thread::spawn(move || {
         let mut prev_alt_o = false;
@@ -185,22 +191,31 @@ pub(crate) fn spawn_win32_input_watcher(
             let ctrl = is_vk_down(VK_CONTROL.0);
             let win_key = is_vk_down(VK_LWIN.0) || is_vk_down(VK_RWIN.0);
 
-            let alt_o = alt && !ctrl && is_vk_down(VK_O.0);
-            if alt_o && !prev_alt_o {
-                store.update(|s| s.edit_mode = !s.edit_mode);
-                on_repaint();
-            }
-            prev_alt_o = alt_o;
+            if handle_overlay_hotkeys {
+                let alt_o = alt && !ctrl && is_vk_down(VK_O.0);
+                if alt_o && !prev_alt_o {
+                    store.update(|s| s.edit_mode = !s.edit_mode);
+                    on_repaint();
+                }
+                prev_alt_o = alt_o;
 
-            let alt_h = alt && !ctrl && is_vk_down(VK_H.0);
-            if alt_h && !prev_alt_h {
-                store.update(|s| s.overlay_visible = !s.overlay_visible);
-                on_repaint();
+                let alt_h = alt && !ctrl && is_vk_down(VK_H.0);
+                if alt_h && !prev_alt_h {
+                    store.update(|s| s.overlay_visible = !s.overlay_visible);
+                    on_repaint();
+                }
+                prev_alt_h = alt_h;
+
+                let esc = is_vk_down(VK_ESCAPE.0);
+                if esc && !prev_esc && store.load().edit_mode {
+                    store.update(|s| s.edit_mode = false);
+                    on_repaint();
+                }
+                prev_esc = esc;
             }
-            prev_alt_h = alt_h;
 
             let f9 = !alt && !ctrl && is_vk_down(VK_F9.0);
-            if f9 && !prev_f9 {
+            if f9 && !prev_f9 && (handle_overlay_hotkeys || is_war_thunder_foreground()) {
                 let snap = store.load();
                 let force = snap.scout_state != ScoutState::Needed
                     && snap.permissions().contains(Capability::ForceRescout);
@@ -210,15 +225,9 @@ pub(crate) fn spawn_win32_input_watcher(
             }
             prev_f9 = f9;
 
-            let esc = is_vk_down(VK_ESCAPE.0);
-            if esc && !prev_esc && store.load().edit_mode {
-                store.update(|s| s.edit_mode = false);
-                on_repaint();
-            }
-            prev_esc = esc;
-
             let cfg = config_store.load();
             if cfg.capture.auto_capture_tab
+                && store.load().in_battle
                 && !alt
                 && !ctrl
                 && !win_key
@@ -250,12 +259,14 @@ struct Win32OverlayApp {
     max_duration: Option<Duration>,
     started: Instant,
     last_focus_poll: Instant,
-    window: Option<Arc<Window>>,
-    hwnd: Option<HWND>,
+    // Drop GPU renderer & egui state BEFORE the Win32 window handle.
     renderer: Option<OverlayRenderer>,
     egui_winit: Option<egui_winit::State>,
+    window: Option<Arc<Window>>,
+    hwnd: Option<HWND>,
     last_interactive: Option<bool>,
     next_egui_repaint: Option<Instant>,
+    init_error: Option<String>,
 }
 
 impl Win32OverlayApp {
@@ -287,11 +298,14 @@ impl ApplicationHandler for Win32OverlayApp {
         } else {
             attrs = attrs.with_maximized(true);
         }
-        let Ok(window) = event_loop.create_window(attrs) else {
-            event_loop.exit();
-            return;
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(err) => {
+                self.init_error = Some(format!("failed to create Win32 overlay window: {err}"));
+                event_loop.exit();
+                return;
+            }
         };
-        let window = Arc::new(window);
         if let Ok(handle) = window.window_handle()
             && let RawWindowHandle::Win32(win32) = handle.as_raw()
         {
@@ -299,20 +313,29 @@ impl ApplicationHandler for Win32OverlayApp {
         }
         let size = window.inner_size();
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let Ok(surface) = instance.create_surface(window.clone()) else {
-            event_loop.exit();
-            return;
+        let surface = match instance.create_surface(window.clone()) {
+            Ok(s) => s,
+            Err(err) => {
+                self.init_error = Some(format!("failed to create Win32 wgpu surface: {err}"));
+                event_loop.exit();
+                return;
+            }
         };
         let initial_ui_scale = self.config_store.load().overlay.ui_scale;
-        let Ok(renderer) = OverlayRenderer::new(
+        let renderer = match OverlayRenderer::new(
             &instance,
             surface,
             size.width,
             size.height,
             initial_ui_scale,
-        ) else {
-            event_loop.exit();
-            return;
+            false,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                self.init_error = Some(err);
+                event_loop.exit();
+                return;
+            }
         };
         #[allow(clippy::cast_possible_truncation)]
         let initial_scale = window.scale_factor() as f32;
@@ -420,6 +443,13 @@ impl ApplicationHandler for Win32OverlayApp {
             Instant::now() + Duration::from_millis(16),
         ));
     }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.renderer = None;
+        self.egui_winit = None;
+        self.hwnd = None;
+        self.window = None;
+    }
 }
 
 /// Runs the Windows transparent layered click-through overlay host.
@@ -448,8 +478,13 @@ pub(crate) fn run_win32_overlay(
         egui_winit: None,
         last_interactive: None,
         next_egui_repaint: None,
+        init_error: None,
     };
     event_loop
         .run_app(&mut app)
-        .map_err(|err| format!("Win32 overlay loop failed: {err}"))
+        .map_err(|err| format!("Win32 overlay loop failed: {err}"))?;
+    if let Some(err) = app.init_error {
+        return Err(err);
+    }
+    Ok(())
 }

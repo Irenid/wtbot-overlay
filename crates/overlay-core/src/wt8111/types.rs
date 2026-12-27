@@ -1,22 +1,45 @@
 //! Data types and JSON decoders for War Thunder's official `http://127.0.0.1:8111` endpoints.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::protocol::NormalizedMapPos;
+
+/// Ownership / capturing side derived from locale-independent `/map_obj.json` RGB colors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureZoneSide {
+    Friendly,
+    Enemy,
+    #[default]
+    Unknown,
+}
+
+/// Automatic WTRTI HUD preset inferred from live vehicle telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudVehiclePreset {
+    Air,
+    Heli,
+    Ground,
+}
 
 /// Parsed subset of `/state` and `/indicators` used by the local WTRTI HUD.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LocalVehicleTelemetry {
     pub valid: bool,
+    pub is_dummy_plane: bool,
+    pub in_spawn_screen: bool,
     pub army: Option<String>,
     pub vehicle_name: Option<String>,
     pub vehicle_type: Option<String>,
+    pub is_helicopter: bool,
     pub ias_kmh: Option<f32>,
     pub tas_kmh: Option<f32>,
     pub mach: Option<f32>,
     pub ground_speed_kmh: Option<f32>,
     pub altitude_m: Option<f32>,
     pub climb_ms: Option<f32>,
+    pub specific_excess_power_ms: Option<f32>,
     pub g_load: Option<f32>,
     pub aoa_deg: Option<f32>,
     pub throttle_pct: Option<f32>,
@@ -26,6 +49,7 @@ pub struct LocalVehicleTelemetry {
     pub oil_temp_c: Option<f32>,
     pub fuel_kg: Option<f32>,
     pub max_fuel_kg: Option<f32>,
+    pub fuel_remaining_sec: Option<f32>,
     pub crew_current: Option<u8>,
     pub crew_total: Option<u8>,
     pub first_stage_ammo: Option<u16>,
@@ -60,18 +84,37 @@ impl LocalVehicleTelemetry {
         self.ias_kmh.or(self.ground_speed_kmh)
     }
 
+    /// Human-readable vehicle label with internal War Thunder prefixes (`tankModels/`) stripped.
+    pub fn display_vehicle_name(&self) -> Option<String> {
+        let raw = self.vehicle_name.as_deref()?;
+        let stripped = raw
+            .strip_prefix("tankModels/")
+            .or_else(|| raw.strip_prefix("tankmodels/"))
+            .unwrap_or(raw)
+            .trim();
+        if stripped.is_empty() {
+            None
+        } else {
+            Some(stripped.to_owned())
+        }
+    }
+
     /// Returns whether the player appears alive and spawned (filtering War Thunder's
     /// `dummy_plane` spectator placeholder and zero remaining crew).
     pub fn is_alive(&self) -> bool {
-        let is_dummy = self
-            .vehicle_type
-            .as_deref()
-            .is_some_and(|v| v.eq_ignore_ascii_case("dummy_plane"));
-        self.valid && !is_dummy && self.crew_current != Some(0)
+        let is_dummy = self.is_dummy_plane
+            || self
+                .vehicle_type
+                .as_deref()
+                .is_some_and(|v| v.eq_ignore_ascii_case("dummy_plane"));
+        self.valid && !is_dummy && !self.in_spawn_screen && self.crew_current != Some(0)
     }
 
-    /// Classifies vehicle type string (`air`, `tank`, `unknown`) for team status bar.
+    /// Classifies vehicle type string (`air`, `heli`, `tank`, `unknown`) for team status bar.
     pub fn resolved_vehicle_kind(&self) -> &'static str {
+        if self.is_helicopter {
+            return "heli";
+        }
         if let Some(army) = self.army.as_deref() {
             if army.eq_ignore_ascii_case("air") {
                 return "air";
@@ -88,6 +131,41 @@ impl LocalVehicleTelemetry {
             "unknown"
         }
     }
+
+    /// Automatic WTRTI HUD layout preset (`Air`, `Heli`, or `Ground`).
+    pub fn hud_preset(&self) -> HudVehiclePreset {
+        match self.resolved_vehicle_kind() {
+            "heli" => HudVehiclePreset::Heli,
+            "air" => HudVehiclePreset::Air,
+            _ => HudVehiclePreset::Ground,
+        }
+    }
+}
+
+/// Computes specific excess power (`Es = Vy + V * a / g`) in m/s from climb rate
+/// and TAS/IAS velocity samples separated by `dt_sec`.
+pub fn compute_specific_excess_power_ms(
+    climb_ms: Option<f32>,
+    prev_speed_kmh: Option<f32>,
+    curr_speed_kmh: Option<f32>,
+    dt_sec: f32,
+) -> Option<f32> {
+    let vy = climb_ms.filter(|v| v.is_finite())?;
+    if !dt_sec.is_finite() || dt_sec < 0.05 || dt_sec > 5.0 {
+        return Some(vy);
+    }
+    let (Some(v0_kmh), Some(v1_kmh)) = (prev_speed_kmh, curr_speed_kmh) else {
+        return Some(vy);
+    };
+    if !v0_kmh.is_finite() || !v1_kmh.is_finite() || v0_kmh < 0.0 || v1_kmh < 0.0 {
+        return Some(vy);
+    }
+    let v0 = v0_kmh / 3.6;
+    let v1 = v1_kmh / 3.6;
+    let v_mid = f32::midpoint(v0, v1);
+    let accel = (v1 - v0) / dt_sec;
+    let es = vy + (v_mid * accel) / 9.806_65;
+    es.is_finite().then(|| es.clamp(-400.0, 400.0))
 }
 
 /// Parsed `/map_info.json` payload.
@@ -129,9 +207,14 @@ pub struct LocalMapObject {
 pub struct LocalCaptureZone {
     pub zone_id: Option<i32>,
     pub label: Option<String>,
+    pub label_code: Option<i32>,
     pub color: String,
     pub color_rgb: Option<[u8; 3]>,
+    pub side: CaptureZoneSide,
     pub blink: i32,
+    /// Continuous `0.0..=1.0` capture progress interpolated from RGB (`#ffFFFA` <-> `#174DFF`/`#fa0C00`).
+    pub capture_progress: f32,
+    pub capturing_side: CaptureZoneSide,
     pub x: f64,
     pub y: f64,
 }
@@ -196,7 +279,40 @@ fn clean_string(value: Option<&Value>, max_len: usize) -> Option<String> {
     }
 }
 
-/// Parses `/map_info.json` payload (accepts real War Thunder 2.61 JSON).
+fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
+    let s = hex.trim().strip_prefix('#')?;
+    if s.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+/// Computes continuous `0.0..=1.0` capture progress and dominant side from War Thunder's
+/// `/map_obj.json` capture-zone RGB interpolation (`#ffFFFA` neutral <-> `#174DFF` blue / `#fa0C00` red).
+pub fn parse_capture_zone_rgb(hex_color: &str, rgb_opt: Option<[u8; 3]>) -> (CaptureZoneSide, f32) {
+    let Some([r, g, b]) = rgb_opt.or_else(|| parse_hex_rgb(hex_color)) else {
+        return (CaptureZoneSide::Unknown, 0.0);
+    };
+    let ri = i16::from(r);
+    let gi = i16::from(g);
+    let bi = i16::from(b);
+    // Neutral is #ffFFFA ([255, 255, 250] -> b-r=-5, r-b=5, r-g=0).
+    // Live-verified thresholds catch early 0..8% capture ticks while keeping neutral unknown.
+    if bi - ri >= 4 {
+        let p = (f32::from(255_u8.saturating_sub(r)) / 232.0).clamp(0.0, 1.0);
+        return (CaptureZoneSide::Friendly, (p * 1_000.0).round() / 1_000.0);
+    }
+    if ri - bi >= 6 && ri - gi >= 4 {
+        let p = (f32::from(250_u8.saturating_sub(b)) / 250.0).clamp(0.0, 1.0);
+        return (CaptureZoneSide::Enemy, (p * 1_000.0).round() / 1_000.0);
+    }
+    (CaptureZoneSide::Unknown, 0.0)
+}
+
+/// Parses `/map_info.json` payload (accepts real War Thunder 2.61/2.63 JSON).
 pub fn parse_map_info_json(raw: &str) -> Option<LocalMapInfo> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -315,7 +431,8 @@ pub fn extract_player_map_pos(objects: &[LocalMapObject]) -> Option<NormalizedMa
     None
 }
 
-/// Extracts normalized `capture_zone` states (`color` + `blink` + `zone_label`) from `/map_obj.json`.
+/// Extracts normalized `capture_zone` states (`color`, continuous RGB progress, `blink`, `zone_label`)
+/// from `/map_obj.json`.
 pub fn extract_capture_zones(objects: &[LocalMapObject]) -> Vec<LocalCaptureZone> {
     let mut zones = Vec::new();
     for obj in objects {
@@ -323,12 +440,31 @@ pub fn extract_capture_zones(objects: &[LocalMapObject]) -> Vec<LocalCaptureZone
             && (0.0..=1.0).contains(&obj.x)
             && (0.0..=1.0).contains(&obj.y)
         {
+            let (capturing_side, capture_progress) =
+                parse_capture_zone_rgb(&obj.color, obj.color_rgb);
+            let side = if obj.blink == 0 && capture_progress >= 0.85 {
+                capturing_side
+            } else if obj.blink == 0 && capture_progress < 0.15 {
+                CaptureZoneSide::Unknown
+            } else {
+                capturing_side
+            };
+            let label = obj.zone_label.clone().or_else(|| {
+                obj.zone_label_code
+                    .and_then(|c| u32::try_from(c).ok().and_then(char::from_u32))
+                    .filter(char::is_ascii_alphanumeric)
+                    .map(|c| c.to_ascii_uppercase().to_string())
+            });
             zones.push(LocalCaptureZone {
                 zone_id: obj.zone_id,
-                label: obj.zone_label.clone(),
+                label,
+                label_code: obj.zone_label_code,
                 color: obj.color.clone(),
                 color_rgb: obj.color_rgb,
+                side,
                 blink: obj.blink,
+                capture_progress,
+                capturing_side,
                 x: obj.x,
                 y: obj.y,
             });
@@ -363,6 +499,61 @@ fn indicator_flag(obj: &serde_json::Map<String, Value>, key: &str) -> Option<boo
     if v < 0.0 { None } else { Some(v > 0.5) }
 }
 
+fn max_opt_f32(a: Option<f32>, b: Option<f32>) -> Option<f32> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn looks_like_helicopter(
+    state_obj: Option<&serde_json::Map<String, Value>>,
+    ind_obj: Option<&serde_json::Map<String, Value>>,
+    raw_type: Option<&str>,
+) -> bool {
+    if state_obj.is_some_and(|o| {
+        o.contains_key("collective, %")
+            || o.contains_key("collective 1, %")
+            || o.contains_key("rotor_rpm")
+    }) {
+        return true;
+    }
+    if ind_obj.is_some_and(|o| {
+        o.contains_key("prop_pitch")
+            && o.contains_key("altitude_hour")
+            && o.get("army")
+                .and_then(Value::as_str)
+                .is_some_and(|a| a.eq_ignore_ascii_case("air"))
+            && o.contains_key("rpm_min")
+    }) {
+        return true;
+    }
+    raw_type.is_some_and(|t| {
+        let lower = t.to_ascii_lowercase();
+        lower.starts_with("ah_")
+            || lower.starts_with("ka_")
+            || lower.starts_with("mi_")
+            || lower.starts_with("uh_")
+            || lower.starts_with("sa_")
+            || lower.starts_with("ec_")
+            || lower.starts_with("z_9")
+            || (lower.starts_with("z_10") && !lower.starts_with("z_100"))
+            || lower.starts_with("z_11")
+            || lower.starts_with("z_19")
+            || lower.contains("apache")
+            || lower.contains("hind")
+            || lower.contains("havoc")
+            || lower.contains("cobra")
+            || lower.contains("tiger_")
+            || lower.contains("lynx")
+            || lower.contains("rooivalk")
+            || lower.contains("mangusta")
+            || lower.contains("gazelle")
+    })
+}
+
 /// Merges `/state` and `/indicators` JSON payloads into `LocalVehicleTelemetry`.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn parse_vehicle_telemetry_json(
@@ -375,10 +566,13 @@ pub fn parse_vehicle_telemetry_json(
         ..LocalVehicleTelemetry::default()
     };
 
-    if let Some(raw) = state_raw
-        && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw.trim())
-        && obj.get("valid").and_then(Value::as_bool) == Some(true)
-    {
+    let state_parsed = state_raw.and_then(|raw| serde_json::from_str::<Value>(raw.trim()).ok());
+    let state_obj = state_parsed
+        .as_ref()
+        .and_then(Value::as_object)
+        .filter(|obj| obj.get("valid").and_then(Value::as_bool) == Some(true));
+
+    if let Some(obj) = state_obj {
         out.valid = true;
         out.ias_kmh = as_f32(obj.get("IAS, km/h"));
         out.tas_kmh = as_f32(obj.get("TAS, km/h"));
@@ -387,35 +581,50 @@ pub fn parse_vehicle_telemetry_json(
         out.climb_ms = as_f32(obj.get("Vy, m/s"));
         out.g_load = as_f32(obj.get("Ny"));
         out.aoa_deg = as_f32(obj.get("AoA, deg"));
-        out.throttle_pct =
-            as_f32(obj.get("throttle 1, %")).or_else(|| as_f32(obj.get("throttle, %")));
+        out.throttle_pct = as_f32(obj.get("throttle 1, %"))
+            .or_else(|| as_f32(obj.get("collective, %")))
+            .or_else(|| as_f32(obj.get("throttle, %")));
         out.rpm = as_f32(obj.get("RPM 1")).or_else(|| as_f32(obj.get("rpm")));
-        // Real `/state` emits `"water temp 1, C"` and `"oil temp 1, C"`; keep legacy fallback keys.
-        out.water_temp_c = as_f32(obj.get("water temp 1, C"))
+        // Real `/state` emits `"water temp 1, C"` / `"oil temp 1, C"` (plus engine 2 on twins).
+        let water_1 = as_f32(obj.get("water temp 1, C"))
             .or_else(|| as_f32(obj.get("water temp, C")))
             .or_else(|| as_f32(obj.get("water 1, C")))
             .or_else(|| as_f32(obj.get("water, C")));
-        out.oil_temp_c = as_f32(obj.get("oil temp 1, C"))
+        let water_2 = as_f32(obj.get("water temp 2, C")).or_else(|| as_f32(obj.get("water 2, C")));
+        out.water_temp_c = max_opt_f32(water_1, water_2);
+
+        let oil_1 = as_f32(obj.get("oil temp 1, C"))
             .or_else(|| as_f32(obj.get("oil temp, C")))
             .or_else(|| as_f32(obj.get("oil 1, C")))
             .or_else(|| as_f32(obj.get("oil, C")));
+        let oil_2 = as_f32(obj.get("oil temp 2, C")).or_else(|| as_f32(obj.get("oil 2, C")));
+        out.oil_temp_c = max_opt_f32(oil_1, oil_2);
+
         out.fuel_kg = as_f32(obj.get("Mfuel, kg"));
         out.max_fuel_kg = as_f32(obj.get("Mfuel0, kg"));
     }
 
-    if let Some(raw) = indicators_raw
-        && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw.trim())
-        && obj.get("valid").and_then(Value::as_bool) == Some(true)
-    {
+    let ind_parsed = indicators_raw.and_then(|raw| serde_json::from_str::<Value>(raw.trim()).ok());
+    let ind_obj = ind_parsed
+        .as_ref()
+        .and_then(Value::as_object)
+        .filter(|obj| obj.get("valid").and_then(Value::as_bool) == Some(true));
+
+    if let Some(obj) = ind_obj {
         let raw_type = clean_string(obj.get("type"), 80);
         let is_dummy = raw_type
             .as_deref()
             .is_some_and(|t| t.eq_ignore_ascii_case("dummy_plane"));
-        if !is_dummy {
+        if is_dummy {
+            out.is_dummy_plane = true;
+            out.in_spawn_screen = true;
+            out.valid = false;
+        } else {
             out.valid = true;
             out.army = clean_string(obj.get("army"), 32);
             out.vehicle_name.clone_from(&raw_type);
-            out.vehicle_type = raw_type;
+            out.vehicle_type.clone_from(&raw_type);
+            out.is_helicopter = looks_like_helicopter(state_obj, Some(obj), raw_type.as_deref());
             // War Thunder `/indicators` reports `speed` in km/h for ground vehicles (`army == "tank"`)
             // and in m/s for aircraft (`army == "air"`).
             let is_air = out
@@ -468,17 +677,20 @@ pub fn parse_vehicle_telemetry_json(
                 as_f64(obj.get("cruise_control")).map(|v| v.clamp(-16.0, 16.0).round() as i8);
             out.has_speed_warning = indicator_flag(obj, "has_speed_warning");
         }
+    } else if !out.valid && map_pos.is_none() {
+        out.in_spawn_screen = true;
     }
 
     out
 }
 
-/// Parses `/hudmsg?lastEvt=...&lastDmg=...` and advances `(last_evt, last_dmg)` cursors.
+/// Parses `/hudmsg?lastEvt=...&lastDmg=...` and advances optional `(last_evt, last_dmg)` cursors
+/// cleanly without ever re-emitting ID `0` messages on subsequent polls.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn parse_hudmsg_json(
     raw: &str,
-    last_evt: &mut u64,
-    last_dmg: &mut u64,
+    last_evt: &mut Option<u64>,
+    last_dmg: &mut Option<u64>,
 ) -> Vec<LocalHudMessage> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -503,14 +715,14 @@ pub fn parse_hudmsg_json(
             let Some(id) = entry.get("id").and_then(Value::as_u64) else {
                 continue;
             };
-            if prev_cursor > 0 && id <= prev_cursor {
+            if prev_cursor.is_some_and(|prev| id <= prev) {
                 continue;
             }
             let Some(msg) = clean_string(entry.get("msg"), 300) else {
                 continue;
             };
-            if id > *cursor {
-                *cursor = id;
+            if cursor.is_none_or(|cur| id > cur) {
+                *cursor = Some(id);
             }
             out.push(LocalHudMessage {
                 stream,
@@ -593,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_aircraft_state_and_ground_indicators() {
+    fn parses_aircraft_state_ground_indicators_and_capture_rgb() {
         let state = r#"{
             "valid": true,
             "IAS, km/h": 842.0,
@@ -604,6 +816,7 @@ mod tests {
             "Ny": 4.2,
             "throttle 1, %": 100.0,
             "water temp 1, C": 96.0,
+            "water temp 2, C": 103.0,
             "oil temp 1, C": 84.0,
             "Mfuel, kg": 1800.0,
             "Mfuel0, kg": 3000.0
@@ -614,8 +827,13 @@ mod tests {
         assert_eq!(t.vehicle_name.as_deref(), Some("su_27sm"));
         assert_eq!(t.fuel_pct(), Some(60));
         assert_eq!(t.resolved_vehicle_kind(), "air");
-        assert!((t.water_temp_c.expect("air water temp") - 96.0).abs() < 0.01);
+        assert_eq!(t.hud_preset(), HudVehiclePreset::Air);
+        assert!((t.water_temp_c.expect("max twin water temp") - 103.0).abs() < 0.01);
         assert!((t.oil_temp_c.expect("air oil temp") - 84.0).abs() < 0.01);
+
+        let es = compute_specific_excess_power_ms(Some(20.0), Some(720.0), Some(756.0), 1.0)
+            .expect("specific excess power");
+        assert!(es > 200.0);
 
         let tank_ind = r#"{
             "valid": true,
@@ -642,6 +860,8 @@ mod tests {
         let tank = parse_vehicle_telemetry_json(Some(r#"{"valid": false}"#), Some(tank_ind), None);
         assert!(tank.valid);
         assert_eq!(tank.resolved_vehicle_kind(), "tank");
+        assert_eq!(tank.hud_preset(), HudVehiclePreset::Ground);
+        assert_eq!(tank.display_vehicle_name().as_deref(), Some("us_hstv_l"));
         assert!((tank.ground_speed_kmh.expect("tank speed") - 48.0).abs() < 0.01);
         assert_eq!(tank.gear, Some(4)); // 6 - 2 neutral offset = G4
         assert!((tank.water_temp_c.expect("tank water temp") - 91.0).abs() < 0.01);
@@ -659,13 +879,39 @@ mod tests {
         );
 
         let objs = parse_map_objects_json(
-            r#"[{"type":"capture_zone","icon":"capture_zone","color":"#174dff","color[]":[23,77,255],"blink":1,"zone_id":2,"zone_label":"A","zone_label_code":65,"x":0.5,"y":0.5}]"#,
+            r##"[{"type":"capture_zone","icon":"capture_zone","color":"#174dff","color[]":[23,77,255],"blink":1,"zone_id":2,"zone_label":"A","zone_label_code":65,"x":0.5,"y":0.5}]"##,
         );
         let zones = extract_capture_zones(&objs);
         assert_eq!(zones.len(), 1);
         assert_eq!(zones[0].label.as_deref(), Some("A"));
         assert_eq!(zones[0].blink, 1);
         assert_eq!(zones[0].zone_id, Some(2));
+        assert_eq!(zones[0].capturing_side, CaptureZoneSide::Friendly);
+        assert!(zones[0].capture_progress >= 0.99);
+
+        let (mid_side, mid_p) = parse_capture_zone_rgb("#fc8078", None);
+        assert_eq!(mid_side, CaptureZoneSide::Enemy);
+        assert!(mid_p > 0.4 && mid_p < 0.7);
+
+        assert_eq!(
+            parse_capture_zone_rgb("#ffFFFA", None),
+            (CaptureZoneSide::Unknown, 0.0)
+        );
+        let (blue_early_side, blue_early_progress) = parse_capture_zone_rgb("#f2f5ff", None);
+        assert_eq!(blue_early_side, CaptureZoneSide::Friendly);
+        assert!(blue_early_progress > 0.0 && blue_early_progress < 0.1);
+        let (red_early_side, red_early_progress) = parse_capture_zone_rgb("#fef6f1", None);
+        assert_eq!(red_early_side, CaptureZoneSide::Enemy);
+        assert!(red_early_progress > 0.0 && red_early_progress < 0.1);
+
+        // Italian Z.1007 bomber must NOT be misclassified as a helicopter.
+        let z1007 = parse_vehicle_telemetry_json(
+            None,
+            Some(r#"{"valid": true, "army": "air", "type": "z_1007_bis_serie3"}"#),
+            None,
+        );
+        assert!(!z1007.is_helicopter);
+        assert_eq!(z1007.resolved_vehicle_kind(), "air");
 
         assert_eq!(
             sanitize_mission_text("Capture points \u{2578}, \u{2579}, \u{257A}"),
@@ -678,26 +924,30 @@ mod tests {
             None,
         );
         assert!(!dummy.valid);
+        assert!(dummy.is_dummy_plane);
+        assert!(dummy.in_spawn_screen);
         assert!(!dummy.is_alive());
         assert_eq!(dummy.vehicle_name, None);
     }
 
     #[test]
-    fn parses_hudmsg_streams_independently() {
+    fn parses_hudmsg_streams_independently_including_id_zero() {
         let raw = r#"{
-            "events": [{"id": 1, "msg": "Zone A captured", "enemy": false, "time": 42}],
-            "damage": [{"id": 1, "msg": "Alpha (F-16C) shot down Beta", "enemy": true, "time": 43}]
+            "events": [{"id": 0, "msg": "Battle started", "enemy": false, "time": 0}, {"id": 1, "msg": "Zone A captured", "enemy": false, "time": 42}],
+            "damage": [{"id": 0, "msg": "Alpha (F-16C) shot down Beta", "enemy": true, "time": 43}]
         }"#;
-        let mut evt = 0;
-        let mut dmg = 0;
+        let mut evt = None;
+        let mut dmg = None;
         let msgs = parse_hudmsg_json(raw, &mut evt, &mut dmg);
-        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0].id, 0);
         assert_eq!(msgs[0].stream, HudMsgStream::Event);
-        assert_eq!(msgs[1].stream, HudMsgStream::Damage);
-        assert_eq!(evt, 1);
-        assert_eq!(dmg, 1);
+        assert_eq!(msgs[2].id, 0);
+        assert_eq!(msgs[2].stream, HudMsgStream::Damage);
+        assert_eq!(evt, Some(1));
+        assert_eq!(dmg, Some(0));
 
-        // Re-feeding the same payload with updated cursors ignores duplicates.
+        // Re-feeding the exact same payload (even with id == 0!) must emit nothing.
         assert_eq!(parse_hudmsg_json(raw, &mut evt, &mut dmg), Vec::new());
     }
 }

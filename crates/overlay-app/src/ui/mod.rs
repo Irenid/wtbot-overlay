@@ -1,9 +1,15 @@
-//! Shared OS-independent `egui` + `wgpu` overlay renderer with reactive repaints.
+//! Shared OS-independent `egui` + `wgpu` renderer supporting both transparent `overlay`
+//! HUD mode and dark `windowed` 2nd-monitor / commander workspace mode.
 
+pub(crate) mod commander_bar;
 pub(crate) mod edit_mode;
+pub(crate) mod force_bar;
+pub(crate) mod hangar_panel;
 pub(crate) mod hud_wtrti;
+pub(crate) mod minimap_panel;
 pub(crate) mod scout_panel;
 pub(crate) mod squad_panel;
+pub(crate) mod tactical_toast;
 pub(crate) mod theme;
 
 use std::pin::pin;
@@ -11,13 +17,16 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
-use egui::ViewportId;
+use egui::{Color32, RichText, ViewportId};
 use egui_wgpu::ScreenDescriptor;
 use overlay_core::config::{ClientConfig, ConfigStore, OverlaySection};
 use overlay_core::state::AppSnapshot;
 
 use crate::platform::InteractiveRect;
+use commander_bar::CommanderBarState;
 use edit_mode::UiAction;
+use minimap_panel::MiniMapState;
+use theme::{COLOR_ACCENT, COLOR_DANGER, COLOR_MUTED, COLOR_OK, panel_frame};
 
 /// Output of one rendered overlay frame (interactive hit rects, clicked UI actions,
 /// egui platform output for clipboard/cursor/URL handling, and repaint schedule).
@@ -40,33 +49,41 @@ impl Default for FrameResult {
     }
 }
 
-/// Shared `wgpu` + `egui` renderer bound to a transparent OS surface (Wayland, X11, or Win32).
+/// Shared `wgpu` + `egui` renderer bound to a transparent overlay or opaque companion window.
+///
+/// Field drop order is intentional: `egui_renderer` -> `surface` -> `queue` -> `device`
+/// so all GPU resources release cleanly before the underlying display surface is destroyed.
 pub(crate) struct OverlayRenderer {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    egui_renderer: egui_wgpu::Renderer,
     surface: wgpu::Surface<'static>,
+    queue: wgpu::Queue,
+    device: wgpu::Device,
     surface_config: wgpu::SurfaceConfiguration,
     egui_ctx: egui::Context,
-    egui_renderer: egui_wgpu::Renderer,
+    windowed_mode: bool,
+    minimap: MiniMapState,
+    commander_bar: CommanderBarState,
     pending_reset_layout: bool,
     draft_ui_scale: Option<f32>,
 }
 
 impl OverlayRenderer {
-    /// Initializes `wgpu` on an existing transparent surface with premultiplied alpha.
+    /// Initializes `wgpu` on an existing OS surface (`windowed_mode = false` for transparent
+    /// click-through overlay, `true` for dark 2nd-monitor companion workspace).
     pub(crate) fn new(
         instance: &wgpu::Instance,
         surface: wgpu::Surface<'static>,
         width: u32,
         height: u32,
         initial_ui_scale: f32,
+        windowed_mode: bool,
     ) -> Result<Self, String> {
         let adapter = block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
         }))
-        .ok_or_else(|| "no compatible GPU adapter found for transparent overlay".to_owned())?;
+        .ok_or_else(|| "no compatible GPU adapter found for overlay".to_owned())?;
 
         let (device, queue) = block_on_simple(adapter.request_device(
             &wgpu::DeviceDescriptor {
@@ -84,8 +101,12 @@ impl OverlayRenderer {
         let format = egui_wgpu::preferred_framebuffer_format(&caps.formats)
             .map_err(|err| format!("surface reported no supported texture formats: {err}"))?;
 
-        // Prefer premultiplied or postmultiplied alpha for true desktop transparency.
-        let alpha_mode = if caps
+        let alpha_mode = if windowed_mode {
+            caps.alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Auto)
+        } else if caps
             .alpha_modes
             .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
         {
@@ -95,11 +116,25 @@ impl OverlayRenderer {
             .contains(&wgpu::CompositeAlphaMode::PostMultiplied)
         {
             wgpu::CompositeAlphaMode::PostMultiplied
+        } else if caps
+            .alpha_modes
+            .contains(&wgpu::CompositeAlphaMode::Inherit)
+        {
+            // Required by Mesa/NVIDIA X11 Vulkan drivers for ARGB transparent windows.
+            wgpu::CompositeAlphaMode::Inherit
         } else {
-            caps.alpha_modes
+            let fallback = caps
+                .alpha_modes
                 .first()
                 .copied()
-                .unwrap_or(wgpu::CompositeAlphaMode::Auto)
+                .unwrap_or(wgpu::CompositeAlphaMode::Auto);
+            if matches!(fallback, wgpu::CompositeAlphaMode::Opaque) {
+                eprintln!(
+                    "[overlay] warning: GPU surface reported only Opaque alpha mode (available: {:?}); transparency may require a running compositor or --windowed",
+                    caps.alpha_modes
+                );
+            }
+            fallback
         };
 
         let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
@@ -132,6 +167,9 @@ impl OverlayRenderer {
             surface_config,
             egui_ctx,
             egui_renderer,
+            windowed_mode,
+            minimap: MiniMapState::new(),
+            commander_bar: CommanderBarState::default(),
             pending_reset_layout: false,
             draft_ui_scale: None,
         })
@@ -153,8 +191,7 @@ impl OverlayRenderer {
         self.surface.configure(&self.device, &self.surface_config);
     }
 
-    /// Renders one transparent frame of the overlay HUD and returns interactive rects,
-    /// platform output (clipboard/cursor/URLs), UI actions, and next repaint delay.
+    /// Renders one frame of the overlay HUD or windowed companion workspace.
     pub(crate) fn render(
         &mut self,
         mut raw_input: egui::RawInput,
@@ -174,7 +211,6 @@ impl OverlayRenderer {
         let ui_scale = cfg.overlay.ui_scale.clamp(0.75, 2.0);
         let effective_ppp = native_ppp * ui_scale;
 
-        // Provide exact native DPI scale to egui 0.31 so `zoom_factor` and `screen_rect` stay in sync.
         raw_input
             .viewports
             .entry(ViewportId::ROOT)
@@ -192,57 +228,56 @@ impl OverlayRenderer {
         }
         self.egui_ctx.set_zoom_factor(ui_scale);
 
-        let should_hide = snap.capture_hidden
-            || !snap.overlay_visible
-            || (cfg.overlay.hide_when_unfocused && !snap.edit_mode && !snap.wt_focused);
+        let should_hide = !self.windowed_mode
+            && (snap.capture_hidden
+                || !snap.overlay_visible
+                || (cfg.overlay.hide_when_unfocused && !snap.edit_mode && !snap.wt_focused));
         let reset_layout = std::mem::take(&mut self.pending_reset_layout);
         if !snap.edit_mode {
             self.draft_ui_scale = None;
         }
 
         let mut draft_scale = self.draft_ui_scale;
+        let windowed_mode = self.windowed_mode;
+        let minimap = &mut self.minimap;
+        let commander_bar = &mut self.commander_bar;
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
             if should_hide {
                 return;
             }
-            if let Some(r) = hud_wtrti::render_hud(ctx, snap, &cfg, reset_layout) {
-                cfg.overlay.hud_pos = [r.min.x, r.min.y];
-                if snap.edit_mode {
-                    result.interactive_rects.push(to_logical_rect(r, ui_scale));
-                }
-            }
-            if let Some(r) = scout_panel::render_scout_panel(ctx, snap, &cfg, reset_layout) {
-                cfg.overlay.scout_pos = [r.min.x, r.min.y];
-                if snap.edit_mode {
-                    result.interactive_rects.push(to_logical_rect(r, ui_scale));
-                }
-            }
-            if let Some(r) = squad_panel::render_squad_panel(ctx, snap, &cfg, reset_layout) {
-                cfg.overlay.squad_pos = [r.min.x, r.min.y];
-                if snap.edit_mode {
-                    result.interactive_rects.push(to_logical_rect(r, ui_scale));
-                }
-            }
-            if let Some(r) = edit_mode::render_edit_mode(
-                ctx,
-                snap,
-                &mut cfg,
-                &mut draft_scale,
-                &mut result.actions,
-            ) {
-                result.interactive_rects.push(to_logical_rect(r, ui_scale));
+            if windowed_mode {
+                render_windowed_workspace(
+                    ctx,
+                    snap,
+                    &mut cfg,
+                    &mut draft_scale,
+                    minimap,
+                    commander_bar,
+                    &mut result,
+                );
+            } else {
+                render_transparent_overlay(
+                    ctx,
+                    snap,
+                    &mut cfg,
+                    &mut draft_scale,
+                    reset_layout,
+                    &mut result,
+                );
             }
         });
         self.draft_ui_scale = draft_scale;
         result.platform_output = full_output.platform_output;
 
-        // Handle local layout reset cleanly on the GUI thread so panels snap back immediately.
         result.actions.retain(|action| {
             if matches!(action, UiAction::ResetLayout) {
                 let defaults = OverlaySection::default();
                 cfg.overlay.hud_pos = defaults.hud_pos;
+                cfg.overlay.force_bar_pos = defaults.force_bar_pos;
                 cfg.overlay.scout_pos = defaults.scout_pos;
                 cfg.overlay.squad_pos = defaults.squad_pos;
+                cfg.overlay.toast_pos = defaults.toast_pos;
+                cfg.overlay.hangar_pos = defaults.hangar_pos;
                 cfg.overlay.ui_scale = defaults.ui_scale;
                 cfg.overlay.opacity = defaults.opacity;
                 self.draft_ui_scale = None;
@@ -253,21 +288,27 @@ impl OverlayRenderer {
             }
         });
 
-        // Push UI-edited fields back to the shared `ConfigStore` without overwriting
-        // background-managed secrets (`session_token`, `wayland_restore_token`).
-        if ui_config_changed(&initial_cfg, &cfg) {
+        let changed = ui_config_changed(&initial_cfg, &cfg);
+        if changed {
             config_store.update(|live| {
                 live.server.url.clone_from(&cfg.server.url);
                 live.war_thunder.locale = cfg.war_thunder.locale;
+                live.overlay.display_mode = cfg.overlay.display_mode;
+                live.overlay.monitor.clone_from(&cfg.overlay.monitor);
                 live.overlay.hide_when_unfocused = cfg.overlay.hide_when_unfocused;
                 live.overlay.ui_scale = cfg.overlay.ui_scale;
                 live.overlay.opacity = cfg.overlay.opacity;
                 live.overlay.hud_pos = cfg.overlay.hud_pos;
+                live.overlay.force_bar_pos = cfg.overlay.force_bar_pos;
                 live.overlay.scout_pos = cfg.overlay.scout_pos;
                 live.overlay.squad_pos = cfg.overlay.squad_pos;
+                live.overlay.toast_pos = cfg.overlay.toast_pos;
+                live.overlay.hangar_pos = cfg.overlay.hangar_pos;
                 live.hud = cfg.hud.clone();
                 live.squadron = cfg.squadron.clone();
+                live.audio = cfg.audio.clone();
                 live.capture.auto_capture_tab = cfg.capture.auto_capture_tab;
+                live.capture.wayland_evdev_tab = cfg.capture.wayland_evdev_tab;
             });
         }
 
@@ -330,6 +371,17 @@ impl OverlayRenderer {
             &screen,
         );
 
+        let clear_color = if self.windowed_mode {
+            wgpu::Color {
+                r: 0.043,
+                g: 0.059,
+                b: 0.094,
+                a: 1.0,
+            }
+        } else {
+            wgpu::Color::TRANSPARENT
+        };
+
         {
             let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("wtbot-overlay-pass"),
@@ -337,7 +389,7 @@ impl OverlayRenderer {
                     view: &view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        load: wgpu::LoadOp::Clear(clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -358,6 +410,159 @@ impl OverlayRenderer {
     }
 }
 
+fn render_windowed_workspace(
+    ctx: &egui::Context,
+    snap: &AppSnapshot,
+    cfg: &mut ClientConfig,
+    draft_scale: &mut Option<f32>,
+    minimap: &mut MiniMapState,
+    commander_bar: &mut CommanderBarState,
+    result: &mut FrameResult,
+) {
+    let dark_panel = egui::Frame::new()
+        .fill(Color32::from_rgb(13, 18, 28))
+        .inner_margin(egui::Margin::symmetric(10, 8));
+
+    egui::TopBottomPanel::top("windowed_top_bar")
+        .frame(dark_panel)
+        .show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("wtbot-overlay")
+                        .color(COLOR_ACCENT)
+                        .strong()
+                        .size(14.0),
+                );
+                ui.separator();
+                force_bar::render_force_bar_contents(ui, snap);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let settings_lbl = if snap.edit_mode {
+                        "Hide Settings"
+                    } else {
+                        "Settings"
+                    };
+                    if ui.button(settings_lbl).clicked() {
+                        result.actions.push(UiAction::ToggleEditMode);
+                    }
+                    let mute_lbl = if snap.audio_muted {
+                        "Audio: MUTED"
+                    } else if cfg.audio.enabled {
+                        "Audio: ON"
+                    } else {
+                        "Audio: OFF"
+                    };
+                    let mute_col = if snap.audio_muted {
+                        COLOR_DANGER
+                    } else if cfg.audio.enabled {
+                        COLOR_OK
+                    } else {
+                        COLOR_MUTED
+                    };
+                    if ui.button(RichText::new(mute_lbl).color(mute_col)).clicked() {
+                        result.actions.push(UiAction::ToggleAudioMute);
+                    }
+                });
+            });
+            commander_bar.render(ui, snap, &mut result.actions);
+        });
+
+    egui::SidePanel::left("windowed_left_col")
+        .resizable(true)
+        .default_width(340.0)
+        .min_width(250.0)
+        .frame(dark_panel)
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                panel_frame(0.92).show(ui, |ui| {
+                    hud_wtrti::render_hud_contents(ui, snap, cfg);
+                });
+                ui.add_space(8.0);
+                panel_frame(0.92).show(ui, |ui| {
+                    squad_panel::render_squad_panel_contents(ui, snap);
+                });
+                ui.add_space(8.0);
+                panel_frame(0.92).show(ui, |ui| {
+                    hangar_panel::render_hangar_panel_contents(ui, snap, &mut result.actions, true);
+                });
+            });
+        });
+
+    egui::CentralPanel::default()
+        .frame(dark_panel)
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.columns(2, |cols| {
+                    panel_frame(0.92).show(&mut cols[0], |ui| {
+                        minimap.render(ui, snap, cfg);
+                    });
+                    cols[1].vertical(|ui| {
+                        panel_frame(0.92).show(ui, |ui| {
+                            scout_panel::render_scout_panel_contents(ui, snap, cfg);
+                        });
+                        ui.add_space(8.0);
+                        tactical_toast::render_tactical_toast_contents(ui, snap, 0.94, true);
+                    });
+                });
+            });
+        });
+
+    if snap.edit_mode {
+        let _ = edit_mode::render_edit_mode(ctx, snap, cfg, draft_scale, &mut result.actions);
+    }
+}
+
+fn render_transparent_overlay(
+    ctx: &egui::Context,
+    snap: &AppSnapshot,
+    cfg: &mut ClientConfig,
+    draft_scale: &mut Option<f32>,
+    reset_layout: bool,
+    result: &mut FrameResult,
+) {
+    let ui_scale = cfg.overlay.ui_scale.clamp(0.75, 2.0);
+    if let Some(r) = hud_wtrti::render_hud(ctx, snap, cfg, reset_layout) {
+        cfg.overlay.hud_pos = [r.min.x, r.min.y];
+        if snap.edit_mode {
+            result.interactive_rects.push(to_logical_rect(r, ui_scale));
+        }
+    }
+    if let Some(r) = force_bar::render_force_bar(ctx, snap, cfg, reset_layout) {
+        cfg.overlay.force_bar_pos = [r.min.x, r.min.y];
+        if snap.edit_mode {
+            result.interactive_rects.push(to_logical_rect(r, ui_scale));
+        }
+    }
+    if let Some(r) = scout_panel::render_scout_panel(ctx, snap, cfg, reset_layout) {
+        cfg.overlay.scout_pos = [r.min.x, r.min.y];
+        if snap.edit_mode {
+            result.interactive_rects.push(to_logical_rect(r, ui_scale));
+        }
+    }
+    if let Some(r) = squad_panel::render_squad_panel(ctx, snap, cfg, reset_layout) {
+        cfg.overlay.squad_pos = [r.min.x, r.min.y];
+        if snap.edit_mode {
+            result.interactive_rects.push(to_logical_rect(r, ui_scale));
+        }
+    }
+    if let Some(r) = tactical_toast::render_tactical_toasts(ctx, snap, cfg, reset_layout) {
+        cfg.overlay.toast_pos = [r.min.x, r.min.y];
+        if snap.edit_mode {
+            result.interactive_rects.push(to_logical_rect(r, ui_scale));
+        }
+    }
+    if let Some(r) =
+        hangar_panel::render_hangar_panel(ctx, snap, cfg, reset_layout, &mut result.actions)
+    {
+        cfg.overlay.hangar_pos = [r.min.x, r.min.y];
+        if snap.edit_mode {
+            result.interactive_rects.push(to_logical_rect(r, ui_scale));
+        }
+    }
+    if let Some(r) = edit_mode::render_edit_mode(ctx, snap, cfg, draft_scale, &mut result.actions) {
+        result.interactive_rects.push(to_logical_rect(r, ui_scale));
+    }
+}
+
 fn pos_changed(a: [f32; 2], b: [f32; 2]) -> bool {
     (a[0] - b[0]).abs() > 0.01 || (a[1] - b[1]).abs() > 0.01
 }
@@ -365,23 +570,37 @@ fn pos_changed(a: [f32; 2], b: [f32; 2]) -> bool {
 fn ui_config_changed(a: &ClientConfig, b: &ClientConfig) -> bool {
     a.server.url != b.server.url
         || a.war_thunder.locale != b.war_thunder.locale
+        || a.overlay.display_mode != b.overlay.display_mode
+        || a.overlay.monitor != b.overlay.monitor
         || a.overlay.hide_when_unfocused != b.overlay.hide_when_unfocused
         || (a.overlay.ui_scale - b.overlay.ui_scale).abs() > f32::EPSILON
         || (a.overlay.opacity - b.overlay.opacity).abs() > f32::EPSILON
         || pos_changed(a.overlay.hud_pos, b.overlay.hud_pos)
+        || pos_changed(a.overlay.force_bar_pos, b.overlay.force_bar_pos)
         || pos_changed(a.overlay.scout_pos, b.overlay.scout_pos)
         || pos_changed(a.overlay.squad_pos, b.overlay.squad_pos)
+        || pos_changed(a.overlay.toast_pos, b.overlay.toast_pos)
+        || pos_changed(a.overlay.hangar_pos, b.overlay.hangar_pos)
         || a.hud.enabled != b.hud.enabled
         || a.hud.show_speed != b.hud.show_speed
         || a.hud.show_altitude != b.hud.show_altitude
         || a.hud.show_g_load != b.hud.show_g_load
         || a.hud.show_engine_temps != b.hud.show_engine_temps
         || a.hud.show_fuel != b.hud.show_fuel
+        || a.squadron.show_force_bar != b.squadron.show_force_bar
         || a.squadron.show_scout_panel != b.squadron.show_scout_panel
         || a.squadron.show_positions != b.squadron.show_positions
         || a.squadron.show_ally_bar != b.squadron.show_ally_bar
+        || a.squadron.show_tactical_toasts != b.squadron.show_tactical_toasts
+        || a.squadron.show_hangar_panel != b.squadron.show_hangar_panel
         || a.squadron.share_self_telemetry != b.squadron.share_self_telemetry
+        || a.audio.enabled != b.audio.enabled
+        || (a.audio.volume - b.audio.volume).abs() > f32::EPSILON
+        || a.audio.alert_critical != b.audio.alert_critical
+        || a.audio.alert_action != b.audio.alert_action
+        || a.audio.alert_commander_ping != b.audio.alert_commander_ping
         || a.capture.auto_capture_tab != b.capture.auto_capture_tab
+        || a.capture.wayland_evdev_tab != b.capture.wayland_evdev_tab
 }
 
 fn to_logical_rect(r: egui::Rect, ui_scale: f32) -> InteractiveRect {

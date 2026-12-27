@@ -22,6 +22,28 @@ pub const DEFAULT_TAB_HOLD_MS: u64 = 180;
 /// Default public GitHub repository slug (`owner/repo`) hosting signed releases.
 pub const DEFAULT_UPDATE_GITHUB_REPO: &str = "Irenid/wtbot-overlay";
 
+/// Window presentation mode: compact transparent HUD over War Thunder vs standard
+/// dark workspace window for a 2nd monitor / GNOME Wayland / commander workstation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayMode {
+    /// Transparent click-through HUD overlaid over War Thunder.
+    #[default]
+    Overlay,
+    /// Standard dark companion window (2nd monitor, GNOME Wayland, `TacticalMiniMap`, `CommanderBar`).
+    Windowed,
+}
+
+impl DisplayMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "overlay" | "hud" => Some(Self::Overlay),
+            "windowed" | "window" | "companion" => Some(Self::Windowed),
+            _ => None,
+        }
+    }
+}
+
 /// Selected overlay rendering backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,7 +57,9 @@ pub enum OverlayBackend {
     LinuxX11,
     /// Linux Wayland native `zwlr_layer_shell_v1` (`Layer::Overlay`).
     LinuxWayland,
-    /// Headless companion mode (GNOME Wayland / 2nd monitor / Steam Overlay).
+    /// Standard dark desktop window (works on Windows, Linux X11, and all Wayland incl. GNOME).
+    Windowed,
+    /// Headless companion mode (console only).
     NoOverlay,
 }
 
@@ -47,6 +71,7 @@ impl OverlayBackend {
             "win32" | "windows" => Some(Self::Win32),
             "x11" | "linux_x11" => Some(Self::LinuxX11),
             "wayland" | "linux_wayland" => Some(Self::LinuxWayland),
+            "windowed" | "window" => Some(Self::Windowed),
             "no-overlay" | "no_overlay" | "none" => Some(Self::NoOverlay),
             _ => None,
         }
@@ -102,25 +127,35 @@ impl Default for WarThunderSection {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OverlaySection {
+    pub display_mode: DisplayMode,
     pub backend: OverlayBackend,
+    pub monitor: String,
     pub hide_when_unfocused: bool,
     pub ui_scale: f32,
     pub opacity: f32,
     pub hud_pos: [f32; 2],
+    pub force_bar_pos: [f32; 2],
     pub scout_pos: [f32; 2],
     pub squad_pos: [f32; 2],
+    pub toast_pos: [f32; 2],
+    pub hangar_pos: [f32; 2],
 }
 
 impl Default for OverlaySection {
     fn default() -> Self {
         Self {
+            display_mode: DisplayMode::Overlay,
             backend: OverlayBackend::Auto,
+            monitor: String::new(),
             hide_when_unfocused: true,
             ui_scale: 1.0,
             opacity: 0.78,
             hud_pos: [18.0, 18.0],
-            scout_pos: [18.0, 170.0],
-            squad_pos: [18.0, 560.0],
+            force_bar_pos: [580.0, 14.0],
+            scout_pos: [18.0, 260.0],
+            squad_pos: [18.0, 620.0],
+            toast_pos: [1340.0, 18.0],
+            hangar_pos: [340.0, 260.0],
         }
     }
 }
@@ -152,19 +187,47 @@ impl Default for HudSection {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SquadronSection {
+    pub show_force_bar: bool,
     pub show_scout_panel: bool,
     pub show_positions: bool,
     pub show_ally_bar: bool,
+    pub show_tactical_toasts: bool,
+    pub show_hangar_panel: bool,
     pub share_self_telemetry: bool,
 }
 
 impl Default for SquadronSection {
     fn default() -> Self {
         Self {
+            show_force_bar: true,
             show_scout_panel: true,
             show_positions: true,
             show_ally_bar: true,
+            show_tactical_toasts: true,
+            show_hangar_panel: true,
             share_self_telemetry: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioSection {
+    pub enabled: bool,
+    pub volume: f32,
+    pub alert_critical: bool,
+    pub alert_action: bool,
+    pub alert_commander_ping: bool,
+}
+
+impl Default for AudioSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            volume: 0.55,
+            alert_critical: true,
+            alert_action: true,
+            alert_commander_ping: true,
         }
     }
 }
@@ -234,6 +297,7 @@ pub struct ClientConfig {
     pub overlay: OverlaySection,
     pub hud: HudSection,
     pub squadron: SquadronSection,
+    pub audio: AudioSection,
     pub capture: CaptureSection,
     pub hotkeys: HotkeysSection,
     pub updater: UpdaterSection,
@@ -292,8 +356,16 @@ impl ClientConfig {
             defaults.opacity
         };
         sanitize_pos(&mut self.overlay.hud_pos, defaults.hud_pos);
+        sanitize_pos(&mut self.overlay.force_bar_pos, defaults.force_bar_pos);
         sanitize_pos(&mut self.overlay.scout_pos, defaults.scout_pos);
         sanitize_pos(&mut self.overlay.squad_pos, defaults.squad_pos);
+        sanitize_pos(&mut self.overlay.toast_pos, defaults.toast_pos);
+        sanitize_pos(&mut self.overlay.hangar_pos, defaults.hangar_pos);
+        self.audio.volume = if self.audio.volume.is_finite() {
+            self.audio.volume.clamp(0.0, 1.0)
+        } else {
+            AudioSection::default().volume
+        };
         self.capture.tab_hold_ms = self.capture.tab_hold_ms.clamp(100, 1_500);
     }
 
@@ -407,17 +479,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backend_parsing_handles_aliases() {
+    fn backend_and_display_mode_parsing_handle_aliases() {
         assert_eq!(OverlayBackend::parse("auto"), Some(OverlayBackend::Auto));
         assert_eq!(
             OverlayBackend::parse("wayland"),
             Some(OverlayBackend::LinuxWayland)
         );
         assert_eq!(
+            OverlayBackend::parse("windowed"),
+            Some(OverlayBackend::Windowed)
+        );
+        assert_eq!(
             OverlayBackend::parse("no-overlay"),
             Some(OverlayBackend::NoOverlay)
         );
         assert_eq!(OverlayBackend::parse("unknown"), None);
+        assert_eq!(DisplayMode::parse("overlay"), Some(DisplayMode::Overlay));
+        assert_eq!(DisplayMode::parse("windowed"), Some(DisplayMode::Windowed));
+        assert_eq!(DisplayMode::parse("nope"), None);
     }
 
     #[test]
@@ -426,15 +505,18 @@ mod tests {
         cfg.war_thunder.battle_poll_ms = 1;
         cfg.overlay.opacity = 5.0;
         cfg.overlay.ui_scale = 0.1;
+        cfg.audio.volume = 3.0;
         cfg.clamp();
         assert_eq!(cfg.war_thunder.battle_poll_ms, 33);
         assert!((cfg.overlay.opacity - 0.95).abs() < f32::EPSILON);
         assert!((cfg.overlay.ui_scale - 0.75).abs() < f32::EPSILON);
+        assert!((cfg.audio.volume - 1.0).abs() < f32::EPSILON);
 
         let serialized = toml::to_string_pretty(&cfg).expect("serialize toml");
         let reparsed: ClientConfig = toml::from_str(&serialized).expect("parse toml");
         assert_eq!(reparsed.war_thunder.battle_poll_ms, 33);
         assert_eq!(reparsed.overlay.backend, OverlayBackend::Auto);
+        assert_eq!(reparsed.overlay.display_mode, DisplayMode::Overlay);
     }
 
     #[test]
@@ -455,11 +537,13 @@ mod tests {
         cfg.overlay.ui_scale = f32::NAN;
         cfg.overlay.opacity = f32::INFINITY;
         cfg.overlay.hud_pos = [f32::NAN, -50.0];
+        cfg.audio.volume = f32::NAN;
         cfg.clamp();
         assert!((cfg.overlay.ui_scale - 1.0).abs() < f32::EPSILON);
         assert!((cfg.overlay.opacity - 0.78).abs() < f32::EPSILON);
         assert!((cfg.overlay.hud_pos[0] - 18.0).abs() < f32::EPSILON);
         assert!((cfg.overlay.hud_pos[1] - 0.0).abs() < f32::EPSILON);
+        assert!((cfg.audio.volume - 0.55).abs() < f32::EPSILON);
 
         assert_eq!(
             normalize_server_url("https://wtbot.example.com/"),

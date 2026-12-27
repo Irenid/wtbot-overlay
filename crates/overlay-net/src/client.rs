@@ -1,4 +1,4 @@
-//! Async HTTP client for `/api/overlay/v1/*`.
+//! Async HTTP client for `/api/overlay/v1/*` (Protocol v1.1).
 
 use std::time::Duration;
 
@@ -6,8 +6,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use overlay_core::config::normalize_server_url;
 use overlay_core::protocol::{
-    HeartbeatPayload, HudMsgBatch, MAX_SCOUT_IMAGE_BYTES, MeResponse, OverlayScoutView, ScoutState,
-    ScoutUploadMeta,
+    CommanderActionRequest, HeartbeatPayload, HudMsgBatch, MAX_SCOUT_IMAGE_BYTES, MeResponse,
+    OverlayCommanderPingView, OverlayScoutView, ScoutState, ScoutUploadMeta,
 };
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -88,6 +88,14 @@ impl ApiEndpoints {
         format!("{}/api/overlay/v1/scout-image", self.base)
     }
 
+    pub fn flags_refresh(&self) -> String {
+        format!("{}/api/overlay/v1/flags-refresh", self.base)
+    }
+
+    pub fn commander_action(&self) -> String {
+        format!("{}/api/overlay/v1/commander/action", self.base)
+    }
+
     pub fn auth_exchange(&self) -> String {
         format!("{}/api/overlay/v1/auth/exchange", self.base)
     }
@@ -156,15 +164,22 @@ pub struct WtVerifyStartResponse {
 pub struct HeartbeatResponse {
     pub ok: bool,
     pub match_key: Option<String>,
+    #[serde(default)]
+    pub match_fingerprint: Option<String>,
     pub scout_state: ScoutState,
+    #[serde(default)]
+    pub wants_flags_refresh: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HudMsgResponse {
     pub ok: bool,
+    #[serde(default)]
     pub accepted_lines: u32,
+    #[serde(default)]
     pub total_lines: u32,
+    #[serde(default)]
     pub rescore_scheduled: bool,
 }
 
@@ -176,6 +191,27 @@ pub struct ScoutImageUploadResponse {
     pub reason: Option<String>,
     pub revision: Option<u32>,
     pub scout: Option<OverlayScoutView>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlagsRefreshUploadResponse {
+    pub ok: bool,
+    pub accepted: bool,
+    pub reason: Option<String>,
+    pub revision: Option<u32>,
+    #[serde(default)]
+    pub flags_read: Option<u8>,
+    #[serde(default)]
+    pub attributed_captures: Option<u8>,
+    pub scout: Option<OverlayScoutView>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommanderActionResponse {
+    pub ok: bool,
+    pub ping: OverlayCommanderPingView,
 }
 
 /// Async HTTPS client bound to a configured `/api/overlay/v1/*` server.
@@ -394,8 +430,6 @@ impl OverlayApiClient {
         let meta_json = serde_json::to_vec(meta)
             .map_err(|err| format!("failed to serialize scout meta: {err}"))?;
         let meta_header = URL_SAFE_NO_PAD.encode(meta_json);
-        // Use the streaming client with an explicit 60 s per-request timeout so large PNG uploads
-        // plus server-side OCR + opening position forecasting never hit the 20 s API timeout.
         let resp = self
             .sse_http
             .post(self.endpoints.scout_image())
@@ -408,6 +442,54 @@ impl OverlayApiClient {
             .await
             .map_err(|err| format!("POST /scout-image failed: {err}"))?;
         decode_json(resp, "POST /scout-image").await
+    }
+
+    pub async fn upload_flags_refresh_png(
+        &self,
+        png_bytes: Vec<u8>,
+        meta: &ScoutUploadMeta,
+    ) -> Result<FlagsRefreshUploadResponse, String> {
+        if png_bytes.len() > MAX_SCOUT_IMAGE_BYTES {
+            let mib_tenths = (png_bytes.len() * 10) / (1024 * 1024);
+            return Err(format!(
+                "flags-refresh PNG ({}.{} MiB) exceeds {} MiB server limit",
+                mib_tenths / 10,
+                mib_tenths % 10,
+                MAX_SCOUT_IMAGE_BYTES / (1024 * 1024)
+            ));
+        }
+        let auth = self.require_bearer()?;
+        let meta_json = serde_json::to_vec(meta)
+            .map_err(|err| format!("failed to serialize flags-refresh meta: {err}"))?;
+        let meta_header = URL_SAFE_NO_PAD.encode(meta_json);
+        let resp = self
+            .sse_http
+            .post(self.endpoints.flags_refresh())
+            .timeout(Duration::from_secs(30))
+            .header("authorization", auth)
+            .header("content-type", "image/png")
+            .header(SCOUT_META_HEADER, meta_header)
+            .body(png_bytes)
+            .send()
+            .await
+            .map_err(|err| format!("POST /flags-refresh failed: {err}"))?;
+        decode_json(resp, "POST /flags-refresh").await
+    }
+
+    pub async fn send_commander_action(
+        &self,
+        req: &CommanderActionRequest,
+    ) -> Result<CommanderActionResponse, String> {
+        let auth = self.require_bearer()?;
+        let resp = self
+            .http
+            .post(self.endpoints.commander_action())
+            .header("authorization", auth)
+            .json(req)
+            .send()
+            .await
+            .map_err(|err| format!("POST /commander/action failed: {err}"))?;
+        decode_json(resp, "POST /commander/action").await
     }
 
     pub async fn reset_room(&self) -> Result<(), String> {

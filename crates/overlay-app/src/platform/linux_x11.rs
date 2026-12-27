@@ -293,9 +293,10 @@ struct X11OverlayApp {
     max_duration: Option<Duration>,
     started: Instant,
     last_poll: Instant,
-    window: Option<Arc<Window>>,
+    // Drop GPU renderer & egui state BEFORE the X11 window handle.
     renderer: Option<OverlayRenderer>,
     egui_winit: Option<egui_winit::State>,
+    window: Option<Arc<Window>>,
     x11: Option<X11Helper>,
     last_shape_state: Option<(bool, u32, u32)>,
     next_egui_repaint: Option<Instant>,
@@ -305,6 +306,7 @@ struct X11OverlayApp {
     prev_esc: bool,
     tab_held_since: Option<Instant>,
     tab_fired: bool,
+    init_error: Option<String>,
 }
 
 impl X11OverlayApp {
@@ -410,37 +412,55 @@ impl ApplicationHandler for X11OverlayApp {
         } else {
             attrs = attrs.with_maximized(true);
         }
-        let Ok(window) = event_loop.create_window(attrs) else {
-            event_loop.exit();
-            return;
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(err) => {
+                self.init_error = Some(format!("failed to create X11 overlay window: {err}"));
+                event_loop.exit();
+                return;
+            }
         };
-        let window = Arc::new(window);
         let _ = window.set_cursor_hittest(false);
 
-        if let Ok(handle) = window.window_handle()
-            && let RawWindowHandle::Xlib(xlib) = handle.as_raw()
-        {
-            #[allow(clippy::cast_possible_truncation)]
-            let xwin = xlib.window as u32;
-            self.x11 = X11Helper::connect(xwin);
+        if let Ok(handle) = window.window_handle() {
+            match handle.as_raw() {
+                RawWindowHandle::Xlib(xlib) => {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let xwin = xlib.window as u32;
+                    self.x11 = X11Helper::connect(xwin);
+                }
+                RawWindowHandle::Xcb(xcb) => {
+                    self.x11 = X11Helper::connect(xcb.window.get());
+                }
+                _ => {}
+            }
         }
 
         let size = window.inner_size();
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let Ok(surface) = instance.create_surface(window.clone()) else {
-            event_loop.exit();
-            return;
+        let surface = match instance.create_surface(window.clone()) {
+            Ok(s) => s,
+            Err(err) => {
+                self.init_error = Some(format!("failed to create X11 wgpu surface: {err}"));
+                event_loop.exit();
+                return;
+            }
         };
         let initial_ui_scale = self.config_store.load().overlay.ui_scale;
-        let Ok(renderer) = OverlayRenderer::new(
+        let renderer = match OverlayRenderer::new(
             &instance,
             surface,
             size.width,
             size.height,
             initial_ui_scale,
-        ) else {
-            event_loop.exit();
-            return;
+            false,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                self.init_error = Some(err);
+                event_loop.exit();
+                return;
+            }
         };
         #[allow(clippy::cast_possible_truncation)]
         let initial_scale = window.scale_factor() as f32;
@@ -550,6 +570,13 @@ impl ApplicationHandler for X11OverlayApp {
             Instant::now() + Duration::from_millis(16),
         ));
     }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.renderer = None;
+        self.egui_winit = None;
+        self.x11 = None;
+        self.window = None;
+    }
 }
 
 /// Runs the Linux X11 transparent click-through overlay host.
@@ -586,8 +613,13 @@ pub(crate) fn run_x11_overlay(
         prev_esc: false,
         tab_held_since: None,
         tab_fired: false,
+        init_error: None,
     };
     event_loop
         .run_app(&mut app)
-        .map_err(|err| format!("X11 overlay loop failed: {err}"))
+        .map_err(|err| format!("X11 overlay loop failed: {err}"))?;
+    if let Some(err) = app.init_error {
+        return Err(err);
+    }
+    Ok(())
 }

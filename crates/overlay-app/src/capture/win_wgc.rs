@@ -32,7 +32,7 @@ pub(crate) fn capture_windows_rgba(require_wt_focus: bool) -> Result<(u32, u32, 
     // with explicit validation and cleanup of every GDI handle on all paths.
     unsafe {
         let mut rect = RECT::default();
-        GetWindowRect(hwnd, &mut rect).map_err(|err| format!("GetWindowRect failed: {err}"))?;
+        GetWindowRect(hwnd, &raw mut rect).map_err(|err| format!("GetWindowRect failed: {err}"))?;
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
         if width < 64 || height < 64 {
@@ -85,7 +85,7 @@ pub(crate) fn capture_windows_rgba(require_wt_focus: bool) -> Result<(u32, u32, 
                     0,
                     height_u32,
                     Some(bgra.as_mut_ptr().cast()),
-                    &mut bmi,
+                    &raw mut bmi,
                     DIB_RGB_COLORS,
                 )
             } else {
@@ -106,7 +106,7 @@ pub(crate) fn capture_windows_rgba(require_wt_focus: bool) -> Result<(u32, u32, 
                 0,
                 height_u32,
                 Some(bgra.as_mut_ptr().cast()),
-                &mut bmi,
+                &raw mut bmi,
                 DIB_RGB_COLORS,
             );
         }

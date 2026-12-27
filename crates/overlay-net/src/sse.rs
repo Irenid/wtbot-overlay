@@ -1,14 +1,16 @@
-//! Incremental Server-Sent Events (SSE) parser and auto-reconnecting stream runner.
+//! Incremental Server-Sent Events (SSE) parser and auto-reconnecting stream runner (Protocol v1.1).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
 use overlay_core::permissions::Permissions;
 use overlay_core::protocol::{
-    AlliesUpdateEvent, MemberSessionInfo, PermissionsUpdatedEvent, RoomSnapshotEvent,
-    ScoutPayloadEvent, ScoutState, ScoutStateEvent, SessionRevokedEvent, SseEventKind,
-    WtLinkVerifiedEvent,
+    AlliesUpdateEvent, HangarChecklistView, MemberSessionInfo, OverlayBattleStateView,
+    OverlayCommanderPingView, OverlayPostBattleDebriefView, PermissionsUpdatedEvent,
+    RoomSnapshotEvent, ScoutPayloadEvent, ScoutState, ScoutStateEvent, SessionRevokedEvent,
+    SseEventKind, TacticalAdviceView, TacticalSeverity, WtLinkVerifiedEvent,
 };
 use overlay_core::state::{ConnectionState, StateStore};
 
@@ -16,6 +18,15 @@ use crate::client::OverlayApiClient;
 
 /// Upper bound for a single buffered SSE line (protects memory on malformed streams).
 const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+const MAX_SEEN_ALERT_IDS: usize = 128;
+
+/// Local audio cue emitted when a fresh server tactical callout or commander ping arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SseAudioCue {
+    Critical,
+    Action,
+    CommanderPing,
+}
 
 /// Parsed single SSE frame dispatched on blank line delimiters.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +46,78 @@ pub enum SseFrameAction {
     RevokedRecoverable,
     /// Permanent session invalidation (`logout`, `banned`, invalid token); stop reconnecting until re-login.
     RevokedPermanent,
+}
+
+/// Deduplicates tactical callout/recommendation/ping IDs across SSE updates and reconnects.
+#[derive(Debug, Default)]
+pub struct SseAlertTracker {
+    seen_ids: HashSet<String>,
+}
+
+impl SseAlertTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.seen_ids.clear();
+    }
+
+    fn record_id(&mut self, id: &str) -> bool {
+        if self.seen_ids.len() >= MAX_SEEN_ALERT_IDS {
+            self.seen_ids.clear();
+        }
+        self.seen_ids.insert(id.to_owned())
+    }
+
+    /// Seeds IDs already present in an initial `room_snapshot` without chiming on connect.
+    pub fn seed_advice(&mut self, advice: &TacticalAdviceView) {
+        for c in &advice.callouts {
+            self.record_id(&c.id);
+        }
+        for r in &advice.recommendations {
+            self.record_id(&r.id);
+        }
+    }
+
+    /// Evaluates a fresh `tactical_advice` payload and returns the highest-severity unseen cue.
+    pub fn inspect_advice(&mut self, advice: &TacticalAdviceView) -> Option<SseAudioCue> {
+        let mut best: Option<SseAudioCue> = None;
+        for c in &advice.callouts {
+            if self.record_id(&c.id) {
+                match c.severity {
+                    TacticalSeverity::Critical => best = Some(SseAudioCue::Critical),
+                    TacticalSeverity::Action if best != Some(SseAudioCue::Critical) => {
+                        best = Some(SseAudioCue::Action);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for r in &advice.recommendations {
+            if self.record_id(&r.id) {
+                match r.severity {
+                    TacticalSeverity::Critical => best = Some(SseAudioCue::Critical),
+                    TacticalSeverity::Action if best != Some(SseAudioCue::Critical) => {
+                        best = Some(SseAudioCue::Action);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        best
+    }
+
+    /// Seeds a commander ping already present in `room_snapshot` without chiming on connect.
+    pub fn seed_ping(&mut self, ping: &OverlayCommanderPingView) {
+        let key = format!("ping:{}:{}", ping.at_ms, ping.actor_discord_user_id);
+        self.record_id(&key);
+    }
+
+    pub fn inspect_ping(&mut self, ping: &OverlayCommanderPingView) -> Option<SseAudioCue> {
+        let key = format!("ping:{}:{}", ping.at_ms, ping.actor_discord_user_id);
+        self.record_id(&key).then_some(SseAudioCue::CommanderPing)
+    }
 }
 
 /// Byte-buffered streaming SSE parser supporting arbitrary UTF-8 chunk splits and `Last-Event-ID`.
@@ -140,20 +223,52 @@ fn is_permanent_revocation_reason(reason: &str) -> bool {
     )
 }
 
-/// Applies one parsed SSE frame to `StateStore` and reports whether the stream should stop or re-poll.
-pub fn apply_sse_frame(store: &StateStore, frame: &SseFrame) -> SseFrameAction {
+/// Applies one parsed SSE frame to `StateStore` (and tracks audio cues) and reports whether
+/// the stream should continue, re-poll `/me`, or stop permanently.
+pub fn apply_sse_frame_with_alerts(
+    store: &StateStore,
+    frame: &SseFrame,
+    alerts: &mut SseAlertTracker,
+) -> (SseFrameAction, Option<SseAudioCue>) {
+    let mut cue = None;
     match frame.kind {
         SseEventKind::RoomSnapshot => {
             match serde_json::from_str::<RoomSnapshotEvent>(&frame.data) {
                 Ok(snap) => {
                     let perms =
                         Permissions::from_wire_list(snap.permissions.iter().map(String::as_str));
+                    if let Some(adv) = &snap.tactical_advice {
+                        alerts.seed_advice(adv);
+                    }
+                    if let Some(ping) = &snap.last_commander_ping {
+                        alerts.seed_ping(ping);
+                    }
+                    let wants_refresh = snap.wants_flags_refresh
+                        || snap
+                            .battle_state
+                            .as_ref()
+                            .is_some_and(|b| b.wants_flags_refresh)
+                        || snap.scout.as_ref().is_some_and(|s| s.wants_flags_refresh);
+                    let refresh_reason = snap.wants_flags_refresh_reason.or_else(|| {
+                        snap.battle_state
+                            .as_ref()
+                            .and_then(|b| b.wants_flags_refresh_reason.clone())
+                    });
                     store.update(|s| {
                         s.connection = ConnectionState::Connected;
+                        s.match_fingerprint = snap.match_fingerprint;
                         s.scout_state = snap.scout_state;
                         s.scout_submitted_by = snap.submitted_by;
+                        s.wants_flags_refresh = wants_refresh;
+                        s.wants_flags_refresh_reason = refresh_reason;
                         s.scout_view = snap.scout;
                         s.allies = snap.allies;
+                        s.battle_state = snap.battle_state;
+                        s.tactical_advice = snap.tactical_advice;
+                        s.last_commander_ping = snap.last_commander_ping;
+                        if snap.hangar_checklist.is_some() {
+                            s.hangar_checklist = snap.hangar_checklist;
+                        }
                         if let Some(member) = s.member.as_mut() {
                             member.permissions = perms;
                             member.access_blocked_reason = None;
@@ -166,10 +281,13 @@ pub fn apply_sse_frame(store: &StateStore, frame: &SseFrame) -> SseFrameAction {
         SseEventKind::ScoutState => match serde_json::from_str::<ScoutStateEvent>(&frame.data) {
             Ok(ev) => {
                 store.update(|s| {
+                    if ev.match_fingerprint.is_some() {
+                        s.match_fingerprint = ev.match_fingerprint;
+                    }
                     s.scout_state = ev.scout_state;
                     s.scout_submitted_by = ev.submitted_by;
-                    // Starting a new match or resetting the room emits `scout_state = needed`
-                    // without `match_ended`; clear the previous battle's stale forecast immediately.
+                    s.wants_flags_refresh = ev.wants_flags_refresh;
+                    s.wants_flags_refresh_reason = ev.wants_flags_refresh_reason;
                     if matches!(ev.scout_state, ScoutState::Needed) {
                         s.scout_view = None;
                     }
@@ -181,7 +299,11 @@ pub fn apply_sse_frame(store: &StateStore, frame: &SseFrame) -> SseFrameAction {
             match serde_json::from_str::<ScoutPayloadEvent>(&frame.data) {
                 Ok(ev) => {
                     store.update(|s| {
+                        if ev.match_fingerprint.is_some() {
+                            s.match_fingerprint = ev.match_fingerprint;
+                        }
                         s.scout_state = ScoutState::Ready;
+                        s.wants_flags_refresh = ev.scout.wants_flags_refresh;
                         s.scout_view = Some(ev.scout);
                     });
                 }
@@ -192,10 +314,68 @@ pub fn apply_sse_frame(store: &StateStore, frame: &SseFrame) -> SseFrameAction {
             match serde_json::from_str::<AlliesUpdateEvent>(&frame.data) {
                 Ok(ev) => {
                     store.update(|s| {
+                        if ev.match_fingerprint.is_some() {
+                            s.match_fingerprint = ev.match_fingerprint;
+                        }
                         s.allies = ev.allies;
                     });
                 }
                 Err(err) => eprintln!("[overlay-sse] failed parsing allies_update: {err}"),
+            }
+        }
+        SseEventKind::BattleState => {
+            match serde_json::from_str::<OverlayBattleStateView>(&frame.data) {
+                Ok(bs) => {
+                    store.update(|s| {
+                        s.wants_flags_refresh = bs.wants_flags_refresh;
+                        s.wants_flags_refresh_reason
+                            .clone_from(&bs.wants_flags_refresh_reason);
+                        s.battle_state = Some(bs);
+                    });
+                }
+                Err(err) => eprintln!("[overlay-sse] failed parsing battle_state: {err}"),
+            }
+        }
+        SseEventKind::TacticalAdvice => {
+            match serde_json::from_str::<TacticalAdviceView>(&frame.data) {
+                Ok(adv) => {
+                    cue = alerts.inspect_advice(&adv);
+                    store.update(|s| {
+                        s.tactical_advice = Some(adv);
+                    });
+                }
+                Err(err) => eprintln!("[overlay-sse] failed parsing tactical_advice: {err}"),
+            }
+        }
+        SseEventKind::CommanderPing => {
+            match serde_json::from_str::<OverlayCommanderPingView>(&frame.data) {
+                Ok(ping) => {
+                    cue = alerts.inspect_ping(&ping);
+                    store.update(|s| {
+                        s.last_commander_ping = Some(ping);
+                    });
+                }
+                Err(err) => eprintln!("[overlay-sse] failed parsing commander_ping: {err}"),
+            }
+        }
+        SseEventKind::HangarChecklist => {
+            match serde_json::from_str::<HangarChecklistView>(&frame.data) {
+                Ok(checklist) => {
+                    store.update(|s| {
+                        s.hangar_checklist = Some(checklist);
+                    });
+                }
+                Err(err) => eprintln!("[overlay-sse] failed parsing hangar_checklist: {err}"),
+            }
+        }
+        SseEventKind::PostBattleDebrief => {
+            match serde_json::from_str::<OverlayPostBattleDebriefView>(&frame.data) {
+                Ok(debrief) => {
+                    store.update(|s| {
+                        s.post_battle_debrief = Some(debrief);
+                    });
+                }
+                Err(err) => eprintln!("[overlay-sse] failed parsing post_battle_debrief: {err}"),
             }
         }
         SseEventKind::PermissionsUpdated => {
@@ -210,6 +390,7 @@ pub fn apply_sse_frame(store: &StateStore, frame: &SseFrame) -> SseFrameAction {
                         }
                         s.scout_view = ev.scout;
                         s.allies = ev.allies;
+                        s.tactical_advice = ev.tactical_advice;
                     });
                 }
                 Err(err) => eprintln!("[overlay-sse] failed parsing permissions_updated: {err}"),
@@ -233,6 +414,7 @@ pub fn apply_sse_frame(store: &StateStore, frame: &SseFrame) -> SseFrameAction {
             let reason = serde_json::from_str::<SessionRevokedEvent>(&frame.data)
                 .map_or_else(|_| "revoked".to_owned(), |ev| ev.reason);
             let permanent = is_permanent_revocation_reason(&reason);
+            alerts.clear();
             store.update(|s| {
                 s.connection = ConnectionState::Revoked {
                     reason: reason.clone(),
@@ -243,27 +425,49 @@ pub fn apply_sse_frame(store: &StateStore, frame: &SseFrame) -> SseFrameAction {
                     member.permissions = Permissions::EMPTY;
                     member.access_blocked_reason = Some(reason.clone());
                 }
+                s.match_fingerprint = None;
+                s.wants_flags_refresh = false;
+                s.wants_flags_refresh_reason = None;
                 s.scout_view = None;
                 s.allies.clear();
+                s.battle_state = None;
+                s.tactical_advice = None;
+                s.last_commander_ping = None;
                 s.status_banner = Some(format!("Overlay access revoked: {reason}"));
             });
-            return if permanent {
-                SseFrameAction::RevokedPermanent
-            } else {
-                SseFrameAction::RevokedRecoverable
-            };
+            return (
+                if permanent {
+                    SseFrameAction::RevokedPermanent
+                } else {
+                    SseFrameAction::RevokedRecoverable
+                },
+                None,
+            );
         }
         SseEventKind::MatchEnded => {
+            alerts.clear();
             store.update(|s| {
+                s.match_fingerprint = None;
                 s.scout_state = ScoutState::Needed;
                 s.scout_submitted_by = None;
+                s.wants_flags_refresh = false;
+                s.wants_flags_refresh_reason = None;
                 s.scout_view = None;
                 s.allies.clear();
+                s.battle_state = None;
+                s.tactical_advice = None;
+                s.last_commander_ping = None;
             });
         }
         SseEventKind::Ping | SseEventKind::Unknown => {}
     }
-    SseFrameAction::Continue
+    (SseFrameAction::Continue, cue)
+}
+
+/// Applies one parsed SSE frame to `StateStore` (convenience wrapper without alert deduplication).
+pub fn apply_sse_frame(store: &StateStore, frame: &SseFrame) -> SseFrameAction {
+    let mut alerts = SseAlertTracker::new();
+    apply_sse_frame_with_alerts(store, frame, &mut alerts).0
 }
 
 /// Maintains the live `/api/overlay/v1/stream` connection with `GET /me` handshake and backoff.
@@ -271,10 +475,12 @@ pub async fn run_sse_loop(
     client: OverlayApiClient,
     store: Arc<StateStore>,
     on_repaint: Arc<dyn Fn() + Send + Sync>,
+    on_audio: Arc<dyn Fn(SseAudioCue) + Send + Sync>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut backoff_sec = 1_u64;
     let mut parser = SseParser::new();
+    let mut alerts = SseAlertTracker::new();
     let mut last_conn_error: Option<String> = None;
 
     loop {
@@ -300,6 +506,9 @@ pub async fn run_sse_loop(
                 store.update(|s| {
                     s.member = Some(member);
                     s.scout_state = me.room.scout_state;
+                    if me.room.match_fingerprint.is_some() {
+                        s.match_fingerprint = me.room.match_fingerprint;
+                    }
                     s.update_required = update_required;
                     if !can_connect {
                         s.connection = ConnectionState::Revoked {
@@ -309,11 +518,12 @@ pub async fn run_sse_loop(
                         };
                         s.scout_view = None;
                         s.allies.clear();
+                        s.battle_state = None;
+                        s.tactical_advice = None;
                     }
                 });
                 on_repaint();
                 if !can_connect {
-                    // Poll `/me` every 10 s while awaiting WT IRC verify or Discord role grant.
                     tokio::select! {
                         () = tokio::time::sleep(Duration::from_secs(10)) => continue,
                         _ = shutdown.changed() => return,
@@ -329,6 +539,8 @@ pub async fn run_sse_loop(
                         s.member = None;
                         s.scout_view = None;
                         s.allies.clear();
+                        s.battle_state = None;
+                        s.tactical_advice = None;
                         s.status_banner =
                             Some("Overlay session expired or revoked — sign in again.".to_owned());
                     });
@@ -386,7 +598,10 @@ pub async fn run_sse_loop(
                             match chunk_res {
                                 Ok(bytes) => {
                                     for frame in parser.push_bytes(&bytes) {
-                                        let action = apply_sse_frame(&store, &frame);
+                                        let (action, cue) = apply_sse_frame_with_alerts(&store, &frame, &mut alerts);
+                                        if let Some(c) = cue {
+                                            on_audio(c);
+                                        }
                                         if frame.kind != SseEventKind::Ping {
                                             on_repaint();
                                         }
@@ -424,6 +639,8 @@ pub async fn run_sse_loop(
                     s.member = None;
                     s.scout_view = None;
                     s.allies.clear();
+                    s.battle_state = None;
+                    s.tactical_advice = None;
                     s.status_banner =
                         Some("Overlay session expired or revoked — sign in again.".to_owned());
                 });
@@ -437,10 +654,24 @@ pub async fn run_sse_loop(
                     };
                     s.scout_view = None;
                     s.allies.clear();
+                    s.battle_state = None;
+                    s.tactical_advice = None;
                 });
                 on_repaint();
                 tokio::select! {
                     () = tokio::time::sleep(Duration::from_secs(10)) => continue,
+                    _ = shutdown.changed() => return,
+                }
+            }
+            Ok(resp) if resp.status().as_u16() == 429 => {
+                store.update(|s| {
+                    s.connection = ConnectionState::Disconnected;
+                    s.status_banner =
+                        Some("Too many overlay streams open for this session.".to_owned());
+                });
+                on_repaint();
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(15)) => continue,
                     _ = shutdown.changed() => return,
                 }
             }
@@ -480,7 +711,6 @@ mod tests {
     fn handles_split_multibyte_utf8_and_reset_stream() {
         let mut parser = SseParser::new();
         let payload = "id: 9\nevent: allies_update\ndata: {\"nick\":\"Игрок\"}\n\n".as_bytes();
-        // Split directly in the middle of a 2-byte Cyrillic UTF-8 character (`И` = 0xD0 0x98).
         let split_at = payload
             .iter()
             .position(|&b| b == 0xD0)
@@ -491,7 +721,6 @@ mod tests {
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].data, "{\"nick\":\"Игрок\"}");
 
-        // Partial frame before reconnect must not bleed into the next stream.
         assert_eq!(
             parser.push_bytes(b"event: scout_report\ndata: partial"),
             Vec::new()
@@ -505,12 +734,50 @@ mod tests {
     }
 
     #[test]
+    fn applies_protocol_v1_1_events_and_deduplicates_audio_cues() {
+        let store = StateStore::default();
+        let mut alerts = SseAlertTracker::new();
+
+        let advice_frame = SseFrame {
+            id: Some("20".to_owned()),
+            event: "tactical_advice".to_owned(),
+            kind: SseEventKind::TacticalAdvice,
+            data: r#"{"matchKey":"gen:1","gate":"D","battleElapsedSec":60,"recommendations":[],"callouts":[{"id":"uav:1","kind":"uav_spaa_revealed","severity":"CRITICAL","title":"Enemy SPAA revealed","detail":"Pantsir-S1","createdAtMs":100,"expiresAtMs":999999}],"activeTriggers":[]}"#.to_owned(),
+        };
+        let (act1, cue1) = apply_sse_frame_with_alerts(&store, &advice_frame, &mut alerts);
+        assert_eq!(act1, SseFrameAction::Continue);
+        assert_eq!(cue1, Some(SseAudioCue::Critical));
+        assert!(store.load().tactical_advice.is_some());
+
+        // Re-receiving the exact same callout ID must NOT fire a duplicate audio cue.
+        let (_, cue2) = apply_sse_frame_with_alerts(&store, &advice_frame, &mut alerts);
+        assert_eq!(cue2, None);
+
+        let debrief_frame = SseFrame {
+            id: Some("21".to_owned()),
+            event: "post_battle_debrief".to_owned(),
+            kind: SseEventKind::PostBattleDebrief,
+            data: r#"{"sessionId":"abc123","battleSummary":"WIN · Poland","highlights":["+12% WPA"],"replayTimestampSec":115,"atMs":500}"#.to_owned(),
+        };
+        apply_sse_frame_with_alerts(&store, &debrief_frame, &mut alerts);
+        assert_eq!(
+            store
+                .load()
+                .post_battle_debrief
+                .as_ref()
+                .map(|d| d.replay_timestamp_sec),
+            Some(Some(115))
+        );
+    }
+
+    #[test]
     fn scout_state_needed_clears_previous_battle_forecast() {
         let store = StateStore::default();
         store.update(|s| {
             s.scout_state = ScoutState::Ready;
             s.scout_view = Some(overlay_core::protocol::OverlayScoutView {
                 revision: 2,
+                br_cap: Some(12.7),
                 map_level: Some("poland".to_owned()),
                 enemy_squadron: None,
                 enemy_flags: Vec::new(),
@@ -520,6 +787,7 @@ mod tests {
                 positions_summary: Vec::new(),
                 stat_shark_pending: false,
                 feed_matches: 0,
+                wants_flags_refresh: false,
             });
         });
 

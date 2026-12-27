@@ -5,8 +5,12 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwap;
 
 use crate::permissions::Permissions;
-use crate::protocol::{AllyStatus, MemberSessionInfo, OverlayScoutView, ScoutState};
-use crate::wt8111::{LocalCaptureZone, LocalVehicleTelemetry};
+use crate::protocol::{
+    AllyStatus, HangarChecklistView, MemberSessionInfo, OverlayBattleStateView,
+    OverlayCommanderPingView, OverlayPostBattleDebriefView, OverlayScoutView, ScoutState,
+    TacticalAdviceView,
+};
+use crate::wt8111::{LocalCaptureZone, LocalVehicleTelemetry, ScoutLocalMapEvidence};
 
 /// Connection health to the configured `/api/overlay/v1/*` server.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -29,14 +33,26 @@ pub struct AppSnapshot {
     pub in_battle: bool,
     pub map_generation: Option<u64>,
     pub mission_objective: Option<String>,
+    pub local_map: Option<ScoutLocalMapEvidence>,
+    pub map_image_generation: Option<u64>,
+    pub map_image_bytes: Option<Arc<Vec<u8>>>,
     pub capture_zones: Vec<LocalCaptureZone>,
+    pub recent_hud_lines: Vec<String>,
     pub telemetry: LocalVehicleTelemetry,
     pub connection: ConnectionState,
     pub member: Option<MemberSessionInfo>,
+    pub match_fingerprint: Option<String>,
     pub scout_state: ScoutState,
     pub scout_submitted_by: Option<String>,
+    pub wants_flags_refresh: bool,
+    pub wants_flags_refresh_reason: Option<String>,
     pub scout_view: Option<OverlayScoutView>,
     pub allies: Vec<AllyStatus>,
+    pub battle_state: Option<OverlayBattleStateView>,
+    pub tactical_advice: Option<TacticalAdviceView>,
+    pub last_commander_ping: Option<OverlayCommanderPingView>,
+    pub hangar_checklist: Option<HangarChecklistView>,
+    pub post_battle_debrief: Option<OverlayPostBattleDebriefView>,
     pub available_update_version: Option<String>,
     pub update_required: bool,
     pub status_banner: Option<String>,
@@ -48,6 +64,7 @@ pub struct AppSnapshot {
     pub capture_hidden: bool,
     pub auth_in_progress: bool,
     pub capture_in_progress: bool,
+    pub audio_muted: bool,
 }
 
 impl Default for AppSnapshot {
@@ -59,14 +76,26 @@ impl Default for AppSnapshot {
             in_battle: false,
             map_generation: None,
             mission_objective: None,
+            local_map: None,
+            map_image_generation: None,
+            map_image_bytes: None,
             capture_zones: Vec::new(),
+            recent_hud_lines: Vec::new(),
             telemetry: LocalVehicleTelemetry::default(),
             connection: ConnectionState::Disconnected,
             member: None,
+            match_fingerprint: None,
             scout_state: ScoutState::Needed,
             scout_submitted_by: None,
+            wants_flags_refresh: false,
+            wants_flags_refresh_reason: None,
             scout_view: None,
             allies: Vec::new(),
+            battle_state: None,
+            tactical_advice: None,
+            last_commander_ping: None,
+            hangar_checklist: None,
+            post_battle_debrief: None,
             available_update_version: None,
             update_required: false,
             status_banner: None,
@@ -78,6 +107,7 @@ impl Default for AppSnapshot {
             capture_hidden: false,
             auth_in_progress: false,
             capture_in_progress: false,
+            audio_muted: false,
         }
     }
 }

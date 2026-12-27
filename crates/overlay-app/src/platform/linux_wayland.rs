@@ -11,6 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
+use futures_util::StreamExt as _;
 use overlay_core::config::ConfigStore;
 use overlay_core::permissions::Capability as OverlayCapability;
 use overlay_core::protocol::ScoutState;
@@ -70,6 +72,8 @@ struct WaylandOverlayState {
     output_state: OutputState,
     compositor_state: CompositorState,
     layer_surface: LayerSurface,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
     entered_outputs: Vec<wl_output::WlOutput>,
     width: u32,
     height: u32,
@@ -77,6 +81,7 @@ struct WaylandOverlayState {
     ui_scale: f32,
     configured: bool,
     exit: bool,
+    evdev_active: bool,
     applied_edit_mode: Option<bool>,
     close_edit_requested: bool,
     toggle_visibility_requested: bool,
@@ -288,10 +293,20 @@ impl SeatHandler for WaylandOverlayState {
         capability: Capability,
     ) {
         if capability == Capability::Keyboard {
-            let _ = self.seat_state.get_keyboard(qh, &seat, None);
+            if let Some(prev) = self.keyboard.take() {
+                prev.release();
+            }
+            if let Ok(kb) = self.seat_state.get_keyboard(qh, &seat, None) {
+                self.keyboard = Some(kb);
+            }
         }
         if capability == Capability::Pointer {
-            let _ = self.seat_state.get_pointer(qh, &seat);
+            if let Some(prev) = self.pointer.take() {
+                prev.release();
+            }
+            if let Ok(ptr) = self.seat_state.get_pointer(qh, &seat) {
+                self.pointer = Some(ptr);
+            }
         }
     }
 
@@ -300,8 +315,19 @@ impl SeatHandler for WaylandOverlayState {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: wl_seat::WlSeat,
-        _: Capability,
+        capability: Capability,
     ) {
+        if capability == Capability::Keyboard
+            && let Some(kb) = self.keyboard.take()
+        {
+            kb.release();
+            self.held_key = None;
+        }
+        if capability == Capability::Pointer
+            && let Some(ptr) = self.pointer.take()
+        {
+            ptr.release();
+        }
     }
 
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
@@ -340,37 +366,45 @@ impl KeyboardHandler for WaylandOverlayState {
         event: KeyEvent,
     ) {
         let interactive = self.applied_edit_mode == Some(true);
-        if interactive
-            && (event.keysym == Keysym::Escape
-                || (self.modifiers.alt
-                    && !self.modifiers.ctrl
-                    && (matches!(event.keysym, Keysym::o | Keysym::O)
-                        || event.raw_code == RAW_KEY_O)))
-        {
+        if interactive && event.keysym == Keysym::Escape {
             self.held_key = None;
             self.close_edit_requested = true;
             self.needs_redraw = true;
             return;
         }
-        if interactive
-            && self.modifiers.alt
-            && !self.modifiers.ctrl
-            && (matches!(event.keysym, Keysym::h | Keysym::H) || event.raw_code == RAW_KEY_H)
-        {
-            self.held_key = None;
-            self.toggle_visibility_requested = true;
-            self.needs_redraw = true;
-            return;
-        }
-        if interactive
-            && !self.modifiers.alt
-            && !self.modifiers.ctrl
-            && (event.keysym == Keysym::F9 || event.raw_code == RAW_KEY_F9)
-        {
-            self.held_key = None;
-            self.manual_capture_requested = true;
-            self.needs_redraw = true;
-            return;
+        // When `evdev` is active, it already handles global `Alt+O`, `Alt+H`, and `F9`
+        // directly from `/dev/input/event*`; avoid double-toggling them here.
+        if !self.evdev_active {
+            if interactive
+                && self.modifiers.alt
+                && !self.modifiers.ctrl
+                && (matches!(event.keysym, Keysym::o | Keysym::O) || event.raw_code == RAW_KEY_O)
+            {
+                self.held_key = None;
+                self.close_edit_requested = true;
+                self.needs_redraw = true;
+                return;
+            }
+            if interactive
+                && self.modifiers.alt
+                && !self.modifiers.ctrl
+                && (matches!(event.keysym, Keysym::h | Keysym::H) || event.raw_code == RAW_KEY_H)
+            {
+                self.held_key = None;
+                self.toggle_visibility_requested = true;
+                self.needs_redraw = true;
+                return;
+            }
+            if interactive
+                && !self.modifiers.alt
+                && !self.modifiers.ctrl
+                && (event.keysym == Keysym::F9 || event.raw_code == RAW_KEY_F9)
+            {
+                self.held_key = None;
+                self.manual_capture_requested = true;
+                self.needs_redraw = true;
+                return;
+            }
         }
 
         // Standard Ctrl+V / Ctrl+C / Ctrl+X / Ctrl+A / Ctrl+Z shortcuts (layout-independent via raw_code).
@@ -610,21 +644,13 @@ const fn map_keysym_or_raw(sym: Keysym, raw_code: u32) -> Option<egui::Key> {
     }
 }
 
-fn read_wayland_clipboard() -> Option<String> {
+fn run_wl_paste_bounded(args: &[&str]) -> Option<String> {
     let mut child = Command::new("wl-paste")
-        .args(["--no-newline", "--type", "text/plain;charset=utf-8"])
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .or_else(|_| {
-            Command::new("wl-paste")
-                .arg("--no-newline")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-        })
         .ok()?;
 
     // Bound wait to 300 ms so a stalled clipboard owner can never hang the GUI thread.
@@ -650,6 +676,13 @@ fn read_wayland_clipboard() -> Option<String> {
             Err(_) => return None,
         }
     }
+}
+
+fn read_wayland_clipboard() -> Option<String> {
+    // Auto-negotiate text MIME first so copies from Firefox/Discord/XWayland (`UTF8_STRING` /
+    // `text/plain`) paste cleanly instead of failing on strict `;charset=utf-8` matching.
+    run_wl_paste_bounded(&["--no-newline"])
+        .or_else(|| run_wl_paste_bounded(&["--no-newline", "--type", "text/plain"]))
 }
 
 fn write_wayland_clipboard(text: String) {
@@ -784,6 +817,124 @@ pub(crate) async fn run_hyprland_focus_watcher(
     }
 }
 
+/// Registers native Wayland XDG Desktop Portal `GlobalShortcuts` (`Alt+O`, `F9`, `Alt+H`)
+/// on supporting compositors (Hyprland `xdg-desktop-portal-hyprland`, KDE Plasma `KWin`)
+/// without requiring `input`-group permissions. Gracefully no-ops if unavailable.
+pub(crate) async fn run_xdg_global_shortcuts(
+    store: Arc<StateStore>,
+    on_repaint: Arc<dyn Fn() + Send + Sync>,
+    action_tx: mpsc::Sender<UiAction>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let Ok(portal) = GlobalShortcuts::new().await else {
+        return;
+    };
+    let Ok(session) = portal.create_session().await else {
+        return;
+    };
+
+    let existing_count = portal
+        .list_shortcuts(&session)
+        .await
+        .ok()
+        .and_then(|req| req.response().ok())
+        .map_or(0, |list| list.shortcuts().len());
+    if existing_count == 0 {
+        let shortcuts = [
+            NewShortcut::new("toggle_edit", "Toggle wtbot-overlay Settings (Alt+O)")
+                .preferred_trigger("ALT+o"),
+            NewShortcut::new("capture_tab", "Capture War Thunder Tab Scoreboard (F9)")
+                .preferred_trigger("F9"),
+            NewShortcut::new("toggle_visibility", "Hide/Show wtbot-overlay (Alt+H)")
+                .preferred_trigger("ALT+h"),
+        ];
+        if let Ok(req) = portal.bind_shortcuts(&session, &shortcuts, None).await {
+            let _ = req.response();
+        }
+    }
+
+    let Ok(mut stream) = portal.receive_activated().await else {
+        return;
+    };
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            item = stream.next() => {
+                let Some(activated) = item else { return };
+                match activated.shortcut_id() {
+                    "toggle_edit" => {
+                        store.update(|s| s.edit_mode = !s.edit_mode);
+                        on_repaint();
+                    }
+                    "toggle_visibility" => {
+                        store.update(|s| s.overlay_visible = !s.overlay_visible);
+                        on_repaint();
+                    }
+                    "capture_tab" => {
+                        let snap = store.load();
+                        let force = snap.scout_state != ScoutState::Needed
+                            && snap.permissions().contains(OverlayCapability::ForceRescout);
+                        let _ = action_tx.try_send(UiAction::ManualTabCapture {
+                            force_refresh: force,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Resolves the preferred Wayland monitor name (`DP-1`, `HDMI-A-1`, etc.) from explicit config
+/// or from Hyprland's active War Thunder window so multi-monitor setups anchor to the game display.
+fn resolve_preferred_monitor_name(configured: &str) -> Option<String> {
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() {
+        return Some(trimmed.to_owned());
+    }
+    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
+    let clients_out = Command::new("hyprctl")
+        .args(["clients", "-j"])
+        .output()
+        .ok()?;
+    if !clients_out.status.success() {
+        return None;
+    }
+    let clients: Vec<serde_json::Value> = serde_json::from_slice(&clients_out.stdout).ok()?;
+    let wt_monitor_id = clients.iter().find_map(|c| {
+        let class = c
+            .get("class")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let title = c
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if is_war_thunder_window_name(class, title) {
+            c.get("monitor").and_then(serde_json::Value::as_i64)
+        } else {
+            None
+        }
+    })?;
+    let monitors_out = Command::new("hyprctl")
+        .args(["monitors", "-j"])
+        .output()
+        .ok()?;
+    if !monitors_out.status.success() {
+        return None;
+    }
+    let monitors: Vec<serde_json::Value> = serde_json::from_slice(&monitors_out.stdout).ok()?;
+    monitors.iter().find_map(|m| {
+        if m.get("id").and_then(serde_json::Value::as_i64) == Some(wt_monitor_id) {
+            m.get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        } else {
+            None
+        }
+    })
+}
+
 /// Runs the native Wayland `wlr-layer-shell` transparent overlay loop until closed, signaled, or duration elapses.
 pub(crate) fn run_wayland_overlay(
     config_store: &ConfigStore,
@@ -791,6 +942,7 @@ pub(crate) fn run_wayland_overlay(
     repaint_flag: &AtomicBool,
     exit_flag: &AtomicBool,
     action_tx: &mpsc::Sender<UiAction>,
+    evdev_active: bool,
     max_duration: Option<Duration>,
 ) -> Result<(), String> {
     let conn = Connection::connect_to_env()
@@ -807,13 +959,28 @@ pub(crate) fn run_wayland_overlay(
         )
     })?;
 
+    let initial_cfg = config_store.load();
+    let initial_scale = initial_cfg.overlay.ui_scale;
+    let preferred_monitor = resolve_preferred_monitor_name(&initial_cfg.overlay.monitor);
+
+    let output_state = OutputState::new(&globals, &qh);
+    let target_output: Option<wl_output::WlOutput> =
+        preferred_monitor.as_deref().and_then(|name| {
+            output_state.outputs().into_iter().find(|out| {
+                output_state
+                    .info(out)
+                    .and_then(|info| info.name)
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            })
+        });
+
     let wl_surface = compositor_state.create_surface(&qh);
     let layer_surface = layer_shell.create_layer_surface(
         &qh,
         wl_surface,
         Layer::Overlay,
         Some("wtbot-overlay"),
-        None,
+        target_output.as_ref(),
     );
     layer_surface.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
     layer_surface.set_exclusive_zone(-1);
@@ -825,13 +992,14 @@ pub(crate) fn run_wayland_overlay(
     }
     layer_surface.commit();
 
-    let initial_scale = config_store.load().overlay.ui_scale;
     let mut state = WaylandOverlayState {
         registry_state: RegistryState::new(&globals),
         seat_state: SeatState::new(&globals, &qh),
-        output_state: OutputState::new(&globals, &qh),
+        output_state,
         compositor_state,
         layer_surface,
+        keyboard: None,
+        pointer: None,
         entered_outputs: Vec::new(),
         width: 1920,
         height: 1080,
@@ -839,6 +1007,7 @@ pub(crate) fn run_wayland_overlay(
         ui_scale: initial_scale,
         configured: false,
         exit: false,
+        evdev_active,
         applied_edit_mode: None,
         close_edit_requested: false,
         toggle_visibility_requested: false,
@@ -905,6 +1074,7 @@ pub(crate) fn run_wayland_overlay(
         state.width.saturating_mul(scale_u32),
         state.height.saturating_mul(scale_u32),
         initial_scale,
+        false,
     )?;
     let started = Instant::now();
     let mut next_egui_repaint: Option<Instant> = Some(Instant::now());
@@ -974,21 +1144,29 @@ pub(crate) fn run_wayland_overlay(
             };
 
             #[allow(clippy::cast_precision_loss)]
-            let frame = renderer.render(raw_input, scale_u32 as f32, &snap, config_store)?;
-            handle_wayland_platform_output(frame.platform_output);
+            match renderer.render(raw_input, scale_u32 as f32, &snap, config_store) {
+                Ok(frame) => {
+                    handle_wayland_platform_output(frame.platform_output);
 
-            next_egui_repaint = if frame.repaint_after == Duration::MAX {
-                None
-            } else {
-                Some(Instant::now() + frame.repaint_after.min(Duration::from_millis(250)))
-            };
+                    next_egui_repaint = if frame.repaint_after == Duration::MAX {
+                        None
+                    } else {
+                        Some(Instant::now() + frame.repaint_after.min(Duration::from_millis(250)))
+                    };
 
-            for action in frame.actions {
-                if matches!(action, UiAction::CloseEditMode) {
-                    store.update(|s| s.edit_mode = false);
-                    state.needs_redraw = true;
-                } else {
-                    let _ = action_tx.try_send(action);
+                    for action in frame.actions {
+                        if matches!(action, UiAction::CloseEditMode) {
+                            store.update(|s| s.edit_mode = false);
+                            state.needs_redraw = true;
+                        } else {
+                            let _ = action_tx.try_send(action);
+                        }
+                    }
+                }
+                Err(err) => {
+                    // Transient DPMS / hyprlock / output hotplug surface errors must not crash the overlay.
+                    eprintln!("[wayland] transient render error (retrying): {err}");
+                    next_egui_repaint = Some(Instant::now() + Duration::from_millis(200));
                 }
             }
         }

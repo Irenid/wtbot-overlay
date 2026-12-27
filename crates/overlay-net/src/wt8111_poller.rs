@@ -1,19 +1,20 @@
-//! Async `http://127.0.0.1:8111` War Thunder telemetry poller.
+//! Async `http://127.0.0.1:{8111,9222,10333}` War Thunder telemetry poller.
 //!
 //! Runs completely locally on a background `tokio` task: 20 Hz in battle, 1 Hz
-//! in hangar, publishing immutable snapshots to `StateStore` and forwarding only
-//! battle lifecycle / map / `/hudmsg` events to the squadron sync coordinator.
+//! in hangar, 2.5 Hz pre-warmer while waiting for War Thunder startup. Updates
+//! `StateStore` BEFORE emitting lifecycle events so `sync.rs` never sees stale state.
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use overlay_core::config::ConfigStore;
+use overlay_core::config::{ConfigStore, DisplayMode, OverlayBackend};
 use overlay_core::state::StateStore;
 use overlay_core::wt8111::{
     LocalCaptureZone, LocalHudMessage, LocalMapInfo, LocalVehicleTelemetry, MatchDetector,
-    MatchTransition, ScoutLocalMapEvidence, build_local_map_evidence, extract_capture_zones,
-    extract_player_map_pos, parse_hudmsg_json, parse_map_info_json, parse_map_objects_json,
-    parse_mission_json, parse_vehicle_telemetry_json,
+    MatchTransition, ScoutLocalMapEvidence, build_local_map_evidence,
+    compute_specific_excess_power_ms, extract_capture_zones, extract_player_map_pos,
+    parse_hudmsg_json, parse_map_info_json, parse_map_objects_json, parse_mission_json,
+    parse_vehicle_telemetry_json,
 };
 use reqwest::{Client, Url};
 use tokio::sync::mpsc;
@@ -26,6 +27,9 @@ const PREWARM_POLL_MAX_MS: u64 = 400;
 /// Consecutive in-battle map polls with empty `/map_obj.json` and invalid `/indicators`
 /// before surfacing the `WebUIHud` reload-race diagnostic hint.
 const DEGRADED_HUD_POLL_THRESHOLD: u8 = 8;
+/// Maximum `/map.img` payload size cached for `windowed` `TacticalMiniMap` (8 MiB).
+const MAX_MAP_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RECENT_HUD_LINES: usize = 6;
 
 /// Event emitted from the local War Thunder poller to the squadron room sync task.
 #[derive(Debug, Clone)]
@@ -91,10 +95,92 @@ pub fn fallback_wt_urls(configured_base: &str) -> Result<Vec<String>, String> {
     Ok(urls)
 }
 
+/// Triggers a local 1-click replay playback jump via War Thunder's official
+/// `POST http://127.0.0.1:{8111,9222,10333}/replay/start` (`WebUIReplay`) endpoint.
+///
+/// Requires the signed-in player's numeric War Thunder user ID (`uid`) checked by the game client.
+pub async fn trigger_local_replay_jump(
+    local_api_url: &str,
+    session_id: &str,
+    wt_user_id: Option<&str>,
+    timestamp_sec: Option<u32>,
+) -> Result<(), String> {
+    let uid = wt_user_id.map_or("", str::trim);
+    if uid.is_empty()
+        || uid.len() > 20
+        || uid.starts_with('0')
+        || !uid.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(
+            "Link your War Thunder account first (Verify WT) to open replays in-client".to_owned(),
+        );
+    }
+
+    let clean_session = session_id.trim();
+    let resolved_url = if (8..=20).contains(&clean_session.len())
+        && clean_session.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        format!(
+            "https://wt-game-replays.warthunder.com/{}/",
+            clean_session.to_ascii_lowercase()
+        )
+    } else if clean_session.starts_with("https://") || clean_session.starts_with("http://") {
+        let parsed = Url::parse(clean_session).map_err(|_| "invalid replay URL".to_owned())?;
+        if !matches!(parsed.scheme(), "https" | "http") {
+            return Err("replay URL must use http:// or https://".to_owned());
+        }
+        parsed.to_string()
+    } else {
+        return Err("invalid replay session ID".to_owned());
+    };
+
+    let candidates = fallback_wt_urls(local_api_url)?;
+    let http = Client::builder()
+        .timeout(Duration::from_secs(5))
+        .no_proxy()
+        .build()
+        .map_err(|err| format!("failed to build local replay HTTP client: {err}"))?;
+
+    let mut params: Vec<(&str, String)> = vec![
+        ("uid", uid.to_owned()),
+        ("url", resolved_url),
+        ("position", "0".to_owned()),
+    ];
+    if let Some(sec) = timestamp_sec {
+        params.push(("timeline", sec.to_string()));
+    }
+
+    let mut last_err = "War Thunder local WebUI unreachable".to_owned();
+    for base in candidates {
+        match http
+            .post(format!("{base}/replay/start"))
+            .query(&params)
+            .form(&params)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let body = resp.text().await.unwrap_or_default();
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body)
+                    && let Some(status) = val.get("status").and_then(serde_json::Value::as_str)
+                    && !status.eq_ignore_ascii_case("processed")
+                    && !status.eq_ignore_ascii_case("ok")
+                {
+                    return Err(format!("War Thunder replay status: {status}"));
+                }
+                return Ok(());
+            }
+            Ok(resp) => last_err = format!("{base}/replay/start returned HTTP {}", resp.status()),
+            Err(err) => last_err = format!("{base}: {err}"),
+        }
+    }
+    Err(last_err)
+}
+
 fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| {
+        u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1)
+    })
 }
 
 /// Single one-shot probe of `http://127.0.0.1:{8111,9222,10333}` (used by `--probe-8111` and live checks).
@@ -113,7 +199,7 @@ pub struct Wt8111ProbeSnapshot {
     pub hud_messages: Vec<LocalHudMessage>,
 }
 
-/// Fetches a complete one-shot snapshot from War Thunder's local WebUI (`8111 -> 9222 -> 10333`).
+/// Fetches a complete one-shot snapshot from War Thunder's local `WebUI` (`8111 -> 9222 -> 10333`).
 pub async fn probe_once(local_api_url: &str) -> Result<Wt8111ProbeSnapshot, String> {
     let candidates = fallback_wt_urls(local_api_url)?;
     let http = Client::builder()
@@ -175,8 +261,8 @@ pub async fn probe_once(local_api_url: &str) -> Result<Wt8111ProbeSnapshot, Stri
         parse_vehicle_telemetry_json(state_raw.as_deref(), indicators_raw.as_deref(), map_pos);
     let webui_hud_degraded = in_battle && map_obj_empty && !telemetry.valid;
     let mission = mission_raw.as_deref().and_then(parse_mission_json);
-    let mut last_evt = 0;
-    let mut last_dmg = 0;
+    let mut last_evt = None;
+    let mut last_dmg = None;
     let hud_messages = hud_raw
         .as_deref()
         .map(|raw| parse_hudmsg_json(raw, &mut last_evt, &mut last_dmg))
@@ -205,6 +291,25 @@ async fn fetch_text(client: &Client, url: &str) -> Option<String> {
     resp.text().await.ok()
 }
 
+async fn fetch_bytes_capped(client: &Client, url: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.len() <= max_bytes && bytes.len() >= 64 {
+        Some(bytes.to_vec())
+    } else {
+        None
+    }
+}
+
 async fn send_reliable_event(
     event_tx: &mpsc::Sender<Wt8111Event>,
     ev: Wt8111Event,
@@ -216,7 +321,70 @@ async fn send_reliable_event(
     }
 }
 
-/// Runs the continuous adaptive `127.0.0.1:8111` poller until the shutdown channel fires.
+#[derive(Default)]
+struct KinematicsTracker {
+    prev_speed_kmh: Option<f32>,
+    prev_speed_at: Option<Instant>,
+    prev_fuel_kg: Option<f32>,
+    prev_fuel_at: Option<Instant>,
+    ema_burn_kg_per_sec: Option<f32>,
+}
+
+impl KinematicsTracker {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn enrich(&mut self, t: &mut LocalVehicleTelemetry, now: Instant) {
+        let speed = t.tas_kmh.or(t.ias_kmh);
+        if let (Some(prev_spd), Some(prev_at)) = (self.prev_speed_kmh, self.prev_speed_at) {
+            let dt = now.duration_since(prev_at).as_secs_f32();
+            t.specific_excess_power_ms =
+                compute_specific_excess_power_ms(t.climb_ms, Some(prev_spd), speed, dt);
+        } else {
+            t.specific_excess_power_ms = t.climb_ms;
+        }
+        if speed.is_some() {
+            self.prev_speed_kmh = speed;
+            self.prev_speed_at = Some(now);
+        }
+
+        if let Some(fuel) = t.fuel_kg.filter(|v| v.is_finite() && *v > 0.0) {
+            if let (Some(prev_fuel), Some(prev_at)) = (self.prev_fuel_kg, self.prev_fuel_at) {
+                let dt = now.duration_since(prev_at).as_secs_f32();
+                if dt >= 0.4 {
+                    let burned = prev_fuel - fuel;
+                    if burned > 0.001 && burned < 200.0 {
+                        let inst_rate = burned / dt;
+                        self.ema_burn_kg_per_sec = Some(match self.ema_burn_kg_per_sec {
+                            Some(ema) => ema * 0.8 + inst_rate * 0.2,
+                            None => inst_rate,
+                        });
+                        self.prev_fuel_kg = Some(fuel);
+                        self.prev_fuel_at = Some(now);
+                    } else if burned < -1.0 {
+                        // Refueled or respawned.
+                        self.prev_fuel_kg = Some(fuel);
+                        self.prev_fuel_at = Some(now);
+                        self.ema_burn_kg_per_sec = None;
+                    }
+                }
+            } else {
+                self.prev_fuel_kg = Some(fuel);
+                self.prev_fuel_at = Some(now);
+            }
+            if let Some(rate) = self.ema_burn_kg_per_sec.filter(|r| *r > 0.0005) {
+                t.fuel_remaining_sec = Some((fuel / rate).clamp(0.0, 36_000.0));
+            }
+        } else {
+            self.prev_fuel_kg = None;
+            self.prev_fuel_at = None;
+            self.ema_burn_kg_per_sec = None;
+        }
+    }
+}
+
+/// Runs the continuous adaptive `127.0.0.1:{8111,9222,10333}` poller until the shutdown channel fires.
 pub async fn run_wt8111_poller(
     config_store: Arc<ConfigStore>,
     store: Arc<StateStore>,
@@ -248,16 +416,20 @@ pub async fn run_wt8111_poller(
 
     let mut active_base = candidate_bases[0].clone();
     let mut detector = MatchDetector::default();
-    let mut last_evt: u64 = 0;
-    let mut last_dmg: u64 = 0;
+    let mut last_evt: Option<u64> = None;
+    let mut last_dmg: Option<u64> = None;
     let mut sent_map_gen: Option<u64> = None;
+    let mut fetched_map_img_gen: Option<u64> = None;
     let mut slow_tick: u64 = 0;
     let mut cached_map_pos = None;
     let mut cached_objective: Option<String> = None;
     let mut cached_capture_zones: Vec<LocalCaptureZone> = Vec::new();
+    let mut cached_local_map: Option<ScoutLocalMapEvidence> = None;
+    let mut recent_hud_lines: Vec<String> = Vec::new();
     let mut invalid_telemetry_streak: u8 = 0;
     let mut degraded_hud_streak: u8 = 0;
     let mut last_map_obj_empty = false;
+    let mut kinematics = KinematicsTracker::default();
 
     loop {
         if *shutdown.borrow() {
@@ -265,14 +437,14 @@ pub async fn run_wt8111_poller(
         }
 
         let in_battle_before = detector.in_battle();
-        // Poll `/map_info.json` every tick in hangar/disconnected (pre-warmer), and every 5th tick (~250 ms) in battle.
         let should_poll_map = !in_battle_before || slow_tick.is_multiple_of(5);
         let mut wt_connected = store.load().wt_connected;
+        let mut pending_transition_ev: Option<Wt8111Event> = None;
+        let mut pending_local_map_ev: Option<ScoutLocalMapEvidence> = None;
 
         if should_poll_map {
             let mut map_info_raw = fetch_text(&http, &format!("{active_base}/map_info.json")).await;
             if map_info_raw.is_none() {
-                // Probe fallback ports (`8111 -> 9222 -> 10333`) when the active port stops answering.
                 for candidate in &candidate_bases {
                     if candidate == &active_base {
                         continue;
@@ -296,64 +468,56 @@ pub async fn run_wt8111_poller(
                 );
                 match transition {
                     MatchTransition::BattleStarted { map_generation } => {
-                        last_evt = 0;
-                        last_dmg = 0;
+                        last_evt = None;
+                        last_dmg = None;
                         sent_map_gen = None;
+                        fetched_map_img_gen = None;
                         cached_objective = None;
+                        cached_local_map = None;
                         cached_capture_zones.clear();
+                        recent_hud_lines.clear();
                         invalid_telemetry_streak = 0;
                         degraded_hud_streak = 0;
                         last_map_obj_empty = false;
-                        if !send_reliable_event(
-                            &event_tx,
-                            Wt8111Event::BattleStarted {
-                                map_generation,
-                                started_at_ms: now_unix_ms(),
-                            },
-                            &mut shutdown,
-                        )
-                        .await
-                        {
-                            return;
-                        }
+                        kinematics.reset();
+                        pending_transition_ev = Some(Wt8111Event::BattleStarted {
+                            map_generation,
+                            started_at_ms: now_unix_ms(),
+                        });
                     }
                     MatchTransition::BattleSwitched { current, .. } => {
-                        last_evt = 0;
-                        last_dmg = 0;
+                        last_evt = None;
+                        last_dmg = None;
                         sent_map_gen = None;
+                        fetched_map_img_gen = None;
                         cached_objective = None;
+                        cached_local_map = None;
                         cached_capture_zones.clear();
+                        recent_hud_lines.clear();
                         invalid_telemetry_streak = 0;
                         degraded_hud_streak = 0;
                         last_map_obj_empty = false;
-                        if !send_reliable_event(
-                            &event_tx,
-                            Wt8111Event::BattleSwitched {
-                                map_generation: current,
-                                started_at_ms: now_unix_ms(),
-                            },
-                            &mut shutdown,
-                        )
-                        .await
-                        {
-                            return;
-                        }
+                        kinematics.reset();
+                        pending_transition_ev = Some(Wt8111Event::BattleSwitched {
+                            map_generation: current,
+                            started_at_ms: now_unix_ms(),
+                        });
                     }
                     MatchTransition::BattleEnded { .. } => {
-                        last_evt = 0;
-                        last_dmg = 0;
+                        last_evt = None;
+                        last_dmg = None;
                         sent_map_gen = None;
+                        fetched_map_img_gen = None;
                         cached_map_pos = None;
                         cached_objective = None;
+                        cached_local_map = None;
                         cached_capture_zones.clear();
+                        recent_hud_lines.clear();
                         invalid_telemetry_streak = 0;
                         degraded_hud_streak = 0;
                         last_map_obj_empty = false;
-                        if !send_reliable_event(&event_tx, Wt8111Event::BattleEnded, &mut shutdown)
-                            .await
-                        {
-                            return;
-                        }
+                        kinematics.reset();
+                        pending_transition_ev = Some(Wt8111Event::BattleEnded);
                     }
                     MatchTransition::None => {}
                 }
@@ -376,15 +540,8 @@ pub async fn run_wt8111_poller(
                             && (!ev.zones.is_empty() || !ev.spawns.is_empty())
                         {
                             sent_map_gen = Some(info.map_generation);
-                            if !send_reliable_event(
-                                &event_tx,
-                                Wt8111Event::LocalMapReady(ev),
-                                &mut shutdown,
-                            )
-                            .await
-                            {
-                                return;
-                            }
+                            cached_local_map = Some(ev.clone());
+                            pending_local_map_ev = Some(ev);
                         }
                     }
                     if cached_objective.is_none()
@@ -394,33 +551,57 @@ pub async fn run_wt8111_poller(
                         cached_objective =
                             parse_mission_json(&m_raw).and_then(|m| m.primary_objective);
                     }
+                    // Fetch local `/map.img` once per generation when windowed TacticalMiniMap is active.
+                    let cfg_now = config_store.load();
+                    let wants_map_img =
+                        matches!(cfg_now.overlay.display_mode, DisplayMode::Windowed)
+                            || matches!(cfg_now.overlay.backend, OverlayBackend::Windowed);
+                    if wants_map_img && fetched_map_img_gen != Some(info.map_generation) {
+                        fetched_map_img_gen = Some(info.map_generation);
+                        let img_url = format!("{active_base}/map.img?gen={}", info.map_generation);
+                        if let Some(bytes) =
+                            fetch_bytes_capped(&http, &img_url, MAX_MAP_IMAGE_BYTES).await
+                        {
+                            store.update(|s| {
+                                s.map_image_generation = Some(info.map_generation);
+                                s.map_image_bytes = Some(Arc::new(bytes));
+                            });
+                            on_repaint();
+                        }
+                    }
                 }
             } else {
                 wt_connected = false;
                 degraded_hud_streak = 0;
                 last_map_obj_empty = false;
                 if let MatchTransition::BattleEnded { .. } = detector.observe(false, None) {
-                    last_evt = 0;
-                    last_dmg = 0;
+                    last_evt = None;
+                    last_dmg = None;
                     sent_map_gen = None;
+                    fetched_map_img_gen = None;
                     cached_map_pos = None;
                     cached_objective = None;
+                    cached_local_map = None;
                     cached_capture_zones.clear();
+                    recent_hud_lines.clear();
                     invalid_telemetry_streak = 0;
-                    if !send_reliable_event(&event_tx, Wt8111Event::BattleEnded, &mut shutdown)
-                        .await
-                    {
-                        return;
-                    }
+                    kinematics.reset();
+                    pending_transition_ev = Some(Wt8111Event::BattleEnded);
                 }
             }
         }
+
+        let mut pending_hud_ev: Option<Wt8111Event> = None;
 
         if detector.in_battle() {
             let poll_hud = slow_tick.is_multiple_of(4);
             let state_url = format!("{active_base}/state");
             let indicators_url = format!("{active_base}/indicators");
-            let hud_url = format!("{active_base}/hudmsg?lastEvt={last_evt}&lastDmg={last_dmg}");
+            let hud_url = format!(
+                "{active_base}/hudmsg?lastEvt={}&lastDmg={}",
+                last_evt.unwrap_or(0),
+                last_dmg.unwrap_or(0)
+            );
             let (state_raw, ind_raw, hud_raw) = tokio::join!(
                 fetch_text(&http, &state_url),
                 fetch_text(&http, &indicators_url),
@@ -435,30 +616,36 @@ pub async fn run_wt8111_poller(
 
             if let Some(raw) = hud_raw {
                 let messages = parse_hudmsg_json(&raw, &mut last_evt, &mut last_dmg);
-                if !messages.is_empty()
-                    && let Some(map_generation) = detector.active_generation()
-                {
-                    let _ = event_tx.try_send(Wt8111Event::HudMessages {
-                        map_generation,
-                        messages,
-                    });
+                if !messages.is_empty() {
+                    for msg in &messages {
+                        recent_hud_lines.push(msg.msg.clone());
+                        if recent_hud_lines.len() > MAX_RECENT_HUD_LINES {
+                            recent_hud_lines.remove(0);
+                        }
+                    }
+                    if let Some(map_generation) = detector.active_generation() {
+                        pending_hud_ev = Some(Wt8111Event::HudMessages {
+                            map_generation,
+                            messages,
+                        });
+                    }
                 }
             }
 
-            let parsed_telemetry = parse_vehicle_telemetry_json(
+            let mut parsed_telemetry = parse_vehicle_telemetry_json(
                 state_raw.as_deref(),
                 ind_raw.as_deref(),
                 cached_map_pos,
             );
             if parsed_telemetry.valid {
                 degraded_hud_streak = 0;
+                kinematics.enrich(&mut parsed_telemetry, Instant::now());
             } else if should_poll_map && last_map_obj_empty {
                 degraded_hud_streak = degraded_hud_streak.saturating_add(1);
             }
             let webui_hud_degraded = degraded_hud_streak >= DEGRADED_HUD_POLL_THRESHOLD;
 
             let prev = store.load();
-            // Absorb 1-2 tick transient 8111 timeouts so the WTRTI HUD never flickers blank.
             let telemetry = if parsed_telemetry.valid {
                 invalid_telemetry_streak = 0;
                 parsed_telemetry
@@ -480,7 +667,9 @@ pub async fn run_wt8111_poller(
                 || prev.webui_hud_degraded != webui_hud_degraded
                 || !prev.in_battle
                 || prev.map_generation != detector.active_generation()
+                || prev.local_map != cached_local_map
                 || prev.capture_zones != cached_capture_zones
+                || prev.recent_hud_lines != recent_hud_lines
                 || prev.telemetry != telemetry
                 || prev.mission_objective != cached_objective;
             if changed {
@@ -491,7 +680,9 @@ pub async fn run_wt8111_poller(
                     s.in_battle = true;
                     s.map_generation = detector.active_generation();
                     s.mission_objective.clone_from(&cached_objective);
+                    s.local_map.clone_from(&cached_local_map);
                     s.capture_zones.clone_from(&cached_capture_zones);
+                    s.recent_hud_lines.clone_from(&recent_hud_lines);
                     s.telemetry = telemetry;
                 });
                 on_repaint();
@@ -504,6 +695,9 @@ pub async fn run_wt8111_poller(
                 || prev.webui_hud_degraded
                 || prev.in_battle
                 || !prev.capture_zones.is_empty()
+                || !prev.recent_hud_lines.is_empty()
+                || prev.local_map.is_some()
+                || prev.map_image_bytes.is_some()
                 || prev.telemetry.valid
             {
                 store.update(|s| {
@@ -513,11 +707,31 @@ pub async fn run_wt8111_poller(
                     s.in_battle = false;
                     s.map_generation = None;
                     s.mission_objective = None;
+                    s.local_map = None;
+                    s.map_image_generation = None;
+                    s.map_image_bytes = None;
                     s.capture_zones.clear();
+                    s.recent_hud_lines.clear();
                     s.telemetry = LocalVehicleTelemetry::default();
                 });
                 on_repaint();
             }
+        }
+
+        // Emit lifecycle & map events strictly AFTER `StateStore` reflects the new battle state so
+        // `sync.rs` never dispatches a stale `inBattle: false` on `BattleStarted` or `inBattle: true` on `BattleEnded`!
+        if let Some(ev) = pending_transition_ev
+            && !send_reliable_event(&event_tx, ev, &mut shutdown).await
+        {
+            return;
+        }
+        if let Some(ev) = pending_local_map_ev
+            && !send_reliable_event(&event_tx, Wt8111Event::LocalMapReady(ev), &mut shutdown).await
+        {
+            return;
+        }
+        if let Some(ev) = pending_hud_ev {
+            let _ = event_tx.try_send(ev);
         }
 
         slow_tick = slow_tick.wrapping_add(1);
@@ -527,8 +741,6 @@ pub async fn run_wt8111_poller(
         } else if wt_connected {
             Duration::from_millis(cfg.war_thunder.hangar_poll_ms)
         } else {
-            // Pre-warm War Thunder faster while disconnected so the first HTTP GET arrives
-            // before `on_vroms_reload("webUi.vromfs.bin")` during game launch.
             Duration::from_millis(cfg.war_thunder.hangar_poll_ms.min(PREWARM_POLL_MAX_MS))
         };
         tokio::select! {
@@ -575,6 +787,35 @@ mod tests {
                 "http://localhost:8111".to_owned(),
                 "http://localhost:10333".to_owned(),
             ])
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_jump_rejects_invalid_session_ids_missing_uid_and_non_loopback_urls() {
+        assert!(
+            trigger_local_replay_jump("http://127.0.0.1:8111", "deadbeef12345678", None, Some(10))
+                .await
+                .is_err()
+        );
+        assert!(
+            trigger_local_replay_jump(
+                "http://127.0.0.1:8111",
+                "../bad",
+                Some("100200300"),
+                Some(10)
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            trigger_local_replay_jump(
+                "http://192.168.1.1:8111",
+                "deadbeef12345678",
+                Some("100200300"),
+                Some(10)
+            )
+            .await
+            .is_err()
         );
     }
 }

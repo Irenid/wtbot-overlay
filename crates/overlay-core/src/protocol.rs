@@ -1,4 +1,4 @@
-//! Versioned `/api/overlay/v1/*` protocol data transfer objects matching `wtbot`.
+//! Versioned `/api/overlay/v1/*` protocol data transfer objects (Protocol v1.1).
 
 use std::collections::HashMap;
 
@@ -6,12 +6,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::GameLocale;
 use crate::permissions::Permissions;
-use crate::wt8111::ScoutLocalMapEvidence;
+use crate::wt8111::{CaptureZoneSide, ScoutLocalMapEvidence};
 
-/// Wire protocol version negotiated with `GET /api/overlay/v1/me`.
+/// Major wire protocol version negotiated with `GET /api/overlay/v1/me`.
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// Maximum PNG/JPEG scoreboard image size accepted by `POST /scout-image`.
+/// Minor wire protocol version (v1.1 adds `battle_state`, `tactical_advice`, commander actions,
+/// hangar checklist, post-battle debrief, and 2-phase passive Tab flags refresh).
+pub const PROTOCOL_MINOR: u32 = 1;
+
+/// Maximum PNG/JPEG scoreboard image size accepted by `POST /scout-image` and `/flags-refresh`.
 pub const MAX_SCOUT_IMAGE_BYTES: usize = 12 * 1024 * 1024;
 
 /// Login mechanism used to establish the current overlay session.
@@ -36,7 +40,7 @@ pub enum ScoutState {
     Ready,
 }
 
-/// High-level War Thunder vehicle class matching `wtbot` scouting classes.
+/// High-level War Thunder vehicle class matching `/api/overlay/v1/*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum VehicleClass {
     #[serde(rename = "T")]
@@ -122,8 +126,12 @@ impl From<MemberSessionWire> for MemberSessionInfo {
 #[serde(rename_all = "camelCase")]
 pub struct RoomSummaryWire {
     pub active_match_key: Option<String>,
+    #[serde(default)]
+    pub match_fingerprint: Option<String>,
     pub scout_state: ScoutState,
     pub connected_members: u32,
+    #[serde(default)]
+    pub active_room_count: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +139,8 @@ pub struct RoomSummaryWire {
 pub struct MeResponse {
     pub ok: bool,
     pub protocol_version: u32,
+    #[serde(default)]
+    pub protocol_minor: u32,
     pub min_client_version: String,
     #[serde(default)]
     pub oauth_enabled: bool,
@@ -173,16 +183,48 @@ pub struct EnemyPlayerForecast {
     pub top_vehicles: Vec<PredictedVehicle>,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub entropy_bits: Option<f32>,
+    #[serde(default)]
+    pub hangar_age_sec: Option<u64>,
+    #[serde(default)]
+    pub air_role_probs: HashMap<String, f32>,
+    #[serde(default)]
+    pub top_air_role: Option<String>,
+    #[serde(default)]
+    pub top_ordnance_summary: Option<String>,
+    #[serde(default)]
+    pub threat_badges: Vec<String>,
+    #[serde(default)]
+    pub predicted_opening_sector: Option<String>,
+}
+
+/// Historical 100 m opening-forecast circle (normalized `[0..1]` coordinates on `map.img`;
+/// never live enemy positions).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpeningCircle {
+    pub x: f32,
+    pub y: f32,
+    pub radius_norm: f32,
+    pub probability: f32,
+    #[serde(default)]
+    pub at_least_two: f32,
+    pub label: String,
 }
 
 /// Opening position forecast summary (only sent with `view_positions`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpeningPositionSummary {
     pub side: String,
     #[serde(default)]
     pub sectors: Vec<String>,
     pub air_approach: Option<String>,
+    #[serde(default)]
+    pub circles: Vec<OpeningCircle>,
+    #[serde(default)]
+    pub map_size_meters: Option<u32>,
 }
 
 /// Squadron team class summary (respects the 4-aircraft cap).
@@ -200,6 +242,8 @@ pub struct SetupSummary {
 #[serde(rename_all = "camelCase")]
 pub struct OverlayScoutView {
     pub revision: u32,
+    #[serde(default)]
+    pub br_cap: Option<f32>,
     pub map_level: Option<String>,
     pub enemy_squadron: Option<EnemySquadronInfo>,
     #[serde(default)]
@@ -215,6 +259,8 @@ pub struct OverlayScoutView {
     pub stat_shark_pending: bool,
     #[serde(default)]
     pub feed_matches: u32,
+    #[serde(default)]
+    pub wants_flags_refresh: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -235,6 +281,40 @@ pub struct AllyStatus {
     pub ias_kmh: Option<f32>,
     pub fuel_pct: Option<u8>,
     pub map_pos: Option<NormalizedMapPos>,
+    #[serde(default)]
+    pub in_spawn_screen: bool,
+    #[serde(default)]
+    pub spawned: Option<bool>,
+    #[serde(default)]
+    pub burns: bool,
+    #[serde(default)]
+    pub is_repairing: bool,
+    #[serde(default)]
+    pub damaged_modules: Vec<String>,
+    #[serde(default)]
+    pub crew_current: Option<u8>,
+    #[serde(default)]
+    pub crew_total: Option<u8>,
+}
+
+/// Capture zone telemetry sent in `POST /api/overlay/v1/heartbeat` (Protocol v1.1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeartbeatCaptureZone {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zone_id: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    pub side: CaptureZoneSide,
+    pub blink: i32,
+    pub capture_progress: f32,
+    pub capturing_side: CaptureZoneSide,
+    pub x: f64,
+    pub y: f64,
 }
 
 /// Self telemetry nested inside `POST /api/overlay/v1/heartbeat`.
@@ -252,6 +332,24 @@ pub struct HeartbeatSelfStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fuel_pct: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_spawn_screen: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burns: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_repairing: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub damaged_modules: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crew_current: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crew_total: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lws: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ircm: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_stage_ammo: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub map_pos: Option<NormalizedMapPos>,
 }
 
@@ -267,7 +365,11 @@ pub struct HeartbeatPayload {
     pub locale: GameLocale,
     pub observed_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub match_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub local_map: Option<ScoutLocalMapEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_zones: Option<Vec<HeartbeatCaptureZone>>,
     #[serde(rename = "self", skip_serializing_if = "Option::is_none")]
     pub self_status: Option<HeartbeatSelfStatus>,
 }
@@ -279,6 +381,8 @@ pub struct HudMsgBatch {
     pub map_generation: u64,
     pub locale: GameLocale,
     pub captured_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub match_fingerprint: Option<String>,
     pub lines: Vec<String>,
 }
 
@@ -291,6 +395,324 @@ pub struct ScoutUploadMeta {
     pub captured_at: u64,
     pub started_at: u64,
     pub force_refresh: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub match_fingerprint: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Protocol v1.1 Live Battle State, Tactical Gates, Commander & Hangar DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ZoneOwner {
+    #[default]
+    Neutral,
+    Friendly,
+    Enemy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EnemyLiveStatus {
+    #[default]
+    Alive,
+    Dead,
+    Crit,
+    Unspawned,
+    Disconnected,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayCaptureZoneView {
+    pub zone_key: String,
+    pub label: Option<String>,
+    #[serde(default)]
+    pub owner: ZoneOwner,
+    #[serde(default)]
+    pub contested: bool,
+    #[serde(default)]
+    pub capture_progress: f32,
+    #[serde(default)]
+    pub capturing_side: CaptureZoneSide,
+    #[serde(default)]
+    pub owned_elapsed_sec: Option<u32>,
+    #[serde(default)]
+    pub contested_elapsed_sec: Option<u32>,
+    #[serde(default)]
+    pub attributed_capturer_nick: Option<String>,
+    #[serde(default)]
+    pub attribution_tier: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayEnemyLiveView {
+    pub row: u8,
+    pub user_id: String,
+    pub nick: String,
+    #[serde(default)]
+    pub status: EnemyLiveStatus,
+    #[serde(default)]
+    pub crit_elapsed_sec: Option<u32>,
+    #[serde(default)]
+    pub confirmed_vehicle_id: Option<String>,
+    #[serde(default)]
+    pub confirmed_vehicle_name: Option<String>,
+    #[serde(default)]
+    pub ground_only: bool,
+    #[serde(default)]
+    pub captures: u8,
+    #[serde(default)]
+    pub air_kills: u8,
+    #[serde(default)]
+    pub ground_kills: u8,
+    #[serde(default)]
+    pub assists: u8,
+    #[serde(default)]
+    pub deaths: u8,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayBattleAllySummary {
+    #[serde(default)]
+    pub connected_count: u8,
+    #[serde(default)]
+    pub spawned_count: u8,
+    #[serde(default)]
+    pub unspawned_count: u8,
+    #[serde(default)]
+    pub alive_count: u8,
+    #[serde(default)]
+    pub dead_count: u8,
+    #[serde(default)]
+    pub alive_spaa_count: u8,
+    #[serde(default)]
+    pub alive_air_count: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BattleEventNotice {
+    pub kind: String,
+    pub at_ms: u64,
+    #[serde(default)]
+    pub zone_label: Option<String>,
+    #[serde(default)]
+    pub actor_nick: Option<String>,
+    #[serde(default)]
+    pub vehicle_label: Option<String>,
+    #[serde(default)]
+    pub tier: Option<u8>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayBattleStateView {
+    pub match_key: Option<String>,
+    #[serde(default)]
+    pub battle_elapsed_sec: u32,
+    #[serde(default)]
+    pub zones: Vec<OverlayCaptureZoneView>,
+    #[serde(default)]
+    pub enemies: Vec<OverlayEnemyLiveView>,
+    #[serde(default)]
+    pub ally_summary: OverlayBattleAllySummary,
+    #[serde(default)]
+    pub wants_flags_refresh: bool,
+    #[serde(default)]
+    pub wants_flags_refresh_reason: Option<String>,
+    #[serde(default)]
+    pub enemy_flags_read: u8,
+    #[serde(default)]
+    pub recent_events: Vec<BattleEventNotice>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TacticalGate {
+    #[default]
+    A,
+    B,
+    C,
+    D,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum TacticalSeverity {
+    #[default]
+    Info,
+    Action,
+    Critical,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TacticalRecommendation {
+    pub id: String,
+    #[serde(default)]
+    pub gate: TacticalGate,
+    #[serde(default)]
+    pub severity: TacticalSeverity,
+    #[serde(default)]
+    pub trigger: String,
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub same_nation_slotted_only: bool,
+    #[serde(default)]
+    pub runway_takeoff_note: bool,
+    #[serde(default)]
+    pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TacticalCallout {
+    pub id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub severity: TacticalSeverity,
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TacticalAdviceView {
+    pub match_key: Option<String>,
+    #[serde(default)]
+    pub gate: TacticalGate,
+    #[serde(default)]
+    pub battle_elapsed_sec: u32,
+    #[serde(default)]
+    pub br_cap: Option<f32>,
+    #[serde(default)]
+    pub unspawned_ally_count: u8,
+    #[serde(default)]
+    pub recommendations: Vec<TacticalRecommendation>,
+    #[serde(default)]
+    pub callouts: Vec<TacticalCallout>,
+    #[serde(default)]
+    pub active_triggers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommanderActionKind {
+    AcceptPlan,
+    OwnPlan,
+    RefreshScout,
+    Ping,
+    ResetMatch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommanderActionRequest {
+    pub action: CommanderActionKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub match_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sector: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayCommanderPingView {
+    pub action: CommanderActionKind,
+    #[serde(default)]
+    pub actor_discord_user_id: String,
+    pub actor_display_name: String,
+    #[serde(default)]
+    pub match_key: Option<String>,
+    #[serde(default)]
+    pub decision_id: Option<String>,
+    #[serde(default)]
+    pub sector: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HangarChecklistIssue {
+    #[serde(default)]
+    pub severity: TacticalSeverity,
+    pub code: String,
+    #[serde(default)]
+    pub vehicle_id: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AirLoadoutRoleView {
+    pub vehicle_id: String,
+    pub role: String,
+    pub badge: String,
+    pub ordnance_tag: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueDensityView {
+    pub sre_queued: Option<u32>,
+    #[serde(default)]
+    pub cluster: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClanmateRadarEntry {
+    pub nick: String,
+    pub status: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HangarChecklistView {
+    pub max_br: Option<f32>,
+    pub ready: bool,
+    #[serde(default)]
+    pub checked_at_ms: u64,
+    #[serde(default)]
+    pub issues: Vec<HangarChecklistIssue>,
+    #[serde(default)]
+    pub air_loadout_roles: Vec<AirLoadoutRoleView>,
+    #[serde(default)]
+    pub queue_density: Option<QueueDensityView>,
+    #[serde(default)]
+    pub clanmates_online: Vec<ClanmateRadarEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayPostBattleDebriefView {
+    pub session_id: String,
+    pub battle_summary: String,
+    #[serde(default)]
+    pub highlights: Vec<String>,
+    #[serde(default)]
+    pub replay_timestamp_sec: Option<u32>,
+    #[serde(default)]
+    pub at_ms: u64,
 }
 
 /// Known SSE event types pushed on `GET /api/overlay/v1/stream`.
@@ -305,6 +727,11 @@ pub enum SseEventKind {
     ScoutReport,
     ScoutUpdate,
     AlliesUpdate,
+    BattleState,
+    TacticalAdvice,
+    CommanderPing,
+    HangarChecklist,
+    PostBattleDebrief,
     MatchEnded,
     Unknown,
 }
@@ -321,6 +748,11 @@ impl SseEventKind {
             "scout_report" => Self::ScoutReport,
             "scout_update" => Self::ScoutUpdate,
             "allies_update" => Self::AlliesUpdate,
+            "battle_state" => Self::BattleState,
+            "tactical_advice" => Self::TacticalAdvice,
+            "commander_ping" => Self::CommanderPing,
+            "hangar_checklist" => Self::HangarChecklist,
+            "post_battle_debrief" => Self::PostBattleDebrief,
             "match_ended" => Self::MatchEnded,
             _ => Self::Unknown,
         }
@@ -332,12 +764,26 @@ impl SseEventKind {
 pub struct RoomSnapshotEvent {
     pub clan_tag: String,
     pub match_key: Option<String>,
+    #[serde(default)]
+    pub match_fingerprint: Option<String>,
     pub map_generation: Option<u64>,
     pub scout_state: ScoutState,
     pub submitted_by: Option<String>,
+    #[serde(default)]
+    pub wants_flags_refresh: bool,
+    #[serde(default)]
+    pub wants_flags_refresh_reason: Option<String>,
     pub scout: Option<OverlayScoutView>,
     #[serde(default)]
     pub allies: Vec<AllyStatus>,
+    #[serde(default)]
+    pub battle_state: Option<OverlayBattleStateView>,
+    #[serde(default)]
+    pub tactical_advice: Option<TacticalAdviceView>,
+    #[serde(default)]
+    pub last_commander_ping: Option<OverlayCommanderPingView>,
+    #[serde(default)]
+    pub hangar_checklist: Option<HangarChecklistView>,
     #[serde(default)]
     pub permissions: Vec<String>,
 }
@@ -346,14 +792,22 @@ pub struct RoomSnapshotEvent {
 #[serde(rename_all = "camelCase")]
 pub struct ScoutStateEvent {
     pub match_key: Option<String>,
+    #[serde(default)]
+    pub match_fingerprint: Option<String>,
     pub scout_state: ScoutState,
     pub submitted_by: Option<String>,
+    #[serde(default)]
+    pub wants_flags_refresh: bool,
+    #[serde(default)]
+    pub wants_flags_refresh_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScoutPayloadEvent {
     pub match_key: Option<String>,
+    #[serde(default)]
+    pub match_fingerprint: Option<String>,
     pub scout: OverlayScoutView,
 }
 
@@ -361,6 +815,8 @@ pub struct ScoutPayloadEvent {
 #[serde(rename_all = "camelCase")]
 pub struct AlliesUpdateEvent {
     pub match_key: Option<String>,
+    #[serde(default)]
+    pub match_fingerprint: Option<String>,
     #[serde(default)]
     pub allies: Vec<AllyStatus>,
 }
@@ -373,6 +829,8 @@ pub struct PermissionsUpdatedEvent {
     pub scout: Option<OverlayScoutView>,
     #[serde(default)]
     pub allies: Vec<AllyStatus>,
+    #[serde(default)]
+    pub tactical_advice: Option<TacticalAdviceView>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -404,4 +862,97 @@ pub struct UpdateManifest {
     pub notes: String,
     #[serde(default)]
     pub targets: HashMap<String, ReleaseTargetAsset>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_protocol_v1_1_room_snapshot_and_battle_state() {
+        let raw = r#"{
+            "clanTag": "TEST",
+            "matchKey": "gen:7:1700000000",
+            "matchFingerprint": "map:abcdef123456",
+            "mapGeneration": 7,
+            "scoutState": "ready",
+            "submittedBy": "Cmd",
+            "scout": {
+                "revision": 2,
+                "brCap": 12.7,
+                "mapLevel": "poland",
+                "enemySquadron": {"tag": "ENMY", "rating": 2100, "place": 4},
+                "enemyFlags": ["ussr", "usa"],
+                "setupSummary": {"air": 2.5, "spaa": 1.0, "tank": 4.5, "lastHadAir": true},
+                "players": [{
+                    "row": 0,
+                    "userId": "101",
+                    "nick": "AcePilot",
+                    "probableFakeName": null,
+                    "confirmedVehicle": null,
+                    "classChances": {"F": 0.8, "H": 0.0, "T": 0.15, "S": 0.05},
+                    "topVehicles": [{"id": "su_25sm3", "name": "Su-25SM3", "cls": "F", "br": 12.7, "chance": 0.8}],
+                    "tags": ["AIR"],
+                    "topAirRole": "CAS_PRECISION",
+                    "topOrdnanceSummary": "PGM",
+                    "threatBadges": ["ACE", "CONSOLE"],
+                    "predictedOpeningSector": "D5 48%"
+                }],
+                "unreadCount": 0,
+                "positionsSummary": [{
+                    "side": "A",
+                    "sectors": ["D5 (48%)"],
+                    "airApproach": "F approach (70%)",
+                    "circles": [{"x": 0.5, "y": 0.25, "radiusNorm": 0.05, "probability": 0.64, "atLeastTwo": 0.22, "label": "D5"}],
+                    "mapSizeMeters": 2000
+                }],
+                "statSharkPending": false,
+                "feedMatches": 1,
+                "wantsFlagsRefresh": true
+            },
+            "allies": [],
+            "battleState": {
+                "matchKey": "gen:7:1700000000",
+                "battleElapsedSec": 42,
+                "zones": [{"zoneKey": "label:A", "label": "A", "owner": "enemy", "contested": true, "captureProgress": 0.6, "capturingSide": "friendly", "ownedElapsedSec": 12, "contestedElapsedSec": 4}],
+                "enemies": [{"row": 0, "userId": "101", "nick": "AcePilot", "status": "crit", "critElapsedSec": 11, "groundOnly": false}],
+                "allySummary": {"connectedCount": 8, "spawnedCount": 7, "unspawnedCount": 1, "aliveCount": 7, "deadCount": 0, "aliveSpaaCount": 1, "aliveAirCount": 2},
+                "wantsFlagsRefresh": true,
+                "wantsFlagsRefreshReason": "unattributed_capture",
+                "enemyFlagsRead": 5,
+                "recentEvents": []
+            },
+            "tacticalAdvice": {
+                "matchKey": "gen:7:1700000000",
+                "gate": "C",
+                "battleElapsedSec": 22,
+                "brCap": 12.7,
+                "unspawnedAllyCount": 1,
+                "recommendations": [{"id": "gateC:1", "gate": "C", "severity": "ACTION", "trigger": "heavyEnemyAir", "title": "Deploy SPAA", "detail": "2.5 expected air", "expiresAtMs": 999999}],
+                "callouts": [{"id": "c1", "kind": "uav_spaa_revealed", "severity": "CRITICAL", "title": "SPAA revealed", "detail": "Pantsir-S1", "createdAtMs": 100, "expiresAtMs": 25000}],
+                "activeTriggers": ["heavyEnemyAir"]
+            },
+            "permissions": ["connect", "view_scout", "view_positions", "view_setup_hints"]
+        }"#;
+        let parsed: RoomSnapshotEvent = serde_json::from_str(raw).expect("parse v1.1 snapshot");
+        assert_eq!(
+            parsed.match_fingerprint.as_deref(),
+            Some("map:abcdef123456")
+        );
+        let scout = parsed.scout.expect("scout");
+        assert_eq!(scout.br_cap, Some(12.7));
+        assert!(scout.wants_flags_refresh);
+        assert_eq!(
+            scout.players[0].top_air_role.as_deref(),
+            Some("CAS_PRECISION")
+        );
+        assert_eq!(scout.positions_summary[0].circles.len(), 1);
+        assert_eq!(scout.positions_summary[0].map_size_meters, Some(2000));
+        let bs = parsed.battle_state.expect("battle_state");
+        assert_eq!(bs.enemies[0].status, EnemyLiveStatus::Crit);
+        assert_eq!(bs.ally_summary.alive_air_count, 2);
+        let adv = parsed.tactical_advice.expect("tactical_advice");
+        assert_eq!(adv.gate, TacticalGate::C);
+        assert_eq!(adv.callouts[0].severity, TacticalSeverity::Critical);
+    }
 }

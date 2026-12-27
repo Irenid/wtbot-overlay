@@ -1,23 +1,40 @@
 //! Interactive `Alt+O` edit mode: login (Discord `OAuth2` / `/overlay link`), WT IRC
-//! verification, layout sliders, capture trigger, and signed self-updater controls.
+//! verification, layout/display/audio controls, capture trigger, and signed self-updater.
 
 use egui::RichText;
-use overlay_core::config::{ClientConfig, GameLocale};
+use overlay_core::config::{ClientConfig, DisplayMode, GameLocale};
 use overlay_core::permissions::Capability;
-use overlay_core::protocol::ScoutState;
+use overlay_core::protocol::{CommanderActionKind, ScoutState};
 use overlay_core::state::AppSnapshot;
 
 use super::theme::{COLOR_ACCENT, COLOR_DANGER, COLOR_MUTED, COLOR_OK, COLOR_WARN, panel_frame};
 
-/// User actions emitted from the interactive `Alt+O` window.
+/// User actions emitted from the interactive `Alt+O` settings panel, `CommanderBar`, or `HangarPanel`.
 #[derive(Debug, Clone)]
 pub(crate) enum UiAction {
-    StartDiscordOAuth { server_url: String },
-    StartLinkCode { server_url: String },
+    StartDiscordOAuth {
+        server_url: String,
+    },
+    StartLinkCode {
+        server_url: String,
+    },
     CancelAuth,
     Logout,
     StartWtVerify,
-    ManualTabCapture { force_refresh: bool },
+    ManualTabCapture {
+        force_refresh: bool,
+    },
+    CommanderAction {
+        action: CommanderActionKind,
+        sector: Option<String>,
+        note: Option<String>,
+    },
+    JumpReplay {
+        session_id: String,
+        timestamp_sec: Option<u32>,
+    },
+    ToggleAudioMute,
+    ToggleEditMode,
     ResetRoom,
     SaveConfig,
     ResetLayout,
@@ -38,13 +55,13 @@ pub(crate) fn render_edit_mode(
     }
 
     let area = egui::Area::new(egui::Id::new("edit_mode_panel"))
-        .default_pos([380.0, 40.0])
+        .default_pos([760.0, 80.0])
         .movable(true)
         .constrain(true)
         .show(ctx, |ui| {
-            panel_frame(0.94).show(ui, |ui| {
-                ui.set_min_width(370.0);
-                ui.set_max_width(430.0);
+            panel_frame(0.95).show(ui, |ui| {
+                ui.set_min_width(385.0);
+                ui.set_max_width(450.0);
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("wtbot-overlay — Settings (Alt+O)")
@@ -71,7 +88,7 @@ pub(crate) fn render_edit_mode(
                     ui.add(
                         egui::TextEdit::singleline(&mut config.server.url)
                             .hint_text("https://your-wtbot-server")
-                            .desired_width(290.0),
+                            .desired_width(295.0),
                     );
                 });
 
@@ -174,11 +191,23 @@ pub(crate) fn render_edit_mode(
 
                 ui.separator();
 
-                // Layout & module toggles.
+                // Display mode (applies on next launch or via --windowed) + layout sliders.
+                ui.horizontal(|ui| {
+                    ui.label("Display mode (restart):");
+                    ui.selectable_value(
+                        &mut config.overlay.display_mode,
+                        DisplayMode::Overlay,
+                        "Overlay HUD",
+                    );
+                    ui.selectable_value(
+                        &mut config.overlay.display_mode,
+                        DisplayMode::Windowed,
+                        "Windowed (2nd mon)",
+                    );
+                });
+
                 ui.add(egui::Slider::new(&mut config.overlay.opacity, 0.15..=0.95).text("Opacity"));
 
-                // Stage UI scale in a draft while dragging so the Settings panel does not
-                // resize underneath the cursor and oscillate during slider drags.
                 let mut shown_scale = draft_ui_scale.unwrap_or(config.overlay.ui_scale);
                 let scale_resp = ui.add(
                     egui::Slider::new(&mut shown_scale, 0.75..=2.0)
@@ -198,28 +227,68 @@ pub(crate) fn render_edit_mode(
                     ui.selectable_value(&mut config.war_thunder.locale, GameLocale::Ru, "Russian");
                 });
 
+                // Audio alert settings + instant mute toggle.
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut config.audio.enabled, "Audio alerts");
+                    let mute_lbl = if snap.audio_muted {
+                        "Unmute"
+                    } else {
+                        "Quick Mute"
+                    };
+                    if ui.small_button(mute_lbl).clicked() {
+                        actions.push(UiAction::ToggleAudioMute);
+                    }
+                });
+                if config.audio.enabled {
+                    ui.add(egui::Slider::new(&mut config.audio.volume, 0.0..=1.0).text("Volume"));
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut config.audio.alert_critical, "CRITICAL");
+                        ui.checkbox(&mut config.audio.alert_action, "ACTION");
+                        ui.checkbox(&mut config.audio.alert_commander_ping, "CMD Ping");
+                    });
+                }
+
+                ui.separator();
                 ui.checkbox(
                     &mut config.overlay.hide_when_unfocused,
                     "Hide overlay when War Thunder is not focused",
                 );
-                ui.checkbox(&mut config.hud.enabled, "WTRTI telemetry HUD");
-                ui.checkbox(&mut config.squadron.show_scout_panel, "Enemy scout panel");
-                ui.checkbox(&mut config.squadron.show_positions, "Opening positions");
-                ui.checkbox(&mut config.squadron.show_ally_bar, "Squadron ally bar");
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut config.hud.enabled, "WTRTI HUD");
+                    ui.checkbox(&mut config.squadron.show_force_bar, "Force bar");
+                    ui.checkbox(&mut config.squadron.show_scout_panel, "Enemy scout");
+                    ui.checkbox(&mut config.squadron.show_positions, "Positions");
+                    ui.checkbox(&mut config.squadron.show_ally_bar, "Ally bar");
+                    ui.checkbox(&mut config.squadron.show_tactical_toasts, "Toasts");
+                    ui.checkbox(&mut config.squadron.show_hangar_panel, "Hangar card");
+                });
                 ui.checkbox(
                     &mut config.squadron.share_self_telemetry,
-                    "Share my live status",
+                    "Share my live status with squadron",
                 );
                 ui.checkbox(
                     &mut config.capture.auto_capture_tab,
-                    "Auto-capture Tab scoreboard",
+                    "Auto-capture Tab scoreboard (incl. passive flags refresh)",
+                );
+                #[cfg(target_os = "linux")]
+                ui.checkbox(
+                    &mut config.capture.wayland_evdev_tab,
+                    "Wayland evdev Tab + Alt+O/F9 watcher (restart, requires input group)",
                 );
 
                 ui.separator();
 
                 ui.horizontal_wrapped(|ui| {
+                    let can_force = snap.scout_state != ScoutState::Needed
+                        && snap.permissions().contains(Capability::ForceRescout);
                     let cap_label = if snap.capture_in_progress {
                         "Capturing..."
+                    } else if snap.wants_flags_refresh
+                        && snap.scout_state == ScoutState::Ready
+                        && !can_force
+                    {
+                        "Refresh Flags (F9)"
                     } else {
                         "Capture Tab (F9)"
                     };
@@ -228,8 +297,7 @@ pub(crate) fn render_edit_mode(
                         .clicked()
                     {
                         actions.push(UiAction::ManualTabCapture {
-                            force_refresh: snap.scout_state != ScoutState::Needed
-                                && snap.permissions().contains(Capability::ForceRescout),
+                            force_refresh: can_force,
                         });
                     }
                     if snap.permissions().contains(Capability::ManageRoom)

@@ -44,7 +44,7 @@ pub(crate) fn default_capture_backend(backend: OverlayBackend) -> CaptureBackend
         OverlayBackend::Win32 => CaptureBackendKind::WindowsGraphicsCapture,
         OverlayBackend::LinuxX11 => CaptureBackendKind::LinuxX11Shm,
         OverlayBackend::LinuxWayland => CaptureBackendKind::LinuxWaylandCompositor,
-        OverlayBackend::NoOverlay | OverlayBackend::Auto => {
+        OverlayBackend::NoOverlay | OverlayBackend::Auto | OverlayBackend::Windowed => {
             #[cfg(target_os = "windows")]
             {
                 CaptureBackendKind::WindowsGraphicsCapture
@@ -70,9 +70,9 @@ pub(crate) fn default_capture_backend(backend: OverlayBackend) -> CaptureBackend
 }
 
 pub(crate) fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| {
+        u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1)
+    })
 }
 
 /// Decodes a lossless PNG into RGBA bytes for fast local `edge_profile` verification.

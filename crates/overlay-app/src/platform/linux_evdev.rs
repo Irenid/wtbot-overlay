@@ -31,7 +31,9 @@ fn enumerate_keyboards() -> Vec<Device> {
 }
 
 /// Spawns a passive read-only `evdev` watcher emitting `Tab` holds (ignoring `Alt+Tab`/modifier
-/// chords) and global `Alt+O` / `Alt+H` / `F9` shortcuts until `exit_flag` is set.
+/// chords and gating on `in_battle && wt_focused`) and optional global `Alt+O` / `Alt+H` / `F9`
+/// shortcuts until `exit_flag` is set.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_evdev_watcher(
     config_store: Arc<ConfigStore>,
     store: Arc<StateStore>,
@@ -39,6 +41,7 @@ pub(crate) fn spawn_evdev_watcher(
     exit_flag: Arc<AtomicBool>,
     tab_tx: mpsc::Sender<()>,
     action_tx: mpsc::Sender<UiAction>,
+    handle_global_hotkeys: bool,
 ) {
     std::thread::spawn(move || {
         let mut keyboards = enumerate_keyboards();
@@ -50,8 +53,16 @@ pub(crate) fn spawn_evdev_watcher(
         let mut meta_held = false;
 
         while !exit_flag.load(Ordering::Acquire) {
-            if keyboards.is_empty() && last_rescan.elapsed() >= Duration::from_secs(3) {
-                keyboards = enumerate_keyboards();
+            let rescan_interval = if keyboards.is_empty() {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_secs(15)
+            };
+            if last_rescan.elapsed() >= rescan_interval {
+                let rescanned = enumerate_keyboards();
+                if rescanned.len() != keyboards.len() {
+                    keyboards = rescanned;
+                }
                 last_rescan = Instant::now();
             }
 
@@ -95,15 +106,30 @@ pub(crate) fn spawn_evdev_watcher(
                                         fired_for_hold = false;
                                     }
                                 }
-                                KeyCode::KEY_O if is_down && alt_held && !ctrl_held => {
+                                KeyCode::KEY_O
+                                    if handle_global_hotkeys
+                                        && is_down
+                                        && alt_held
+                                        && !ctrl_held =>
+                                {
                                     store.update(|s| s.edit_mode = !s.edit_mode);
                                     on_repaint();
                                 }
-                                KeyCode::KEY_H if is_down && alt_held && !ctrl_held => {
+                                KeyCode::KEY_H
+                                    if handle_global_hotkeys
+                                        && is_down
+                                        && alt_held
+                                        && !ctrl_held =>
+                                {
                                     store.update(|s| s.overlay_visible = !s.overlay_visible);
                                     on_repaint();
                                 }
-                                KeyCode::KEY_F9 if is_down && !alt_held && !ctrl_held => {
+                                KeyCode::KEY_F9
+                                    if handle_global_hotkeys
+                                        && is_down
+                                        && !alt_held
+                                        && !ctrl_held =>
+                                {
                                     let snap = store.load();
                                     let force = snap.scout_state != ScoutState::Needed
                                         && snap.permissions().contains(Capability::ForceRescout);
@@ -134,8 +160,11 @@ pub(crate) fn spawn_evdev_watcher(
             }
 
             let cfg = config_store.load();
+            let snap = store.load();
             let hold = Duration::from_millis(cfg.capture.tab_hold_ms.clamp(100, 1_500));
             if cfg.capture.auto_capture_tab
+                && snap.in_battle
+                && snap.wt_focused
                 && !alt_held
                 && !ctrl_held
                 && !meta_held
