@@ -572,7 +572,10 @@ impl OverlayApiClient {
     /// Downloads one War Thunder TTF asset from `GET /api/overlay/v1/fonts/:id` and verifies its SHA-256 digest.
     pub async fn download_font(&self, id: &str, expected_sha256: &str) -> Result<Vec<u8>, String> {
         const MAX_FONT_BYTES: usize = 8 * 1024 * 1024;
-        if !matches!(id, "symbols" | "sans") {
+        if !matches!(
+            id,
+            "symbols" | "sans" | "condensed_regular" | "condensed_light" | "mono"
+        ) {
             return Err(format!("unsupported overlay font id: {id}"));
         }
         let resp = self

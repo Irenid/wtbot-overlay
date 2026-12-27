@@ -23,15 +23,50 @@ const MAX_SINGLE_FONT_BYTES: usize = 8 * 1024 * 1024;
 
 const FILE_SYMBOLS: &str = "symbols_skyquake.ttf";
 const FILE_SANS: &str = "pt_sans-web-regular-reducedheight.ttf";
+const FILE_CONDENSED_REGULAR: &str = "firasanscondensed-regular.ttf";
+const FILE_CONDENSED_LIGHT: &str = "firasanscondensed-light.ttf";
+const FILE_MONO: &str = "jetbrains-mono-nl-regular.ttf";
 
 const FONT_KEY_SYMBOLS: &str = "wt_symbols";
 const FONT_KEY_SANS: &str = "wt_sans";
+const FONT_KEY_CONDENSED_REGULAR: &str = "wt_condensed_regular";
+const FONT_KEY_CONDENSED_LIGHT: &str = "wt_condensed_light";
+const FONT_KEY_MONO: &str = "wt_mono";
+
+/// Named `egui::FontFamily` matching War Thunder 2.55–2.63 `small_accented_text` / `big_text`
+/// (`Fira Sans Condensed Regular` for headers, tabs, buttons, vehicle titles).
+pub(crate) const FONT_FAMILY_ACCENT: &str = "wt_accent";
+
+/// Named `egui::FontFamily` matching War Thunder 2.55–2.63 `tiny_text` / `very_tiny_text`
+/// (`PT Sans Regular ReducedHeight` for dense micro badges and metadata).
+pub(crate) const FONT_FAMILY_MICRO: &str = "wt_micro";
+
+/// Default `egui::FontDefinitions` with `wt_accent` and `wt_micro` pre-registered so widgets
+/// never fail to resolve named War Thunder font families before server font sync completes.
+pub(crate) fn default_egui_font_definitions() -> FontDefinitions {
+    let mut defs = FontDefinitions::default();
+    let prop_fallback = defs
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    defs.families.insert(
+        FontFamily::Name(FONT_FAMILY_ACCENT.into()),
+        prop_fallback.clone(),
+    );
+    defs.families
+        .insert(FontFamily::Name(FONT_FAMILY_MICRO.into()), prop_fallback);
+    defs
+}
 
 /// Verified War Thunder TTF payloads ready to install into `egui::Context`.
 #[derive(Clone)]
 pub(crate) struct LoadedWtFonts {
     pub(crate) symbols: Vec<u8>,
     pub(crate) sans: Option<Vec<u8>>,
+    pub(crate) condensed_regular: Option<Vec<u8>>,
+    pub(crate) condensed_light: Option<Vec<u8>>,
+    pub(crate) mono: Option<Vec<u8>>,
     pub(crate) version: Option<String>,
     pub(crate) source_label: String,
 }
@@ -41,6 +76,15 @@ impl std::fmt::Debug for LoadedWtFonts {
         f.debug_struct("LoadedWtFonts")
             .field("symbols_bytes", &self.symbols.len())
             .field("sans_bytes", &self.sans.as_ref().map(Vec::len))
+            .field(
+                "condensed_regular_bytes",
+                &self.condensed_regular.as_ref().map(Vec::len),
+            )
+            .field(
+                "condensed_light_bytes",
+                &self.condensed_light.as_ref().map(Vec::len),
+            )
+            .field("mono_bytes", &self.mono.as_ref().map(Vec::len))
             .field("version", &self.version)
             .field("source_label", &self.source_label)
             .finish()
@@ -48,18 +92,20 @@ impl std::fmt::Debug for LoadedWtFonts {
 }
 
 impl LoadedWtFonts {
-    /// Builds `egui::FontDefinitions` with War Thunder's `symbols_skyquake.ttf` at index 0 of
-    /// both `Proportional` and `Monospace` chains so all 260 WT custom glyphs always override
-    /// generic Unicode blocks/emojis, followed by `pt_sans` for authentic WT UI text and
-    /// `egui`'s built-in fonts as ultimate fallbacks.
+    /// Builds `egui::FontDefinitions` matching War Thunder 2.55–2.63 `fonts.dynfont.blk`:
+    /// - `symbols_skyquake.ttf` at index 0 of every family (all 260 official WT icons);
+    /// - `Proportional` -> `Fira Sans Condensed Light` (`small_text` / `medium_text`) -> `Regular` -> `PT Sans`;
+    /// - `wt_accent` -> `Fira Sans Condensed Regular` (`small_accented_text` / `big_text`) -> `PT Sans`;
+    /// - `wt_micro` -> `PT Sans Regular ReducedHeight` (`tiny_text` / `very_tiny_text`) -> `Fira Sans Condensed`;
+    /// - `Monospace` -> `JetBrains Mono NL Regular` (`mono` tabular telemetry digits) -> `Hack` -> `PT Sans`.
     pub(crate) fn build_egui_font_definitions(&self) -> FontDefinitions {
         let mut defs = FontDefinitions::default();
 
-        // `symbols_skyquake.ttf` has ascent/upem 0.783 vs `pt_sans` 0.850; shifting its baseline
-        // down by 0.07 aligns WT nation icons and squadron-tag frames cleanly with UI labels.
+        // `symbols_skyquake.ttf` has ascent/upem 0.783 vs `Fira Sans Condensed` / `PT Sans`;
+        // a subtle 0.06 baseline shift aligns WT nation marks & clan frames cleanly with UI labels.
         let mut sym_data = FontData::from_owned(self.symbols.clone());
         sym_data.tweak = FontTweak {
-            baseline_offset_factor: 0.07,
+            baseline_offset_factor: 0.06,
             ..FontTweak::default()
         };
         defs.font_data
@@ -71,22 +117,96 @@ impl LoadedWtFonts {
                 Arc::new(FontData::from_owned(bytes.clone())),
             );
         }
-
-        if let Some(prop) = defs.families.get_mut(&FontFamily::Proportional) {
-            let mut prefix = vec![FONT_KEY_SYMBOLS.to_owned()];
-            if self.sans.is_some() {
-                prefix.push(FONT_KEY_SANS.to_owned());
-            }
-            prop.splice(0..0, prefix);
+        if let Some(bytes) = &self.condensed_regular {
+            let mut data = FontData::from_owned(bytes.clone());
+            data.tweak = FontTweak {
+                scale: 1.04,
+                ..FontTweak::default()
+            };
+            defs.font_data
+                .insert(FONT_KEY_CONDENSED_REGULAR.to_owned(), Arc::new(data));
+        }
+        if let Some(bytes) = &self.condensed_light {
+            let mut data = FontData::from_owned(bytes.clone());
+            data.tweak = FontTweak {
+                scale: 1.04,
+                ..FontTweak::default()
+            };
+            defs.font_data
+                .insert(FONT_KEY_CONDENSED_LIGHT.to_owned(), Arc::new(data));
+        }
+        if let Some(bytes) = &self.mono {
+            let mut data = FontData::from_owned(bytes.clone());
+            data.tweak = FontTweak {
+                scale: 0.96,
+                ..FontTweak::default()
+            };
+            defs.font_data
+                .insert(FONT_KEY_MONO.to_owned(), Arc::new(data));
         }
 
+        let base_prop = defs
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+
+        // Body UI (`Proportional`): Fira Sans Condensed Light -> Regular -> PT Sans -> egui defaults.
+        let mut prop_chain = vec![FONT_KEY_SYMBOLS.to_owned()];
+        if self.condensed_light.is_some() {
+            prop_chain.push(FONT_KEY_CONDENSED_LIGHT.to_owned());
+        }
+        if self.condensed_regular.is_some() {
+            prop_chain.push(FONT_KEY_CONDENSED_REGULAR.to_owned());
+        }
+        if self.sans.is_some() {
+            prop_chain.push(FONT_KEY_SANS.to_owned());
+        }
+        prop_chain.extend(base_prop.iter().cloned());
+        defs.families.insert(FontFamily::Proportional, prop_chain);
+
+        // Accented headings / buttons / tabs (`wt_accent`): Fira Sans Condensed Regular -> Light -> PT Sans.
+        let mut accent_chain = vec![FONT_KEY_SYMBOLS.to_owned()];
+        if self.condensed_regular.is_some() {
+            accent_chain.push(FONT_KEY_CONDENSED_REGULAR.to_owned());
+        }
+        if self.condensed_light.is_some() {
+            accent_chain.push(FONT_KEY_CONDENSED_LIGHT.to_owned());
+        }
+        if self.sans.is_some() {
+            accent_chain.push(FONT_KEY_SANS.to_owned());
+        }
+        accent_chain.extend(base_prop.iter().cloned());
+        defs.families
+            .insert(FontFamily::Name(FONT_FAMILY_ACCENT.into()), accent_chain);
+
+        // Micro labels (`wt_micro`): PT Sans ReducedHeight -> Fira Sans Condensed -> egui defaults.
+        let mut micro_chain = vec![FONT_KEY_SYMBOLS.to_owned()];
+        if self.sans.is_some() {
+            micro_chain.push(FONT_KEY_SANS.to_owned());
+        }
+        if self.condensed_regular.is_some() {
+            micro_chain.push(FONT_KEY_CONDENSED_REGULAR.to_owned());
+        }
+        if self.condensed_light.is_some() {
+            micro_chain.push(FONT_KEY_CONDENSED_LIGHT.to_owned());
+        }
+        micro_chain.extend(base_prop);
+        defs.families
+            .insert(FontFamily::Name(FONT_FAMILY_MICRO.into()), micro_chain);
+
+        // Tabular telemetry counters (`Monospace`): symbols -> JetBrains Mono NL -> Hack -> PT Sans.
         if let Some(mono) = defs.families.get_mut(&FontFamily::Monospace) {
-            // Put `wt_symbols` first (it has zero ASCII/digits so numeric alignment stays
-            // strictly monospaced via `Hack`), and add `wt_sans` after `Hack` as Cyrillic fallback.
-            mono.insert(0, FONT_KEY_SYMBOLS.to_owned());
+            let mut prefix = vec![FONT_KEY_SYMBOLS.to_owned()];
+            if self.mono.is_some() {
+                prefix.push(FONT_KEY_MONO.to_owned());
+            }
+            mono.splice(0..0, prefix);
+            let fallback_idx = mono.len().min(if self.mono.is_some() { 3 } else { 2 });
             if self.sans.is_some() {
-                let insert_at = mono.len().min(2);
-                mono.insert(insert_at, FONT_KEY_SANS.to_owned());
+                mono.insert(fallback_idx, FONT_KEY_SANS.to_owned());
+            } else if self.condensed_regular.is_some() {
+                mono.insert(fallback_idx, FONT_KEY_CONDENSED_REGULAR.to_owned());
             }
         }
 
@@ -190,12 +310,18 @@ async fn sync_fonts_from_server_into(
     }
     let mut symbols_bytes: Option<Vec<u8>> = None;
     let mut sans_bytes: Option<Vec<u8>> = None;
+    let mut condensed_regular_bytes: Option<Vec<u8>> = None;
+    let mut condensed_light_bytes: Option<Vec<u8>> = None;
+    let mut mono_bytes: Option<Vec<u8>> = None;
     let mut downloaded_any = false;
 
     for entry in &manifest.fonts {
         let filename = match entry.id.as_str() {
             "symbols" => FILE_SYMBOLS,
             "sans" => FILE_SANS,
+            "condensed_regular" => FILE_CONDENSED_REGULAR,
+            "condensed_light" => FILE_CONDENSED_LIGHT,
+            "mono" => FILE_MONO,
             _ => continue,
         };
         let target_path = cache_dir.join(filename);
@@ -224,6 +350,9 @@ async fn sync_fonts_from_server_into(
         match entry.id.as_str() {
             "symbols" => symbols_bytes = Some(bytes),
             "sans" => sans_bytes = Some(bytes),
+            "condensed_regular" => condensed_regular_bytes = Some(bytes),
+            "condensed_light" => condensed_light_bytes = Some(bytes),
+            "mono" => mono_bytes = Some(bytes),
             _ => {}
         }
     }
@@ -233,9 +362,15 @@ async fn sync_fonts_from_server_into(
     };
 
     let current = current_snapshot();
-    let version = manifest
-        .version
-        .or_else(|| Some(compute_bundle_version(&symbols, sans_bytes.as_deref())));
+    let version = manifest.version.or_else(|| {
+        Some(compute_bundle_version(
+            &symbols,
+            sans_bytes.as_deref(),
+            condensed_regular_bytes.as_deref(),
+            condensed_light_bytes.as_deref(),
+            mono_bytes.as_deref(),
+        ))
+    });
     if !downloaded_any && current.fonts.is_some() && current.version == version {
         return Ok(None);
     }
@@ -243,6 +378,9 @@ async fn sync_fonts_from_server_into(
     Ok(Some(LoadedWtFonts {
         symbols,
         sans: sans_bytes,
+        condensed_regular: condensed_regular_bytes,
+        condensed_light: condensed_light_bytes,
+        mono: mono_bytes,
         version,
         source_label: format!("{server_base}/api/overlay/v1/fonts"),
     }))
@@ -251,20 +389,52 @@ async fn sync_fonts_from_server_into(
 fn load_fonts_from_dir(dir: &Path) -> Option<LoadedWtFonts> {
     let symbols = read_valid_font_file(&dir.join(FILE_SYMBOLS))?;
     let sans = read_valid_font_file(&dir.join(FILE_SANS));
-    let version = Some(compute_bundle_version(&symbols, sans.as_deref()));
+    let condensed_regular = read_valid_font_file(&dir.join(FILE_CONDENSED_REGULAR));
+    let condensed_light = read_valid_font_file(&dir.join(FILE_CONDENSED_LIGHT));
+    let mono = read_valid_font_file(&dir.join(FILE_MONO));
+    let version = Some(compute_bundle_version(
+        &symbols,
+        sans.as_deref(),
+        condensed_regular.as_deref(),
+        condensed_light.as_deref(),
+        mono.as_deref(),
+    ));
     Some(LoadedWtFonts {
         symbols,
         sans,
+        condensed_regular,
+        condensed_light,
+        mono,
         version,
         source_label: dir.display().to_string(),
     })
 }
 
-fn compute_bundle_version(symbols: &[u8], sans: Option<&[u8]>) -> String {
+#[cfg(test)]
+pub(crate) fn load_fonts_from_dir_for_test(dir: &Path) -> Option<LoadedWtFonts> {
+    load_fonts_from_dir(dir)
+}
+
+fn compute_bundle_version(
+    symbols: &[u8],
+    sans: Option<&[u8]>,
+    condensed_regular: Option<&[u8]>,
+    condensed_light: Option<&[u8]>,
+    mono: Option<&[u8]>,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(format!("symbols:{}\n", sha256_hex(symbols)).as_bytes());
     if let Some(sans_bytes) = sans {
         hasher.update(format!("sans:{}\n", sha256_hex(sans_bytes)).as_bytes());
+    }
+    if let Some(cr_bytes) = condensed_regular {
+        hasher.update(format!("condensed_regular:{}\n", sha256_hex(cr_bytes)).as_bytes());
+    }
+    if let Some(cl_bytes) = condensed_light {
+        hasher.update(format!("condensed_light:{}\n", sha256_hex(cl_bytes)).as_bytes());
+    }
+    if let Some(mono_bytes) = mono {
+        hasher.update(format!("mono:{}\n", sha256_hex(mono_bytes)).as_bytes());
     }
     let hex = digest_to_hex(&hasher.finalize());
     hex[..16].to_owned()
@@ -406,7 +576,10 @@ mod tests {
         let sfnt = build_synthetic_sfnt();
         let loaded = LoadedWtFonts {
             symbols: sfnt.clone(),
-            sans: Some(sfnt),
+            sans: Some(sfnt.clone()),
+            condensed_regular: Some(sfnt.clone()),
+            condensed_light: Some(sfnt.clone()),
+            mono: Some(sfnt),
             version: Some("0123456789abcdef".to_owned()),
             source_label: "test".to_owned(),
         };
@@ -416,16 +589,42 @@ mod tests {
             .get(&FontFamily::Proportional)
             .expect("proportional family");
         assert_eq!(prop.first().map(String::as_str), Some(FONT_KEY_SYMBOLS));
-        assert_eq!(prop.get(1).map(String::as_str), Some(FONT_KEY_SANS));
+        assert_eq!(
+            prop.get(1).map(String::as_str),
+            Some(FONT_KEY_CONDENSED_LIGHT)
+        );
+        assert_eq!(
+            prop.get(2).map(String::as_str),
+            Some(FONT_KEY_CONDENSED_REGULAR)
+        );
+        assert_eq!(prop.get(3).map(String::as_str), Some(FONT_KEY_SANS));
         assert!(prop.iter().any(|f| f == "Ubuntu-Light"));
+
+        let accent = defs
+            .families
+            .get(&FontFamily::Name(FONT_FAMILY_ACCENT.into()))
+            .expect("accent family");
+        assert_eq!(accent.first().map(String::as_str), Some(FONT_KEY_SYMBOLS));
+        assert_eq!(
+            accent.get(1).map(String::as_str),
+            Some(FONT_KEY_CONDENSED_REGULAR)
+        );
+
+        let micro = defs
+            .families
+            .get(&FontFamily::Name(FONT_FAMILY_MICRO.into()))
+            .expect("micro family");
+        assert_eq!(micro.first().map(String::as_str), Some(FONT_KEY_SYMBOLS));
+        assert_eq!(micro.get(1).map(String::as_str), Some(FONT_KEY_SANS));
 
         let mono = defs
             .families
             .get(&FontFamily::Monospace)
             .expect("monospace family");
         assert_eq!(mono.first().map(String::as_str), Some(FONT_KEY_SYMBOLS));
-        assert_eq!(mono.get(1).map(String::as_str), Some("Hack"));
-        assert_eq!(mono.get(2).map(String::as_str), Some(FONT_KEY_SANS));
+        assert_eq!(mono.get(1).map(String::as_str), Some(FONT_KEY_MONO));
+        assert_eq!(mono.get(2).map(String::as_str), Some("Hack"));
+        assert_eq!(mono.get(3).map(String::as_str), Some(FONT_KEY_SANS));
     }
 
     #[tokio::test]
@@ -436,10 +635,35 @@ mod tests {
         let sym_v1 = build_synthetic_sfnt();
         let mut sym_v2 = build_synthetic_sfnt();
         *sym_v2.last_mut().expect("non-empty") = 0x42;
+        let mut sans_v1 = build_synthetic_sfnt();
+        *sans_v1.last_mut().expect("non-empty") = 0x11;
+        let mut cond_reg_v1 = build_synthetic_sfnt();
+        *cond_reg_v1.last_mut().expect("non-empty") = 0x22;
+        let mut cond_light_v1 = build_synthetic_sfnt();
+        *cond_light_v1.last_mut().expect("non-empty") = 0x33;
+        let mut mono_v1 = build_synthetic_sfnt();
+        *mono_v1.last_mut().expect("non-empty") = 0x44;
+
         let sha_v1 = sha256_hex(&sym_v1);
         let sha_v2 = sha256_hex(&sym_v2);
-        let ver_v1 = compute_bundle_version(&sym_v1, None);
-        let ver_v2 = compute_bundle_version(&sym_v2, None);
+        let sha_sans = sha256_hex(&sans_v1);
+        let sha_reg = sha256_hex(&cond_reg_v1);
+        let sha_light = sha256_hex(&cond_light_v1);
+        let sha_mono = sha256_hex(&mono_v1);
+        let ver_v1 = compute_bundle_version(
+            &sym_v1,
+            Some(&sans_v1),
+            Some(&cond_reg_v1),
+            Some(&cond_light_v1),
+            Some(&mono_v1),
+        );
+        let ver_v2 = compute_bundle_version(
+            &sym_v2,
+            Some(&sans_v1),
+            Some(&cond_reg_v1),
+            Some(&cond_light_v1),
+            Some(&mono_v1),
+        );
 
         let version_flag = Arc::new(AtomicU64::new(1));
         let download_count = Arc::new(AtomicU64::new(0));
@@ -450,12 +674,16 @@ mod tests {
         let srv_dl = download_count.clone();
         let srv_sym1 = sym_v1.clone();
         let srv_sym2 = sym_v2.clone();
+        let srv_sans = sans_v1.clone();
+        let srv_reg = cond_reg_v1.clone();
+        let srv_light = cond_light_v1.clone();
+        let srv_mono = mono_v1.clone();
         let srv_sha1 = sha_v1.clone();
         let srv_sha2 = sha_v2.clone();
         let srv_ver1 = ver_v1.clone();
         let srv_ver2 = ver_v2.clone();
         let server = tokio::spawn(async move {
-            for _ in 0..6 {
+            for _ in 0..16 {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
@@ -477,22 +705,33 @@ mod tests {
                 };
                 if path_part == "/api/overlay/v1/fonts/manifest" {
                     let body = format!(
-                        r#"{{"ok":true,"version":"{ver}","fonts":[{{"id":"symbols","file":"symbols_skyquake.ttf","sha256":"{sha}","size":{}}}]}}"#,
-                        payload.len()
+                        r#"{{"ok":true,"version":"{ver}","fonts":[{{"id":"symbols","file":"symbols_skyquake.ttf","sha256":"{sha}","size":{sym_len}}},{{"id":"sans","file":"pt_sans-web-regular-reducedheight.ttf","sha256":"{sha_sans}","size":{sans_len}}},{{"id":"condensed_regular","file":"firasanscondensed-regular.ttf","sha256":"{sha_reg}","size":{reg_len}}},{{"id":"condensed_light","file":"firasanscondensed-light.ttf","sha256":"{sha_light}","size":{light_len}}},{{"id":"mono","file":"jetbrains-mono-nl-regular.ttf","sha256":"{sha_mono}","size":{mono_len}}}]}}"#,
+                        sym_len = payload.len(),
+                        sans_len = srv_sans.len(),
+                        reg_len = srv_reg.len(),
+                        light_len = srv_light.len(),
+                        mono_len = srv_mono.len(),
                     );
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = sock.write_all(resp.as_bytes()).await;
-                } else if path_part == "/api/overlay/v1/fonts/symbols" {
+                } else if let Some(font_bytes) = match path_part {
+                    "/api/overlay/v1/fonts/symbols" => Some(payload.as_slice()),
+                    "/api/overlay/v1/fonts/sans" => Some(srv_sans.as_slice()),
+                    "/api/overlay/v1/fonts/condensed_regular" => Some(srv_reg.as_slice()),
+                    "/api/overlay/v1/fonts/condensed_light" => Some(srv_light.as_slice()),
+                    "/api/overlay/v1/fonts/mono" => Some(srv_mono.as_slice()),
+                    _ => None,
+                } {
                     srv_dl.fetch_add(1, Ordering::AcqRel);
                     let hdr = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: font/ttf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        payload.len()
+                        font_bytes.len()
                     );
                     let _ = sock.write_all(hdr.as_bytes()).await;
-                    let _ = sock.write_all(payload).await;
+                    let _ = sock.write_all(font_bytes).await;
                 } else {
                     let _ = sock
                         .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -514,30 +753,50 @@ mod tests {
             .expect("sync v1")
             .expect("v1 fonts");
         assert_eq!(loaded1.symbols, sym_v1);
+        assert_eq!(loaded1.sans.as_deref(), Some(sans_v1.as_slice()));
+        assert_eq!(
+            loaded1.condensed_regular.as_deref(),
+            Some(cond_reg_v1.as_slice())
+        );
+        assert_eq!(
+            loaded1.condensed_light.as_deref(),
+            Some(cond_light_v1.as_slice())
+        );
+        assert_eq!(loaded1.mono.as_deref(), Some(mono_v1.as_slice()));
         assert_eq!(loaded1.version.as_deref(), Some(ver_v1.as_str()));
-        assert_eq!(download_count.load(Ordering::Acquire), 1);
+        assert_eq!(download_count.load(Ordering::Acquire), 5);
         publish_fonts(loaded1);
 
-        // Second sync with unchanged server hash skips downloading the TTF.
+        // Second sync with unchanged server hashes skips downloading all 5 TTFs.
         let skipped = sync_fonts_from_server_into(&base_url, &tmp_dir)
             .await
             .expect("sync v1 repeat");
         assert!(skipped.is_none());
-        assert_eq!(download_count.load(Ordering::Acquire), 1);
+        assert_eq!(download_count.load(Ordering::Acquire), 5);
 
-        // Server updates font after War Thunder patch -> overlay downloads and publishes v2.
+        // Server updates symbols font after War Thunder patch -> overlay downloads only symbols v2.
         version_flag.store(2, Ordering::Release);
         let loaded2 = sync_fonts_from_server_into(&base_url, &tmp_dir)
             .await
             .expect("sync v2")
             .expect("v2 fonts");
         assert_eq!(loaded2.symbols, sym_v2);
+        assert_eq!(
+            loaded2.condensed_regular.as_deref(),
+            Some(cond_reg_v1.as_slice())
+        );
+        assert_eq!(loaded2.mono.as_deref(), Some(mono_v1.as_slice()));
         assert_eq!(loaded2.version.as_deref(), Some(ver_v2.as_str()));
-        assert_eq!(download_count.load(Ordering::Acquire), 2);
+        assert_eq!(download_count.load(Ordering::Acquire), 6);
 
-        // Cached directory reloads v2 synchronously on next startup.
+        // Cached directory reloads v2 synchronously on next startup with all 5 fonts.
         let cached = load_fonts_from_dir(&tmp_dir).expect("cached v2");
         assert_eq!(cached.symbols, sym_v2);
+        assert_eq!(
+            cached.condensed_regular.as_deref(),
+            Some(cond_reg_v1.as_slice())
+        );
+        assert_eq!(cached.mono.as_deref(), Some(mono_v1.as_slice()));
 
         server.abort();
         let _ = fs::remove_file(&cfg_path);
@@ -593,9 +852,13 @@ mod tests {
     fn bundle_version_hash_matches_wtbot_server_formula() {
         let sym = b"symbols-bytes";
         let sans = b"sans-bytes";
-        let ver = compute_bundle_version(sym, Some(sans));
+        let cr = b"cond-reg-bytes";
+        let cl = b"cond-light-bytes";
+        let mono = b"mono-bytes";
+        let ver = compute_bundle_version(sym, Some(sans), Some(cr), Some(cl), Some(mono));
         assert_eq!(ver.len(), 16);
-        let ver_changed = compute_bundle_version(b"symbols-v2", Some(sans));
+        let ver_changed =
+            compute_bundle_version(b"symbols-v2", Some(sans), Some(cr), Some(cl), Some(mono));
         assert_ne!(ver, ver_changed);
     }
 }

@@ -155,11 +155,11 @@ pub struct HudLayoutPreset {
 impl Default for HudLayoutPreset {
     fn default() -> Self {
         Self {
-            hud_pos: [18.0, 18.0],
-            force_bar_pos: [580.0, 14.0],
-            scout_pos: [18.0, 260.0],
-            squad_pos: [18.0, 620.0],
-            toast_pos: [1340.0, 18.0],
+            hud_pos: [18.0, 56.0],
+            force_bar_pos: [700.0, 62.0],
+            scout_pos: [18.0, 352.0],
+            squad_pos: [18.0, 668.0],
+            toast_pos: [1530.0, 56.0],
         }
     }
 }
@@ -209,11 +209,11 @@ impl Default for OverlaySection {
             ui_scale: 1.0,
             opacity: 0.78,
             hud_pos: [18.0, 56.0],
-            force_bar_pos: [580.0, 56.0],
-            scout_pos: [18.0, 260.0],
-            squad_pos: [18.0, 620.0],
-            toast_pos: [1340.0, 56.0],
-            hangar_pos: [390.0, 260.0],
+            force_bar_pos: [700.0, 62.0],
+            scout_pos: [18.0, 352.0],
+            squad_pos: [18.0, 668.0],
+            toast_pos: [1530.0, 56.0],
+            hangar_pos: [390.0, 200.0],
             per_vehicle_presets: false,
             air_preset: None,
             heli_preset: None,

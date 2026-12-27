@@ -11,13 +11,14 @@ pub(crate) mod scout_panel;
 pub(crate) mod squad_panel;
 pub(crate) mod tactical_toast;
 pub(crate) mod theme;
+pub(crate) mod wt_widgets;
 
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
-use egui::{Color32, RichText, ViewportId};
+use egui::{Stroke, ViewportId};
 use egui_wgpu::ScreenDescriptor;
 use overlay_core::config::{ClientConfig, ConfigStore, HudLayoutPreset, OverlaySection};
 use overlay_core::state::AppSnapshot;
@@ -27,7 +28,14 @@ use crate::platform::InteractiveRect;
 use commander_bar::CommanderBarState;
 use edit_mode::{SettingsTab, UiAction};
 use minimap_panel::MiniMapState;
-use theme::{COLOR_ACCENT, COLOR_DANGER, COLOR_MUTED, COLOR_OK, panel_frame, tab_button};
+use theme::{
+    BG_HEADER, BG_OBSIDIAN, BORDER_PANEL, COLOR_DANGER, COLOR_GOLD, COLOR_MUTED, COLOR_OK,
+    COLOR_TEXT_BRIGHT, panel_frame, rt_accent, rt_micro,
+};
+use wt_widgets::{
+    WtButtonTone, paint_panel_chrome, paint_status_diamond, wt_keycap_badge, wt_small_button,
+    wt_tab_button,
+};
 
 /// Active tab inside the dark `--windowed` companion workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -187,6 +195,7 @@ impl OverlayRenderer {
             egui_ctx.set_fonts(fonts.build_egui_font_definitions());
             font_snap.generation
         } else {
+            egui_ctx.set_fonts(crate::wt_fonts::default_egui_font_definitions());
             0
         };
         egui_ctx.set_zoom_factor(initial_ui_scale.clamp(0.75, 2.0));
@@ -460,9 +469,9 @@ impl OverlayRenderer {
 
         let clear_color = if self.windowed_mode {
             wgpu::Color {
-                r: 0.043,
-                g: 0.059,
-                b: 0.094,
+                r: 0.063,
+                g: 0.082,
+                b: 0.106,
                 a: 1.0,
             }
         } else {
@@ -509,167 +518,187 @@ fn render_windowed_workspace(
     commander_bar: &mut CommanderBarState,
     result: &mut FrameResult,
 ) {
-    let dark_panel = egui::Frame::new()
-        .fill(Color32::from_rgb(13, 18, 28))
+    let top_bar_frame = egui::Frame::new()
+        .fill(BG_HEADER)
+        .stroke(Stroke::new(1.0_f32, BORDER_PANEL))
+        .inner_margin(egui::Margin::symmetric(12, 6));
+    let body_frame = egui::Frame::new()
+        .fill(BG_OBSIDIAN)
         .inner_margin(egui::Margin::symmetric(10, 8));
 
     egui::TopBottomPanel::top("windowed_top_bar")
-        .frame(dark_panel)
+        .frame(top_bar_frame)
         .show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("wtbot-overlay")
-                        .color(COLOR_ACCENT)
-                        .strong()
-                        .size(14.0),
-                );
-                ui.separator();
+                ui.spacing_mut().item_spacing.x = 6.0;
+                paint_status_diamond(ui, COLOR_GOLD);
+                ui.label(rt_accent("WTBOT COMMAND", 13.5, COLOR_TEXT_BRIGHT));
+                ui.add_space(4.0);
 
-                if tab_button(
+                if wt_tab_button(
                     ui,
                     tabs.workspace_tab == WorkspaceTab::Battle,
-                    "Battle",
+                    "BATTLE",
                     snap.in_battle.then_some(COLOR_OK),
                 ) {
                     tabs.workspace_tab = WorkspaceTab::Battle;
                 }
-                if tab_button(
+                if wt_tab_button(
                     ui,
                     tabs.workspace_tab == WorkspaceTab::HangarSetup,
-                    "Hangar & Setup",
+                    "HANGAR & SETUP",
                     None,
                 ) {
                     tabs.workspace_tab = WorkspaceTab::HangarSetup;
                 }
-                if tab_button(
+                if wt_tab_button(
                     ui,
                     tabs.workspace_tab == WorkspaceTab::TelemetryLog,
-                    "Telemetry & Feed",
+                    "TELEMETRY & FEED",
                     None,
                 ) {
                     tabs.workspace_tab = WorkspaceTab::TelemetryLog;
                 }
 
-                ui.separator();
-                force_bar::render_force_bar_contents(ui, snap);
-
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
                     let settings_lbl = if snap.edit_mode {
-                        "Hide Settings"
+                        "Close Options"
                     } else {
-                        "Settings"
+                        "Options"
                     };
-                    if ui.button(settings_lbl).clicked() {
+                    let settings_tone = if snap.edit_mode {
+                        WtButtonTone::PrimaryGold
+                    } else {
+                        WtButtonTone::Standard
+                    };
+                    if wt_small_button(ui, settings_lbl, settings_tone).clicked() {
                         result.actions.push(UiAction::ToggleEditMode);
                     }
                     if let Some(ver) = &snap.available_update_version {
                         let upd_lbl = if snap.in_battle {
-                            format!("v{ver} (in hangar)")
+                            format!("v{ver} (hangar)")
                         } else if snap.update_required {
                             format!("Update Required: v{ver}")
                         } else {
                             format!("Update v{ver}")
                         };
-                        let upd_col = if snap.update_required {
-                            COLOR_DANGER
+                        let tone = if snap.update_required {
+                            WtButtonTone::DangerCrimson
                         } else {
-                            COLOR_ACCENT
+                            WtButtonTone::PrimaryGold
                         };
-                        if ui
-                            .add_enabled(
-                                !snap.in_battle,
-                                egui::Button::new(RichText::new(upd_lbl).color(upd_col)),
-                            )
+                        if wt_widgets::wt_button_enabled(ui, !snap.in_battle, &upd_lbl, tone)
                             .clicked()
                         {
                             result.actions.push(UiAction::ApplyUpdate);
                         }
                     }
-                    let mute_lbl = if snap.audio_muted {
-                        "Audio: MUTED"
+                    let (mute_lbl, mute_tone) = if snap.audio_muted {
+                        ("Audio: MUTED", WtButtonTone::DangerCrimson)
                     } else if cfg.audio.enabled {
-                        "Audio: ON"
+                        ("Audio: ON", WtButtonTone::Standard)
                     } else {
-                        "Audio: OFF"
+                        ("Audio: OFF", WtButtonTone::Standard)
                     };
-                    let mute_col = if snap.audio_muted {
-                        COLOR_DANGER
-                    } else if cfg.audio.enabled {
-                        COLOR_OK
-                    } else {
-                        COLOR_MUTED
-                    };
-                    if ui.button(RichText::new(mute_lbl).color(mute_col)).clicked() {
+                    if wt_small_button(ui, mute_lbl, mute_tone).clicked() {
                         result.actions.push(UiAction::ToggleAudioMute);
                     }
                 });
+            });
+            wt_widgets::wt_divider(ui);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                force_bar::render_force_bar_contents(ui, snap);
             });
             commander_bar.render(ui, snap, &mut result.actions);
         });
 
     egui::CentralPanel::default()
-        .frame(dark_panel)
+        .frame(body_frame)
         .show(ctx, |ui| match tabs.workspace_tab {
             WorkspaceTab::Battle => {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.columns(2, |cols| {
                         cols[0].vertical(|ui| {
-                            panel_frame(0.92).show(ui, |ui| {
+                            let r = panel_frame(0.95).show(ui, |ui| {
                                 minimap.render(ui, snap, cfg);
                             });
+                            paint_panel_chrome(ui.painter(), r.response.rect, None, false, None);
                             ui.add_space(8.0);
-                            panel_frame(0.92).show(ui, |ui| {
-                                squad_panel::render_squad_panel_contents(ui, snap);
+                            let r = panel_frame(0.95).show(ui, |ui| {
+                                squad_panel::render_squad_panel_contents(ui, snap, 0.95);
                             });
+                            paint_panel_chrome(
+                                ui.painter(),
+                                r.response.rect,
+                                Some(theme::COLOR_SQUAD),
+                                false,
+                                None,
+                            );
                         });
                         cols[1].vertical(|ui| {
-                            panel_frame(0.92).show(ui, |ui| {
+                            let r = panel_frame(0.95).show(ui, |ui| {
                                 scout_panel::render_scout_panel_contents(ui, snap, cfg);
                             });
+                            paint_panel_chrome(
+                                ui.painter(),
+                                r.response.rect,
+                                Some(theme::COLOR_ENEMY),
+                                false,
+                                None,
+                            );
                             ui.add_space(8.0);
-                            tactical_toast::render_tactical_toast_contents(ui, snap, 0.94, true);
+                            tactical_toast::render_tactical_toast_contents(ui, snap, 0.95, true);
                         });
                     });
                 });
             }
             WorkspaceTab::HangarSetup => {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    panel_frame(0.92).show(ui, |ui| {
+                    let r = panel_frame(0.95).show(ui, |ui| {
                         hangar_panel::render_hangar_panel_contents(
                             ui,
                             snap,
                             &mut result.actions,
                             true,
+                            0.95,
                         );
                     });
+                    paint_panel_chrome(
+                        ui.painter(),
+                        r.response.rect,
+                        Some(COLOR_GOLD),
+                        false,
+                        None,
+                    );
                 });
             }
             WorkspaceTab::TelemetryLog => {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.columns(2, |cols| {
-                        panel_frame(0.92).show(&mut cols[0], |ui| {
+                        let r0 = panel_frame(0.95).show(&mut cols[0], |ui| {
                             hud_wtrti::render_hud_contents(ui, snap, cfg);
                         });
-                        panel_frame(0.92).show(&mut cols[1], |ui| {
-                            ui.label(
-                                RichText::new("BATTLE FEED (/hudmsg)")
-                                    .color(COLOR_ACCENT)
-                                    .strong()
-                                    .size(11.5),
-                            );
-                            ui.add_space(4.0);
+                        paint_panel_chrome(cols[0].painter(), r0.response.rect, None, false, None);
+                        let r1 = panel_frame(0.95).show(&mut cols[1], |ui| {
+                            wt_widgets::wt_section_header(ui, "BATTLE FEED (/hudmsg)");
                             if snap.recent_hud_lines.is_empty() {
-                                ui.label(
-                                    RichText::new("No kill-feed / battle messages yet.")
-                                        .color(COLOR_MUTED)
-                                        .size(11.0),
-                                );
+                                ui.label(rt_micro(
+                                    "No kill-feed / battle messages yet.",
+                                    10.5,
+                                    COLOR_MUTED,
+                                ));
                             } else {
                                 for line in &snap.recent_hud_lines {
-                                    ui.add(egui::Label::new(RichText::new(line).size(11.0)).wrap());
+                                    ui.add(
+                                        egui::Label::new(rt_micro(line, 10.5, theme::COLOR_TEXT))
+                                            .wrap(),
+                                    );
                                 }
                             }
                         });
+                        paint_panel_chrome(cols[1].painter(), r1.response.rect, None, false, None);
                     });
                 });
             }
@@ -754,22 +783,29 @@ fn render_transparent_overlay(
         && let Some(ver) = &snap.available_update_version
     {
         let text = if snap.update_required {
-            format!("Required update v{ver} ready — press Alt+O -> Updates")
+            format!("Required update v{ver} ready — press")
         } else {
-            format!("Update v{ver} available — press Alt+O -> Updates")
+            format!("Update v{ver} available — press")
         };
         let color = if snap.update_required {
             COLOR_DANGER
         } else {
-            COLOR_ACCENT
+            COLOR_GOLD
         };
         egui::Area::new(egui::Id::new("update_notice_banner"))
             .anchor(egui::Align2::CENTER_TOP, [0.0, 12.0])
             .interactable(false)
             .show(ctx, |ui| {
-                panel_frame(cfg.overlay.opacity.max(0.82)).show(ui, |ui| {
-                    ui.label(RichText::new(text).color(color).strong().size(12.0));
+                let r = panel_frame(cfg.overlay.opacity.max(0.86)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.label(rt_accent(text, 11.5, color));
+                        wt_keycap_badge(ui, "Alt+O", true, color);
+                        wt_widgets::paint_right_chevron(ui, COLOR_MUTED);
+                        ui.label(rt_micro("Updates", 10.5, COLOR_MUTED));
+                    });
                 });
+                paint_panel_chrome(ui.painter(), r.response.rect, Some(color), false, None);
             });
     }
     if let Some(r) = edit_mode::render_edit_mode(
@@ -885,6 +921,1106 @@ fn block_on_simple<F: std::future::Future>(future: F) -> F::Output {
         match future.as_mut().poll(&mut cx) {
             Poll::Ready(val) => return val,
             Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use overlay_core::permissions::Permissions;
+    use overlay_core::protocol::{
+        AirLoadoutRoleView, AllyStatus, ClanmateRadarEntry, CommanderActionKind, EnemyLiveStatus,
+        EnemyPlayerForecast, EnemySquadronInfo, HangarChecklistIssue, HangarChecklistView,
+        MemberSessionInfo, NormalizedMapPos, OpeningCircle, OpeningPositionSummary,
+        OverlayBattleAllySummary, OverlayBattleStateView, OverlayCaptureZoneView,
+        OverlayCommanderPingView, OverlayEnemyLiveView, OverlayPostBattleDebriefView,
+        OverlayScoutView, OverlaySetupHintSeat, OverlaySetupHintsView, PredictedVehicle,
+        QueueDensityView, ScoutState, SetupSummary, TacticalAdviceView, TacticalCallout,
+        TacticalGate, TacticalRecommendation, TacticalSeverity, VehicleClass, WtAccountStatus,
+        ZoneOwner,
+    };
+    use overlay_core::state::ConnectionState;
+    use overlay_core::wt8111::{CaptureZoneSide, LocalCaptureZone, LocalVehicleTelemetry};
+    use std::collections::HashMap;
+
+    #[allow(clippy::field_reassign_with_default)]
+    fn rich_battle_snapshot(edit_mode: bool, in_battle: bool) -> AppSnapshot {
+        let mut snap = AppSnapshot::default();
+        snap.wt_connected = true;
+        snap.wt_fonts_loaded = true;
+        snap.in_battle = in_battle;
+        snap.edit_mode = edit_mode;
+        snap.connection = ConnectionState::Connected;
+        snap.active_monitor_name = Some("DP-1".to_owned());
+        snap.wt_monitor_name = Some("DP-1".to_owned());
+        snap.member = Some(MemberSessionInfo {
+            discord_user_id: "1".to_owned(),
+            display_name: "Eternal man".to_owned(),
+            clan_tag: "WLILY".to_owned(),
+            wt_account: Some(WtAccountStatus {
+                wt_user_id: "1001".to_owned(),
+                nick: "Eternal man".to_owned(),
+                in_roster: true,
+                roster_role: Some("commander".to_owned()),
+                verified_via: Some("irc".to_owned()),
+            }),
+            permissions: Permissions::from_bits(u32::MAX),
+            access_blocked_reason: None,
+        });
+        snap.telemetry = LocalVehicleTelemetry {
+            valid: in_battle,
+            army: Some("air".to_owned()),
+            vehicle_name: Some("Su-30SM".to_owned()),
+            vehicle_type: Some("su_30sm".to_owned()),
+            ias_kmh: Some(892.0),
+            tas_kmh: Some(1040.0),
+            mach: Some(0.89),
+            altitude_m: Some(3420.0),
+            climb_ms: Some(24.0),
+            specific_excess_power_ms: Some(31.0),
+            g_load: Some(6.4),
+            throttle_pct: Some(108.0),
+            water_temp_c: Some(98.0),
+            oil_temp_c: Some(107.0),
+            fuel_kg: Some(1420.0),
+            max_fuel_kg: Some(3800.0),
+            fuel_remaining_sec: Some(492.0),
+            compass_deg: Some(284.0),
+            map_pos: Some(NormalizedMapPos { x: 0.34, y: 0.62 }),
+            ..LocalVehicleTelemetry::default()
+        };
+        snap.capture_zones = vec![
+            LocalCaptureZone {
+                zone_id: Some(1),
+                label: Some("A".to_owned()),
+                label_code: Some(65),
+                color: "#174DFF".to_owned(),
+                color_rgb: Some([23, 77, 255]),
+                side: CaptureZoneSide::Friendly,
+                blink: 0,
+                capture_progress: 1.0,
+                capturing_side: CaptureZoneSide::Friendly,
+                x: 0.28,
+                y: 0.44,
+            },
+            LocalCaptureZone {
+                zone_id: Some(2),
+                label: Some("B".to_owned()),
+                label_code: Some(66),
+                color: "#fa0C00".to_owned(),
+                color_rgb: Some([250, 12, 0]),
+                side: CaptureZoneSide::Enemy,
+                blink: 1,
+                capture_progress: 0.62,
+                capturing_side: CaptureZoneSide::Enemy,
+                x: 0.50,
+                y: 0.50,
+            },
+            LocalCaptureZone {
+                zone_id: Some(3),
+                label: Some("C".to_owned()),
+                label_code: Some(67),
+                color: "#ffFFFA".to_owned(),
+                color_rgb: Some([255, 255, 250]),
+                side: CaptureZoneSide::Unknown,
+                blink: 0,
+                capture_progress: 0.0,
+                capturing_side: CaptureZoneSide::Unknown,
+                x: 0.72,
+                y: 0.56,
+            },
+        ];
+        snap.battle_state = Some(OverlayBattleStateView {
+            match_key: Some("m1".to_owned()),
+            battle_elapsed_sec: 258,
+            zones: vec![
+                OverlayCaptureZoneView {
+                    zone_key: "A".to_owned(),
+                    label: Some("A".to_owned()),
+                    owner: ZoneOwner::Friendly,
+                    contested: false,
+                    capture_progress: 1.0,
+                    capturing_side: CaptureZoneSide::Friendly,
+                    owned_elapsed_sec: Some(94),
+                    contested_elapsed_sec: None,
+                    attributed_capturer_nick: None,
+                    attribution_tier: None,
+                },
+                OverlayCaptureZoneView {
+                    zone_key: "B".to_owned(),
+                    label: Some("B".to_owned()),
+                    owner: ZoneOwner::Enemy,
+                    contested: true,
+                    capture_progress: 0.62,
+                    capturing_side: CaptureZoneSide::Enemy,
+                    owned_elapsed_sec: None,
+                    contested_elapsed_sec: Some(14),
+                    attributed_capturer_nick: None,
+                    attribution_tier: None,
+                },
+                OverlayCaptureZoneView {
+                    zone_key: "C".to_owned(),
+                    label: Some("C".to_owned()),
+                    owner: ZoneOwner::Neutral,
+                    contested: false,
+                    capture_progress: 0.0,
+                    capturing_side: CaptureZoneSide::Unknown,
+                    owned_elapsed_sec: None,
+                    contested_elapsed_sec: None,
+                    attributed_capturer_nick: None,
+                    attribution_tier: None,
+                },
+            ],
+            enemies: vec![
+                OverlayEnemyLiveView {
+                    row: 1,
+                    user_id: "e1".to_owned(),
+                    nick: "Valkyrie_Ace".to_owned(),
+                    status: EnemyLiveStatus::Alive,
+                    crit_elapsed_sec: None,
+                    confirmed_vehicle_id: Some("f_15e".to_owned()),
+                    confirmed_vehicle_name: Some("F-15E".to_owned()),
+                    ground_only: false,
+                    captures: 0,
+                    air_kills: 1,
+                    ground_kills: 0,
+                    assists: 0,
+                    deaths: 0,
+                },
+                OverlayEnemyLiveView {
+                    row: 2,
+                    user_id: "e2".to_owned(),
+                    nick: "IronWolf_99".to_owned(),
+                    status: EnemyLiveStatus::Crit,
+                    crit_elapsed_sec: Some(18),
+                    confirmed_vehicle_id: None,
+                    confirmed_vehicle_name: None,
+                    ground_only: false,
+                    captures: 0,
+                    air_kills: 0,
+                    ground_kills: 0,
+                    assists: 0,
+                    deaths: 0,
+                },
+                OverlayEnemyLiveView {
+                    row: 3,
+                    user_id: "e3".to_owned(),
+                    nick: "SturmPanzer".to_owned(),
+                    status: EnemyLiveStatus::Dead,
+                    crit_elapsed_sec: None,
+                    confirmed_vehicle_id: Some("leopard_2a7v".to_owned()),
+                    confirmed_vehicle_name: Some("Leopard 2A7V".to_owned()),
+                    ground_only: true,
+                    captures: 0,
+                    air_kills: 0,
+                    ground_kills: 0,
+                    assists: 0,
+                    deaths: 1,
+                },
+                OverlayEnemyLiveView {
+                    row: 4,
+                    user_id: "e4".to_owned(),
+                    nick: "SkyWatch".to_owned(),
+                    status: EnemyLiveStatus::Unspawned,
+                    crit_elapsed_sec: None,
+                    confirmed_vehicle_id: None,
+                    confirmed_vehicle_name: None,
+                    ground_only: false,
+                    captures: 0,
+                    air_kills: 0,
+                    ground_kills: 0,
+                    assists: 0,
+                    deaths: 0,
+                },
+            ],
+            ally_summary: OverlayBattleAllySummary {
+                connected_count: 8,
+                spawned_count: 7,
+                unspawned_count: 1,
+                alive_count: 6,
+                dead_count: 1,
+                alive_spaa_count: 1,
+                alive_air_count: 2,
+            },
+            wants_flags_refresh: false,
+            wants_flags_refresh_reason: None,
+            enemy_flags_read: 8,
+            recent_events: Vec::new(),
+        });
+        snap.scout_state = ScoutState::Ready;
+        snap.scout_view = Some(OverlayScoutView {
+            revision: 4,
+            br_cap: Some(12.7),
+            map_level: Some("Seversk-13".to_owned()),
+            enemy_squadron: Some(EnemySquadronInfo {
+                tag: "NASHI".to_owned(),
+                rating: Some(24850),
+                place: Some(7),
+            }),
+            enemy_flags: vec!["USA".to_owned(), "GER".to_owned(), "USSR".to_owned()],
+            setup_summary: Some(SetupSummary {
+                air: 3.1,
+                spaa: 1.2,
+                tank: 3.7,
+                last_had_air: true,
+            }),
+            players: vec![
+                EnemyPlayerForecast {
+                    row: 1,
+                    user_id: "e1".to_owned(),
+                    nick: "Valkyrie_Ace".to_owned(),
+                    probable_fake_name: None,
+                    confirmed_vehicle: Some(PredictedVehicle {
+                        id: "f_15e".to_owned(),
+                        name: "F-15E".to_owned(),
+                        cls: VehicleClass::Fighter,
+                        br: Some(12.7),
+                        chance: 1.0,
+                    }),
+                    class_chances: HashMap::new(),
+                    top_vehicles: Vec::new(),
+                    tags: Vec::new(),
+                    entropy_bits: None,
+                    hangar_age_sec: None,
+                    air_role_probs: HashMap::new(),
+                    top_air_role: Some("CAS".to_owned()),
+                    top_ordnance_summary: Some("AGM".to_owned()),
+                    threat_badges: vec!["ACE".to_owned()],
+                    predicted_opening_sector: Some("B2".to_owned()),
+                },
+                EnemyPlayerForecast {
+                    row: 2,
+                    user_id: "e2".to_owned(),
+                    nick: "IronWolf_99".to_owned(),
+                    probable_fake_name: None,
+                    confirmed_vehicle: None,
+                    class_chances: HashMap::new(),
+                    top_vehicles: vec![
+                        PredictedVehicle {
+                            id: "pantsir_s1".to_owned(),
+                            name: "Pantsir-S1".to_owned(),
+                            cls: VehicleClass::Spaa,
+                            br: Some(12.0),
+                            chance: 0.78,
+                        },
+                        PredictedVehicle {
+                            id: "t_80bvm".to_owned(),
+                            name: "T-80BVM".to_owned(),
+                            cls: VehicleClass::Tank,
+                            br: Some(12.0),
+                            chance: 0.18,
+                        },
+                    ],
+                    tags: Vec::new(),
+                    entropy_bits: None,
+                    hangar_age_sec: None,
+                    air_role_probs: HashMap::new(),
+                    top_air_role: None,
+                    top_ordnance_summary: None,
+                    threat_badges: Vec::new(),
+                    predicted_opening_sector: Some("E6".to_owned()),
+                },
+                EnemyPlayerForecast {
+                    row: 3,
+                    user_id: "e3".to_owned(),
+                    nick: "SturmPanzer".to_owned(),
+                    probable_fake_name: None,
+                    confirmed_vehicle: Some(PredictedVehicle {
+                        id: "leopard_2a7v".to_owned(),
+                        name: "Leopard 2A7V".to_owned(),
+                        cls: VehicleClass::Tank,
+                        br: Some(12.0),
+                        chance: 1.0,
+                    }),
+                    class_chances: HashMap::new(),
+                    top_vehicles: Vec::new(),
+                    tags: Vec::new(),
+                    entropy_bits: None,
+                    hangar_age_sec: None,
+                    air_role_probs: HashMap::new(),
+                    top_air_role: None,
+                    top_ordnance_summary: None,
+                    threat_badges: Vec::new(),
+                    predicted_opening_sector: Some("D5".to_owned()),
+                },
+                EnemyPlayerForecast {
+                    row: 4,
+                    user_id: "e4".to_owned(),
+                    nick: "SkyWatch".to_owned(),
+                    probable_fake_name: Some("Anon77".to_owned()),
+                    confirmed_vehicle: None,
+                    class_chances: HashMap::new(),
+                    top_vehicles: vec![PredictedVehicle {
+                        id: "ka_52".to_owned(),
+                        name: "Ka-52".to_owned(),
+                        cls: VehicleClass::Helicopter,
+                        br: Some(12.0),
+                        chance: 0.64,
+                    }],
+                    tags: Vec::new(),
+                    entropy_bits: None,
+                    hangar_age_sec: None,
+                    air_role_probs: HashMap::new(),
+                    top_air_role: Some("ATGM".to_owned()),
+                    top_ordnance_summary: None,
+                    threat_badges: Vec::new(),
+                    predicted_opening_sector: Some("G4".to_owned()),
+                },
+            ],
+            unread_count: 0,
+            positions_summary: vec![OpeningPositionSummary {
+                side: "NORTH".to_owned(),
+                sectors: vec!["D5".to_owned(), "E4".to_owned(), "C3".to_owned()],
+                air_approach: Some("NW high".to_owned()),
+                circles: vec![
+                    OpeningCircle {
+                        x: 0.56,
+                        y: 0.36,
+                        radius_norm: 0.08,
+                        probability: 0.72,
+                        at_least_two: 0.41,
+                        label: "E4".to_owned(),
+                    },
+                    OpeningCircle {
+                        x: 0.38,
+                        y: 0.42,
+                        radius_norm: 0.07,
+                        probability: 0.54,
+                        at_least_two: 0.25,
+                        label: "D4".to_owned(),
+                    },
+                ],
+                map_size_meters: Some(1600),
+            }],
+            stat_shark_pending: false,
+            feed_matches: 3,
+            wants_flags_refresh: false,
+        });
+        snap.allies = vec![
+            AllyStatus {
+                display_name: "Eternal man".to_owned(),
+                alive: true,
+                vehicle_type: "air".to_owned(),
+                vehicle_name: Some("Su-30SM".to_owned()),
+                altitude_m: Some(3420.0),
+                ias_kmh: Some(892.0),
+                fuel_pct: Some(37),
+                map_pos: Some(NormalizedMapPos { x: 0.34, y: 0.62 }),
+                in_spawn_screen: false,
+                spawned: Some(true),
+                burns: false,
+                is_repairing: false,
+                damaged_modules: Vec::new(),
+                crew_current: None,
+                crew_total: None,
+            },
+            AllyStatus {
+                display_name: "Horvate".to_owned(),
+                alive: true,
+                vehicle_type: "tank".to_owned(),
+                vehicle_name: Some("T-90M".to_owned()),
+                altitude_m: None,
+                ias_kmh: None,
+                fuel_pct: None,
+                map_pos: Some(NormalizedMapPos { x: 0.44, y: 0.58 }),
+                in_spawn_screen: false,
+                spawned: Some(true),
+                burns: false,
+                is_repairing: true,
+                damaged_modules: vec!["BREECH".to_owned()],
+                crew_current: Some(2),
+                crew_total: Some(3),
+            },
+            AllyStatus {
+                display_name: "Venukbr".to_owned(),
+                alive: true,
+                vehicle_type: "spaa".to_owned(),
+                vehicle_name: Some("Pantsir-S1".to_owned()),
+                altitude_m: None,
+                ias_kmh: None,
+                fuel_pct: None,
+                map_pos: Some(NormalizedMapPos { x: 0.25, y: 0.75 }),
+                in_spawn_screen: false,
+                spawned: Some(true),
+                burns: false,
+                is_repairing: false,
+                damaged_modules: Vec::new(),
+                crew_current: Some(3),
+                crew_total: Some(3),
+            },
+            AllyStatus {
+                display_name: "luntiknelegal".to_owned(),
+                alive: true,
+                vehicle_type: "tank".to_owned(),
+                vehicle_name: None,
+                altitude_m: None,
+                ias_kmh: None,
+                fuel_pct: None,
+                map_pos: None,
+                in_spawn_screen: true,
+                spawned: Some(false),
+                burns: false,
+                is_repairing: false,
+                damaged_modules: Vec::new(),
+                crew_current: None,
+                crew_total: None,
+            },
+            AllyStatus {
+                display_name: "san4oyse".to_owned(),
+                alive: false,
+                vehicle_type: "tank".to_owned(),
+                vehicle_name: Some("Leopard 2A7V".to_owned()),
+                altitude_m: None,
+                ias_kmh: None,
+                fuel_pct: None,
+                map_pos: None,
+                in_spawn_screen: false,
+                spawned: Some(true),
+                burns: false,
+                is_repairing: false,
+                damaged_modules: Vec::new(),
+                crew_current: Some(0),
+                crew_total: Some(4),
+            },
+        ];
+        snap.tactical_advice = Some(TacticalAdviceView {
+            match_key: Some("m1".to_owned()),
+            gate: TacticalGate::D,
+            battle_elapsed_sec: 258,
+            br_cap: Some(12.7),
+            unspawned_ally_count: 1,
+            recommendations: vec![TacticalRecommendation {
+                id: "r1".to_owned(),
+                gate: TacticalGate::C,
+                severity: TacticalSeverity::Action,
+                trigger: "enemy_cas".to_owned(),
+                title: "Release SPAA reserve — enemy F-15E AGM confirmed".to_owned(),
+                detail: "Keep Pantsir radar in TWS sector NW; cover B cap push.".to_owned(),
+                same_nation_slotted_only: true,
+                runway_takeoff_note: false,
+                expires_at_ms: 0,
+            }],
+            callouts: vec![TacticalCallout {
+                id: "c1".to_owned(),
+                kind: "cap_contest".to_owned(),
+                severity: TacticalSeverity::Critical,
+                title: "POINT B CONTESTED — ENEMY PUSH".to_owned(),
+                detail: "2 ground units spotted near D5; smoke & crossfire from A.".to_owned(),
+                created_at_ms: 0,
+                expires_at_ms: 0,
+            }],
+            active_triggers: vec!["enemy_cas".to_owned()],
+        });
+        snap.last_commander_ping = Some(OverlayCommanderPingView {
+            action: CommanderActionKind::Ping,
+            actor_discord_user_id: "1".to_owned(),
+            actor_display_name: "Eternal man".to_owned(),
+            match_key: Some("m1".to_owned()),
+            decision_id: None,
+            sector: Some("D5".to_owned()),
+            note: Some("Focus Pantsir then collapse B".to_owned()),
+            at_ms: 0,
+        });
+        snap.hangar_checklist = Some(HangarChecklistView {
+            max_br: Some(12.7),
+            ready: true,
+            checked_at_ms: 0,
+            issues: vec![HangarChecklistIssue {
+                severity: TacticalSeverity::Action,
+                code: "ordnance".to_owned(),
+                vehicle_id: Some("su_30sm".to_owned()),
+                message: "Verify Kh-38MT preset before queue".to_owned(),
+            }],
+            air_loadout_roles: vec![AirLoadoutRoleView {
+                vehicle_id: "Su-30SM".to_owned(),
+                role: "CAS".to_owned(),
+                badge: "AGM".to_owned(),
+                ordnance_tag: "Kh-38MT".to_owned(),
+            }],
+            queue_density: Some(QueueDensityView {
+                sre_queued: Some(14),
+                cluster: Some("EU/CIS".to_owned()),
+            }),
+            clanmates_online: vec![
+                ClanmateRadarEntry {
+                    nick: "Eternal man".to_owned(),
+                    status: "hangar".to_owned(),
+                    source: "overlay".to_owned(),
+                },
+                ClanmateRadarEntry {
+                    nick: "Horvate".to_owned(),
+                    status: "hangar".to_owned(),
+                    source: "overlay".to_owned(),
+                },
+            ],
+        });
+        snap.setup_hints = Some(OverlaySetupHintsView {
+            decision_id: Some("dec-1".to_owned()),
+            mode: "PSR MAX".to_owned(),
+            max_br: Some(12.7),
+            expected_win_prob: Some(0.684),
+            expected_clan_psr_delta: Some(14.2),
+            seats: vec![
+                OverlaySetupHintSeat {
+                    wt_user_id: Some("1001".to_owned()),
+                    nick: "Eternal man".to_owned(),
+                    role: "CAP".to_owned(),
+                    vehicle_id: Some("su_30sm".to_owned()),
+                    vehicle_name: "Su-30SM".to_owned(),
+                    is_reserve: false,
+                    hangar_state: None,
+                },
+                OverlaySetupHintSeat {
+                    wt_user_id: Some("1002".to_owned()),
+                    nick: "Horvate".to_owned(),
+                    role: "MBT".to_owned(),
+                    vehicle_id: Some("t_90m".to_owned()),
+                    vehicle_name: "T-90M".to_owned(),
+                    is_reserve: false,
+                    hangar_state: None,
+                },
+                OverlaySetupHintSeat {
+                    wt_user_id: Some("1003".to_owned()),
+                    nick: "luntiknelegal".to_owned(),
+                    role: "SPAA".to_owned(),
+                    vehicle_id: Some("pantsir_s1".to_owned()),
+                    vehicle_name: "Pantsir-S1".to_owned(),
+                    is_reserve: true,
+                    hangar_state: None,
+                },
+            ],
+            reslot_hints: Vec::new(),
+            playbook_gate_b: Some("2 CAP high NW, 4 MBT split A/B".to_owned()),
+            playbook_gate_c: Some("Hold Pantsir reserve until first enemy air".to_owned()),
+            nash_mix_summary: Some("60% air-heavy / 40% ground rush".to_owned()),
+            updated_at_ms: 0,
+        });
+        snap.post_battle_debrief = Some(OverlayPostBattleDebriefView {
+            session_id: "598561a2000e9173".to_owned(),
+            battle_summary: "WIN vs [NASHI] · Seversk-13 (+18 PSR)".to_owned(),
+            highlights: vec![
+                "Air superiority secured at 01:45 (3-0 air kills)".to_owned(),
+                "Reserve SPAA denied enemy CAS wave at 03:20".to_owned(),
+            ],
+            replay_timestamp_sec: Some(105),
+            at_ms: 0,
+        });
+        snap
+    }
+
+    #[test]
+    fn renders_all_war_thunder_ui_modes_and_tabs_without_panicking() {
+        let ctx = egui::Context::default();
+        theme::apply_hud_visuals(&ctx);
+        if let Ok(font_dir) = std::env::var("WTBOT_OVERLAY_TEST_FONT_DIR")
+            && let Some(loaded) =
+                crate::wt_fonts::load_fonts_from_dir_for_test(std::path::Path::new(&font_dir))
+        {
+            ctx.set_fonts(loaded.build_egui_font_definitions());
+        } else {
+            ctx.set_fonts(crate::wt_fonts::default_egui_font_definitions());
+        }
+
+        let mut cfg = ClientConfig::default();
+        let mut tabs = UiTabState::default();
+        let mut draft_scale = None;
+        let mut minimap = MiniMapState::new();
+        let mut cmd_bar = CommanderBarState::default();
+
+        // 1. Live Battle transparent overlay
+        let battle_snap = rich_battle_snapshot(false, true);
+        let mut res = FrameResult::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1920.0, 1080.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let out_battle = ctx.run(raw.clone(), |ctx| {
+            render_transparent_overlay(
+                ctx,
+                &battle_snap,
+                &mut cfg,
+                None,
+                &mut tabs.settings_tab,
+                &mut draft_scale,
+                true,
+                &mut res,
+            );
+        });
+        assert_ne!(out_battle.shapes.len(), 0);
+
+        // 2. Edit Mode across all 5 Settings tabs
+        let edit_snap = rich_battle_snapshot(true, true);
+        for tab in [
+            SettingsTab::Overview,
+            SettingsTab::HudLayout,
+            SettingsTab::BattleAudio,
+            SettingsTab::DisplayStartup,
+            SettingsTab::Updates,
+        ] {
+            tabs.settings_tab = tab;
+            let mut edit_res = FrameResult::default();
+            let out = ctx.run(raw.clone(), |ctx| {
+                render_transparent_overlay(
+                    ctx,
+                    &edit_snap,
+                    &mut cfg,
+                    None,
+                    &mut tabs.settings_tab,
+                    &mut draft_scale,
+                    false,
+                    &mut edit_res,
+                );
+            });
+            assert_ne!(out.shapes.len(), 0);
+            assert!(
+                !edit_res.interactive_rects.is_empty(),
+                "edit mode must emit interactive rects for click-through routing"
+            );
+        }
+
+        // 3. Hangar transparent overlay
+        let hangar_snap = rich_battle_snapshot(false, false);
+        let mut hangar_res = FrameResult::default();
+        let out_hangar = ctx.run(raw.clone(), |ctx| {
+            render_transparent_overlay(
+                ctx,
+                &hangar_snap,
+                &mut cfg,
+                None,
+                &mut tabs.settings_tab,
+                &mut draft_scale,
+                true,
+                &mut hangar_res,
+            );
+        });
+        assert_ne!(out_hangar.shapes.len(), 0);
+
+        // 4. Windowed 2nd-monitor Commander Workspace across all 3 tabs
+        for wtab in [
+            WorkspaceTab::Battle,
+            WorkspaceTab::HangarSetup,
+            WorkspaceTab::TelemetryLog,
+        ] {
+            tabs.workspace_tab = wtab;
+            let mut win_res = FrameResult::default();
+            let out = ctx.run(raw.clone(), |ctx| {
+                render_windowed_workspace(
+                    ctx,
+                    &battle_snap,
+                    &mut cfg,
+                    &mut tabs,
+                    &mut draft_scale,
+                    &mut minimap,
+                    &mut cmd_bar,
+                    &mut win_res,
+                );
+            });
+            assert_ne!(out.shapes.len(), 0);
+        }
+
+        // Optional offscreen wgpu PNG visual dump for design audit when requested via env var
+        if let Ok(dump_dir) = std::env::var("WTBOT_OVERLAY_VISUAL_DUMP_DIR") {
+            let dump_path = std::path::Path::new(&dump_dir);
+            let _ = std::fs::create_dir_all(dump_path);
+            render_offscreen_audit_pngs(dump_path, &cfg);
+        }
+    }
+
+    fn render_offscreen_audit_pngs(out_dir: &std::path::Path, cfg_template: &ClientConfig) {
+        struct AuditScenario {
+            filename: &'static str,
+            w: u32,
+            h: u32,
+            edit_mode: bool,
+            in_battle: bool,
+            windowed: bool,
+            settings_tab: SettingsTab,
+            workspace_tab: WorkspaceTab,
+            ground_tank: bool,
+        }
+
+        let instance = wgpu::Instance::default();
+        let Some(adapter) =
+            block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            }))
+            .or_else(|| {
+                block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: None,
+                    force_fallback_adapter: true,
+                }))
+            })
+        else {
+            return;
+        };
+        let Ok((device, queue)) = block_on_simple(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("audit-device"),
+                required_features: wgpu::Features::empty(),
+                required_limits:
+                    wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+            },
+            None,
+        )) else {
+            return;
+        };
+
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
+        let ctx = egui::Context::default();
+        theme::apply_hud_visuals(&ctx);
+        if let Ok(font_dir) = std::env::var("WTBOT_OVERLAY_TEST_FONT_DIR")
+            && let Some(loaded) =
+                crate::wt_fonts::load_fonts_from_dir_for_test(std::path::Path::new(&font_dir))
+        {
+            ctx.set_fonts(loaded.build_egui_font_definitions());
+        } else {
+            ctx.set_fonts(crate::wt_fonts::default_egui_font_definitions());
+        }
+
+        let scenarios = [
+            AuditScenario {
+                filename: "01_battle_hud.png",
+                w: 1920,
+                h: 1080,
+                edit_mode: false,
+                in_battle: true,
+                windowed: false,
+                settings_tab: SettingsTab::Overview,
+                workspace_tab: WorkspaceTab::Battle,
+                ground_tank: false,
+            },
+            AuditScenario {
+                filename: "02_edit_settings.png",
+                w: 1920,
+                h: 1080,
+                edit_mode: true,
+                in_battle: true,
+                windowed: false,
+                settings_tab: SettingsTab::Overview,
+                workspace_tab: WorkspaceTab::Battle,
+                ground_tank: false,
+            },
+            AuditScenario {
+                filename: "02b_edit_hud_layout.png",
+                w: 1920,
+                h: 1080,
+                edit_mode: true,
+                in_battle: true,
+                windowed: false,
+                settings_tab: SettingsTab::HudLayout,
+                workspace_tab: WorkspaceTab::Battle,
+                ground_tank: false,
+            },
+            AuditScenario {
+                filename: "02c_edit_battle_audio.png",
+                w: 1920,
+                h: 1080,
+                edit_mode: true,
+                in_battle: true,
+                windowed: false,
+                settings_tab: SettingsTab::BattleAudio,
+                workspace_tab: WorkspaceTab::Battle,
+                ground_tank: false,
+            },
+            AuditScenario {
+                filename: "02d_edit_display_startup.png",
+                w: 1920,
+                h: 1080,
+                edit_mode: true,
+                in_battle: true,
+                windowed: false,
+                settings_tab: SettingsTab::DisplayStartup,
+                workspace_tab: WorkspaceTab::Battle,
+                ground_tank: false,
+            },
+            AuditScenario {
+                filename: "02e_edit_updates.png",
+                w: 1920,
+                h: 1080,
+                edit_mode: true,
+                in_battle: true,
+                windowed: false,
+                settings_tab: SettingsTab::Updates,
+                workspace_tab: WorkspaceTab::Battle,
+                ground_tank: false,
+            },
+            AuditScenario {
+                filename: "03_hangar_card.png",
+                w: 1440,
+                h: 900,
+                edit_mode: false,
+                in_battle: false,
+                windowed: false,
+                settings_tab: SettingsTab::Overview,
+                workspace_tab: WorkspaceTab::Battle,
+                ground_tank: false,
+            },
+            AuditScenario {
+                filename: "04_windowed_workspace.png",
+                w: 1440,
+                h: 900,
+                edit_mode: false,
+                in_battle: true,
+                windowed: true,
+                settings_tab: SettingsTab::Overview,
+                workspace_tab: WorkspaceTab::Battle,
+                ground_tank: false,
+            },
+            AuditScenario {
+                filename: "04b_windowed_hangar.png",
+                w: 1440,
+                h: 900,
+                edit_mode: false,
+                in_battle: false,
+                windowed: true,
+                settings_tab: SettingsTab::Overview,
+                workspace_tab: WorkspaceTab::HangarSetup,
+                ground_tank: false,
+            },
+            AuditScenario {
+                filename: "04c_windowed_telemetry.png",
+                w: 1440,
+                h: 900,
+                edit_mode: false,
+                in_battle: true,
+                windowed: true,
+                settings_tab: SettingsTab::Overview,
+                workspace_tab: WorkspaceTab::TelemetryLog,
+                ground_tank: true,
+            },
+            AuditScenario {
+                filename: "05_ground_hud.png",
+                w: 1920,
+                h: 1080,
+                edit_mode: false,
+                in_battle: true,
+                windowed: false,
+                settings_tab: SettingsTab::Overview,
+                workspace_tab: WorkspaceTab::Battle,
+                ground_tank: true,
+            },
+        ];
+
+        for sc in scenarios {
+            let (filename, w, h, edit_mode, in_battle, windowed) = (
+                sc.filename,
+                sc.w,
+                sc.h,
+                sc.edit_mode,
+                sc.in_battle,
+                sc.windowed,
+            );
+            let mut cfg = cfg_template.clone();
+            let mut snap = rich_battle_snapshot(edit_mode, in_battle);
+            if !in_battle {
+                snap.battle_state = None;
+                snap.scout_view = None;
+                snap.tactical_advice = None;
+                snap.last_commander_ping = None;
+                snap.allies.clear();
+            }
+            if sc.ground_tank {
+                snap.telemetry.army = Some("tank".to_owned());
+                snap.telemetry.vehicle_type = Some("ussr_t_90m_2020".to_owned());
+                snap.telemetry.vehicle_name = Some("T-90M".to_owned());
+                snap.telemetry.ias_kmh = None;
+                snap.telemetry.mach = None;
+                snap.telemetry.altitude_m = None;
+                snap.telemetry.climb_ms = None;
+                snap.telemetry.specific_excess_power_ms = None;
+                snap.telemetry.g_load = None;
+                snap.telemetry.throttle_pct = None;
+                snap.telemetry.ground_speed_kmh = Some(48.0);
+                snap.telemetry.gear = Some(5);
+                snap.telemetry.cruise_control = Some(3);
+                snap.telemetry.rpm = Some(1980.0);
+                snap.telemetry.crew_current = Some(2);
+                snap.telemetry.crew_total = Some(3);
+                snap.telemetry.first_stage_ammo = Some(14);
+                snap.telemetry.stabilizer = Some(true);
+                snap.telemetry.lws = Some(true);
+                snap.telemetry.ircm = Some(false);
+                snap.telemetry.burns = false;
+                snap.telemetry.is_repairing = true;
+                snap.telemetry.repair_time_sec = Some(14.0);
+                snap.telemetry.damaged_modules = vec!["BREECH".to_owned(), "TRACK".to_owned()];
+            }
+            let mut tabs = UiTabState {
+                settings_tab: sc.settings_tab,
+                workspace_tab: sc.workspace_tab,
+            };
+            let mut draft = None;
+            let mut minimap = MiniMapState::new();
+            let mut cmd = CommanderBarState::default();
+            let mut f_res = FrameResult::default();
+            // Run 3 frames advancing time so egui Area fade-in animations reach 100% settled opacity.
+            let mut last_out = None;
+            for pass in 0..3 {
+                let reset = pass == 0;
+                let raw = egui::RawInput {
+                    time: Some(f64::from(pass) * 0.5),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        #[allow(clippy::cast_precision_loss)]
+                        egui::vec2(w as f32, h as f32),
+                    )),
+                    ..egui::RawInput::default()
+                };
+                let out = ctx.run(raw, |ctx| {
+                    if windowed {
+                        render_windowed_workspace(
+                            ctx,
+                            &snap,
+                            &mut cfg,
+                            &mut tabs,
+                            &mut draft,
+                            &mut minimap,
+                            &mut cmd,
+                            &mut f_res,
+                        );
+                    } else {
+                        render_transparent_overlay(
+                            ctx,
+                            &snap,
+                            &mut cfg,
+                            None,
+                            &mut tabs.settings_tab,
+                            &mut draft,
+                            reset,
+                            &mut f_res,
+                        );
+                    }
+                });
+                for (id, delta) in &out.textures_delta.set {
+                    egui_renderer.update_texture(&device, &queue, *id, delta);
+                }
+                if pass < 2 {
+                    for id in &out.textures_delta.free {
+                        egui_renderer.free_texture(id);
+                    }
+                } else {
+                    last_out = Some(out);
+                }
+            }
+            let Some(out) = last_out else { continue };
+            let clipped = ctx.tessellate(out.shapes, out.pixels_per_point);
+
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("audit-target"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("audit-encoder"),
+            });
+            let screen = ScreenDescriptor {
+                size_in_pixels: [w, h],
+                pixels_per_point: out.pixels_per_point,
+            };
+            egui_renderer.update_buffers(&device, &queue, &mut encoder, &clipped, &screen);
+
+            let clear = if windowed {
+                wgpu::Color {
+                    r: 0.063,
+                    g: 0.082,
+                    b: 0.106,
+                    a: 1.0,
+                }
+            } else {
+                wgpu::Color::TRANSPARENT
+            };
+            {
+                let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("audit-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(clear),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                let mut pass = pass.forget_lifetime();
+                egui_renderer.render(&mut pass, &clipped, &screen);
+            }
+
+            let unpadded_bpr = w * 4;
+            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("audit-readback"),
+                size: u64::from(padded_bpr) * u64::from(h),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded_bpr),
+                        rows_per_image: Some(h),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(std::iter::once(encoder.finish()));
+            for id in &out.textures_delta.free {
+                egui_renderer.free_texture(id);
+            }
+
+            let slice = buf.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            device.poll(wgpu::Maintain::Wait);
+            if rx.recv().ok().and_then(Result::ok).is_some() {
+                let mapped = slice.get_mapped_range();
+                let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+                for row in 0..h as usize {
+                    let start = row * padded_bpr as usize;
+                    rgba.extend_from_slice(&mapped[start..start + unpadded_bpr as usize]);
+                }
+                drop(mapped);
+                buf.unmap();
+                if let Some(img) = image::RgbaImage::from_raw(w, h, rgba) {
+                    let _ = img.save(out_dir.join(filename));
+                }
+            }
         }
     }
 }

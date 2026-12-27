@@ -1,12 +1,13 @@
-//! Always-clickable Commander action bar for `windowed` mode & Edit Mode (`POST /commander/action`).
+//! Always-clickable War Thunder flat Commander action bar for `windowed` mode & Edit Mode
+//! (`POST /commander/action`).
 
-use egui::RichText;
 use overlay_core::permissions::Capability;
 use overlay_core::protocol::CommanderActionKind;
 use overlay_core::state::AppSnapshot;
 
 use super::edit_mode::UiAction;
-use super::theme::{COLOR_ACCENT, COLOR_MUTED};
+use super::theme::{COLOR_GOLD, COLOR_MUTED, rt_accent, rt_micro};
+use super::wt_widgets::{WtButtonTone, paint_status_diamond, wt_small_button};
 
 /// Persistent input state for quick commander sector pings.
 #[derive(Default)]
@@ -29,46 +30,43 @@ impl CommanderBarState {
             return;
         }
 
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("COMMANDER")
-                    .color(COLOR_ACCENT)
-                    .strong()
-                    .size(11.0),
-            );
-            if ui.button("Accept Plan").clicked() {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            paint_status_diamond(ui, COLOR_GOLD);
+            ui.label(rt_accent("COMMANDER", 11.5, COLOR_GOLD));
+            if wt_small_button(ui, "Accept Plan", WtButtonTone::PrimaryGold).clicked() {
                 actions.push(UiAction::CommanderAction {
                     action: CommanderActionKind::AcceptPlan,
                     sector: None,
                     note: None,
                 });
             }
-            if ui.button("Own Plan").clicked() {
+            if wt_small_button(ui, "Own Plan", WtButtonTone::Standard).clicked() {
                 actions.push(UiAction::CommanderAction {
                     action: CommanderActionKind::OwnPlan,
                     sector: None,
                     note: None,
                 });
             }
-            if ui.button("Refresh Scout").clicked() {
+            if wt_small_button(ui, "Refresh Scout", WtButtonTone::Standard).clicked() {
                 actions.push(UiAction::CommanderAction {
                     action: CommanderActionKind::RefreshScout,
                     sector: None,
                     note: None,
                 });
             }
-            ui.separator();
             ui.add(
                 egui::TextEdit::singleline(&mut self.sector)
-                    .hint_text("Sector (e.g. D5)")
-                    .desired_width(82.0),
+                    .hint_text("Sector (D5)")
+                    .desired_width(78.0),
             );
             ui.add(
                 egui::TextEdit::singleline(&mut self.note)
                     .hint_text("Callout note")
-                    .desired_width(140.0),
+                    .desired_width(142.0),
             );
-            if ui.button("Ping").clicked() {
+            if wt_small_button(ui, "Ping", WtButtonTone::PrimaryGold).clicked() {
                 let sector = self.sector.trim().to_owned();
                 let note = self.note.trim().to_owned();
                 actions.push(UiAction::CommanderAction {
@@ -78,7 +76,9 @@ impl CommanderBarState {
                 });
                 self.note.clear();
             }
-            if perms.contains(Capability::ManageRoom) && ui.button("Reset Match").clicked() {
+            if perms.contains(Capability::ManageRoom)
+                && wt_small_button(ui, "Reset Match", WtButtonTone::DangerCrimson).clicked()
+            {
                 actions.push(UiAction::CommanderAction {
                     action: CommanderActionKind::ResetMatch,
                     sector: None,
@@ -87,11 +87,11 @@ impl CommanderBarState {
             }
         });
         if snap.member.is_none() {
-            ui.label(
-                RichText::new("Sign in via Settings to dispatch commander actions.")
-                    .color(COLOR_MUTED)
-                    .size(10.0),
-            );
+            ui.label(rt_micro(
+                "Sign in via Options to dispatch commander actions.",
+                10.0,
+                COLOR_MUTED,
+            ));
         }
     }
 }

@@ -913,7 +913,8 @@ async fn run_coordinator(
     let update_in_flight = Arc::new(AtomicBool::new(false));
     let mut auth_abort: Option<AbortHandle> = None;
 
-    // Background War Thunder font sync: fetches symbols_skyquake.ttf & pt_sans from wtbot
+    // Background War Thunder font sync: fetches the full WT 2.55–2.63 UI font stack
+    // (`symbols_skyquake`, `PT Sans`, `Fira Sans Condensed`, `JetBrains Mono NL`) from wtbot
     // on startup, whenever /me advertises a new fontsVersion after a War Thunder patch,
     // when server_url changes, and periodically every 6 hours while in hangar.
     {
