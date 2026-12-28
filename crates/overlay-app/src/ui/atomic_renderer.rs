@@ -21,12 +21,13 @@ use overlay_core::color_engine::{
     SpatialGradientStop, StyleSpec, TextAlign, interpolate_rgba,
 };
 use overlay_core::config::ClientConfig;
-use overlay_core::formula::{FormulaVars, format_hud_number, format_template};
+use overlay_core::formula::{FormulaVars, format_template};
 use overlay_core::hud_schema::{
     AllyRosterConfig, AllyRosterFilter, BarOrientation, EnemyRosterConfig, EnemyRosterFilter,
     ForceCounterKind, GroupConfig, GroupLayoutMode, HudNode, HudProfile, MetricLayout, NodeContent,
     StackAlign, StatusBadgeKind, WidgetKind,
 };
+use overlay_core::i18n::UiLanguage;
 use overlay_core::permissions::Capability;
 use overlay_core::protocol::{
     AllyStatus, EnemyLiveStatus, EnemySquadronInfo, NormalizedMapPos, OverlayEnemyLiveView,
@@ -107,6 +108,7 @@ pub(crate) fn render_atomic_profile(
     config: &ClientConfig,
     minimap: &mut MiniMapState,
     runtime: &mut AtomicHudRuntime,
+    lang: UiLanguage,
     opts: &AtomicRenderOptions<'_>,
     actions: &mut Vec<UiAction>,
 ) -> FrameHitMap {
@@ -163,7 +165,7 @@ pub(crate) fn render_atomic_profile(
         if !vis_ok {
             continue;
         }
-        if !node_has_visible_content(profile, node, snap, &mut eval_ctx, runtime, opts) {
+        if !node_has_visible_content(profile, node, snap, &mut eval_ctx, runtime, lang, opts) {
             continue;
         }
 
@@ -193,6 +195,7 @@ pub(crate) fn render_atomic_profile(
                     minimap,
                     &mut eval_ctx,
                     runtime,
+                    lang,
                     opts,
                     actions,
                     &mut hit_map,
@@ -244,6 +247,7 @@ fn node_has_visible_content(
     snap: &AppSnapshot,
     eval_ctx: &mut HudEvalContext<'_>,
     runtime: &mut AtomicHudRuntime,
+    lang: UiLanguage,
     opts: &AtomicRenderOptions<'_>,
 ) -> bool {
     if !node.enabled {
@@ -267,7 +271,15 @@ fn node_has_visible_content(
             }
             let children = profile.child_indices(&node.id);
             children.into_iter().any(|ci| {
-                node_has_visible_content(profile, &profile.nodes[ci], snap, eval_ctx, runtime, opts)
+                node_has_visible_content(
+                    profile,
+                    &profile.nodes[ci],
+                    snap,
+                    eval_ctx,
+                    runtime,
+                    lang,
+                    opts,
+                )
             })
         }
         NodeContent::Widget(kind) => {
@@ -277,7 +289,7 @@ fn node_has_visible_content(
             if !node.visibility.hide_when_unavailable {
                 return true;
             }
-            widget_has_live_data(kind, snap, eval_ctx, &mut runtime.formula_cache)
+            widget_has_live_data(kind, snap, eval_ctx, &mut runtime.formula_cache, lang)
         }
     }
 }
@@ -287,6 +299,7 @@ fn widget_has_live_data(
     snap: &AppSnapshot,
     eval_ctx: &HudEvalContext<'_>,
     cache: &mut FormulaCache,
+    lang: UiLanguage,
 ) -> bool {
     let t = &snap.telemetry;
     let perms = snap.permissions();
@@ -307,7 +320,7 @@ fn widget_has_live_data(
         }
         WidgetKind::StatusBadge {
             badge, custom_expr, ..
-        } => eval_status_badge_active(*badge, custom_expr, snap, eval_ctx, cache).is_some(),
+        } => eval_status_badge_active(*badge, custom_expr, snap, eval_ctx, cache, lang).is_some(),
         WidgetKind::DamagedModules { filter_module, .. } => {
             if let Some(filter) = filter_module {
                 t.damaged_modules
@@ -326,7 +339,9 @@ fn widget_has_live_data(
             snap.battle_state.is_some()
         }
         WidgetKind::TacticalGateBadge { .. } => snap.tactical_advice.is_some(),
-        WidgetKind::ForceCounter { counter, .. } => force_counter_text(*counter, snap).is_some(),
+        WidgetKind::ForceCounter { counter, .. } => {
+            force_counter_text(*counter, snap, lang).is_some()
+        }
         WidgetKind::CaptureZoneDiamond { zone_index, .. } => {
             let zones = collect_capture_zones(snap);
             match zone_index {
@@ -424,11 +439,12 @@ fn render_node_in_ui(
     minimap: &mut MiniMapState,
     eval_ctx: &mut HudEvalContext<'_>,
     runtime: &mut AtomicHudRuntime,
+    lang: UiLanguage,
     opts: &AtomicRenderOptions<'_>,
     actions: &mut Vec<UiAction>,
     hit_map: &mut FrameHitMap,
 ) -> Option<Rect> {
-    if !node_has_visible_content(profile, node, snap, eval_ctx, runtime, opts) {
+    if !node_has_visible_content(profile, node, snap, eval_ctx, runtime, lang, opts) {
         return None;
     }
 
@@ -466,7 +482,7 @@ fn render_node_in_ui(
                 NodeContent::Group(gcfg) => {
                     render_group_children(
                         ui, profile, node, gcfg, &style, snap, config, minimap, eval_ctx, runtime,
-                        opts, actions, hit_map,
+                        lang, opts, actions, hit_map,
                     );
                 }
                 NodeContent::Widget(kind) => {
@@ -476,7 +492,7 @@ fn render_node_in_ui(
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         render_atomic_widget(
                             ui, node, kind, &style, self_val, snap, config, minimap, eval_ctx,
-                            runtime, opts, actions, hit_map,
+                            runtime, lang, opts, actions, hit_map,
                         );
                     });
                 }
@@ -513,6 +529,7 @@ fn render_group_children(
     minimap: &mut MiniMapState,
     eval_ctx: &mut HudEvalContext<'_>,
     runtime: &mut AtomicHudRuntime,
+    lang: UiLanguage,
     opts: &AtomicRenderOptions<'_>,
     actions: &mut Vec<UiAction>,
     hit_map: &mut FrameHitMap,
@@ -525,7 +542,7 @@ fn render_group_children(
                 ui.painter(),
                 r.center(),
                 Align2::CENTER_CENTER,
-                &format!("{} (empty)", group_node.name),
+                &format!("{} {}", group_node.name, lang.text().common.empty_suffix),
                 font_for_choice(FontChoice::Micro, 10.5),
                 with_alpha(COLOR_MUTED, 0.85),
                 group_style,
@@ -541,7 +558,7 @@ fn render_group_children(
             let mut max_bottom = origin.y + 18.0;
             for ci in child_indices {
                 let child = &profile.nodes[ci];
-                if !node_has_visible_content(profile, child, snap, eval_ctx, runtime, opts) {
+                if !node_has_visible_content(profile, child, snap, eval_ctx, runtime, lang, opts) {
                     continue;
                 }
                 let child_pos = Pos2::new(origin.x + child.offset[0], origin.y + child.offset[1]);
@@ -561,6 +578,7 @@ fn render_group_children(
                     minimap,
                     eval_ctx,
                     runtime,
+                    lang,
                     opts,
                     actions,
                     hit_map,
@@ -589,7 +607,9 @@ fn render_group_children(
                 ui.spacing_mut().item_spacing.y = *gap;
                 for ci in child_indices {
                     let child = &profile.nodes[ci];
-                    if !node_has_visible_content(profile, child, snap, eval_ctx, runtime, opts) {
+                    if !node_has_visible_content(
+                        profile, child, snap, eval_ctx, runtime, lang, opts,
+                    ) {
                         if !collapse_hidden {
                             let sz = estimated_node_size(child, runtime);
                             ui.allocate_exact_size(Vec2::new(sz[0], sz[1]), Sense::hover());
@@ -606,6 +626,7 @@ fn render_group_children(
                         minimap,
                         eval_ctx,
                         runtime,
+                        lang,
                         opts,
                         actions,
                         hit_map,
@@ -624,7 +645,9 @@ fn render_group_children(
                 ui.spacing_mut().item_spacing.y = *gap;
                 for ci in child_indices {
                     let child = &profile.nodes[ci];
-                    if !node_has_visible_content(profile, child, snap, eval_ctx, runtime, opts) {
+                    if !node_has_visible_content(
+                        profile, child, snap, eval_ctx, runtime, lang, opts,
+                    ) {
                         if !collapse_hidden {
                             let sz = estimated_node_size(child, runtime);
                             ui.allocate_exact_size(Vec2::new(sz[0], sz[1]), Sense::hover());
@@ -641,6 +664,7 @@ fn render_group_children(
                         minimap,
                         eval_ctx,
                         runtime,
+                        lang,
                         opts,
                         actions,
                         hit_map,
@@ -667,8 +691,9 @@ fn render_group_children(
                     let mut placed = 0_usize;
                     for ci in child_indices {
                         let child = &profile.nodes[ci];
-                        if !node_has_visible_content(profile, child, snap, eval_ctx, runtime, opts)
-                        {
+                        if !node_has_visible_content(
+                            profile, child, snap, eval_ctx, runtime, lang, opts,
+                        ) {
                             if !collapse_hidden {
                                 let sz = estimated_node_size(child, runtime);
                                 ui.allocate_exact_size(Vec2::new(sz[0], sz[1]), Sense::hover());
@@ -689,6 +714,7 @@ fn render_group_children(
                             minimap,
                             eval_ctx,
                             runtime,
+                            lang,
                             opts,
                             actions,
                             hit_map,
@@ -1075,6 +1101,7 @@ fn render_atomic_widget(
     minimap: &mut MiniMapState,
     eval_ctx: &mut HudEvalContext<'_>,
     runtime: &mut AtomicHudRuntime,
+    lang: UiLanguage,
     opts: &AtomicRenderOptions<'_>,
     actions: &mut Vec<UiAction>,
     hit_map: &mut FrameHitMap,
@@ -1085,6 +1112,10 @@ fn render_atomic_widget(
     let accent_col = style.accent_color32();
     let val_font = style.font();
     let lbl_font = style.label_font();
+    let cmn = &lang.text().common;
+    let hud_t = &lang.text().hud;
+    let sc_t = &lang.text().scout;
+    let squad_t = &lang.text().squad;
 
     match kind {
         WidgetKind::MetricReadout {
@@ -1099,14 +1130,16 @@ fn render_atomic_widget(
                 eval_ctx.any_animated = true;
             }
             let raw = runtime.formula_cache.eval_strict(expr, eval_ctx);
-            let formatted = raw.map_or_else(|| "—".to_owned(), |v| format_hud_number(v, format));
+            let formatted =
+                raw.map_or_else(|| "—".to_owned(), |v| lang.format_hud_number(v, format));
+            let disp_unit = lang.unit_label(unit);
             match layout {
                 MetricLayout::ValueOnly => {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
                         styled_label(ui, &formatted, val_font, val_col, style);
-                        if !unit.is_empty() {
-                            styled_label(ui, unit, lbl_font, unit_col, style);
+                        if !disp_unit.is_empty() {
+                            styled_label(ui, disp_unit, lbl_font, unit_col, style);
                         }
                     });
                 }
@@ -1119,8 +1152,8 @@ fn render_atomic_widget(
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 3.0;
                             styled_label(ui, &formatted, val_font, val_col, style);
-                            if !unit.is_empty() {
-                                styled_label(ui, unit, lbl_font, unit_col, style);
+                            if !disp_unit.is_empty() {
+                                styled_label(ui, disp_unit, lbl_font, unit_col, style);
                             }
                         });
                     });
@@ -1130,10 +1163,10 @@ fn render_atomic_widget(
                     let h = (style.font_size + 4.0).max(16.0);
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
                     if ui.is_rect_visible(rect) {
-                        let full_val = if unit.is_empty() {
+                        let full_val = if disp_unit.is_empty() {
                             formatted
                         } else {
-                            format!("{formatted} {unit}")
+                            format!("{formatted} {disp_unit}")
                         };
                         let k_r = paint_styled_text(
                             ui.painter(),
@@ -1189,8 +1222,8 @@ fn render_atomic_widget(
                             }
                         }
                         styled_label(ui, &formatted, val_font, val_col, style);
-                        if !unit.is_empty() {
-                            styled_label(ui, unit, lbl_font, unit_col, style);
+                        if !disp_unit.is_empty() {
+                            styled_label(ui, disp_unit, lbl_font, unit_col, style);
                         }
                     });
                 }
@@ -1375,7 +1408,7 @@ fn render_atomic_widget(
                         );
                     }
                     if *show_value {
-                        let vtxt = format_hud_number(val, format);
+                        let vtxt = lang.format_hud_number(val, format);
                         paint_styled_text(
                             painter,
                             Pos2::new(rect.max.x - 4.0, rect.center().y),
@@ -1456,7 +1489,7 @@ fn render_atomic_widget(
                     );
                 }
                 if *show_value {
-                    let vtxt = format_hud_number(val, format);
+                    let vtxt = lang.format_hud_number(val, format);
                     let cy = if label.is_empty() {
                         center.y
                     } else {
@@ -1537,7 +1570,7 @@ fn render_atomic_widget(
                 if *show_current {
                     let cur = runtime.formula_cache.eval_strict(expr, eval_ctx);
                     let cur_txt =
-                        cur.map_or_else(|| "—".to_owned(), |v| format_hud_number(v, format));
+                        cur.map_or_else(|| "—".to_owned(), |v| lang.format_hud_number(v, format));
                     paint_styled_text(
                         painter,
                         Pos2::new(rect.max.x - 3.0, rect.min.y + 7.0),
@@ -1702,14 +1735,14 @@ fn render_atomic_widget(
                     );
                     if major {
                         let card = match norm {
-                            0 => "N",
-                            45 => "NE",
-                            90 => "E",
-                            135 => "SE",
-                            180 => "S",
-                            225 => "SW",
-                            270 => "W",
-                            315 => "NW",
+                            0 => lang.cardinal(0),
+                            45 => lang.cardinal(1),
+                            90 => lang.cardinal(2),
+                            135 => lang.cardinal(3),
+                            180 => lang.cardinal(4),
+                            225 => lang.cardinal(5),
+                            270 => lang.cardinal(6),
+                            315 => lang.cardinal(7),
                             _ => "",
                         };
                         paint_styled_text(
@@ -1840,7 +1873,7 @@ fn render_atomic_widget(
                         &painter,
                         Pos2::new(rect.min.x + 4.0, rect.max.y - 8.0),
                         Align2::LEFT_CENTER,
-                        &format!("AoA {a:+.1}°"),
+                        &format!("{} {a:+.1}°", hud_t.aoa_prefix),
                         font_for_choice(FontChoice::Mono, 9.5),
                         val_col,
                         style,
@@ -1862,13 +1895,14 @@ fn render_atomic_widget(
                 snap,
                 eval_ctx,
                 &mut runtime.formula_cache,
+                lang,
             );
             let is_active = active.is_some();
             let label_txt = match active {
                 Some(txt) => txt,
                 None if opts.studio_mode => {
                     if custom_label.is_empty() {
-                        badge.label().to_owned()
+                        lang.status_badge_label(*badge).to_owned()
                     } else {
                         custom_label.clone()
                     }
@@ -1946,21 +1980,28 @@ fn render_atomic_widget(
                     .damaged_modules
                     .iter()
                     .filter(|m| m.eq_ignore_ascii_case(f))
-                    .map(String::as_str)
+                    .map(|m| lang.damage_module_label(m))
                     .collect()
             } else {
                 snap.telemetry
                     .damaged_modules
                     .iter()
-                    .map(String::as_str)
+                    .map(|m| lang.damage_module_label(m))
                     .collect()
             };
             let text = if !mods.is_empty() {
                 mods.join(separator)
             } else if opts.studio_mode {
-                filter_module
-                    .clone()
-                    .unwrap_or_else(|| "BREECH · TRACK".to_owned())
+                filter_module.as_deref().map_or_else(
+                    || {
+                        format!(
+                            "{}{separator}{}",
+                            lang.damage_module_label("BREECH"),
+                            lang.damage_module_label("TRACK")
+                        )
+                    },
+                    |f| lang.damage_module_label(f).to_owned(),
+                )
             } else {
                 return;
             };
@@ -2104,13 +2145,13 @@ fn render_atomic_widget(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 if *show_label {
-                    styled_label(ui, "GRID", lbl_font, lbl_col, style);
+                    styled_label(ui, hud_t.grid_label, lbl_font, lbl_col, style);
                 }
                 if let Some(sec) = &sector {
                     styled_label(ui, sec, val_font.clone(), val_col, style);
                 }
                 if *show_heading && let Some(h) = hdg {
-                    styled_label(ui, &format_compass(h), val_font, unit_col, style);
+                    styled_label(ui, &lang.format_compass(h), val_font, unit_col, style);
                 }
             });
         }
@@ -2123,7 +2164,7 @@ fn render_atomic_widget(
                 .or_else(|| opts.studio_mode.then_some(258));
             let Some(s) = sec else { return };
             let txt = if *show_prefix {
-                format!("TIME {}", format_duration_mmss(s))
+                format!("{} {}", hud_t.time_prefix, format_duration_mmss(s))
             } else {
                 format_duration_mmss(s)
             };
@@ -2144,7 +2185,7 @@ fn render_atomic_widget(
                 TacticalGate::D => ("D", COLOR_OK),
             };
             let txt = if *show_prefix {
-                format!("Gate {letter}")
+                format!("{} {letter}", cmn.gate)
             } else {
                 letter.to_owned()
             };
@@ -2260,6 +2301,7 @@ fn render_atomic_widget(
                 node,
                 style,
                 snap,
+                lang,
                 opts.studio_mode,
             );
         }
@@ -2383,7 +2425,7 @@ fn render_atomic_widget(
                     if opts.studio_mode {
                         "[NASHI] #7".to_owned()
                     } else {
-                        "Enemy".to_owned()
+                        sc_t.enemy.to_owned()
                     }
                 },
                 |sq| format_enemy_squadron_title(sq, snap.wt_fonts_loaded),
@@ -2434,7 +2476,7 @@ fn render_atomic_widget(
                 {
                     styled_label(
                         ui,
-                        "TAB",
+                        cmn.tab,
                         lbl_font,
                         with_alpha(COLOR_GOLD, style.master_alpha),
                         style,
@@ -2536,7 +2578,7 @@ fn render_atomic_widget(
         }
 
         WidgetKind::EnemyRoster(rcfg) => {
-            render_atomic_enemy_roster(ui, rcfg, style, snap, opts.studio_mode);
+            render_atomic_enemy_roster(ui, rcfg, style, snap, lang, opts.studio_mode);
         }
 
         WidgetKind::OpeningSectorsSummary { show_air_approach } => {
@@ -2552,7 +2594,7 @@ fn render_atomic_widget(
                 if pos_list.is_empty() {
                     styled_label(
                         ui,
-                        "NORTH  D5 · E4 · C3  |  Air: NW high",
+                        &format!("NORTH  D5 · E4 · C3  |  {}: NW", cmn.air),
                         lbl_font,
                         lbl_col,
                         style,
@@ -2563,7 +2605,7 @@ fn render_atomic_widget(
                         let air = if *show_air_approach {
                             pos.air_approach
                                 .as_deref()
-                                .map_or_else(String::new, |a| format!("  |  Air: {a}"))
+                                .map_or_else(String::new, |a| format!("  |  {}: {a}", cmn.air))
                         } else {
                             String::new()
                         };
@@ -2583,15 +2625,15 @@ fn render_atomic_widget(
             let txt = match snap.scout_state {
                 ScoutState::Needed => {
                     if snap.permissions().contains(Capability::SubmitScoutImage) {
-                        "Hold Tab (or F9) — scout enemy team"
+                        sc_t.hold_tab_hint_compact
                     } else {
-                        "Waiting for teammate Tab capture..."
+                        sc_t.waiting_teammate_tab
                     }
                 }
-                ScoutState::Processing => "Analyzing enemy scoreboard...",
+                ScoutState::Processing => sc_t.analyzing_compact,
                 ScoutState::Ready => {
                     if opts.studio_mode {
-                        "Hold Tab (or F9) — scout enemy team"
+                        sc_t.hold_tab_hint_compact
                     } else {
                         return;
                     }
@@ -2601,10 +2643,10 @@ fn render_atomic_widget(
         }
 
         WidgetKind::SquadHeader { show_counts } => {
-            let title = snap
-                .member
-                .as_ref()
-                .map_or_else(|| "Squadron".to_owned(), |m| format!("[{}]", m.clan_tag));
+            let title = snap.member.as_ref().map_or_else(
+                || squad_t.squadron.to_owned(),
+                |m| format!("[{}]", m.clan_tag),
+            );
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 styled_label(ui, &title, val_font, val_col, style);
@@ -2621,7 +2663,7 @@ fn render_atomic_widget(
         }
 
         WidgetKind::AllyRoster(acfg) => {
-            render_atomic_ally_roster(ui, acfg, style, snap, minimap, opts.studio_mode);
+            render_atomic_ally_roster(ui, acfg, style, snap, minimap, lang, opts.studio_mode);
         }
 
         WidgetKind::TacticalMap(mcfg) => {
@@ -2630,7 +2672,7 @@ fn render_atomic_widget(
                 .unwrap_or(mcfg.size_px)
                 .clamp(120.0, 640.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
-            minimap.paint_atomic_widget(ui, rect, snap, config, mcfg, opts.studio_mode);
+            minimap.paint_atomic_widget(ui, rect, snap, config, mcfg, lang, opts.studio_mode);
         }
 
         WidgetKind::CommanderPingCard { show_ttl_bar } => {
@@ -2659,7 +2701,7 @@ fn render_atomic_widget(
                     .note
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
-                    .map_or_else(|| format!("{:?}", p.action), str::to_owned);
+                    .unwrap_or_else(|| lang.commander_action_label(p.action));
                 paint_atomic_toast_strip(
                     ui,
                     with_alpha(COLOR_GOLD, style.master_alpha),
@@ -2679,10 +2721,11 @@ fn render_atomic_widget(
                                 styled_label(ui, sec, val_font.clone(), val_col, style);
                             }
                         });
-                        styled_label(ui, &ping_note, lbl_font, lbl_col, style);
+                        styled_label(ui, ping_note, lbl_font, lbl_col, style);
                     },
                 );
             } else if opts.studio_mode {
+                let studio_t = &lang.text().studio;
                 paint_atomic_toast_strip(
                     ui,
                     with_alpha(COLOR_GOLD, style.master_alpha),
@@ -2691,18 +2734,12 @@ fn render_atomic_widget(
                     |ui| {
                         styled_label(
                             ui,
-                            "Commander · D5",
+                            &format!("{} · D5", lang.text().commander.title),
                             val_font,
                             with_alpha(COLOR_GOLD, style.master_alpha),
                             style,
                         );
-                        styled_label(
-                            ui,
-                            "Focus Pantsir then collapse B",
-                            lbl_font,
-                            lbl_col,
-                            style,
-                        );
+                        styled_label(ui, studio_t.preview_ping_note, lbl_font, lbl_col, style);
                     },
                 );
             }
@@ -2774,7 +2811,7 @@ fn render_atomic_widget(
                         paint_atomic_toast_strip(ui, col, ttl, style, |ui| {
                             styled_label(
                                 ui,
-                                &format!("Gate {:?} · {}", r.gate, r.title),
+                                &format!("{} {:?} · {}", cmn.gate, r.gate, r.title),
                                 val_font.clone(),
                                 val_col,
                                 style,
@@ -2793,26 +2830,15 @@ fn render_atomic_widget(
                     }
                 }
                 if !rendered_any && opts.studio_mode {
+                    let tt = &lang.text().toasts;
                     paint_atomic_toast_strip(
                         ui,
                         with_alpha(COLOR_GOLD, style.master_alpha),
                         Some(0.65),
                         style,
                         |ui| {
-                            styled_label(
-                                ui,
-                                "Gate C · Release SPAA reserve",
-                                val_font,
-                                val_col,
-                                style,
-                            );
-                            styled_label(
-                                ui,
-                                "Enemy F-15E AGM confirmed — NW",
-                                lbl_font,
-                                lbl_col,
-                                style,
-                            );
+                            styled_label(ui, tt.sample_title, val_font, val_col, style);
+                            styled_label(ui, tt.sample_detail, lbl_font, lbl_col, style);
                         },
                     );
                 }
@@ -2825,20 +2851,15 @@ fn render_atomic_widget(
                 ui.spacing_mut().item_spacing.y = 1.5;
                 if snap.recent_hud_lines.is_empty() {
                     if opts.studio_mode {
+                        let studio_t = &lang.text().studio;
                         styled_label(
                             ui,
-                            "Eternal man (Su-30SM) shot down Valkyrie_Ace (F-15E)",
+                            studio_t.preview_kill_1,
                             lbl_font.clone(),
                             val_col,
                             style,
                         );
-                        styled_label(
-                            ui,
-                            "Horvate (T-90M) destroyed SturmPanzer (Leopard 2A7V)",
-                            lbl_font,
-                            lbl_col,
-                            style,
-                        );
+                        styled_label(ui, studio_t.preview_kill_2, lbl_font, lbl_col, style);
                     }
                 } else {
                     let start = snap.recent_hud_lines.len().saturating_sub(max_n);
@@ -2859,6 +2880,7 @@ fn render_atomic_widget(
                 *show_air_roles,
                 style,
                 snap,
+                lang,
                 opts.studio_mode,
             );
         }
@@ -2873,6 +2895,7 @@ fn render_atomic_widget(
                 *show_online,
                 style,
                 snap,
+                lang,
                 opts.studio_mode,
             );
         }
@@ -2889,6 +2912,7 @@ fn render_atomic_widget(
                 *show_playbook,
                 style,
                 snap,
+                lang,
                 opts.interactive_widgets && !opts.studio_mode,
                 opts.studio_mode,
                 actions,
@@ -2901,6 +2925,7 @@ fn render_atomic_widget(
                 *max_highlights,
                 style,
                 snap,
+                lang,
                 opts.interactive_widgets && !opts.studio_mode,
                 opts.studio_mode,
                 actions,
@@ -2912,15 +2937,16 @@ fn render_atomic_widget(
             show_server,
             show_update,
         } => {
+            let st_txt = &lang.text().settings;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;
                 if *show_wt {
                     let (lbl, col) = if snap.in_battle {
-                        ("WT Battle", COLOR_OK)
+                        (st_txt.wt_battle, COLOR_OK)
                     } else if snap.wt_connected {
-                        ("WT Hangar", COLOR_OK)
+                        (st_txt.wt_hangar, COLOR_OK)
                     } else {
-                        ("WT Idle", COLOR_WARN)
+                        (st_txt.wt_waiting, COLOR_WARN)
                     };
                     styled_label(
                         ui,
@@ -2934,14 +2960,14 @@ fn render_atomic_widget(
                     let (lbl, col) = match &snap.connection {
                         ConnectionState::Connected => (
                             snap.member.as_ref().map_or_else(
-                                || "Online".to_owned(),
+                                || st_txt.online.to_owned(),
                                 |m| format!("[{}]", m.clan_tag),
                             ),
                             COLOR_SQUAD,
                         ),
-                        ConnectionState::Connecting => ("Syncing".to_owned(), COLOR_WARN),
-                        ConnectionState::Revoked { .. } => ("Revoked".to_owned(), COLOR_DANGER),
-                        ConnectionState::Disconnected => ("Local".to_owned(), COLOR_MUTED),
+                        ConnectionState::Connecting => (hud_t.syncing.to_owned(), COLOR_WARN),
+                        ConnectionState::Revoked { .. } => (hud_t.revoked.to_owned(), COLOR_DANGER),
+                        ConnectionState::Disconnected => (hud_t.local.to_owned(), COLOR_MUTED),
                     };
                     styled_label(
                         ui,
@@ -2959,7 +2985,7 @@ fn render_atomic_widget(
                     };
                     styled_label(
                         ui,
-                        &format!("Update v{ver} (Alt+O)"),
+                        &format!("{} v{ver} (Alt+O)", lang.text().windowed.update_prefix),
                         val_font,
                         with_alpha(col, style.master_alpha),
                         style,
@@ -3078,74 +3104,91 @@ fn eval_status_badge_active(
     snap: &AppSnapshot,
     eval_ctx: &HudEvalContext<'_>,
     cache: &mut FormulaCache,
+    lang: UiLanguage,
 ) -> Option<String> {
     let t = &snap.telemetry;
+    let cmn = &lang.text().common;
+    let h = &lang.text().hud;
     match badge {
         StatusBadgeKind::Lws => {
-            (eval_ctx.get_var("lws").unwrap_or(0.0) > 0.5).then(|| "LWS · LASER LOCK".to_owned())
+            (eval_ctx.get_var("lws").unwrap_or(0.0) > 0.5).then(|| h.lws_laser_lock.to_owned())
         }
         StatusBadgeKind::Fire => {
-            (eval_ctx.get_var("burns").unwrap_or(0.0) > 0.5).then(|| "FIRE".to_owned())
+            (eval_ctx.get_var("burns").unwrap_or(0.0) > 0.5).then(|| cmn.fire.to_owned())
         }
         StatusBadgeKind::Repair => {
             if eval_ctx.get_var("repairing").unwrap_or(0.0) > 0.5 {
                 let sec = eval_ctx.get_var("repair_sec").filter(|&v| v > 0.5);
-                Some(sec.map_or_else(|| "REPAIR".to_owned(), |s| format!("REP {s:.0}s")))
+                Some(sec.map_or_else(
+                    || cmn.repair_full.to_owned(),
+                    |s| format!("{} {s:.0}{}", cmn.repair_short, cmn.units.sec),
+                ))
             } else {
                 None
             }
         }
         StatusBadgeKind::Ircm => {
-            (eval_ctx.get_var("ircm").unwrap_or(0.0) > 0.5).then(|| "IRCM".to_owned())
+            (eval_ctx.get_var("ircm").unwrap_or(0.0) > 0.5).then(|| cmn.ircm.to_owned())
         }
         StatusBadgeKind::Stabilizer => {
-            (eval_ctx.get_var("stab").unwrap_or(0.0) > 0.5).then(|| "STAB".to_owned())
+            (eval_ctx.get_var("stab").unwrap_or(0.0) > 0.5).then(|| cmn.stab.to_owned())
         }
-        StatusBadgeKind::Overspeed => {
-            (eval_ctx.get_var("speed_warn").unwrap_or(0.0) > 0.5).then(|| "OVERSPEED".to_owned())
-        }
+        StatusBadgeKind::Overspeed => (eval_ctx.get_var("speed_warn").unwrap_or(0.0) > 0.5)
+            .then(|| h.overspeed_badge.to_owned()),
         StatusBadgeKind::Wep => {
-            (eval_ctx.get_var("thr").unwrap_or(0.0) > 100.5).then(|| "WEP".to_owned())
+            (eval_ctx.get_var("thr").unwrap_or(0.0) > 100.5).then(|| h.wep_label.to_owned())
         }
         StatusBadgeKind::CruiseControl => eval_ctx
             .get_var("cc")
             .filter(|&c| c.abs() > 0.5)
-            .map(|c| format!("CC {c:+.0}")),
-        StatusBadgeKind::ReserveSpawn => t.in_spawn_screen.then(|| "RESERVE".to_owned()),
-        StatusBadgeKind::RollCritical => t.roll_indicator_critical.then(|| "ROLL CRIT".to_owned()),
+            .map(|c| format!("{} {c:+.0}", h.cc_label)),
+        StatusBadgeKind::ReserveSpawn => t.in_spawn_screen.then(|| h.reserve_badge.to_owned()),
+        StatusBadgeKind::RollCritical => t
+            .roll_indicator_critical
+            .then(|| h.roll_crit_badge.to_owned()),
         StatusBadgeKind::GunnerReplacing => t.gunner_down.then(|| {
-            t.gunner_time_sec
-                .map_or_else(|| "GUNNER".to_owned(), |s| format!("GUNNER {s:.0}s"))
+            t.gunner_time_sec.map_or_else(
+                || h.gunner_badge.to_owned(),
+                |s| format!("{} {s:.0}{}", h.gunner_badge, cmn.units.sec),
+            )
         }),
         StatusBadgeKind::DriverReplacing => t.driver_down.then(|| {
-            t.driver_time_sec
-                .map_or_else(|| "DRIVER".to_owned(), |s| format!("DRIVER {s:.0}s"))
+            t.driver_time_sec.map_or_else(
+                || h.driver_badge.to_owned(),
+                |s| format!("{} {s:.0}{}", h.driver_badge, cmn.units.sec),
+            )
         }),
         StatusBadgeKind::HudDegraded => {
-            (snap.in_battle && snap.webui_hud_degraded).then(|| "8111 HUD DEGRADED".to_owned())
+            (snap.in_battle && snap.webui_hud_degraded).then(|| h.hud_uninitialized.to_owned())
         }
-        StatusBadgeKind::AudioMuted => snap.audio_muted.then(|| "MUTED".to_owned()),
+        StatusBadgeKind::AudioMuted => snap.audio_muted.then(|| cmn.muted.to_owned()),
         StatusBadgeKind::TabRefreshHint => (snap.wants_flags_refresh
             || snap
                 .battle_state
                 .as_ref()
                 .is_some_and(|b| b.wants_flags_refresh))
-        .then(|| "TAB".to_owned()),
+        .then(|| cmn.tab.to_owned()),
         StatusBadgeKind::Custom => {
             if custom_expr.trim().is_empty() {
                 None
             } else {
                 cache
                     .eval_bool(custom_expr, eval_ctx)
-                    .then(|| "ACTIVE".to_owned())
+                    .then(|| h.active_badge.to_owned())
             }
         }
     }
 }
 
-fn force_counter_text(counter: ForceCounterKind, snap: &AppSnapshot) -> Option<String> {
+fn force_counter_text(
+    counter: ForceCounterKind,
+    snap: &AppSnapshot,
+    lang: UiLanguage,
+) -> Option<String> {
     let bs = snap.battle_state.as_ref()?;
     let a = &bs.ally_summary;
+    let fb = &lang.text().force_bar;
+    let cmn = &lang.text().common;
     let e_alive = bs
         .enemies
         .iter()
@@ -3168,9 +3211,9 @@ fn force_counter_text(counter: ForceCounterKind, snap: &AppSnapshot) -> Option<S
         .count();
 
     match counter {
-        ForceCounterKind::AlliesAlive => Some(format!("{}A", a.alive_count)),
+        ForceCounterKind::AlliesAlive => Some(format!("{}{}", a.alive_count, fb.ally_short)),
         ForceCounterKind::AlliesReserve => {
-            (a.unspawned_count > 0).then(|| format!("+{}R", a.unspawned_count))
+            (a.unspawned_count > 0).then(|| format!("+{}{}", a.unspawned_count, fb.reserve_short))
         }
         ForceCounterKind::AlliesAir => {
             (a.alive_air_count > 0).then(|| format!("{}", a.alive_air_count))
@@ -3178,16 +3221,21 @@ fn force_counter_text(counter: ForceCounterKind, snap: &AppSnapshot) -> Option<S
         ForceCounterKind::AlliesSpaa => {
             (a.alive_spaa_count > 0).then(|| format!("{}", a.alive_spaa_count))
         }
-        ForceCounterKind::EnemiesAlive => (!bs.enemies.is_empty()).then(|| format!("{e_alive}E")),
-        ForceCounterKind::EnemiesKia => (e_dead > 0).then(|| format!("{e_dead} KIA")),
-        ForceCounterKind::EnemiesCrit => (e_crit > 0).then(|| format!("{e_crit} CRIT")),
-        ForceCounterKind::AlliesCluster => {
-            (a.connected_count > 0).then(|| format!("{}A", a.alive_count))
+        ForceCounterKind::EnemiesAlive => {
+            (!bs.enemies.is_empty()).then(|| format!("{e_alive}{}", fb.enemy_short))
         }
-        ForceCounterKind::EnemiesCluster => (!bs.enemies.is_empty()).then(|| format!("{e_alive}E")),
+        ForceCounterKind::EnemiesKia => (e_dead > 0).then(|| format!("{e_dead} {}", cmn.kia)),
+        ForceCounterKind::EnemiesCrit => (e_crit > 0).then(|| format!("{e_crit} {}", cmn.crit)),
+        ForceCounterKind::AlliesCluster => {
+            (a.connected_count > 0).then(|| format!("{}{}", a.alive_count, fb.ally_short))
+        }
+        ForceCounterKind::EnemiesCluster => {
+            (!bs.enemies.is_empty()).then(|| format!("{e_alive}{}", fb.enemy_short))
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_force_counter(
     ui: &mut egui::Ui,
     counter: ForceCounterKind,
@@ -3195,11 +3243,14 @@ fn render_force_counter(
     node: &HudNode,
     style: &ResolvedStyle,
     snap: &AppSnapshot,
+    lang: UiLanguage,
     studio_mode: bool,
 ) {
     let font = style.font();
     let lbl_font = style.label_font();
     let use_custom = !node.style.text_color.is_inherit();
+    let fb = &lang.text().force_bar;
+    let cmn = &lang.text().common;
 
     match counter {
         ForceCounterKind::AlliesCluster => {
@@ -3229,11 +3280,17 @@ fn render_force_counter(
                 } else {
                     with_alpha(COLOR_FRIENDLY, style.master_alpha)
                 };
-                styled_label(ui, &format!("{alive}A"), font.clone(), col, style);
+                styled_label(
+                    ui,
+                    &format!("{alive}{}", fb.ally_short),
+                    font.clone(),
+                    col,
+                    style,
+                );
                 if res > 0 {
                     styled_label(
                         ui,
-                        &format!("+{res}R"),
+                        &format!("+{res}{}", fb.reserve_short),
                         lbl_font.clone(),
                         with_alpha(COLOR_ACCENT, style.master_alpha),
                         style,
@@ -3308,11 +3365,17 @@ fn render_force_counter(
                 } else {
                     with_alpha(COLOR_ENEMY, style.master_alpha)
                 };
-                styled_label(ui, &format!("{alive}E"), font.clone(), col, style);
+                styled_label(
+                    ui,
+                    &format!("{alive}{}", fb.enemy_short),
+                    font.clone(),
+                    col,
+                    style,
+                );
                 if dead > 0 {
                     styled_label(
                         ui,
-                        &format!("{dead} KIA"),
+                        &format!("{dead} {}", cmn.kia),
                         lbl_font.clone(),
                         style.unit_color32(),
                         style,
@@ -3321,7 +3384,7 @@ fn render_force_counter(
                 if crit > 0 {
                     styled_label(
                         ui,
-                        &format!("{crit} CRIT"),
+                        &format!("{crit} {}", cmn.crit),
                         font,
                         with_alpha(COLOR_DANGER, style.master_alpha),
                         style,
@@ -3330,18 +3393,18 @@ fn render_force_counter(
             });
         }
         other => {
-            let text = force_counter_text(other, snap).unwrap_or_else(|| {
+            let text = force_counter_text(other, snap, lang).unwrap_or_else(|| {
                 if !studio_mode {
                     return String::new();
                 }
                 match other {
-                    ForceCounterKind::AlliesAlive => "6A".to_owned(),
-                    ForceCounterKind::AlliesReserve => "+1R".to_owned(),
+                    ForceCounterKind::AlliesAlive => format!("6{}", fb.ally_short),
+                    ForceCounterKind::AlliesReserve => format!("+1{}", fb.reserve_short),
                     ForceCounterKind::AlliesAir => "2".to_owned(),
                     ForceCounterKind::AlliesSpaa => "1".to_owned(),
-                    ForceCounterKind::EnemiesAlive => "5E".to_owned(),
-                    ForceCounterKind::EnemiesKia => "2 KIA".to_owned(),
-                    ForceCounterKind::EnemiesCrit => "1 CRIT".to_owned(),
+                    ForceCounterKind::EnemiesAlive => format!("5{}", fb.enemy_short),
+                    ForceCounterKind::EnemiesKia => format!("2 {}", cmn.kia),
+                    ForceCounterKind::EnemiesCrit => format!("1 {}", cmn.crit),
                     _ => String::new(),
                 }
             });
@@ -3503,8 +3566,11 @@ fn render_atomic_enemy_roster(
     rcfg: &EnemyRosterConfig,
     style: &ResolvedStyle,
     snap: &AppSnapshot,
+    lang: UiLanguage,
     studio_mode: bool,
 ) {
+    let cmn = &lang.text().common;
+    let sc = &lang.text().scout;
     let perms = snap.permissions();
     let Some(view) = snap.scout_view.as_ref() else {
         if studio_mode {
@@ -3754,8 +3820,8 @@ fn render_atomic_enemy_roster(
                 if let Some(l) = live {
                     if rcfg.show_crit_badge && matches!(l.status, EnemyLiveStatus::Crit) {
                         let lbl = l.crit_elapsed_sec.map_or_else(
-                            || "CRIT".to_owned(),
-                            |s| format!("CRIT {}", format_duration_mmss(s)),
+                            || cmn.crit.to_owned(),
+                            |s| format!("{} {}", cmn.crit, format_duration_mmss(s)),
                         );
                         styled_label(
                             ui,
@@ -3772,7 +3838,7 @@ fn render_atomic_enemy_roster(
                     {
                         styled_label(
                             ui,
-                            "GND",
+                            sc.gnd_tag,
                             font_for_choice(FontChoice::Accent, 10.5),
                             style.accent_color32(),
                             style,
@@ -3800,7 +3866,7 @@ fn render_atomic_enemy_roster(
                     if rcfg.show_captures && l.captures > 0 && !dimmed {
                         styled_label(
                             ui,
-                            &format!("C{}", l.captures),
+                            &format!("{}{}", sc.cap_prefix, l.captures),
                             font_for_choice(FontChoice::Accent, 10.5),
                             with_alpha(COLOR_GOLD, style.master_alpha),
                             style,
@@ -3864,10 +3930,15 @@ fn render_atomic_ally_roster(
     style: &ResolvedStyle,
     snap: &AppSnapshot,
     minimap: &MiniMapState,
+    lang: UiLanguage,
     studio_mode: bool,
 ) {
+    let cmn = &lang.text().common;
+    let sq = &lang.text().squad;
     if snap.allies.is_empty() {
         if studio_mode {
+            let sample_alt = format!("3420{}", cmn.units.m);
+            let sample_rep = format!("{} 2/3", cmn.repair_short);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = acfg.row_spacing;
                 for (idx, (cls, name, veh, sec, info, ncol)) in [
@@ -3876,7 +3947,7 @@ fn render_atomic_ally_roster(
                         "Eternal man",
                         "Su-30SM",
                         "C4",
-                        "3420m",
+                        sample_alt.as_str(),
                         COLOR_GOLD,
                     ),
                     (
@@ -3884,7 +3955,7 @@ fn render_atomic_ally_roster(
                         "Horvate",
                         "T-90M",
                         "E5",
-                        "REP 2/3",
+                        sample_rep.as_str(),
                         COLOR_SQUAD,
                     ),
                     (
@@ -4009,7 +4080,11 @@ fn render_atomic_ally_roster(
                     if is_hangar {
                         styled_label(
                             ui,
-                            if ally.is_squadmate { "SQ" } else { "H" },
+                            if ally.is_squadmate {
+                                sq.squad_tag
+                            } else {
+                                sq.hangar_tag
+                            },
                             font_for_choice(FontChoice::Accent, 10.0),
                             with_alpha(COLOR_SQUAD, style.master_alpha),
                             style,
@@ -4074,16 +4149,16 @@ fn render_atomic_ally_roster(
                 if acfg.show_vehicle {
                     let veh_owned;
                     let veh = if is_hangar {
-                        "Hangar"
+                        cmn.hangar
                     } else if is_kia {
                         if let Some(sec) = kia_time {
-                            veh_owned = format!("KIA {}", format_duration_mmss(sec));
+                            veh_owned = format!("{} {}", cmn.kia, format_duration_mmss(sec));
                             veh_owned.as_str()
                         } else {
-                            "KIA"
+                            cmn.kia
                         }
                     } else if is_reserve {
-                        "Reserve"
+                        cmn.reserve
                     } else {
                         ally.vehicle_name
                             .as_deref()
@@ -4126,7 +4201,7 @@ fn render_atomic_ally_roster(
                         if ally.lws {
                             styled_label(
                                 ui,
-                                "LWS",
+                                cmn.lws,
                                 font_for_choice(FontChoice::Accent, 11.0),
                                 with_alpha(COLOR_DANGER, style.master_alpha),
                                 style,
@@ -4135,16 +4210,16 @@ fn render_atomic_ally_roster(
                         if ally.burns {
                             styled_label(
                                 ui,
-                                "FIRE",
+                                cmn.fire,
                                 font_for_choice(FontChoice::Accent, 11.0),
                                 with_alpha(COLOR_DANGER, style.master_alpha),
                                 style,
                             );
                         } else if ally.is_repairing {
-                            let lbl = ally
-                                .repair_time_sec
-                                .filter(|&s| s > 0)
-                                .map_or_else(|| "REP".to_owned(), |s| format!("REP {s}s"));
+                            let lbl = ally.repair_time_sec.filter(|&s| s > 0).map_or_else(
+                                || cmn.repair_short.to_owned(),
+                                |s| format!("{} {s}{}", cmn.repair_short, cmn.units.sec),
+                            );
                             styled_label(
                                 ui,
                                 &lbl,
@@ -4156,7 +4231,7 @@ fn render_atomic_ally_roster(
                         if ally.ircm {
                             styled_label(
                                 ui,
-                                "IRCM",
+                                cmn.ircm,
                                 font_for_choice(FontChoice::Accent, 10.5),
                                 style.accent_color32(),
                                 style,
@@ -4167,7 +4242,7 @@ fn render_atomic_ally_roster(
                         for dmg in ally.damaged_modules.iter().take(2) {
                             styled_label(
                                 ui,
-                                dmg,
+                                lang.damage_module_label(dmg),
                                 font_for_choice(FontChoice::Accent, 10.5),
                                 with_alpha(COLOR_WARN, style.master_alpha),
                                 style,
@@ -4195,7 +4270,7 @@ fn render_atomic_ally_roster(
                         let col = if ammo == 0 { COLOR_DANGER } else { COLOR_WARN };
                         styled_label(
                             ui,
-                            &format!("R{ammo}"),
+                            &format!("{}{ammo}", sq.rack_short_prefix),
                             font_for_choice(FontChoice::Accent, 10.5),
                             with_alpha(col, style.master_alpha),
                             style,
@@ -4206,7 +4281,7 @@ fn render_atomic_ally_roster(
                     {
                         styled_label(
                             ui,
-                            &format!("{alt:.0}m"),
+                            &format!("{alt:.0}{}", cmn.units.m),
                             style.label_font(),
                             style.text_color32(),
                             style,
@@ -4219,7 +4294,7 @@ fn render_atomic_ally_roster(
                         {
                             styled_label(
                                 ui,
-                                &format!("{ias:.0}k"),
+                                &format!("{ias:.0}{}", cmn.units.kmh_short),
                                 style.label_font(),
                                 style.unit_color32(),
                                 style,
@@ -4229,7 +4304,7 @@ fn render_atomic_ally_roster(
                         {
                             styled_label(
                                 ui,
-                                &format!("{spd:.0}k"),
+                                &format!("{spd:.0}{}", cmn.units.kmh_short),
                                 style.label_font(),
                                 style.unit_color32(),
                                 style,
@@ -4300,26 +4375,23 @@ fn render_atomic_hangar_checklist(
     show_air_roles: bool,
     style: &ResolvedStyle,
     snap: &AppSnapshot,
+    lang: UiLanguage,
     studio_mode: bool,
 ) {
     let val_font = style.font();
     let lbl_font = style.label_font();
+    let cmn = &lang.text().common;
+    let h = &lang.text().hangar;
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
         if let Some(cl) = &snap.hangar_checklist {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                styled_label(
-                    ui,
-                    "Hangar Readiness",
-                    val_font.clone(),
-                    style.text_color32(),
-                    style,
-                );
+                styled_label(ui, h.title, val_font.clone(), style.text_color32(), style);
                 let (b, c) = if cl.ready {
-                    ("Ready", COLOR_OK)
+                    (cmn.ready, COLOR_OK)
                 } else {
-                    ("Check Lineup", COLOR_DANGER)
+                    (h.check_lineup, COLOR_DANGER)
                 };
                 styled_label(
                     ui,
@@ -4331,7 +4403,7 @@ fn render_atomic_hangar_checklist(
                 if let Some(br) = cl.max_br {
                     styled_label(
                         ui,
-                        &format!("BR {br:.1}"),
+                        &format!("{} {br:.1}", cmn.units.br),
                         lbl_font.clone(),
                         with_alpha(COLOR_GOLD, style.master_alpha),
                         style,
@@ -4342,7 +4414,7 @@ fn render_atomic_hangar_checklist(
                 if cl.issues.is_empty() {
                     styled_label(
                         ui,
-                        "All slotted vehicles pass Gate A checks.",
+                        h.all_checks_pass_short,
                         lbl_font.clone(),
                         with_alpha(COLOR_OK, style.master_alpha),
                         style,
@@ -4369,7 +4441,7 @@ fn render_atomic_hangar_checklist(
                     .join(", ");
                 styled_label(
                     ui,
-                    &format!("Air: {air_str}"),
+                    &format!("{}: {air_str}", cmn.air),
                     lbl_font,
                     style.accent_color32(),
                     style,
@@ -4378,14 +4450,14 @@ fn render_atomic_hangar_checklist(
         } else if studio_mode {
             styled_label(
                 ui,
-                "Hangar Readiness · Ready · BR 12.7",
+                &format!("{} · {} · {} 12.7", h.title, cmn.ready, cmn.units.br),
                 val_font,
                 with_alpha(COLOR_OK, style.master_alpha),
                 style,
             );
             styled_label(
                 ui,
-                "Air: Su-30SM (CAS), F-15E (CAP)",
+                &format!("{}: Su-30SM (CAS), F-15E (CAP)", cmn.air),
                 lbl_font,
                 style.accent_color32(),
                 style,
@@ -4400,9 +4472,11 @@ fn render_atomic_hangar_queue(
     show_online: bool,
     style: &ResolvedStyle,
     snap: &AppSnapshot,
+    lang: UiLanguage,
     studio_mode: bool,
 ) {
     let lbl_font = style.label_font();
+    let h = &lang.text().hangar;
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         if let Some(cl) = &snap.hangar_checklist {
@@ -4416,7 +4490,7 @@ fn render_atomic_hangar_queue(
                     .map_or_else(String::new, |c| format!(" ({c})"));
                 styled_label(
                     ui,
-                    &format!("SRE Queue: {n} queued{cluster}"),
+                    &format!("{}: {n} {}{cluster}", h.sre_queue, h.queued_suffix),
                     lbl_font.clone(),
                     style.text_color32(),
                     style,
@@ -4432,7 +4506,8 @@ fn render_atomic_hangar_queue(
                 styled_label(
                     ui,
                     &format!(
-                        "Online ({}): {}",
+                        "{} ({}): {}",
+                        h.online,
                         cl.clanmates_online.len(),
                         names.join(", ")
                     ),
@@ -4444,14 +4519,14 @@ fn render_atomic_hangar_queue(
         } else if studio_mode {
             styled_label(
                 ui,
-                "SRE Queue: 14 queued (EU/CIS)",
+                &format!("{}: 14 {} (EU/CIS)", h.sre_queue, h.queued_suffix),
                 lbl_font.clone(),
                 style.text_color32(),
                 style,
             );
             styled_label(
                 ui,
-                "Online (4): Eternal man, Horvate, Venukbr",
+                &format!("{} (4): Eternal man, Horvate, Venukbr", h.online),
                 lbl_font,
                 style.label_color32(),
                 style,
@@ -4468,18 +4543,24 @@ fn render_atomic_setup_table(
     show_playbook: bool,
     style: &ResolvedStyle,
     snap: &AppSnapshot,
+    lang: UiLanguage,
     interactive: bool,
     studio_mode: bool,
     actions: &mut Vec<UiAction>,
 ) {
     let val_font = style.font();
     let lbl_font = style.label_font();
+    let cmn = &lang.text().common;
+    let h = &lang.text().hangar;
     let Some(hints) = &snap.setup_hints else {
         if studio_mode {
             ui.vertical(|ui| {
                 styled_label(
                     ui,
-                    "Pre-Battle Setup · PSR MAX · WR 68.4% (+14.2 PSR)",
+                    &format!(
+                        "{} · {} MAX · WR 68.4% (+14.2 {})",
+                        h.pre_battle_setup, cmn.units.psr, cmn.units.psr
+                    ),
                     val_font,
                     with_alpha(COLOR_GOLD, style.master_alpha),
                     style,
@@ -4509,7 +4590,7 @@ fn render_atomic_setup_table(
             ui.spacing_mut().item_spacing.x = 6.0;
             styled_label(
                 ui,
-                &format!("Setup · {}", hints.mode),
+                &format!("{} · {}", h.setup_short, hints.mode),
                 val_font.clone(),
                 style.text_color32(),
                 style,
@@ -4527,7 +4608,7 @@ fn render_atomic_setup_table(
                 if let Some(dp) = hints.expected_clan_psr_delta {
                     styled_label(
                         ui,
-                        &format!("{dp:+.1} PSR"),
+                        &format!("{dp:+.1} {}", cmn.units.psr),
                         lbl_font.clone(),
                         with_alpha(COLOR_GOLD, style.master_alpha),
                         style,
@@ -4582,10 +4663,13 @@ fn render_atomic_setup_table(
             });
         }
         if show_reslot_hints {
-            for h in hints.reslot_hints.iter().take(2) {
+            for hint in hints.reslot_hints.iter().take(2) {
                 styled_label(
                     ui,
-                    &format!("0-SL {}: {} ({})", h.nick, h.backup_vehicle, h.reason),
+                    &format!(
+                        "0-SL {}: {} ({})",
+                        hint.nick, hint.backup_vehicle, hint.reason
+                    ),
                     lbl_font.clone(),
                     with_alpha(COLOR_WARN, style.master_alpha),
                     style,
@@ -4596,7 +4680,7 @@ fn render_atomic_setup_table(
             if let Some(gb) = &hints.playbook_gate_b {
                 styled_label(
                     ui,
-                    &format!("Gate B: {gb}"),
+                    &format!("{} B: {gb}", cmn.gate),
                     lbl_font.clone(),
                     style.unit_color32(),
                     style,
@@ -4605,7 +4689,7 @@ fn render_atomic_setup_table(
             if let Some(gc) = &hints.playbook_gate_c {
                 styled_label(
                     ui,
-                    &format!("Gate C: {gc}"),
+                    &format!("{} C: {gc}", cmn.gate),
                     lbl_font,
                     style.unit_color32(),
                     style,
@@ -4618,7 +4702,7 @@ fn render_atomic_setup_table(
             && let Some(vid) = &me.vehicle_id
         {
             ui.horizontal(|ui| {
-                if wt_small_button(ui, "Confirm Loadout", WtButtonTone::PrimaryBlue).clicked() {
+                if wt_small_button(ui, h.confirm_loadout, WtButtonTone::PrimaryBlue).clicked() {
                     actions.push(UiAction::ConfirmOwnLoadout {
                         decision_id: dec_id.clone(),
                         vehicle_id: vid.clone(),
@@ -4626,7 +4710,7 @@ fn render_atomic_setup_table(
                     });
                 }
                 if me.is_reserve
-                    && wt_small_button(ui, "Log Reserve Hold", WtButtonTone::Standard).clicked()
+                    && wt_small_button(ui, h.log_reserve_hold, WtButtonTone::Standard).clicked()
                 {
                     actions.push(UiAction::LogOwnReserveHold {
                         decision_id: dec_id.clone(),
@@ -4645,25 +4729,28 @@ fn render_atomic_debrief(
     max_highlights: u8,
     style: &ResolvedStyle,
     snap: &AppSnapshot,
+    lang: UiLanguage,
     interactive: bool,
     studio_mode: bool,
     actions: &mut Vec<UiAction>,
 ) {
     let val_font = style.font();
     let lbl_font = style.label_font();
+    let h = &lang.text().hangar;
     let Some(deb) = &snap.post_battle_debrief else {
         if studio_mode {
+            let st_t = &lang.text().studio;
             ui.vertical(|ui| {
                 styled_label(
                     ui,
-                    "WIN vs [NASHI] · Seversk-13 (+18 PSR)",
+                    st_t.preview_debrief_summary,
                     val_font,
                     with_alpha(COLOR_GOLD, style.master_alpha),
                     style,
                 );
                 styled_label(
                     ui,
-                    "— Air superiority secured at 01:45",
+                    &format!("— {}", st_t.preview_debrief_h1),
                     lbl_font,
                     style.label_color32(),
                     style,
@@ -4696,8 +4783,8 @@ fn render_atomic_debrief(
         }
         if interactive {
             let lbl = deb.replay_timestamp_sec.map_or_else(
-                || "Open Replay".to_owned(),
-                |s| format!("Jump Replay ({})", format_duration_mmss(s)),
+                || h.open_replay_short.to_owned(),
+                |s| format!("{} ({})", h.jump_replay, format_duration_mmss(s)),
             );
             if wt_small_button(ui, &lbl, WtButtonTone::PrimaryBlue).clicked() {
                 actions.push(UiAction::JumpReplay {
@@ -4754,21 +4841,6 @@ fn ally_grid_sector(snap: &AppSnapshot, map_pos: Option<NormalizedMapPos>) -> Op
     let pos = map_pos?;
     let proj = active_projection(snap, MapViewZoom::BattleArea)?;
     proj.grid_cell_for_map_pos(pos)
-}
-
-fn format_compass(deg: f32) -> String {
-    let norm = deg.rem_euclid(360.0);
-    let cardinal = match norm {
-        d if !(22.5..337.5).contains(&d) => "N",
-        d if d < 67.5 => "NE",
-        d if d < 112.5 => "E",
-        d if d < 157.5 => "SE",
-        d if d < 202.5 => "S",
-        d if d < 247.5 => "SW",
-        d if d < 292.5 => "W",
-        _ => "NW",
-    };
-    format!("{norm:03.0}° {cardinal}")
 }
 
 fn prettify_vehicle_label(raw: &str) -> String {

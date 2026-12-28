@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use overlay_core::i18n::StatusBanner;
 use overlay_core::permissions::Permissions;
 use overlay_core::protocol::{
     AlliesUpdateEvent, HangarChecklistView, MemberSessionInfo, OverlayBattleStateView,
@@ -422,7 +423,7 @@ pub fn apply_sse_frame_with_alerts(
                             member.wt_account = Some(ev.wt_account);
                         }
                         s.active_wt_verify_code = None;
-                        s.status_banner = Some("War Thunder account verified!".to_owned());
+                        s.status_banner = Some(StatusBanner::WtAccountVerified);
                     });
                 }
                 Err(err) => eprintln!("[overlay-sse] failed parsing wt_link_verified: {err}"),
@@ -452,7 +453,7 @@ pub fn apply_sse_frame_with_alerts(
                 s.tactical_advice = None;
                 s.last_commander_ping = None;
                 s.setup_hints = None;
-                s.status_banner = Some(format!("Overlay access revoked: {reason}"));
+                s.status_banner = Some(StatusBanner::AccessRevoked(reason.clone()));
             });
             return (
                 if permanent {
@@ -501,7 +502,7 @@ pub async fn run_sse_loop(
     let mut backoff_sec = 1_u64;
     let mut parser = SseParser::new();
     let mut alerts = SseAlertTracker::new();
-    let mut last_conn_error: Option<String> = None;
+    let mut last_conn_error: Option<StatusBanner> = None;
 
     loop {
         if *shutdown.borrow() {
@@ -565,17 +566,16 @@ pub async fn run_sse_loop(
                         s.allies.clear();
                         s.battle_state = None;
                         s.tactical_advice = None;
-                        s.status_banner =
-                            Some("Overlay session expired or revoked — sign in again.".to_owned());
+                        s.status_banner = Some(StatusBanner::SessionExpired);
                     });
                     on_repaint();
                     return;
                 }
-                let msg = err.display_message();
-                last_conn_error = Some(msg.clone());
+                let banner = StatusBanner::ConnectionFailed(err.display_message());
+                last_conn_error = Some(banner.clone());
                 store.update(|s| {
                     s.connection = ConnectionState::Disconnected;
-                    s.status_banner = Some(msg);
+                    s.status_banner = Some(banner);
                 });
                 on_repaint();
                 tokio::select! {
@@ -596,7 +596,8 @@ pub async fn run_sse_loop(
             .sse_http()
             .get(client.endpoints().stream())
             .header("authorization", format!("Bearer {token}"))
-            .header("accept", "text/event-stream");
+            .header("accept", "text/event-stream")
+            .header("accept-language", client.language().code());
         if let Some(last_id) = parser.last_event_id() {
             req = req.header("last-event-id", last_id);
         }
@@ -665,8 +666,7 @@ pub async fn run_sse_loop(
                     s.allies.clear();
                     s.battle_state = None;
                     s.tactical_advice = None;
-                    s.status_banner =
-                        Some("Overlay session expired or revoked — sign in again.".to_owned());
+                    s.status_banner = Some(StatusBanner::SessionExpired);
                 });
                 on_repaint();
                 return;
@@ -690,8 +690,7 @@ pub async fn run_sse_loop(
             Ok(resp) if resp.status().as_u16() == 429 => {
                 store.update(|s| {
                     s.connection = ConnectionState::Disconnected;
-                    s.status_banner =
-                        Some("Too many overlay streams open for this session.".to_owned());
+                    s.status_banner = Some(StatusBanner::TooManyStreams);
                 });
                 on_repaint();
                 tokio::select! {

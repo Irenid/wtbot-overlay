@@ -4,6 +4,7 @@
 
 use egui::{Color32, CornerRadius, Pos2, Stroke};
 use overlay_core::config::ClientConfig;
+use overlay_core::i18n::UiLanguage;
 use overlay_core::permissions::Capability;
 use overlay_core::state::AppSnapshot;
 
@@ -22,21 +23,29 @@ use super::wt_widgets::{
 pub(crate) fn render_hangar_panel_contents(
     ui: &mut egui::Ui,
     snap: &AppSnapshot,
+    lang: UiLanguage,
     actions: &mut Vec<UiAction>,
     interactive: bool,
     opacity: f32,
 ) {
+    let cmn = &lang.text().common;
+    let h = &lang.text().hangar;
+
     // ── Stat-Card Header Bar (`#283441` -> `#1F2934`) ────────────────────────
-    wt_panel_header(ui, "Hangar Readiness", opacity, |ui| {
+    wt_panel_header(ui, h.title, opacity, |ui| {
         if let Some(cl) = &snap.hangar_checklist {
             let (badge, col) = if cl.ready {
-                ("Ready", COLOR_OK)
+                (cmn.ready, COLOR_OK)
             } else {
-                ("Check Lineup", COLOR_DANGER)
+                (h.check_lineup, COLOR_DANGER)
             };
             ui.label(rt_accent(badge, 12.0, col));
             if let Some(br) = cl.max_br {
-                ui.label(rt_accent(format!("BR {br:.1}"), 12.0, COLOR_GOLD));
+                ui.label(rt_accent(
+                    format!("{} {br:.1}", cmn.units.br),
+                    12.0,
+                    COLOR_GOLD,
+                ));
             }
         }
     });
@@ -50,11 +59,7 @@ pub(crate) fn render_hangar_panel_contents(
             // ── Gate A Checklist (War Thunder Stat-Card dotted-leader style) ─
             if let Some(cl) = &snap.hangar_checklist {
                 if cl.issues.is_empty() {
-                    ui.label(rt_body(
-                        "All slotted vehicles pass Gate A squadron checks.",
-                        12.0,
-                        COLOR_OK,
-                    ));
+                    ui.label(rt_body(h.all_checks_pass, 12.0, COLOR_OK));
                 } else {
                     for issue in cl.issues.iter().take(5) {
                         let col = severity_color(issue.severity);
@@ -73,7 +78,7 @@ pub(crate) fn render_hangar_panel_contents(
                         .map(|r| format!("{} ({})", r.vehicle_id, r.badge))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    wt_dotted_row(ui, "Air slots", &air_str, COLOR_LABEL, COLOR_ACCENT, false);
+                    wt_dotted_row(ui, h.air_slots, &air_str, COLOR_LABEL, COLOR_ACCENT, false);
                 }
 
                 if let Some(qd) = &cl.queue_density
@@ -85,8 +90,8 @@ pub(crate) fn render_hangar_panel_contents(
                         .map_or_else(String::new, |c| format!(" ({c})"));
                     wt_dotted_row(
                         ui,
-                        "SRE queue",
-                        &format!("{n} queued{cluster}"),
+                        h.sre_queue,
+                        &format!("{n} {}{cluster}", h.queued_suffix),
                         COLOR_LABEL,
                         COLOR_TEXT_BRIGHT,
                         false,
@@ -108,7 +113,7 @@ pub(crate) fn render_hangar_panel_contents(
                     };
                     wt_dotted_row(
                         ui,
-                        &format!("Online ({})", cl.clanmates_online.len()),
+                        &format!("{} ({})", h.online, cl.clanmates_online.len()),
                         &format!("{}{suffix}", names.join(", ")),
                         COLOR_LABEL,
                         COLOR_TEXT,
@@ -117,14 +122,10 @@ pub(crate) fn render_hangar_panel_contents(
                 }
             } else if snap.post_battle_debrief.is_none() && snap.setup_hints.is_none() {
                 if snap.edit_mode {
-                    ui.label(rt_body(
-                        "Gate A: All slotted vehicles ready for BR 12.7",
-                        12.0,
-                        COLOR_OK,
-                    ));
+                    ui.label(rt_body(h.edit_sample_gate_a, 12.0, COLOR_OK));
                     wt_dotted_row(
                         ui,
-                        "Air slots",
+                        h.air_slots,
                         "Su-30SM (CAS), F-15E (CAP)",
                         COLOR_LABEL,
                         COLOR_ACCENT,
@@ -132,18 +133,14 @@ pub(crate) fn render_hangar_panel_contents(
                     );
                     wt_dotted_row(
                         ui,
-                        "SRE queue",
-                        "14 queued (EU/CIS)",
+                        h.sre_queue,
+                        &format!("14 {} (EU/CIS)", h.queued_suffix),
                         COLOR_LABEL,
                         COLOR_TEXT_BRIGHT,
                         false,
                     );
                 } else {
-                    ui.label(rt_micro(
-                        "Pre-queue checklist, squadron setup hints & post-battle debrief appear here in hangar.",
-                        11.0,
-                        COLOR_MUTED,
-                    ));
+                    ui.label(rt_micro(h.idle_hint, 11.0, COLOR_MUTED));
                 }
             }
 
@@ -151,12 +148,12 @@ pub(crate) fn render_hangar_panel_contents(
             if snap.permissions().contains(Capability::ViewSetupHints)
                 && let Some(hints) = &snap.setup_hints
             {
-                wt_section_header(ui, &format!("Pre-Battle Setup · {}", hints.mode));
+                wt_section_header(ui, &format!("{} · {}", h.pre_battle_setup, hints.mode));
                 if hints.expected_win_prob.is_some() || hints.expected_clan_psr_delta.is_some() {
                     if let Some(wr) = hints.expected_win_prob {
                         wt_dotted_row(
                             ui,
-                            "Expected win rate",
+                            h.expected_win_rate,
                             &format!("{:.1}%", wr * 100.0),
                             COLOR_LABEL,
                             COLOR_OK,
@@ -166,7 +163,7 @@ pub(crate) fn render_hangar_panel_contents(
                     if let Some(dpsr) = hints.expected_clan_psr_delta {
                         wt_dotted_row(
                             ui,
-                            "Expected squadron PSR",
+                            h.expected_squadron_psr,
                             &format!("{dpsr:+.1}"),
                             COLOR_LABEL,
                             COLOR_GOLD,
@@ -182,9 +179,9 @@ pub(crate) fn render_hangar_panel_contents(
                 wt_table_header_bar(ui, opacity, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        wt_left_cell(ui, 44.0, 14.0, rt_body("Role", 11.5, COLOR_LABEL));
-                        wt_left_cell(ui, 118.0, 14.0, rt_body("Player", 11.5, COLOR_LABEL));
-                        ui.label(rt_body("Vehicle", 11.5, COLOR_LABEL));
+                        wt_left_cell(ui, 44.0, 14.0, rt_body(h.col_role, 11.5, COLOR_LABEL));
+                        wt_left_cell(ui, 118.0, 14.0, rt_body(h.col_player, 11.5, COLOR_LABEL));
+                        ui.label(rt_body(h.col_vehicle, 11.5, COLOR_LABEL));
                     });
                 });
 
@@ -232,7 +229,7 @@ pub(crate) fn render_hangar_panel_contents(
                                         },
                                     ));
                                     if seat.is_reserve {
-                                        wt_micro_tag(ui, "Reserve", COLOR_WARN);
+                                        wt_micro_tag(ui, cmn.reserve, COLOR_WARN);
                                     }
                                 });
                             });
@@ -260,8 +257,8 @@ pub(crate) fn render_hangar_panel_contents(
                     ui.add(
                         egui::Label::new(rt_micro(
                             format!(
-                                "0-SL re-slot {}: {} ({})",
-                                hint.nick, hint.backup_vehicle, hint.reason
+                                "{} {}: {} ({})",
+                                h.reslot_prefix, hint.nick, hint.backup_vehicle, hint.reason
                             ),
                             11.0,
                             COLOR_WARN,
@@ -271,20 +268,32 @@ pub(crate) fn render_hangar_panel_contents(
                 }
                 if let Some(gb) = &hints.playbook_gate_b {
                     ui.add(
-                        egui::Label::new(rt_micro(format!("Gate B: {gb}"), 11.0, COLOR_MUTED))
-                            .wrap(),
+                        egui::Label::new(rt_micro(
+                            format!("{} B: {gb}", cmn.gate),
+                            11.0,
+                            COLOR_MUTED,
+                        ))
+                        .wrap(),
                     );
                 }
                 if let Some(gc) = &hints.playbook_gate_c {
                     ui.add(
-                        egui::Label::new(rt_micro(format!("Gate C: {gc}"), 11.0, COLOR_MUTED))
-                            .wrap(),
+                        egui::Label::new(rt_micro(
+                            format!("{} C: {gc}", cmn.gate),
+                            11.0,
+                            COLOR_MUTED,
+                        ))
+                        .wrap(),
                     );
                 }
                 if let Some(nash) = &hints.nash_mix_summary {
                     ui.add(
-                        egui::Label::new(rt_micro(format!("Mix: {nash}"), 11.0, COLOR_ACCENT))
-                            .wrap(),
+                        egui::Label::new(rt_micro(
+                            format!("{} {nash}", h.mix_prefix),
+                            11.0,
+                            COLOR_ACCENT,
+                        ))
+                        .wrap(),
                     );
                 }
 
@@ -296,7 +305,7 @@ pub(crate) fn render_hangar_panel_contents(
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if wt_small_button(ui, "Confirm Loadout", WtButtonTone::PrimaryBlue)
+                        if wt_small_button(ui, h.confirm_loadout, WtButtonTone::PrimaryBlue)
                             .clicked()
                         {
                             actions.push(UiAction::ConfirmOwnLoadout {
@@ -306,7 +315,7 @@ pub(crate) fn render_hangar_panel_contents(
                             });
                         }
                         if me_seat.is_reserve
-                            && wt_small_button(ui, "Log Reserve Hold", WtButtonTone::Standard)
+                            && wt_small_button(ui, h.log_reserve_hold, WtButtonTone::Standard)
                                 .clicked()
                         {
                             actions.push(UiAction::LogOwnReserveHold {
@@ -321,7 +330,7 @@ pub(crate) fn render_hangar_panel_contents(
 
             // ── Post-Battle Micro-Debrief & Replay Jump ──────────────────────
             if let Some(debrief) = &snap.post_battle_debrief {
-                wt_section_header(ui, "Last Battle Debrief");
+                wt_section_header(ui, h.last_battle_debrief);
                 ui.label(rt_accent(&debrief.battle_summary, 12.5, COLOR_GOLD));
                 for line in debrief.highlights.iter().take(4) {
                     ui.add(egui::Label::new(rt_body(format!("— {line}"), 12.0, COLOR_TEXT)).wrap());
@@ -329,8 +338,8 @@ pub(crate) fn render_hangar_panel_contents(
                 ui.add_space(4.0);
                 if interactive {
                     let jump_label = debrief.replay_timestamp_sec.map_or_else(
-                        || "Open Replay in War Thunder".to_owned(),
-                        |sec| format!("Jump Replay ({})", format_duration_mmss(sec)),
+                        || h.open_replay_wt.to_owned(),
+                        |sec| format!("{} ({})", h.jump_replay, format_duration_mmss(sec)),
                     );
                     if wt_small_button(ui, &jump_label, WtButtonTone::PrimaryBlue).clicked() {
                         actions.push(UiAction::JumpReplay {
@@ -341,7 +350,8 @@ pub(crate) fn render_hangar_panel_contents(
                 } else if let Some(sec) = debrief.replay_timestamp_sec {
                     ui.label(rt_micro(
                         format!(
-                            "Press Alt+O or open windowed mode to jump replay at {}",
+                            "{} {}",
+                            h.jump_replay_hint_prefix,
                             format_duration_mmss(sec)
                         ),
                         11.0,
@@ -358,6 +368,7 @@ pub(crate) fn render_hangar_panel(
     ctx: &egui::Context,
     snap: &AppSnapshot,
     config: &ClientConfig,
+    lang: UiLanguage,
     reset_pos: bool,
     actions: &mut Vec<UiAction>,
 ) -> Option<egui::Rect> {
@@ -386,7 +397,14 @@ pub(crate) fn render_hangar_panel(
         let frame_resp = panel_frame(config.overlay.opacity).show(ui, |ui| {
             ui.set_min_width(326.0);
             ui.set_max_width(458.0);
-            render_hangar_panel_contents(ui, snap, actions, snap.edit_mode, config.overlay.opacity);
+            render_hangar_panel_contents(
+                ui,
+                snap,
+                lang,
+                actions,
+                snap.edit_mode,
+                config.overlay.opacity,
+            );
         });
         ui.painter().set(
             shadow_slot,
@@ -396,7 +414,7 @@ pub(crate) fn render_hangar_panel(
             ui.painter(),
             frame_resp.response.rect,
             snap.edit_mode,
-            Some("Hangar"),
+            Some(lang.text().hangar.edit_handle),
         );
     });
 

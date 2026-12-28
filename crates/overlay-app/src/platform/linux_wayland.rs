@@ -1761,6 +1761,7 @@ pub(crate) async fn run_xdg_global_shortcuts(
     store: Arc<StateStore>,
     on_repaint: Arc<dyn Fn() + Send + Sync>,
     action_tx: mpsc::Sender<UiAction>,
+    lang: overlay_core::i18n::UiLanguage,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let Ok(portal) = GlobalShortcuts::new().await else {
@@ -1777,15 +1778,13 @@ pub(crate) async fn run_xdg_global_shortcuts(
         .and_then(|req| req.response().ok())
         .map_or(0, |list| list.shortcuts().len());
     if existing_count < 4 {
+        let sc = &lang.text().tray;
         let shortcuts = [
-            NewShortcut::new("toggle_edit", "Toggle wtbot-overlay Settings (Alt+O)")
-                .preferred_trigger("ALT+o"),
-            NewShortcut::new("capture_tab", "Capture War Thunder Tab Scoreboard (F9)")
-                .preferred_trigger("F9"),
-            NewShortcut::new("toggle_visibility", "Hide/Show wtbot-overlay (Alt+H)")
+            NewShortcut::new("toggle_edit", sc.xdg_toggle_edit).preferred_trigger("ALT+o"),
+            NewShortcut::new("capture_tab", sc.xdg_capture_tab).preferred_trigger("F9"),
+            NewShortcut::new("toggle_visibility", sc.xdg_toggle_visibility)
                 .preferred_trigger("ALT+h"),
-            NewShortcut::new("quit_overlay", "Quit wtbot-overlay (Alt+Shift+Q)")
-                .preferred_trigger("ALT+SHIFT+q"),
+            NewShortcut::new("quit_overlay", sc.xdg_quit_overlay).preferred_trigger("ALT+SHIFT+q"),
         ];
         if let Ok(req) = portal.bind_shortcuts(&session, &shortcuts, None).await {
             let _ = req.response();

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use overlay_core::config::ConfigStore;
+use overlay_core::i18n::StatusBanner;
 use overlay_core::permissions::{Capability, Permissions};
 use overlay_core::protocol::{
     HeartbeatCaptureZone, HeartbeatPayload, HeartbeatRecentSquad, HeartbeatRecentSquadMember,
@@ -262,6 +263,7 @@ async fn dispatch_heartbeat(
         return;
     }
     let cfg = config_store.load();
+    client.set_language(cfg.effective_language(snap.system_language));
     let self_status = if snap.in_battle && cfg.squadron.share_self_telemetry {
         Some(build_heartbeat_self_status(&snap.telemetry))
     } else {
@@ -440,6 +442,10 @@ pub async fn run_sync_loop(
     let mut hud_flush_tick = tokio::time::interval(Duration::from_millis(400));
     hud_flush_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut hangar_hb_counter: u8 = 0;
+    let mut last_sent_ui_lang = config_store
+        .load()
+        .effective_language(store.load().system_language);
+    client.set_language(last_sent_ui_lang);
 
     loop {
         tokio::select! {
@@ -488,7 +494,7 @@ pub async fn run_sync_loop(
                 let Some(map_generation) = active_generation.or(snap.map_generation) else {
                     if job.manual {
                         store.update(|s| {
-                            s.status_banner = Some("Waiting for War Thunder map_generation before upload.".to_owned());
+                            s.status_banner = Some(StatusBanner::WaitingMapGeneration);
                         });
                         on_repaint();
                     }
@@ -528,8 +534,8 @@ pub async fn run_sync_loop(
                                     if let Some(caps) = resp.attributed_captures
                                         && caps > 0
                                     {
-                                        s.status_banner = Some(format!(
-                                            "Tab refresh: attributed {caps} capture(s)."
+                                        s.status_banner = Some(StatusBanner::FlagsRefreshAttributed(
+                                            u32::from(caps),
                                         ));
                                     }
                                 });
@@ -541,16 +547,16 @@ pub async fn run_sync_loop(
                     TabUploadKind::FullScout => {
                         if !should_attempt_tab_capture(snap.in_battle, snap.scout_state, perms, job.force_refresh) {
                             if job.manual {
-                                let reason = if !snap.in_battle {
-                                    "Scoreboard verified, but War Thunder is not in battle."
+                                let banner = if !snap.in_battle {
+                                    StatusBanner::ScoreboardNotInBattle
                                 } else if !perms.contains(Capability::SubmitScoutImage) {
-                                    "Missing permission to upload scoreboard (submit_scout_image)."
+                                    StatusBanner::MissingUploadPermission
                                 } else if job.force_refresh && !perms.contains(Capability::ForceRescout) {
-                                    "Match already scouted (missing force_rescout permission)."
+                                    StatusBanner::MissingForceRescoutPermission
                                 } else {
-                                    "Match already scouted by a teammate."
+                                    StatusBanner::AlreadyScoutedByTeammate
                                 };
-                                store.update(|s| s.status_banner = Some(reason.to_owned()));
+                                store.update(|s| s.status_banner = Some(banner));
                                 on_repaint();
                             }
                             continue;
@@ -563,9 +569,8 @@ pub async fn run_sync_loop(
                                         s.wants_flags_refresh = view.wants_flags_refresh;
                                         s.scout_view = Some(view);
                                     }
-                                    s.status_banner = Some(match resp.revision {
-                                        Some(rev) => format!("Scoreboard scouted (rev {rev})."),
-                                        None => "Scoreboard uploaded to squadron room.".to_owned(),
+                                    s.status_banner = Some(StatusBanner::ScoreboardScouted {
+                                        revision: resp.revision.map(u64::from),
                                     });
                                 });
                             }
@@ -573,12 +578,15 @@ pub async fn run_sync_loop(
                                 if job.manual || resp.reason.as_deref() != Some("already_scouted") {
                                     let reason = resp.reason.as_deref().unwrap_or("rejected");
                                     store.update(|s| {
-                                        s.status_banner = Some(format!("Scoreboard not accepted ({reason})."));
+                                        s.status_banner =
+                                            Some(StatusBanner::ScoreboardNotAccepted(reason.to_owned()));
                                     });
                                 }
                             }
                             Err(err) => {
-                                store.update(|s| s.status_banner = Some(format!("Tab upload failed: {err}")));
+                                store.update(|s| {
+                                    s.status_banner = Some(StatusBanner::TabUploadFailed(err));
+                                });
                             }
                         }
                         on_repaint();
@@ -614,6 +622,12 @@ pub async fn run_sync_loop(
                 if !snap.permissions().contains(Capability::SubmitTelemetry) {
                     continue;
                 }
+                let current_ui_lang = config_store.load().effective_language(snap.system_language);
+                let lang_changed = current_ui_lang != last_sent_ui_lang;
+                if lang_changed {
+                    last_sent_ui_lang = current_ui_lang;
+                    client.set_language(current_ui_lang);
+                }
                 if snap.in_battle {
                     hangar_hb_counter = 0;
                 } else {
@@ -621,7 +635,9 @@ pub async fn run_sync_loop(
                     // Wait 1 s after startup so the 8111 poller and local WT identity scan finish
                     // before sending the initial hangar heartbeat (avoids a false hangar ping when
                     // launched mid-battle), then refresh hangar presence every 5 s for instant squad sync.
-                    if hangar_hb_counter != 2 && !hangar_hb_counter.is_multiple_of(5) {
+                    // Always send immediately when the user switches UI language so the server pushes
+                    // freshly localized hangar/tactical copy without waiting for the 5 s cadence.
+                    if !lang_changed && hangar_hb_counter != 2 && !hangar_hb_counter.is_multiple_of(5) {
                         continue;
                     }
                 }

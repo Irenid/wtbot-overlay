@@ -19,6 +19,7 @@ use egui::{
     Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
 };
 use overlay_core::config::ClientConfig;
+use overlay_core::i18n::UiLanguage;
 use overlay_core::permissions::Capability;
 use overlay_core::protocol::{OverlayTacticalMapView, TacticalMapShape, VehicleClass, ZoneOwner};
 use overlay_core::state::AppSnapshot;
@@ -137,6 +138,7 @@ impl MiniMapState {
 
     /// Renders an atomic `TacticalMap` widget inside any custom HUD Studio / overlay container,
     /// honoring per-widget layer toggles, zoom mode, horizon, and texture opacity.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint_atomic_widget(
         &mut self,
         ui: &mut egui::Ui,
@@ -144,6 +146,7 @@ impl MiniMapState {
         snap: &AppSnapshot,
         base_config: &ClientConfig,
         widget_cfg: &overlay_core::hud_schema::TacticalMapWidgetConfig,
+        lang: UiLanguage,
         preview_mode: bool,
     ) {
         let mut effective_cfg = base_config.clone();
@@ -154,7 +157,7 @@ impl MiniMapState {
         effective_cfg.overlay.opacity = widget_cfg.texture_opacity.clamp(0.0, 0.95);
 
         if preview_mode && !snap.in_battle {
-            paint_edit_mode_preview_map(ui, rect, &effective_cfg);
+            paint_edit_mode_preview_map(ui, rect, &effective_cfg, lang);
             return;
         }
         let prev_zoom = self.zoom;
@@ -166,7 +169,16 @@ impl MiniMapState {
         };
         self.selected_horizon_sec = widget_cfg.opening_horizon_sec;
         let proj = active_projection(snap, self.zoom);
-        self.paint_map_canvas(ui, rect, snap, &effective_cfg, proj.as_ref(), true, None);
+        self.paint_map_canvas(
+            ui,
+            rect,
+            snap,
+            &effective_cfg,
+            proj.as_ref(),
+            lang,
+            true,
+            None,
+        );
         self.zoom = prev_zoom;
         self.selected_horizon_sec = prev_horizon;
     }
@@ -210,8 +222,11 @@ impl MiniMapState {
         ui: &mut egui::Ui,
         snap: &AppSnapshot,
         config: &mut ClientConfig,
+        lang: UiLanguage,
     ) {
         self.sync_battle_state(ui.ctx(), snap);
+        let mm = &lang.text().minimap;
+        let sec_unit = lang.text().common.units.sec;
 
         let title = snap
             .scout_view
@@ -223,8 +238,8 @@ impl MiniMapState {
                     .or(v.map_level.as_deref())
             })
             .map_or_else(
-                || "Tactical Map".to_owned(),
-                |lvl| format!("Tactical Map · {lvl}"),
+                || mm.title.to_owned(),
+                |lvl| format!("{} · {lvl}", mm.title),
             );
 
         let available_horizons: Vec<u32> = snap
@@ -236,8 +251,8 @@ impl MiniMapState {
 
         wt_panel_header(ui, &title, 0.95, |ui| {
             let zoom_opts = [
-                (MapViewZoom::BattleArea, "Battle", false),
-                (MapViewZoom::FullMap, "Full", false),
+                (MapViewZoom::BattleArea, mm.zoom_battle, false),
+                (MapViewZoom::FullMap, mm.zoom_full, false),
             ];
             wt_segmented_control(ui, &mut self.zoom, &zoom_opts);
         });
@@ -249,17 +264,24 @@ impl MiniMapState {
                 // Layer toggle toolbar
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
-                    wt_toggle_chip(ui, &mut config.squadron.show_ally_trails, "Trails");
-                    wt_toggle_chip(ui, &mut config.squadron.show_detection_zones, "Detect");
-                    wt_toggle_chip(ui, &mut config.squadron.show_spaa_rings, "SPAA");
+                    wt_toggle_chip(ui, &mut config.squadron.show_ally_trails, mm.toggle_trails);
+                    wt_toggle_chip(
+                        ui,
+                        &mut config.squadron.show_detection_zones,
+                        mm.toggle_detect,
+                    );
+                    wt_toggle_chip(ui, &mut config.squadron.show_spaa_rings, mm.toggle_spaa);
                     if available_horizons.len() > 1 {
                         ui.add_space(4.0);
-                        let mut h_opts: Vec<(u32, &'static str, bool)> = Vec::new();
+                        let lbl_60 = format!("60{sec_unit}");
+                        let lbl_90 = format!("90{sec_unit}");
+                        let lbl_120 = format!("120{sec_unit}");
+                        let mut h_opts: Vec<(u32, &str, bool)> = Vec::new();
                         for &sec in &available_horizons {
                             let lbl = match sec {
-                                60 => "60s",
-                                90 => "90s",
-                                120 => "120s",
+                                60 => lbl_60.as_str(),
+                                90 => lbl_90.as_str(),
+                                120 => lbl_120.as_str(),
                                 _ => continue,
                             };
                             h_opts.push((sec, lbl, false));
@@ -290,6 +312,7 @@ impl MiniMapState {
                     snap,
                     config,
                     proj.as_ref(),
+                    lang,
                     false,
                     resp.hover_pos(),
                 );
@@ -299,16 +322,16 @@ impl MiniMapState {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     if config.squadron.show_ally_trails {
-                        ui.label(rt_micro("━ Ally path", 10.5, COLOR_OPENING_MARKER));
-                        ui.label(rt_micro("◯ Dwell stop", 10.5, COLOR_LABEL));
+                        ui.label(rt_micro(mm.legend_ally_path, 10.5, COLOR_OPENING_MARKER));
+                        ui.label(rt_micro(mm.legend_dwell_stop, 10.5, COLOR_LABEL));
                     }
                     if config.squadron.show_detection_zones {
-                        ui.label(rt_micro("┄ Spawn detect", 10.5, COLOR_ENEMY));
+                        ui.label(rt_micro(mm.legend_spawn_detect, 10.5, COLOR_ENEMY));
                     }
                     if config.squadron.show_positions
                         && snap.permissions().contains(Capability::ViewPositions)
                     {
-                        ui.label(rt_micro("● Opening forecast", 10.5, COLOR_GOLD));
+                        ui.label(rt_micro(mm.legend_opening_forecast, 10.5, COLOR_GOLD));
                     }
                 });
             });
@@ -321,6 +344,7 @@ impl MiniMapState {
         ctx: &egui::Context,
         snap: &AppSnapshot,
         config: &ClientConfig,
+        lang: UiLanguage,
         reset_pos: bool,
     ) -> Option<Rect> {
         if !config.squadron.show_minimap {
@@ -351,7 +375,7 @@ impl MiniMapState {
                             let (rect, _) =
                                 ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
                             if show_preview {
-                                paint_edit_mode_preview_map(ui, rect, config);
+                                paint_edit_mode_preview_map(ui, rect, config, lang);
                             } else {
                                 let proj = active_projection(snap, self.zoom);
                                 self.paint_map_canvas(
@@ -360,6 +384,7 @@ impl MiniMapState {
                                     snap,
                                     config,
                                     proj.as_ref(),
+                                    lang,
                                     true,
                                     None,
                                 );
@@ -370,7 +395,7 @@ impl MiniMapState {
                     ui.painter(),
                     frame_resp.response.rect,
                     true,
-                    Some("Tactical Map"),
+                    Some(lang.text().minimap.title),
                 );
             } else {
                 egui::Frame::new()
@@ -380,7 +405,16 @@ impl MiniMapState {
                     .show(ui, |ui| {
                         let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
                         let proj = active_projection(snap, self.zoom);
-                        self.paint_map_canvas(ui, rect, snap, config, proj.as_ref(), true, None);
+                        self.paint_map_canvas(
+                            ui,
+                            rect,
+                            snap,
+                            config,
+                            proj.as_ref(),
+                            lang,
+                            true,
+                            None,
+                        );
                     });
             }
         });
@@ -396,6 +430,7 @@ impl MiniMapState {
         snap: &AppSnapshot,
         config: &ClientConfig,
         proj: Option<&TacticalMapProjection>,
+        lang: UiLanguage,
         compact_overlay: bool,
         hover_pos: Option<Pos2>,
     ) {
@@ -662,7 +697,7 @@ impl MiniMapState {
                     &painter,
                     Pos2::new(rect.max.x - 6.0, rect.min.y + 18.0),
                     Align2::RIGHT_CENTER,
-                    format!("Air: {air}"),
+                    format!("{}: {air}", lang.text().common.air),
                     font_accent(10.0),
                     COLOR_ACCENT,
                 );
@@ -689,11 +724,13 @@ impl MiniMapState {
         {
             let (vx, vy) = map_img_to_view(me.x, me.y);
             let center = to_screen(vx, vy);
-            for (range_m, tag, col) in [
-                (2_000.0_f32, "2 km", rgba_const(196, 168, 235, 115)),
-                (4_000.0_f32, "4 km", rgba_const(196, 168, 235, 145)),
-                (10_000.0_f32, "10 km", rgba_const(138, 180, 198, 105)),
+            let km_u = lang.text().common.units.km;
+            for (range_m, km_val, col) in [
+                (2_000.0_f32, 2_u32, rgba_const(196, 168, 235, 115)),
+                (4_000.0_f32, 4_u32, rgba_const(196, 168, 235, 145)),
+                (10_000.0_f32, 10_u32, rgba_const(138, 180, 198, 105)),
             ] {
+                let tag = format!("{km_val} {km_u}");
                 let r_px = (range_m / world_span_m) * rect.width();
                 if r_px >= 16.0 && r_px <= rect.width() * 1.35 {
                     paint_dashed_circle(
@@ -722,7 +759,7 @@ impl MiniMapState {
                         &painter,
                         Pos2::new(lbl_x, lbl_y),
                         Align2::CENTER_BOTTOM,
-                        tag,
+                        &tag,
                         font_micro(9.5),
                         col,
                     );
@@ -999,6 +1036,7 @@ impl MiniMapState {
             let vy = (cursor.y - rect.min.y) / rect.height().max(1.0);
             let (wx, wz) = p.view_norm_to_world(vx, vy);
             if let Some(cell) = p.grid_cell_for_world(wx, wz) {
+                let units = &lang.text().common.units;
                 let dist_str = snap
                     .telemetry
                     .map_pos
@@ -1006,9 +1044,9 @@ impl MiniMapState {
                         let (mx, mz) = p.map_img_norm_to_world(me.x, me.y);
                         let d = (wx - mx).hypot(wz - mz);
                         if d >= 1000.0 {
-                            format!(" · {:.2} km", d / 1000.0)
+                            format!(" · {:.2} {}", d / 1000.0, units.km)
                         } else {
-                            format!(" · {d:.0} m")
+                            format!(" · {d:.0} {}", units.m)
                         }
                     })
                     .unwrap_or_default();
@@ -1035,7 +1073,7 @@ impl MiniMapState {
                 &painter,
                 rect.center(),
                 Align2::CENTER_CENTER,
-                "Waiting for active battle (127.0.0.1:8111/map.img)",
+                lang.text().minimap.waiting_active_battle,
                 font_accent(12.5),
                 COLOR_ACCENT,
             );
@@ -1349,7 +1387,7 @@ fn paint_edge_arrow(painter: &egui::Painter, rect: Rect, vx: f32, vy: f32, color
 }
 
 /// Realistic Image-1-inspired Tactical Map preview rendered inside `--edit` Layout Editor mode.
-fn paint_edit_mode_preview_map(ui: &egui::Ui, rect: Rect, config: &ClientConfig) {
+fn paint_edit_mode_preview_map(ui: &egui::Ui, rect: Rect, config: &ClientConfig, lang: UiLanguage) {
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::ZERO, rgba_const(24, 29, 25, 225));
 
@@ -1510,7 +1548,7 @@ fn paint_edit_mode_preview_map(ui: &egui::Ui, rect: Rect, config: &ClientConfig)
         &painter,
         Pos2::new(rect.max.x - 6.0, rect.min.y + 10.0),
         Align2::RIGHT_CENTER,
-        "PREVIEW",
+        lang.text().common.preview,
         font_micro(9.5),
         COLOR_MUTED,
     );

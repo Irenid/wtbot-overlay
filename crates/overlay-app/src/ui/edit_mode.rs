@@ -11,6 +11,7 @@ use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
 use overlay_core::config::{ClientConfig, DEFAULT_SERVER_URL, DisplayMode, GameLocale};
 use overlay_core::hud_presets::builtin_templates;
 use overlay_core::hud_schema::HudWorkspace;
+use overlay_core::i18n::{UiLanguage, UiLanguageSetting};
 use overlay_core::permissions::Capability;
 use overlay_core::protocol::{CommanderActionKind, ScoutState};
 use overlay_core::state::{AppSnapshot, ConnectionState};
@@ -107,26 +108,6 @@ pub(crate) enum UiAction {
     ExitOverlayAndWatcher,
 }
 
-fn format_elapsed_since(ms: Option<u64>) -> String {
-    let Some(ts) = ms else {
-        return "Never".to_owned();
-    };
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    if now_ms <= ts {
-        return "Just now".to_owned();
-    }
-    let secs = (now_ms - ts) / 1_000;
-    if secs < 45 {
-        "Just now".to_owned()
-    } else if secs < 3_600 {
-        format!("{}m ago", secs / 60)
-    } else {
-        format!("{}h ago", secs / 3_600)
-    }
-}
-
 fn clamp_floating_pos(pos: Pos2, size: Vec2, screen: Rect) -> Pos2 {
     let margin = 8.0_f32;
     let max_x = (screen.max.x - size.x - margin).max(screen.min.x + margin);
@@ -171,6 +152,7 @@ pub(crate) fn render_edit_mode(
     snap: &AppSnapshot,
     config: &mut ClientConfig,
     workspace: &mut HudWorkspace,
+    lang: UiLanguage,
     active_tab: &mut SettingsTab,
     layout_editor: &mut bool,
     allow_layout_editor: bool,
@@ -185,6 +167,9 @@ pub(crate) fn render_edit_mode(
     if *layout_editor && allow_layout_editor {
         return output;
     }
+
+    let st = &lang.text().settings;
+    let cmn = &lang.text().common;
 
     let screen = ctx.screen_rect();
     let max_w = (screen.width() - 24.0).max(460.0);
@@ -240,14 +225,14 @@ pub(crate) fn render_edit_mode(
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 ui.label(rt_accent("WTBot Overlay", 13.0, COLOR_TEXT_BRIGHT));
                                 ui.label(rt_ui("/", 12.0, COLOR_DIM));
-                                ui.label(rt_ui("Settings", 12.5, COLOR_MUTED));
+                                ui.label(rt_ui(st.title, 12.5, COLOR_MUTED));
                                 ui.label(rt_mono(
                                     format!("v{}", env!("CARGO_PKG_VERSION")),
                                     10.5,
                                     COLOR_DIM,
                                 ));
 
-                                let right_reserve = if allow_layout_editor { 126.0 } else { 30.0 };
+                                let right_reserve = if allow_layout_editor { 136.0 } else { 30.0 };
                                 let drag_w = (ui.available_width() - right_reserve).max(16.0);
                                 let (_dr, drag_resp) = ui.allocate_exact_size(
                                     Vec2::new(drag_w, 24.0),
@@ -271,7 +256,7 @@ pub(crate) fn render_edit_mode(
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
                                         if wt_close_button(ui)
-                                            .on_hover_text("Save & close (Esc)")
+                                            .on_hover_text(st.save_and_close_tip)
                                             .clicked()
                                         {
                                             actions.push(UiAction::CloseEditMode);
@@ -279,12 +264,10 @@ pub(crate) fn render_edit_mode(
                                         if allow_layout_editor
                                             && wt_small_button(
                                                 ui,
-                                                "HUD Studio",
+                                                st.hud_studio_btn,
                                                 WtButtonTone::PrimaryBlue,
                                             )
-                                            .on_hover_text(
-                                                "Open atomic HUD Constructor, magnetic snap & formula gradient editor",
-                                            )
+                                            .on_hover_text(st.hud_studio_tip)
                                             .clicked()
                                         {
                                             *layout_editor = true;
@@ -321,7 +304,7 @@ pub(crate) fn render_edit_mode(
                                 if wt_nav_tab(
                                     ui,
                                     *active_tab == SettingsTab::Overview,
-                                    "General",
+                                    st.tab_general,
                                     None,
                                 ) {
                                     *active_tab = SettingsTab::Overview;
@@ -329,7 +312,7 @@ pub(crate) fn render_edit_mode(
                                 if wt_nav_tab(
                                     ui,
                                     *active_tab == SettingsTab::HudLayout,
-                                    "HUD & Layout",
+                                    st.tab_hud_layout,
                                     None,
                                 ) {
                                     *active_tab = SettingsTab::HudLayout;
@@ -337,7 +320,7 @@ pub(crate) fn render_edit_mode(
                                 if wt_nav_tab(
                                     ui,
                                     *active_tab == SettingsTab::BattleAudio,
-                                    "Battle & Audio",
+                                    st.tab_battle_audio,
                                     None,
                                 ) {
                                     *active_tab = SettingsTab::BattleAudio;
@@ -345,7 +328,7 @@ pub(crate) fn render_edit_mode(
                                 if wt_nav_tab(
                                     ui,
                                     *active_tab == SettingsTab::DisplayStartup,
-                                    "Display",
+                                    st.tab_display,
                                     None,
                                 ) {
                                     *active_tab = SettingsTab::DisplayStartup;
@@ -353,7 +336,7 @@ pub(crate) fn render_edit_mode(
                                 if wt_nav_tab(
                                     ui,
                                     *active_tab == SettingsTab::Updates,
-                                    "Updates",
+                                    st.tab_updates,
                                     update_badge,
                                 ) {
                                     *active_tab = SettingsTab::Updates;
@@ -370,10 +353,10 @@ pub(crate) fn render_edit_mode(
 
                                             if wt_small_button(
                                                 ui,
-                                                "Quit Overlay",
+                                                st.quit_overlay,
                                                 WtButtonTone::GhostDanger,
                                             )
-                                            .on_hover_text("Save config and exit (Alt+Shift+Q)")
+                                            .on_hover_text(st.quit_overlay_tip)
                                             .clicked()
                                             {
                                                 actions.push(UiAction::ExitOverlay);
@@ -383,35 +366,35 @@ pub(crate) fn render_edit_mode(
                                             let mon_txt = snap
                                                 .active_monitor_name
                                                 .as_deref()
-                                                .unwrap_or("Auto");
+                                                .unwrap_or(cmn.auto);
                                             paint_sidebar_status_row(ui, COLOR_DIM, mon_txt);
 
                                             let (srv_col, srv_txt) = match &snap.connection {
                                                 ConnectionState::Connected => (
                                                     COLOR_OK,
                                                     snap.member.as_ref().map_or_else(
-                                                        || "Online".to_owned(),
+                                                        || st.online.to_owned(),
                                                         |m| format!("[{}]", m.clan_tag),
                                                     ),
                                                 ),
                                                 ConnectionState::Connecting => {
-                                                    (COLOR_WARN, "Connecting".to_owned())
+                                                    (COLOR_WARN, st.connecting.to_owned())
                                                 }
                                                 ConnectionState::Revoked { .. } => {
-                                                    (COLOR_DANGER, "Revoked".to_owned())
+                                                    (COLOR_DANGER, st.revoked.to_owned())
                                                 }
                                                 ConnectionState::Disconnected => {
-                                                    (COLOR_DIM, "Local HUD".to_owned())
+                                                    (COLOR_DIM, st.local_hud.to_owned())
                                                 }
                                             };
                                             paint_sidebar_status_row(ui, srv_col, &srv_txt);
 
                                             let (wt_col, wt_txt) = if snap.in_battle {
-                                                (COLOR_OK, "WT · Battle")
+                                                (COLOR_OK, st.wt_battle)
                                             } else if snap.wt_connected {
-                                                (COLOR_OK, "WT · Hangar")
+                                                (COLOR_OK, st.wt_hangar)
                                             } else {
-                                                (COLOR_WARN, "WT · Waiting")
+                                                (COLOR_WARN, st.wt_waiting)
                                             };
                                             paint_sidebar_status_row(ui, wt_col, wt_txt);
                                         });
@@ -424,14 +407,15 @@ pub(crate) fn render_edit_mode(
                                         Stroke::new(1.0_f32, BORDER_RULE),
                                     );
                                     let font_txt = if snap.wt_fonts_loaded {
-                                        "War Thunder TTF"
+                                        st.fonts_wt_ttf
                                     } else {
-                                        "System fallback"
+                                        st.fonts_system_fallback
                                     };
                                     let wt_mon =
-                                        snap.wt_monitor_name.as_deref().unwrap_or("not detected");
+                                        snap.wt_monitor_name.as_deref().unwrap_or(st.not_detected);
                                     st_frame.response.on_hover_text(format!(
-                                        "War Thunder display: {wt_mon}\nFonts: {font_txt}"
+                                        "{}: {wt_mon}\n{}: {font_txt}",
+                                        st.sidebar_hover_display, st.sidebar_hover_fonts
                                     ));
                                 });
                             },
@@ -468,7 +452,12 @@ pub(crate) fn render_edit_mode(
                                                 match *active_tab {
                                                     SettingsTab::Overview => {
                                                         render_general_tab(
-                                                            ui, snap, config, actions,
+                                                            ui,
+                                                            snap,
+                                                            config,
+                                                            lang,
+                                                            actions,
+                                                            &mut output.interactive_rects,
                                                         );
                                                     }
                                                     SettingsTab::HudLayout => {
@@ -476,6 +465,7 @@ pub(crate) fn render_edit_mode(
                                                             ui,
                                                             config,
                                                             workspace,
+                                                            lang,
                                                             layout_editor,
                                                             allow_layout_editor,
                                                             state,
@@ -485,7 +475,7 @@ pub(crate) fn render_edit_mode(
                                                     }
                                                     SettingsTab::BattleAudio => {
                                                         render_battle_audio_tab(
-                                                            ui, snap, config, actions,
+                                                            ui, snap, config, lang, actions,
                                                         );
                                                     }
                                                     SettingsTab::DisplayStartup => {
@@ -493,13 +483,14 @@ pub(crate) fn render_edit_mode(
                                                             ui,
                                                             snap,
                                                             config,
+                                                            lang,
                                                             actions,
                                                             &mut output.interactive_rects,
                                                         );
                                                     }
                                                     SettingsTab::Updates => {
                                                         render_updates_tab(
-                                                            ui, snap, config, actions,
+                                                            ui, snap, config, lang, actions,
                                                         );
                                                     }
                                                 }
@@ -531,26 +522,25 @@ pub(crate) fn render_edit_mode(
                                         ui.set_min_width(left_w);
                                         ui.set_max_width(left_w);
                                         if let Some(banner) = &snap.status_banner {
-                                            let is_err = banner
-                                                .to_ascii_lowercase()
-                                                .contains("fail")
-                                                || banner.to_ascii_lowercase().contains("error");
-                                            let col =
-                                                if is_err { COLOR_DANGER } else { COLOR_GOLD };
+                                            let col = if banner.is_error() {
+                                                COLOR_DANGER
+                                            } else {
+                                                COLOR_GOLD
+                                            };
+                                            let text = banner.render(lang);
                                             ui.add(
-                                                egui::Label::new(rt_ui(banner, 11.5, col))
-                                                    .truncate(),
+                                                egui::Label::new(rt_ui(text, 11.5, col)).truncate(),
                                             );
                                         } else {
                                             ui.spacing_mut().item_spacing.x = 5.0;
                                             ui.label(rt_mono("Alt+O", 10.5, COLOR_LABEL));
-                                            ui.label(rt_ui("Settings", 11.0, COLOR_DIM));
+                                            ui.label(rt_ui(st.footer_settings, 11.0, COLOR_DIM));
                                             ui.label(rt_ui("·", 11.0, COLOR_DIM));
                                             ui.label(rt_mono("Alt+H", 10.5, COLOR_LABEL));
-                                            ui.label(rt_ui("Hide", 11.0, COLOR_DIM));
+                                            ui.label(rt_ui(st.footer_hide, 11.0, COLOR_DIM));
                                             ui.label(rt_ui("·", 11.0, COLOR_DIM));
                                             ui.label(rt_mono("F9", 10.5, COLOR_LABEL));
-                                            ui.label(rt_ui("Capture", 11.0, COLOR_DIM));
+                                            ui.label(rt_ui(st.footer_capture, 11.0, COLOR_DIM));
                                         }
                                     },
                                 );
@@ -564,8 +554,8 @@ pub(crate) fn render_edit_mode(
                                         ui.set_min_width(right_w);
                                         ui.set_max_width(right_w);
                                         ui.spacing_mut().item_spacing.x = 8.0;
-                                        if wt_small_button(ui, "Done", WtButtonTone::PrimaryBlue)
-                                            .on_hover_text("Save & close (Esc)")
+                                        if wt_small_button(ui, cmn.done, WtButtonTone::PrimaryBlue)
+                                            .on_hover_text(st.save_and_close_tip)
                                             .clicked()
                                         {
                                             actions.push(UiAction::CloseEditMode);
@@ -575,7 +565,7 @@ pub(crate) fn render_edit_mode(
                                             .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
                                         if saved_fresh {
                                             ctx.request_repaint_after(Duration::from_millis(500));
-                                            ui.label(rt_ui("Saved", 11.0, COLOR_OK));
+                                            ui.label(rt_ui(cmn.saved, 11.0, COLOR_OK));
                                         }
                                     },
                                 );
@@ -669,59 +659,97 @@ fn render_general_tab(
     ui: &mut egui::Ui,
     snap: &AppSnapshot,
     config: &mut ClientConfig,
+    lang: UiLanguage,
     actions: &mut Vec<UiAction>,
+    interactive_rects: &mut Vec<Rect>,
 ) {
-    wt_group_header(ui, "Connection & Identity", 0.0);
+    let st = &lang.text().settings;
+    let cmn = &lang.text().common;
+    let id_t = &lang.text().identity;
+
+    wt_group_header(ui, st.grp_interface, 0.0);
+    let detected_auto = UiLanguageSetting::Auto.resolve(snap.system_language);
+    let auto_label = format!(
+        "{} ({})",
+        st.language_auto_prefix,
+        detected_auto.native_name()
+    );
+    let mut lang_options: Vec<(UiLanguageSetting, String)> =
+        Vec::with_capacity(UiLanguage::ALL.len() + 1);
+    lang_options.push((UiLanguageSetting::Auto, auto_label.clone()));
+    for &item in UiLanguage::ALL {
+        lang_options.push((
+            UiLanguageSetting::Fixed(item),
+            item.selector_label().to_owned(),
+        ));
+    }
+    let current_lang_label = match config.overlay.language {
+        UiLanguageSetting::Auto => auto_label,
+        UiLanguageSetting::Fixed(fixed) => fixed.selector_label().to_owned(),
+    };
+    wt_flat_row(ui, st.language_label, Some(st.language_tip), 220.0, |ui| {
+        let (_changed, popup_rect) = wt_dropdown(
+            ui,
+            "overlay_ui_language_dropdown",
+            &current_lang_label,
+            220.0,
+            &mut config.overlay.language,
+            &lang_options,
+        );
+        if let Some(pr) = popup_rect {
+            interactive_rects.push(pr);
+        }
+    });
+
+    wt_group_header(ui, st.grp_connection_identity, 14.0);
 
     let (status_text, status_col) = match &snap.connection {
         ConnectionState::Connected => {
             if let Some(member) = &snap.member {
                 (
-                    format!("Connected · [{}] {}", member.clan_tag, member.display_name),
+                    format!(
+                        "{} · [{}] {}",
+                        st.status_connected, member.clan_tag, member.display_name
+                    ),
                     COLOR_OK,
                 )
             } else {
-                ("Connected".to_owned(), COLOR_OK)
+                (st.status_connected.to_owned(), COLOR_OK)
             }
         }
-        ConnectionState::Connecting => ("Connecting to server...".to_owned(), COLOR_WARN),
-        ConnectionState::Revoked { .. } => ("Reconnecting...".to_owned(), COLOR_WARN),
-        ConnectionState::Disconnected => ("Local HUD (waiting for server)".to_owned(), COLOR_MUTED),
+        ConnectionState::Connecting => (st.status_connecting.to_owned(), COLOR_WARN),
+        ConnectionState::Revoked { .. } => (st.status_reconnecting.to_owned(), COLOR_WARN),
+        ConnectionState::Disconnected => (st.status_local_waiting.to_owned(), COLOR_MUTED),
     };
-    wt_flat_row(
-        ui,
-        "Room status",
-        Some("Automatic open-access connection (no registration required)"),
-        320.0,
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if wt_small_button(ui, "Reconnect", WtButtonTone::Standard)
-                .on_hover_text("Reconnect to the companion wtbot server")
-                .clicked()
-            {
-                actions.push(UiAction::ReconnectServer);
-            }
-            ui.add(egui::Label::new(rt_ui(status_text, 11.5, status_col)).truncate());
-        },
-    );
+    wt_flat_row(ui, st.room_status, Some(st.room_status_tip), 320.0, |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if wt_small_button(ui, st.reconnect, WtButtonTone::Standard)
+            .on_hover_text(st.reconnect_tip)
+            .clicked()
+        {
+            actions.push(UiAction::ReconnectServer);
+        }
+        ui.add(egui::Label::new(rt_ui(status_text, 11.5, status_col)).truncate());
+    });
 
     if let Some(local_id) = &snap.local_wt_identity {
         let streamer_tag = if local_id.streamer_mode == Some(true) {
-            " · Streamer"
+            id_t.streamer_tag
         } else {
             ""
         };
+        let src_lbl = lang.identity_source_label(local_id.source);
         let (val_text, val_col, tip) = if local_id.not_logged_in {
             (
-                format!("Login screen (last: {})", local_id.display_label()),
+                format!("{}: {})", id_t.login_screen_last, local_id.display_label()),
                 COLOR_WARN,
-                "War Thunder is currently on the login screen; live account will confirm automatically after sign-in.".to_owned(),
+                st.login_screen_tip.to_owned(),
             )
         } else {
             let badge = if local_id.verified_live {
-                "live"
+                id_t.live_badge
             } else {
-                local_id.source.label()
+                src_lbl
             };
             let col = if local_id.verified_live {
                 COLOR_OK
@@ -732,70 +760,66 @@ fn render_general_tab(
                 format!("{} ({badge}){streamer_tag}", local_id.display_label()),
                 col,
                 format!(
-                    "Auto-detected local War Thunder account (source: {}, verified_live: {}, candidates: {}).",
-                    local_id.source.label(),
+                    "{} ({src_lbl}, {}: {}, {}: {}).",
+                    id_t.detected_tip_prefix,
+                    id_t.verified_live_field,
                     local_id.verified_live,
+                    id_t.candidates_field,
                     local_id.candidate_count
                 ),
             )
         };
-        wt_flat_row(ui, "Detected WT", Some(&tip), 320.0, |ui| {
+        wt_flat_row(ui, st.detected_wt, Some(&tip), 320.0, |ui| {
             ui.add(egui::Label::new(rt_ui(val_text, 11.5, val_col)).truncate());
         });
     } else {
         wt_flat_row(
             ui,
-            "Detected WT",
-            Some("Reads local War Thunder Saves/ and verifies live via 127.0.0.1:8111"),
+            st.detected_wt,
+            Some(st.detected_wt_waiting_tip),
             320.0,
             |ui| {
-                ui.label(rt_ui("Waiting for War Thunder...", 11.5, COLOR_MUTED));
+                ui.label(rt_ui(st.waiting_for_wt, 11.5, COLOR_MUTED));
             },
         );
     }
 
     let is_default_url = config.server.url.trim() == DEFAULT_SERVER_URL;
-    wt_flat_row(
-        ui,
-        "Server URL",
-        Some("Companion wtbot server exposing /api/overlay/v1/*"),
-        320.0,
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            if !is_default_url && wt_small_button(ui, "Default", WtButtonTone::Standard).clicked() {
-                DEFAULT_SERVER_URL.clone_into(&mut config.server.url);
-                actions.push(UiAction::SaveConfig);
-            }
-            if wt_small_button(ui, "Apply", WtButtonTone::Standard)
-                .on_hover_text("Save server URL and reconnect session")
-                .clicked()
-            {
-                actions.push(UiAction::SaveConfig);
-            }
-            let input_w = if is_default_url { 256.0 } else { 196.0 };
-            wt_text_input(ui, &mut config.server.url, DEFAULT_SERVER_URL, input_w);
-        },
-    );
+    wt_flat_row(ui, st.server_url, Some(st.server_url_tip), 320.0, |ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        if !is_default_url && wt_small_button(ui, cmn.default, WtButtonTone::Standard).clicked() {
+            DEFAULT_SERVER_URL.clone_into(&mut config.server.url);
+            actions.push(UiAction::SaveConfig);
+        }
+        if wt_small_button(ui, cmn.apply, WtButtonTone::Standard)
+            .on_hover_text(st.server_url_apply_tip)
+            .clicked()
+        {
+            actions.push(UiAction::SaveConfig);
+        }
+        let input_w = if is_default_url { 256.0 } else { 196.0 };
+        wt_text_input(ui, &mut config.server.url, DEFAULT_SERVER_URL, input_w);
+    });
 
-    wt_group_header(ui, "Quick Actions", 14.0);
-    wt_flat_row(ui, "Actions", None, 320.0, |ui| {
+    wt_group_header(ui, st.grp_quick_actions, 14.0);
+    wt_flat_row(ui, st.actions_label, None, 320.0, |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         if snap.permissions().contains(Capability::ManageRoom)
-            && wt_small_button(ui, "Reset Room", WtButtonTone::GhostDanger).clicked()
+            && wt_small_button(ui, st.reset_room, WtButtonTone::GhostDanger).clicked()
         {
             actions.push(UiAction::ResetRoom);
         }
-        if wt_small_button(ui, "Hide / Show", WtButtonTone::Standard).clicked() {
+        if wt_small_button(ui, st.hide_show, WtButtonTone::Standard).clicked() {
             actions.push(UiAction::ToggleOverlayVisibility);
         }
         let can_force = snap.scout_state != ScoutState::Needed
             && snap.permissions().contains(Capability::ForceRescout);
         let cap_label = if snap.capture_in_progress {
-            "Capturing..."
+            st.capturing
         } else if snap.wants_flags_refresh && snap.scout_state == ScoutState::Ready && !can_force {
-            "Refresh Flags (F9)"
+            st.refresh_flags_btn
         } else {
-            "Capture Tab (F9)"
+            st.capture_tab_btn
         };
         if wt_small_button_enabled(
             ui,
@@ -811,7 +835,7 @@ fn render_general_tab(
         }
     });
 
-    wt_group_header(ui, "Shortcuts", 14.0);
+    wt_group_header(ui, st.grp_shortcuts, 14.0);
     egui::Frame::new()
         .fill(Color32::TRANSPARENT)
         .inner_margin(egui::Margin::symmetric(4, 2))
@@ -819,7 +843,7 @@ fn render_general_tab(
             ui.spacing_mut().item_spacing.y = 4.0;
             wt_dotted_row(
                 ui,
-                "Open Settings / Layout",
+                st.shortcut_settings,
                 "Alt+O",
                 COLOR_LABEL,
                 COLOR_TEXT_BRIGHT,
@@ -827,7 +851,7 @@ fn render_general_tab(
             );
             wt_dotted_row(
                 ui,
-                "Hide or show overlay",
+                st.shortcut_hide,
                 "Alt+H",
                 COLOR_LABEL,
                 COLOR_TEXT_BRIGHT,
@@ -835,7 +859,7 @@ fn render_general_tab(
             );
             wt_dotted_row(
                 ui,
-                "Capture enemy scoreboard",
+                st.shortcut_capture,
                 "F9",
                 COLOR_LABEL,
                 COLOR_TEXT_BRIGHT,
@@ -843,7 +867,7 @@ fn render_general_tab(
             );
             wt_dotted_row(
                 ui,
-                "Quit overlay cleanly",
+                st.shortcut_quit,
                 "Alt+Shift+Q",
                 COLOR_LABEL,
                 COLOR_TEXT_BRIGHT,
@@ -857,26 +881,26 @@ fn render_hud_layout_tab(
     ui: &mut egui::Ui,
     config: &mut ClientConfig,
     workspace: &mut HudWorkspace,
+    lang: UiLanguage,
     layout_editor: &mut bool,
     allow_layout_editor: bool,
     state: &mut EditModeState,
     actions: &mut Vec<UiAction>,
     interactive_rects: &mut Vec<Rect>,
 ) {
-    wt_group_header(ui, "Atomic HUD Constructor", 0.0);
+    let st = &lang.text().settings;
+    wt_group_header(ui, st.grp_atomic_hud, 0.0);
 
     if allow_layout_editor {
         wt_flat_row(
             ui,
-            "HUD Studio",
-            Some(
-                "Assemble custom HUDs from 50+ atomic widgets, group/ungroup, snap magnetically, and configure formula-driven color gradients",
-            ),
-            220.0,
+            st.hud_studio_btn,
+            Some(st.hud_studio_row_tip),
+            240.0,
             |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if wt_small_button(ui, "Reset Active", WtButtonTone::Standard)
-                    .on_hover_text("Reset active HUD profile back to default War Thunder Tactical")
+                if wt_small_button(ui, st.reset_active, WtButtonTone::Standard)
+                    .on_hover_text(st.reset_active_tip)
                     .clicked()
                 {
                     let cur_id = workspace.active_profile().id.clone();
@@ -885,7 +909,7 @@ fn render_hud_layout_tab(
                     *workspace.active_profile_mut() = def;
                     actions.push(UiAction::SaveHudWorkspaceQuiet);
                 }
-                if wt_small_button(ui, "Open HUD Studio", WtButtonTone::PrimaryBlue).clicked() {
+                if wt_small_button(ui, st.open_hud_studio, WtButtonTone::PrimaryBlue).clicked() {
                     *layout_editor = true;
                 }
             },
@@ -897,17 +921,23 @@ fn render_hud_layout_tab(
         .profiles
         .iter()
         .map(|p| {
+            let display_name = lang
+                .template_meta(&p.id)
+                .map_or(p.name.as_str(), |(n, _)| n);
             (
                 p.id.clone(),
-                format!("{} ({} items)", p.name, p.nodes.len()),
+                format!("{display_name} ({})", lang.format_items(p.nodes.len())),
             )
         })
         .collect();
-    let active_label = workspace.active_profile().name.clone();
+    let active_prof = workspace.active_profile();
+    let active_label = lang
+        .template_meta(&active_prof.id)
+        .map_or_else(|| active_prof.name.clone(), |(n, _)| n.to_owned());
     wt_flat_row(
         ui,
-        "Active HUD profile",
-        Some("Switch between unlimited custom atomic HUD profiles (saved in hud_layout.json)"),
+        st.active_hud_profile,
+        Some(st.active_hud_profile_tip),
         220.0,
         |ui| {
             let (changed, popup_r) = wt_dropdown(
@@ -928,16 +958,16 @@ fn render_hud_layout_tab(
     );
     wt_flat_row(
         ui,
-        "New / Clone profile",
-        Some("Create unlimited blank or cloned HUD profiles"),
-        270.0,
+        st.new_clone_profile,
+        Some(st.new_clone_profile_tip),
+        280.0,
         |ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
-            if wt_small_button(ui, "Clone", WtButtonTone::Standard).clicked() {
+            if wt_small_button(ui, st.clone_btn, WtButtonTone::Standard).clicked() {
                 workspace.duplicate_active_profile();
                 actions.push(UiAction::SaveHudWorkspaceQuiet);
             }
-            if wt_small_button(ui, "+ Blank", WtButtonTone::Standard).clicked() {
+            if wt_small_button(ui, st.blank_plus_btn, WtButtonTone::Standard).clicked() {
                 let name = std::mem::take(&mut state.new_profile_name);
                 workspace.create_blank_profile(&name);
                 actions.push(UiAction::SaveHudWorkspaceQuiet);
@@ -945,7 +975,7 @@ fn render_hud_layout_tab(
             wt_text_input(
                 ui,
                 &mut state.new_profile_name,
-                "New profile name...",
+                st.new_profile_placeholder,
                 146.0,
             );
         },
@@ -953,8 +983,8 @@ fn render_hud_layout_tab(
 
     wt_flat_row(
         ui,
-        "Master HUD opacity",
-        Some("Global multiplier over individual widget & group opacities"),
+        st.master_hud_opacity,
+        Some(st.master_hud_opacity_tip),
         210.0,
         |ui| {
             let prof = workspace.active_profile_mut();
@@ -974,31 +1004,23 @@ fn render_hud_layout_tab(
         },
     );
 
-    wt_flat_row(
-        ui,
-        "UI scale",
-        Some("Applied on slider release so controls stay steady while dragging"),
-        210.0,
-        |ui| {
-            let mut shown_scale = state.draft_ui_scale.unwrap_or(config.overlay.ui_scale);
-            let lbl = format!("{:.0}%", shown_scale * 100.0);
-            let resp = wt_slider_f32(ui, &mut shown_scale, 0.75..=2.0, Some(0.05), &lbl, 210.0);
-            if resp.dragged() {
-                state.draft_ui_scale = Some(shown_scale);
-            } else if resp.drag_stopped() || resp.changed() {
-                config.overlay.ui_scale = shown_scale.clamp(0.75, 2.0);
-                state.draft_ui_scale = None;
-            }
-        },
-    );
+    wt_flat_row(ui, st.ui_scale, Some(st.ui_scale_tip), 210.0, |ui| {
+        let mut shown_scale = state.draft_ui_scale.unwrap_or(config.overlay.ui_scale);
+        let lbl = format!("{:.0}%", shown_scale * 100.0);
+        let resp = wt_slider_f32(ui, &mut shown_scale, 0.75..=2.0, Some(0.05), &lbl, 210.0);
+        if resp.dragged() {
+            state.draft_ui_scale = Some(shown_scale);
+        } else if resp.drag_stopped() || resp.changed() {
+            config.overlay.ui_scale = shown_scale.clamp(0.75, 2.0);
+            state.draft_ui_scale = None;
+        }
+    });
 
-    wt_group_header(ui, "Auto-Switch Profiles by Vehicle", 10.0);
+    wt_group_header(ui, st.grp_auto_switch, 10.0);
     wt_flat_row(
         ui,
-        "Enable auto-switch",
-        Some(
-            "Automatically load different atomic HUD profiles when flying Air, Heli, driving Ground, or in Hangar",
-        ),
+        st.enable_auto_switch,
+        Some(st.enable_auto_switch_tip),
         50.0,
         |ui| {
             if wt_toggle_switch(ui, &mut workspace.bindings.enabled).changed() {
@@ -1009,18 +1031,24 @@ fn render_hud_layout_tab(
     if workspace.bindings.enabled {
         let mut bind_opts: Vec<(Option<String>, String)> =
             Vec::with_capacity(workspace.profiles.len() + 1);
-        bind_opts.push((None, "Use Active Profile".to_owned()));
+        bind_opts.push((None, st.use_active_profile.to_owned()));
         for p in &workspace.profiles {
-            bind_opts.push((Some(p.id.clone()), p.name.clone()));
+            let display_name = lang
+                .template_meta(&p.id)
+                .map_or_else(|| p.name.clone(), |(n, _)| n.to_owned());
+            bind_opts.push((Some(p.id.clone()), display_name));
         }
         let resolve_name =
             |opt: &Option<String>, profiles: &[overlay_core::hud_schema::HudProfile]| -> String {
                 match opt {
-                    None => "Use Active Profile".to_owned(),
-                    Some(id) => profiles
-                        .iter()
-                        .find(|p| &p.id == id)
-                        .map_or_else(|| id.clone(), |p| p.name.clone()),
+                    None => st.use_active_profile.to_owned(),
+                    Some(id) => profiles.iter().find(|p| &p.id == id).map_or_else(
+                        || id.clone(),
+                        |p| {
+                            lang.template_meta(&p.id)
+                                .map_or_else(|| p.name.clone(), |(n, _)| n.to_owned())
+                        },
+                    ),
                 }
             };
         let air_lbl = resolve_name(&workspace.bindings.air_profile_id, &workspace.profiles);
@@ -1031,25 +1059,25 @@ fn render_hud_layout_tab(
         for (id_salt, row_lbl, slot, cur_lbl) in [
             (
                 "bind_air",
-                "Aircraft profile",
+                st.aircraft_profile,
                 &mut workspace.bindings.air_profile_id,
                 air_lbl,
             ),
             (
                 "bind_heli",
-                "Helicopter profile",
+                st.helicopter_profile,
                 &mut workspace.bindings.heli_profile_id,
                 heli_lbl,
             ),
             (
                 "bind_ground",
-                "Ground tank profile",
+                st.ground_profile,
                 &mut workspace.bindings.ground_profile_id,
                 gnd_lbl,
             ),
             (
                 "bind_hangar",
-                "Hangar profile",
+                st.hangar_profile,
                 &mut workspace.bindings.hangar_profile_id,
                 hng_lbl,
             ),
@@ -1068,33 +1096,42 @@ fn render_hud_layout_tab(
 
     wt_group_header(
         ui,
-        &format!("My Templates ({})", workspace.user_templates.len()),
+        &format!(
+            "{} ({})",
+            st.my_templates_prefix,
+            workspace.user_templates.len()
+        ),
         10.0,
     );
     wt_flat_row(
         ui,
-        "Create template",
-        Some("Save current HUD or create unlimited blank reusable templates"),
-        304.0,
+        st.create_template,
+        Some(st.create_template_tip),
+        312.0,
         |ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
-            if wt_small_button(ui, "+ Blank", WtButtonTone::Standard)
-                .on_hover_text("Create an empty custom template")
+            if wt_small_button(ui, st.blank_plus_btn, WtButtonTone::Standard)
+                .on_hover_text(st.blank_template_tip)
                 .clicked()
             {
                 let name = std::mem::take(&mut state.new_template_name);
                 workspace.create_blank_template(&name, "");
                 actions.push(UiAction::SaveHudWorkspaceQuiet);
             }
-            if wt_small_button(ui, "+ Save Active", WtButtonTone::PrimaryBlue)
-                .on_hover_text("Snapshot current HUD profile into a reusable template")
+            if wt_small_button(ui, st.save_active_btn, WtButtonTone::PrimaryBlue)
+                .on_hover_text(st.save_active_tip)
                 .clicked()
             {
                 let name = std::mem::take(&mut state.new_template_name);
                 workspace.save_active_as_template(&name, "");
                 actions.push(UiAction::SaveHudWorkspaceQuiet);
             }
-            wt_text_input(ui, &mut state.new_template_name, "Template name...", 142.0);
+            wt_text_input(
+                ui,
+                &mut state.new_template_name,
+                st.template_name_placeholder,
+                142.0,
+            );
         },
     );
     if !workspace.user_templates.is_empty() {
@@ -1115,15 +1152,15 @@ fn render_hud_layout_tab(
                                 WtButtonTone::Standard,
                             )
                             .on_hover_text(format!(
-                                "Load '{}' into a new active profile\n{}",
-                                tmpl.name, tmpl.description
+                                "{} '{}'\n{}",
+                                st.load_template_hover_prefix, tmpl.name, tmpl.description
                             ))
                             .clicked()
                             {
                                 load_tmpl = Some(tmpl.clone());
                             }
                             if wt_small_button(ui, "X", WtButtonTone::GhostDanger)
-                                .on_hover_text("Delete custom template")
+                                .on_hover_text(st.delete_template_tip)
                                 .clicked()
                             {
                                 delete_tmpl_id = Some(tmpl.id.clone());
@@ -1142,7 +1179,7 @@ fn render_hud_layout_tab(
         }
     }
 
-    wt_group_header(ui, "Built-in Factory Templates", 10.0);
+    wt_group_header(ui, st.grp_builtin_templates, 10.0);
     egui::Frame::new()
         .fill(Color32::TRANSPARENT)
         .inner_margin(egui::Margin::symmetric(4, 4))
@@ -1150,8 +1187,11 @@ fn render_hud_layout_tab(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
                 for tmpl in builtin_templates() {
-                    if wt_small_button(ui, &tmpl.name, WtButtonTone::Standard)
-                        .on_hover_text(tmpl.description.as_str())
+                    let (t_name, t_desc) = lang
+                        .template_meta(&tmpl.id)
+                        .unwrap_or((tmpl.name.as_str(), tmpl.description.as_str()));
+                    if wt_small_button(ui, t_name, WtButtonTone::Standard)
+                        .on_hover_text(t_desc)
                         .clicked()
                     {
                         workspace.apply_template_as_new_profile(&tmpl);
@@ -1161,11 +1201,11 @@ fn render_hud_layout_tab(
             });
         });
 
-    wt_group_header(ui, "Windowed Companion Defaults", 10.0);
+    wt_group_header(ui, st.grp_windowed_defaults, 10.0);
     wt_flat_row(
         ui,
-        "Legacy / Windowed opacity",
-        Some("Backdrop translucency used inside the 2nd-monitor --windowed workspace"),
+        st.legacy_opacity,
+        Some(st.legacy_opacity_tip),
         210.0,
         |ui| {
             let lbl = format!("{:.0}%", config.overlay.opacity * 100.0);
@@ -1181,8 +1221,8 @@ fn render_hud_layout_tab(
     );
     wt_flat_row(
         ui,
-        "Ground: combat alerts only",
-        Some("Used by the --windowed Telemetry & Feed tab"),
+        st.ground_alerts_only,
+        Some(st.ground_alerts_only_tip),
         50.0,
         |ui| {
             wt_toggle_switch(ui, &mut config.hud.ground_alerts_only);
@@ -1194,19 +1234,21 @@ fn render_battle_audio_tab(
     ui: &mut egui::Ui,
     snap: &AppSnapshot,
     config: &mut ClientConfig,
+    lang: UiLanguage,
     actions: &mut Vec<UiAction>,
 ) {
-    wt_group_header(ui, "Battle & Capture", 0.0);
+    let st = &lang.text().settings;
+    wt_group_header(ui, st.grp_battle_capture, 0.0);
 
     wt_flat_row(
         ui,
-        "Kill-feed language",
-        Some("Must match War Thunder client language for /hudmsg parsing"),
-        140.0,
+        st.kill_feed_language,
+        Some(st.kill_feed_language_tip),
+        160.0,
         |ui| {
             let opts = [
-                (GameLocale::En, "English", false),
-                (GameLocale::Ru, "Russian", false),
+                (GameLocale::En, st.kill_feed_en, false),
+                (GameLocale::Ru, st.kill_feed_ru, false),
             ];
             wt_segmented_control(ui, &mut config.war_thunder.locale, &opts);
         },
@@ -1214,8 +1256,8 @@ fn render_battle_audio_tab(
 
     wt_flat_row(
         ui,
-        "Share live vehicle status",
-        Some("Broadcast compact vehicle, altitude, fuel, fire & repair state to squadron allies"),
+        st.share_self_telemetry,
+        Some(st.share_self_telemetry_tip),
         50.0,
         |ui| {
             wt_toggle_switch(ui, &mut config.squadron.share_self_telemetry);
@@ -1224,8 +1266,8 @@ fn render_battle_audio_tab(
 
     wt_flat_row(
         ui,
-        "Auto-capture Tab scoreboard",
-        Some("Automatically scan enemy team once per battle while holding Tab"),
+        st.auto_capture_tab,
+        Some(st.auto_capture_tab_tip),
         50.0,
         |ui| {
             wt_toggle_switch(ui, &mut config.capture.auto_capture_tab);
@@ -1235,8 +1277,8 @@ fn render_battle_audio_tab(
     if config.capture.auto_capture_tab {
         wt_flat_row(
             ui,
-            "Tab hold delay",
-            Some("How long Tab must be held before capturing the scoreboard frame"),
+            st.tab_hold_delay,
+            Some(st.tab_hold_delay_tip),
             210.0,
             |ui| {
                 #[allow(clippy::cast_precision_loss)]
@@ -1256,36 +1298,36 @@ fn render_battle_audio_tab(
     #[cfg(target_os = "linux")]
     {
         let evdev_tip = if snap.evdev_active {
-            "Active: direct Alt+O, Alt+H, F9, and passive Tab detection via /dev/input"
+            st.wayland_evdev_active_tip
         } else {
-            "Inactive: add user to 'input' group (re-login) or bind 'pkill -USR1 wtbot-overlay' for Wayland Alt+O"
+            st.wayland_evdev_inactive_tip
         };
-        wt_flat_row(ui, "Wayland evdev hotkeys", Some(evdev_tip), 110.0, |ui| {
+        wt_flat_row(ui, st.wayland_evdev, Some(evdev_tip), 130.0, |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             wt_toggle_switch(ui, &mut config.capture.wayland_evdev_tab);
             let (txt, col) = if snap.evdev_active {
-                ("active", COLOR_OK)
+                (st.active_lower, COLOR_OK)
             } else {
-                ("inactive", COLOR_WARN)
+                (st.inactive_lower, COLOR_WARN)
             };
             ui.label(rt_mono(txt, 10.5, col));
         });
     }
 
-    wt_group_header(ui, "Tactical Audio", 14.0);
+    wt_group_header(ui, st.grp_tactical_audio, 14.0);
 
     wt_flat_row(
         ui,
-        "Audio alerts",
-        Some("Locally synthesized tactical audio cues for Gate callouts and commander pings"),
-        118.0,
+        st.audio_alerts,
+        Some(st.audio_alerts_tip),
+        140.0,
         |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             wt_toggle_switch(ui, &mut config.audio.enabled);
             let (lbl, tone) = if snap.audio_muted {
-                ("Unmute", WtButtonTone::DangerCrimson)
+                (st.unmute, WtButtonTone::DangerCrimson)
             } else {
-                ("Mute", WtButtonTone::Standard)
+                (st.mute, WtButtonTone::Standard)
             };
             if wt_small_button(ui, lbl, tone).clicked() {
                 actions.push(UiAction::ToggleAudioMute);
@@ -1294,7 +1336,7 @@ fn render_battle_audio_tab(
     );
 
     if config.audio.enabled {
-        wt_flat_row(ui, "Volume", None, 210.0, |ui| {
+        wt_flat_row(ui, st.volume, None, 210.0, |ui| {
             let lbl = format!("{:.0}%", config.audio.volume * 100.0);
             wt_slider_f32(
                 ui,
@@ -1305,11 +1347,11 @@ fn render_battle_audio_tab(
                 210.0,
             );
         });
-        wt_flat_row(ui, "Triggers", None, 280.0, |ui| {
+        wt_flat_row(ui, st.triggers, None, 280.0, |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            wt_toggle_chip(ui, &mut config.audio.alert_commander_ping, "Ping");
-            wt_toggle_chip(ui, &mut config.audio.alert_action, "Action");
-            wt_toggle_chip(ui, &mut config.audio.alert_critical, "Critical");
+            wt_toggle_chip(ui, &mut config.audio.alert_commander_ping, st.trigger_ping);
+            wt_toggle_chip(ui, &mut config.audio.alert_action, st.trigger_action);
+            wt_toggle_chip(ui, &mut config.audio.alert_critical, st.trigger_critical);
         });
     }
 }
@@ -1318,13 +1360,16 @@ fn render_display_startup_tab(
     ui: &mut egui::Ui,
     snap: &AppSnapshot,
     config: &mut ClientConfig,
+    lang: UiLanguage,
     actions: &mut Vec<UiAction>,
     interactive_rects: &mut Vec<Rect>,
 ) {
-    wt_group_header(ui, "Display", 0.0);
+    let st = &lang.text().settings;
+    let cmn = &lang.text().common;
+    wt_group_header(ui, st.grp_display, 0.0);
 
     let selected_label = if config.overlay.monitor.trim().is_empty() {
-        "Auto (Follow War Thunder)".to_owned()
+        st.auto_follow_wt.to_owned()
     } else {
         snap.available_monitors
             .iter()
@@ -1333,15 +1378,15 @@ fn render_display_startup_tab(
     };
     let mut monitor_options: Vec<(String, String)> =
         Vec::with_capacity(snap.available_monitors.len() + 1);
-    monitor_options.push((String::new(), "Auto (Follow War Thunder)".to_owned()));
+    monitor_options.push((String::new(), st.auto_follow_wt.to_owned()));
     for mon in &snap.available_monitors {
         monitor_options.push((mon.name.clone(), mon.label.clone()));
     }
 
     wt_flat_row(
         ui,
-        "Target screen",
-        Some("Pin overlay to a specific monitor or follow War Thunder automatically"),
+        st.target_screen,
+        Some(st.target_screen_tip),
         220.0,
         |ui| {
             let (_changed, popup_rect) = wt_dropdown(
@@ -1358,11 +1403,11 @@ fn render_display_startup_tab(
         },
     );
 
-    let active_txt = snap.active_monitor_name.as_deref().unwrap_or("Default");
-    let wt_txt = snap.wt_monitor_name.as_deref().unwrap_or("none");
-    wt_flat_row(ui, "Detected screens", None, 240.0, |ui| {
+    let active_txt = snap.active_monitor_name.as_deref().unwrap_or(cmn.default);
+    let wt_txt = snap.wt_monitor_name.as_deref().unwrap_or(cmn.none);
+    wt_flat_row(ui, st.detected_screens, None, 260.0, |ui| {
         ui.label(rt_mono(
-            format!("Overlay: {active_txt}  ·  WT: {wt_txt}"),
+            format!("{}: {active_txt}  ·  WT: {wt_txt}", st.overlay_label),
             11.0,
             COLOR_MUTED,
         ));
@@ -1370,13 +1415,13 @@ fn render_display_startup_tab(
 
     wt_flat_row(
         ui,
-        "Display mode",
-        Some("Requires restart: Overlay sits above game; Windowed runs on a 2nd monitor"),
-        180.0,
+        st.display_mode,
+        Some(st.display_mode_tip),
+        196.0,
         |ui| {
             let opts = [
-                (DisplayMode::Overlay, "Overlay", false),
-                (DisplayMode::Windowed, "Windowed", false),
+                (DisplayMode::Overlay, st.mode_overlay, false),
+                (DisplayMode::Windowed, st.mode_windowed, false),
             ];
             wt_segmented_control(ui, &mut config.overlay.display_mode, &opts);
         },
@@ -1384,20 +1429,20 @@ fn render_display_startup_tab(
 
     wt_flat_row(
         ui,
-        "Hide when unfocused",
-        Some("Automatically hide overlay when Alt-Tabbing away from War Thunder"),
+        st.hide_unfocused,
+        Some(st.hide_unfocused_tip),
         50.0,
         |ui| {
             wt_toggle_switch(ui, &mut config.overlay.hide_when_unfocused);
         },
     );
 
-    wt_group_header(ui, "Startup", 14.0);
+    wt_group_header(ui, st.grp_startup, 14.0);
 
     wt_flat_row(
         ui,
-        "Launch with War Thunder",
-        Some("Run zero-GPU watcher to launch overlay automatically when War Thunder starts"),
+        st.launch_with_wt,
+        Some(st.launch_with_wt_tip),
         50.0,
         |ui| {
             let mut auto_launch = config.startup.auto_launch_with_game;
@@ -1410,8 +1455,8 @@ fn render_display_startup_tab(
     if config.startup.auto_launch_with_game {
         wt_flat_row(
             ui,
-            "Close when game exits",
-            Some("Exit overlay automatically after War Thunder closes"),
+            st.close_with_wt,
+            Some(st.close_with_wt_tip),
             50.0,
             |ui| {
                 wt_toggle_switch(ui, &mut config.startup.auto_close_with_game);
@@ -1419,60 +1464,70 @@ fn render_display_startup_tab(
         );
     }
 
-    let watcher_tip =
-        "Detects Steam, Gaijin Launcher, Proton, Gamescope, Wine/Lutris, Flatpak, and native aces";
-    wt_flat_row(ui, "Watcher status", Some(watcher_tip), 260.0, |ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        if snap.watcher_active
-            && !config.startup.auto_launch_with_game
-            && wt_small_button(ui, "Stop", WtButtonTone::GhostDanger).clicked()
-        {
-            actions.push(UiAction::StopBackgroundWatcher);
-        }
-        let watcher_txt = if snap.watcher_active {
-            "Running"
-        } else {
-            "Stopped"
-        };
-        let watcher_col = if snap.watcher_active {
-            COLOR_OK
-        } else {
-            COLOR_MUTED
-        };
-        ui.label(rt_mono(watcher_txt, 11.0, watcher_col));
-        ui.label(rt_ui("·", 11.0, COLOR_DIM));
-        ui.label(rt_mono(
-            format!("Autostart: {}", snap.autostart_status),
-            11.0,
-            if snap.autostart_registered {
+    wt_flat_row(
+        ui,
+        st.watcher_status,
+        Some(st.watcher_status_tip),
+        280.0,
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if snap.watcher_active
+                && !config.startup.auto_launch_with_game
+                && wt_small_button(ui, st.stop_btn, WtButtonTone::GhostDanger).clicked()
+            {
+                actions.push(UiAction::StopBackgroundWatcher);
+            }
+            let watcher_txt = if snap.watcher_active {
+                st.running
+            } else {
+                st.stopped
+            };
+            let watcher_col = if snap.watcher_active {
                 COLOR_OK
             } else {
                 COLOR_MUTED
-            },
-        ));
-    });
+            };
+            ui.label(rt_mono(watcher_txt, 11.0, watcher_col));
+            ui.label(rt_ui("·", 11.0, COLOR_DIM));
+            ui.label(rt_mono(
+                format!(
+                    "{}: {}",
+                    st.autostart_prefix,
+                    snap.autostart_status.label(lang)
+                ),
+                11.0,
+                if snap.autostart_registered {
+                    COLOR_OK
+                } else {
+                    COLOR_MUTED
+                },
+            ));
+        },
+    );
 }
 
 fn render_updates_tab(
     ui: &mut egui::Ui,
     snap: &AppSnapshot,
     config: &mut ClientConfig,
+    lang: UiLanguage,
     actions: &mut Vec<UiAction>,
 ) {
-    wt_group_header(ui, "Client Build", 0.0);
+    let st = &lang.text().settings;
+    wt_group_header(ui, st.grp_client_build, 0.0);
 
     let busy = snap.update_check_in_progress || snap.update_apply_in_progress;
     wt_flat_row(
         ui,
-        "Installed version",
-        Some("Releases are verified with Ed25519 signatures and SHA-256 checksums"),
-        270.0,
+        st.installed_version,
+        Some(st.installed_version_tip),
+        280.0,
         |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            if wt_small_button(ui, "Releases", WtButtonTone::Standard).clicked() {
+            if wt_small_button(ui, st.releases_btn, WtButtonTone::Standard).clicked() {
                 actions.push(UiAction::OpenReleasesPage);
             }
-            if wt_small_button_enabled(ui, !busy, "Check", WtButtonTone::Standard).clicked() {
+            if wt_small_button_enabled(ui, !busy, st.check_btn, WtButtonTone::Standard).clicked() {
                 actions.push(UiAction::CheckForUpdates);
             }
             ui.label(rt_mono(
@@ -1484,27 +1539,36 @@ fn render_updates_tab(
     );
 
     let (state_col, state_txt) = if snap.update_apply_in_progress {
-        (COLOR_WARN, "Downloading & verifying...".to_owned())
+        (COLOR_WARN, st.state_downloading.to_owned())
     } else if snap.update_check_in_progress {
-        (COLOR_LABEL, "Checking GitHub...".to_owned())
+        (COLOR_LABEL, st.state_checking.to_owned())
     } else if let Some(ver) = &snap.available_update_version {
         if snap.update_required {
-            (COLOR_DANGER, format!("Required v{ver} ready"))
+            (
+                COLOR_DANGER,
+                format!(
+                    "{} v{ver} {}",
+                    st.state_required_prefix, st.state_ready_suffix
+                ),
+            )
         } else if snap.in_battle {
-            (COLOR_WARN, format!("v{ver} ready (hangar)"))
+            (
+                COLOR_WARN,
+                format!("v{ver} {}", st.state_ready_hangar_suffix),
+            )
         } else {
-            (COLOR_OK, format!("v{ver} ready"))
+            (COLOR_OK, format!("v{ver} {}", st.state_ready_suffix))
         }
     } else {
-        (COLOR_OK, "Up to date".to_owned())
+        (COLOR_OK, st.state_up_to_date.to_owned())
     };
-    wt_flat_row(ui, "Status", None, 290.0, |ui| {
+    wt_flat_row(ui, st.status_label, None, 290.0, |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         if let Some(ver) = &snap.available_update_version {
             let lbl = if snap.in_battle {
-                "Wait for Hangar".to_owned()
+                st.wait_for_hangar.to_owned()
             } else {
-                format!("Install v{ver}")
+                format!("{} v{ver}", st.install_prefix)
             };
             if wt_small_button_enabled(
                 ui,
@@ -1517,8 +1581,11 @@ fn render_updates_tab(
                 actions.push(UiAction::ApplyUpdate);
             }
         }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         ui.label(rt_mono(
-            format_elapsed_since(snap.last_update_check_ms),
+            lang.format_elapsed_since(now_ms, snap.last_update_check_ms),
             10.5,
             COLOR_DIM,
         ));
@@ -1540,32 +1607,32 @@ fn render_updates_tab(
             });
     }
 
-    wt_group_header(ui, "Auto-Update Policy", 14.0);
+    wt_group_header(ui, st.grp_auto_update_policy, 14.0);
 
     wt_flat_row(
         ui,
-        "Automatic checks",
-        Some("Check GitHub Releases on startup and periodically in hangar"),
+        st.automatic_checks,
+        Some(st.automatic_checks_tip),
         50.0,
         |ui| {
             wt_toggle_switch(ui, &mut config.updater.check_on_startup);
         },
     );
 
-    wt_flat_row(ui, "Check interval", None, 190.0, |ui| {
+    wt_flat_row(ui, st.check_interval, None, 196.0, |ui| {
         let opts = [
-            (15_u64, "15m", false),
-            (30, "30m", false),
-            (60, "1h", false),
-            (360, "6h", false),
+            (15_u64, st.interval_15m, false),
+            (30, st.interval_30m, false),
+            (60, st.interval_1h, false),
+            (360, st.interval_6h, false),
         ];
         wt_segmented_control(ui, &mut config.updater.check_interval_minutes, &opts);
     });
 
     wt_flat_row(
         ui,
-        "Auto-install in hangar",
-        Some("Install verified updates between battles — never restarts mid-match"),
+        st.auto_install_hangar,
+        Some(st.auto_install_hangar_tip),
         50.0,
         |ui| {
             wt_toggle_switch(ui, &mut config.updater.auto_apply_in_hangar);

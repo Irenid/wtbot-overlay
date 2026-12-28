@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use overlay_core::config::{ConfigStore, DisplayMode, OverlayBackend};
+use overlay_core::i18n::StatusBanner;
 use overlay_core::state::StateStore;
 use overlay_core::wt_identity::SquadPaletteHues;
 use overlay_core::wt8111::{
@@ -482,7 +483,7 @@ pub async fn run_wt8111_poller(
         Ok(bases) => bases,
         Err(err) => {
             eprintln!("[wt8111] {err}");
-            store.update(|s| s.status_banner = Some(err));
+            store.update(|s| s.status_banner = Some(StatusBanner::CustomError(err)));
             on_repaint();
             return;
         }

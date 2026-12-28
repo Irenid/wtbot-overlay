@@ -12,6 +12,7 @@ pub mod config;
 pub mod formula;
 pub mod hud_presets;
 pub mod hud_schema;
+pub mod i18n;
 pub mod permissions;
 pub mod protocol;
 pub mod state;

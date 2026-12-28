@@ -1,10 +1,13 @@
 //! Async HTTP client for `/api/overlay/v1/*` (Protocol v1.1).
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use overlay_core::config::normalize_server_url;
+use overlay_core::i18n::UiLanguage;
 use overlay_core::protocol::{
     CommanderActionRequest, ConfirmSetupLoadoutsRequest, DetectedWtAccountWire, HeartbeatPayload,
     HudMsgBatch, MAX_SCOUT_IMAGE_BYTES, MeResponse, OverlayCommanderPingView, OverlayFontsManifest,
@@ -257,6 +260,7 @@ pub struct OverlayApiClient {
     http: Client,
     sse_http: Client,
     token: Option<String>,
+    accept_language: Arc<AtomicU8>,
 }
 
 impl OverlayApiClient {
@@ -280,7 +284,25 @@ impl OverlayApiClient {
             http,
             sse_http,
             token: token.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()),
+            accept_language: Arc::new(AtomicU8::new(UiLanguage::En.as_u8())),
         })
+    }
+
+    /// Updates the BCP-47 `Accept-Language` header shared across all clones of this client.
+    pub fn set_language(&self, lang: UiLanguage) {
+        self.accept_language.store(lang.as_u8(), Ordering::Relaxed);
+    }
+
+    /// Returns the active UI language advertised via HTTP `Accept-Language`.
+    pub fn language(&self) -> UiLanguage {
+        UiLanguage::from_u8(self.accept_language.load(Ordering::Relaxed))
+    }
+
+    /// Returns a builder-friendly clone initialized with `lang`.
+    #[must_use]
+    pub fn with_language(self, lang: UiLanguage) -> Self {
+        self.set_language(lang);
+        self
     }
 
     pub fn endpoints(&self) -> &ApiEndpoints {
@@ -319,6 +341,7 @@ impl OverlayApiClient {
             .http
             .get(self.endpoints.me())
             .header("authorization", auth)
+            .header("accept-language", self.language().code())
             .send()
             .await
             .map_err(|err| ApiError::Transport(format!("GET /me failed: {err}")))?;
@@ -442,6 +465,7 @@ impl OverlayApiClient {
             .http
             .post(self.endpoints.heartbeat())
             .header("authorization", auth)
+            .header("accept-language", self.language().code())
             .json(payload)
             .send()
             .await
@@ -455,6 +479,7 @@ impl OverlayApiClient {
             .http
             .post(self.endpoints.hudmsg())
             .header("authorization", auth)
+            .header("accept-language", self.language().code())
             .json(batch)
             .send()
             .await
@@ -485,6 +510,7 @@ impl OverlayApiClient {
             .post(self.endpoints.scout_image())
             .timeout(Duration::from_secs(60))
             .header("authorization", auth)
+            .header("accept-language", self.language().code())
             .header("content-type", "image/png")
             .header(SCOUT_META_HEADER, meta_header)
             .body(png_bytes)
@@ -517,6 +543,7 @@ impl OverlayApiClient {
             .post(self.endpoints.flags_refresh())
             .timeout(Duration::from_secs(30))
             .header("authorization", auth)
+            .header("accept-language", self.language().code())
             .header("content-type", "image/png")
             .header(SCOUT_META_HEADER, meta_header)
             .body(png_bytes)
@@ -535,6 +562,7 @@ impl OverlayApiClient {
             .http
             .post(self.endpoints.commander_action())
             .header("authorization", auth)
+            .header("accept-language", self.language().code())
             .json(req)
             .send()
             .await

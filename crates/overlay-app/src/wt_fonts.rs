@@ -65,6 +65,11 @@ fn system_ui_regular_bytes() -> Option<&'static [u8]> {
                 "/usr/share/fonts/noto/NotoSans-Regular.ttf",
                 "/usr/share/fonts/TTF/NotoSans-Regular.ttf",
                 "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+                "/usr/share/fonts/ubuntu/Ubuntu-R.ttf",
+                "/usr/share/fonts/truetype/roboto/unhinted/RobotoTTF/Roboto-Regular.ttf",
+                "/usr/share/fonts/TTF/Roboto-Regular.ttf",
+                "/usr/share/fonts/cantarell/Cantarell-Regular.otf",
                 "/usr/share/fonts/TTF/DejaVuSans.ttf",
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
                 "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
@@ -100,14 +105,16 @@ pub(crate) fn default_egui_font_definitions() -> FontDefinitions {
     }
     ui_chain.extend(prop_fallback.iter().cloned());
 
+    defs.families
+        .insert(FontFamily::Proportional, ui_chain.clone());
     defs.families.insert(
         FontFamily::Name(FONT_FAMILY_ACCENT.into()),
         ui_chain.clone(),
     );
     defs.families
-        .insert(FontFamily::Name(FONT_FAMILY_UI.into()), ui_chain);
+        .insert(FontFamily::Name(FONT_FAMILY_UI.into()), ui_chain.clone());
     defs.families
-        .insert(FontFamily::Name(FONT_FAMILY_MICRO.into()), prop_fallback);
+        .insert(FontFamily::Name(FONT_FAMILY_MICRO.into()), ui_chain);
     defs
 }
 
@@ -641,6 +648,43 @@ mod tests {
         let mut truncated = sfnt;
         truncated.pop();
         assert!(!is_valid_sfnt_font(&truncated));
+    }
+
+    #[test]
+    fn default_fonts_layout_cyrillic_and_latin_cleanly() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(default_egui_font_definitions());
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            for family in [
+                FontFamily::Proportional,
+                FontFamily::Monospace,
+                FontFamily::Name(FONT_FAMILY_ACCENT.into()),
+                FontFamily::Name(FONT_FAMILY_UI.into()),
+                FontFamily::Name(FONT_FAMILY_MICRO.into()),
+            ] {
+                let font_id = egui::FontId::new(14.0, family);
+                let galley = ctx.fonts(|fonts| {
+                    for ch in ['A', '9', 'А', 'Я', 'Ё', 'а', 'я', 'ё', 'П', 'Щ', '—', '·']
+                    {
+                        assert!(
+                            fonts.glyph_width(&font_id, ch) > 0.0,
+                            "missing glyph {ch:?} in {:?}",
+                            font_id.family
+                        );
+                    }
+                    fonts.layout_no_wrap(
+                        "Настройки · Приборная скорость 540 км/ч · Боекомплект".to_owned(),
+                        font_id.clone(),
+                        egui::Color32::WHITE,
+                    )
+                });
+                assert!(
+                    galley.size().x > 80.0 && galley.size().y > 10.0,
+                    "expected valid Cyrillic galley bounds, got {:?}",
+                    galley.size()
+                );
+            }
+        });
     }
 
     #[test]

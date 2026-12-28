@@ -952,3 +952,15 @@ pub(crate) fn resolve_windows_wt_path_hints() -> overlay_net::wt_identity::Local
     }
     hints
 }
+
+/// Detects the current Windows user's UI language from `HKCU\Control Panel\International`.
+pub(crate) fn detect_windows_ui_language() -> Option<overlay_core::i18n::UiLanguage> {
+    for value_name in ["LocaleName", "sLanguage"] {
+        if let Some(raw) = read_hkcu_string(r"Control Panel\International", value_name)
+            && let Some(lang) = overlay_core::i18n::UiLanguage::parse(&raw)
+        {
+            return Some(lang);
+        }
+    }
+    None
+}

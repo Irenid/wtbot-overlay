@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use overlay_core::config::ConfigStore;
+use overlay_core::i18n::StatusBanner;
 use overlay_core::state::{ConnectionState, StateStore};
 
 /// Prints guidance for viewing the live squadron room without an OS transparent overlay window.
@@ -25,6 +27,7 @@ pub(crate) fn describe_no_overlay_mode(server_url: Option<&str>) {
 /// Runs headless companion mode until `Ctrl+C`, `SIGTERM` (`exit_flag`), or optional `max_duration`.
 pub(crate) async fn run_no_overlay_daemon(
     server_url: Option<&str>,
+    config_store: Arc<ConfigStore>,
     store: Arc<StateStore>,
     exit_flag: Arc<AtomicBool>,
     max_duration: Option<Duration>,
@@ -34,7 +37,7 @@ pub(crate) async fn run_no_overlay_daemon(
     let started = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut last_summary = String::new();
-    let mut last_banner: Option<String> = None;
+    let mut last_banner: Option<StatusBanner> = None;
 
     loop {
         if exit_flag.load(Ordering::Acquire) {
@@ -49,8 +52,9 @@ pub(crate) async fn run_no_overlay_daemon(
 
         let snap = store.load();
         if snap.status_banner != last_banner {
-            if let Some(msg) = &snap.status_banner {
-                println!("[companion] {msg}");
+            if let Some(banner) = &snap.status_banner {
+                let lang = config_store.load().effective_language(snap.system_language);
+                println!("[companion] {}", banner.render(lang));
             }
             last_banner.clone_from(&snap.status_banner);
         }

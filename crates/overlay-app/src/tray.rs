@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use overlay_core::config::ConfigStore;
+use overlay_core::i18n::UiLanguage;
 use overlay_core::permissions::Capability;
 use overlay_core::protocol::ScoutState;
 use overlay_core::state::StateStore;
@@ -103,14 +105,16 @@ fn build_item_props(
     id: i32,
     edit_mode: bool,
     overlay_visible: bool,
+    lang: UiLanguage,
 ) -> HashMap<String, OwnedValue> {
+    let t = &lang.text().tray;
     let mut props = HashMap::new();
     match id {
         MENU_ID_SETTINGS => {
             let label = if edit_mode {
-                "Close Settings (Esc)"
+                t.close_settings
             } else {
-                "Open Settings / HUD Studio (Alt+O)"
+                t.open_settings
             };
             props.insert("label".to_owned(), owned_str(label));
             props.insert("enabled".to_owned(), owned_bool(true));
@@ -118,16 +122,16 @@ fn build_item_props(
         }
         MENU_ID_TOGGLE_VISIBILITY => {
             let label = if overlay_visible {
-                "Hide Overlay (Alt+H)"
+                t.hide_overlay
             } else {
-                "Show Overlay (Alt+H)"
+                t.show_overlay
             };
             props.insert("label".to_owned(), owned_str(label));
             props.insert("enabled".to_owned(), owned_bool(true));
             props.insert("visible".to_owned(), owned_bool(true));
         }
         MENU_ID_CAPTURE_TAB => {
-            props.insert("label".to_owned(), owned_str("Capture Scoreboard (F9)"));
+            props.insert("label".to_owned(), owned_str(t.capture_scoreboard));
             props.insert("enabled".to_owned(), owned_bool(true));
             props.insert("visible".to_owned(), owned_bool(true));
         }
@@ -136,15 +140,12 @@ fn build_item_props(
             props.insert("visible".to_owned(), owned_bool(true));
         }
         MENU_ID_QUIT_OVERLAY => {
-            props.insert("label".to_owned(), owned_str("Quit Overlay (Alt+Shift+Q)"));
+            props.insert("label".to_owned(), owned_str(t.quit_overlay));
             props.insert("enabled".to_owned(), owned_bool(true));
             props.insert("visible".to_owned(), owned_bool(true));
         }
         MENU_ID_QUIT_ALL => {
-            props.insert(
-                "label".to_owned(),
-                owned_str("Quit Overlay & Background Watcher"),
-            );
+            props.insert("label".to_owned(), owned_str(t.quit_all));
             props.insert("enabled".to_owned(), owned_bool(true));
             props.insert("visible".to_owned(), owned_bool(true));
         }
@@ -154,12 +155,19 @@ fn build_item_props(
 }
 
 struct TrayDispatcher {
+    config_store: Arc<ConfigStore>,
     store: Arc<StateStore>,
     on_repaint: Arc<dyn Fn() + Send + Sync>,
     action_tx: mpsc::Sender<UiAction>,
 }
 
 impl TrayDispatcher {
+    fn lang(&self) -> UiLanguage {
+        let snap = self.store.load();
+        self.config_store
+            .load()
+            .effective_language(snap.system_language)
+    }
     fn toggle_settings(&self) {
         let opening = !self.store.load().edit_mode;
         self.store.update(|s| {
@@ -271,11 +279,12 @@ impl StatusNotifierItem {
 
     #[zbus(property)]
     fn tool_tip(&self) -> ToolTipTuple {
+        let t = &self.dispatch.lang().text().tray;
         (
             String::new(),
             Vec::new(),
-            "WTBot Overlay".to_owned(),
-            "Click: Settings / HUD Studio · Right-click: Menu & Quit".to_owned(),
+            t.title.to_owned(),
+            t.tooltip.to_owned(),
         )
     }
 
@@ -333,8 +342,13 @@ impl DbusMenu {
     ) -> (u32, MenuNodeTuple) {
         let _ = (recursion_depth, property_names);
         let snap = self.dispatch.store.load();
+        let lang = self
+            .dispatch
+            .config_store
+            .load()
+            .effective_language(snap.system_language);
         if parent_id != MENU_ID_ROOT {
-            let props = build_item_props(parent_id, snap.edit_mode, snap.overlay_visible);
+            let props = build_item_props(parent_id, snap.edit_mode, snap.overlay_visible, lang);
             return (1, (parent_id, props, Vec::new()));
         }
 
@@ -353,7 +367,7 @@ impl DbusMenu {
         .map(|id| {
             menu_item_node(
                 id,
-                build_item_props(id, snap.edit_mode, snap.overlay_visible),
+                build_item_props(id, snap.edit_mode, snap.overlay_visible, lang),
             )
         })
         .collect();
@@ -368,11 +382,16 @@ impl DbusMenu {
     ) -> Vec<(i32, HashMap<String, OwnedValue>)> {
         let _ = property_names;
         let snap = self.dispatch.store.load();
+        let lang = self
+            .dispatch
+            .config_store
+            .load()
+            .effective_language(snap.system_language);
         ids.into_iter()
             .map(|id| {
                 (
                     id,
-                    build_item_props(id, snap.edit_mode, snap.overlay_visible),
+                    build_item_props(id, snap.edit_mode, snap.overlay_visible, lang),
                 )
             })
             .collect()
@@ -380,7 +399,12 @@ impl DbusMenu {
 
     fn get_property(&self, id: i32, name: &str) -> OwnedValue {
         let snap = self.dispatch.store.load();
-        build_item_props(id, snap.edit_mode, snap.overlay_visible)
+        let lang = self
+            .dispatch
+            .config_store
+            .load()
+            .effective_language(snap.system_language);
+        build_item_props(id, snap.edit_mode, snap.overlay_visible, lang)
             .remove(name)
             .unwrap_or_else(|| owned_str(""))
     }
@@ -442,6 +466,7 @@ async fn register_with_watcher(conn: &Connection, service_name: &str) -> bool {
 ///
 /// Silently no-ops if no session D-Bus or `StatusNotifierWatcher` is available (e.g. headless CI).
 pub(crate) async fn run_linux_tray(
+    config_store: Arc<ConfigStore>,
     store: Arc<StateStore>,
     on_repaint: Arc<dyn Fn() + Send + Sync>,
     action_tx: mpsc::Sender<UiAction>,
@@ -455,6 +480,7 @@ pub(crate) async fn run_linux_tray(
         return;
     };
     let dispatch = Arc::new(TrayDispatcher {
+        config_store,
         store,
         on_repaint,
         action_tx,
@@ -526,18 +552,30 @@ mod tests {
 
     #[test]
     fn dbus_menu_builds_dynamic_labels_for_edit_and_visibility_states() {
-        let props_closed = build_item_props(MENU_ID_SETTINGS, false, true);
-        let props_open = build_item_props(MENU_ID_SETTINGS, true, false);
-        assert_ne!(
-            format!("{:?}", props_closed.get("label")),
-            format!("{:?}", props_open.get("label"))
-        );
+        for &lang in UiLanguage::ALL {
+            let props_closed = build_item_props(MENU_ID_SETTINGS, false, true, lang);
+            let props_open = build_item_props(MENU_ID_SETTINGS, true, false, lang);
+            assert_ne!(
+                format!("{:?}", props_closed.get("label")),
+                format!("{:?}", props_open.get("label"))
+            );
 
-        let vis_shown = build_item_props(MENU_ID_TOGGLE_VISIBILITY, false, true);
-        let vis_hidden = build_item_props(MENU_ID_TOGGLE_VISIBILITY, false, false);
+            let vis_shown = build_item_props(MENU_ID_TOGGLE_VISIBILITY, false, true, lang);
+            let vis_hidden = build_item_props(MENU_ID_TOGGLE_VISIBILITY, false, false, lang);
+            assert_ne!(
+                format!("{:?}", vis_shown.get("label")),
+                format!("{:?}", vis_hidden.get("label"))
+            );
+        }
         assert_ne!(
-            format!("{:?}", vis_shown.get("label")),
-            format!("{:?}", vis_hidden.get("label"))
+            format!(
+                "{:?}",
+                build_item_props(MENU_ID_QUIT_OVERLAY, false, true, UiLanguage::En).get("label")
+            ),
+            format!(
+                "{:?}",
+                build_item_props(MENU_ID_QUIT_OVERLAY, false, true, UiLanguage::Ru).get("label")
+            )
         );
     }
 }

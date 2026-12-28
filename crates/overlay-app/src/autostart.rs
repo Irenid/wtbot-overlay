@@ -12,6 +12,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+use overlay_core::i18n::AutostartDetail;
+
 use crate::instance::{self, InstanceKind};
 
 #[cfg(windows)]
@@ -21,7 +23,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AutostartStatus {
     pub(crate) enabled: bool,
-    pub(crate) detail: String,
+    pub(crate) detail: AutostartDetail,
 }
 
 /// Escapes a path argument for `FreeDesktop` `.desktop` `Exec=` fields.
@@ -172,19 +174,19 @@ pub(crate) fn query_autostart_status() -> AutostartStatus {
         match (has_systemd, has_xdg) {
             (true, true) => AutostartStatus {
                 enabled: true,
-                detail: "Installed (systemd + XDG autostart)".to_owned(),
+                detail: AutostartDetail::SystemdAndXdg,
             },
             (true, false) => AutostartStatus {
                 enabled: true,
-                detail: "Installed (systemd user service)".to_owned(),
+                detail: AutostartDetail::Systemd,
             },
             (false, true) => AutostartStatus {
                 enabled: true,
-                detail: "Installed (XDG autostart)".to_owned(),
+                detail: AutostartDetail::Xdg,
             },
             (false, false) => AutostartStatus {
                 enabled: false,
-                detail: "Off".to_owned(),
+                detail: AutostartDetail::Off,
             },
         }
     }
@@ -198,7 +200,7 @@ pub(crate) fn query_autostart_status() -> AutostartStatus {
     {
         AutostartStatus {
             enabled: false,
-            detail: "Unsupported OS".to_owned(),
+            detail: AutostartDetail::Unsupported,
         }
     }
 }
@@ -272,9 +274,9 @@ fn sync_linux_autostart(
         }
 
         let detail = if systemd_ok {
-            "Installed (systemd + XDG autostart)".to_owned()
+            AutostartDetail::SystemdAndXdg
         } else {
-            "Installed (XDG autostart)".to_owned()
+            AutostartDetail::Xdg
         };
         Ok(AutostartStatus {
             enabled: true,
@@ -307,7 +309,7 @@ fn sync_linux_autostart(
         }
         Ok(AutostartStatus {
             enabled: false,
-            detail: "Off".to_owned(),
+            detail: AutostartDetail::Off,
         })
     }
 }
@@ -345,7 +347,7 @@ fn query_windows_autostart_status() -> AutostartStatus {
         {
             return AutostartStatus {
                 enabled: false,
-                detail: "Off".to_owned(),
+                detail: AutostartDetail::Off,
             };
         }
         let mut size = 0_u32;
@@ -361,12 +363,12 @@ fn query_windows_autostart_status() -> AutostartStatus {
         if rc == ERROR_SUCCESS && size > 2 {
             AutostartStatus {
                 enabled: true,
-                detail: "Installed (Windows Run)".to_owned(),
+                detail: AutostartDetail::WindowsRun,
             }
         } else {
             AutostartStatus {
                 enabled: false,
-                detail: "Off".to_owned(),
+                detail: AutostartDetail::Off,
             }
         }
     }
@@ -420,7 +422,7 @@ fn sync_windows_autostart(
         }
         Ok(AutostartStatus {
             enabled: true,
-            detail: "Installed (Windows Run)".to_owned(),
+            detail: AutostartDetail::WindowsRun,
         })
     } else {
         // SAFETY: Removes `wtbot-overlay` value from the current user's Run key if present.
@@ -446,7 +448,7 @@ fn sync_windows_autostart(
         }
         Ok(AutostartStatus {
             enabled: false,
-            detail: "Off".to_owned(),
+            detail: AutostartDetail::Off,
         })
     }
 }

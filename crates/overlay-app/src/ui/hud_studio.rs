@@ -30,6 +30,7 @@ use overlay_core::hud_schema::{
     GroupLayoutMode, HudNode, HudProfile, HudWorkspace, MetricLayout, NodeContent, SnapGuide,
     SnapRect, StackAlign, StatusBadgeKind, WidgetKind, compute_magnetic_snap,
 };
+use overlay_core::i18n::UiLanguage;
 use overlay_core::permissions::Permissions;
 use overlay_core::protocol::{
     AirLoadoutRoleView, AllyStatus, ClanmateRadarEntry, CommanderActionKind, EnemyLiveStatus,
@@ -375,7 +376,9 @@ pub(crate) struct StudioOutput {
 pub(crate) fn build_studio_preview_snapshot(
     live: &AppSnapshot,
     mode: StudioPreviewMode,
+    lang: UiLanguage,
 ) -> AppSnapshot {
+    let st = &lang.text().studio;
     let effective_mode = match mode {
         StudioPreviewMode::LiveOnly => return live.clone(),
         StudioPreviewMode::Auto => {
@@ -393,11 +396,11 @@ pub(crate) fn build_studio_preview_snapshot(
     if snap.member.is_none() {
         snap.member = Some(MemberSessionInfo {
             discord_user_id: "0".to_owned(),
-            display_name: "Pilot".to_owned(),
+            display_name: st.preview_pilot.to_owned(),
             clan_tag: "SQD".to_owned(),
             wt_account: Some(WtAccountStatus {
                 wt_user_id: "1001".to_owned(),
-                nick: "Pilot".to_owned(),
+                nick: st.preview_pilot.to_owned(),
                 in_roster: true,
                 roster_role: Some("commander".to_owned()),
                 verified_via: Some("preview".to_owned()),
@@ -513,37 +516,37 @@ pub(crate) fn build_studio_preview_snapshot(
         snap.scout_state = ScoutState::Ready;
     }
     if in_battle && snap.allies.is_empty() {
-        snap.allies = sample_allies();
+        snap.allies = sample_allies(lang);
     }
     if in_battle && snap.tactical_advice.is_none() {
-        snap.tactical_advice = Some(sample_tactical_advice());
+        snap.tactical_advice = Some(sample_tactical_advice(lang));
     }
     if in_battle && snap.last_commander_ping.is_none() {
         snap.last_commander_ping = Some(OverlayCommanderPingView {
             action: CommanderActionKind::Ping,
             actor_discord_user_id: "1".to_owned(),
-            actor_display_name: "Commander".to_owned(),
+            actor_display_name: st.preview_commander.to_owned(),
             match_key: Some("preview".to_owned()),
             decision_id: None,
             sector: Some("D5".to_owned()),
-            note: Some("Focus Pantsir then collapse B".to_owned()),
+            note: Some(st.preview_ping_note.to_owned()),
             at_ms: 0,
         });
     }
     if !in_battle {
         if snap.hangar_checklist.is_none() {
-            snap.hangar_checklist = Some(sample_hangar_checklist());
+            snap.hangar_checklist = Some(sample_hangar_checklist(lang));
         }
         if snap.setup_hints.is_none() {
-            snap.setup_hints = Some(sample_setup_hints());
+            snap.setup_hints = Some(sample_setup_hints(lang));
         }
         if snap.post_battle_debrief.is_none() {
             snap.post_battle_debrief = Some(OverlayPostBattleDebriefView {
                 session_id: "preview".to_owned(),
-                battle_summary: "WIN vs [NASHI] · Seversk-13 (+18 PSR)".to_owned(),
+                battle_summary: st.preview_debrief_summary.to_owned(),
                 highlights: vec![
-                    "Air superiority secured at 01:45 (3-0 air kills)".to_owned(),
-                    "Reserve SPAA denied enemy CAS wave at 03:20".to_owned(),
+                    st.preview_debrief_h1.to_owned(),
+                    st.preview_debrief_h2.to_owned(),
                 ],
                 replay_timestamp_sec: Some(105),
                 at_ms: 0,
@@ -560,6 +563,7 @@ pub(crate) fn render_hud_studio(
     ctx: &egui::Context,
     preview_snap: &AppSnapshot,
     workspace: &mut HudWorkspace,
+    lang: UiLanguage,
     hit_map: &FrameHitMap,
     formula_cache: &mut FormulaCache,
     time_sec: f64,
@@ -589,6 +593,7 @@ pub(crate) fn render_hud_studio(
     render_studio_canvas(
         ctx,
         workspace.active_profile_mut(),
+        lang,
         hit_map,
         viewport,
         studio,
@@ -608,7 +613,7 @@ pub(crate) fn render_hud_studio(
         }
     } else if studio.zen_mode {
         // Clean-canvas Zen mode (`Tab`): only a tiny draggable corner pill stays visible!
-        let zen_r = render_zen_floating_pill(ctx, screen, layout_editor, studio, actions);
+        let zen_r = render_zen_floating_pill(ctx, screen, lang, layout_editor, studio, actions);
         frame_chrome_rects.push(zen_r);
         output.interactive_rects.push(zen_r);
 
@@ -616,6 +621,7 @@ pub(crate) fn render_hud_studio(
             ctx,
             screen,
             workspace.active_profile_mut(),
+            lang,
             hit_map,
             viewport,
             studio,
@@ -628,6 +634,7 @@ pub(crate) fn render_hud_studio(
         let top_rect = render_studio_toolbar(
             ctx,
             workspace,
+            lang,
             hit_map,
             viewport,
             layout_editor,
@@ -640,7 +647,7 @@ pub(crate) fn render_hud_studio(
 
         // 4. Floating draggable, resizable, shadable Left Window (Widgets | Layers | Templates).
         if studio.show_left_drawer {
-            let lr = render_left_drawer(ctx, screen, workspace, viewport, studio);
+            let lr = render_left_drawer(ctx, screen, workspace, lang, viewport, studio);
             frame_chrome_rects.push(lr);
             output.interactive_rects.push(lr);
         }
@@ -652,6 +659,7 @@ pub(crate) fn render_hud_studio(
                 screen,
                 preview_snap,
                 workspace.active_profile_mut(),
+                lang,
                 hit_map,
                 viewport,
                 formula_cache,
@@ -664,6 +672,7 @@ pub(crate) fn render_hud_studio(
             ctx,
             screen,
             workspace.active_profile_mut(),
+            lang,
             hit_map,
             viewport,
             studio,
@@ -676,6 +685,7 @@ pub(crate) fn render_hud_studio(
         if let Some(menu_r) = render_context_menu(
             ctx,
             workspace.active_profile_mut(),
+            lang,
             hit_map,
             viewport,
             studio,
@@ -686,7 +696,7 @@ pub(crate) fn render_hud_studio(
 
         // 7. JSON Import / Export modal.
         if studio.json_modal_open {
-            let jr = render_json_modal(ctx, screen, workspace, studio);
+            let jr = render_json_modal(ctx, screen, workspace, lang, studio);
             frame_chrome_rects.push(jr);
             output.interactive_rects.push(jr);
         }
@@ -908,11 +918,13 @@ fn handle_studio_keyboard(
 fn render_studio_canvas(
     ctx: &egui::Context,
     profile: &mut HudProfile,
+    lang: UiLanguage,
     hit_map: &FrameHitMap,
     viewport: [f32; 2],
     studio: &mut HudStudioState,
 ) {
     let screen = ctx.screen_rect();
+    let st = &lang.text().studio;
 
     egui::Area::new(egui::Id::new("hud_studio_canvas_layer"))
         .fixed_pos(screen.min)
@@ -1274,7 +1286,7 @@ fn render_studio_canvas(
                         let tag = if node.locked {
                             format!("🔒 {}", node.name)
                         } else if is_grp {
-                            format!("[Group] {}", node.name)
+                            format!("{} {}", st.group_tag_prefix, node.name)
                         } else {
                             node.name.clone()
                         };
@@ -1318,14 +1330,14 @@ fn render_studio_canvas(
                 && let Some(node) = profile.node(first_id)
             {
                 let alt_free = ctx.input(|i| i.modifiers.alt);
-                let free_tag = if alt_free { " · FREE" } else { "" };
+                let free_tag = if alt_free { st.free_drag_tag } else { "" };
                 let info = format!(
                     "X:{:.0} Y:{:.0} · {:.0}x{:.0} [{}]{free_tag}",
                     r.min.x,
                     r.min.y,
                     r.width(),
                     r.height(),
-                    node.anchor.short_label()
+                    lang.anchor9_short_label(node.anchor)
                 );
                 let g = painter.layout_no_wrap(info, font_mono(10.0), COLOR_TEXT_BRIGHT);
                 let pill_sz = g.size() + Vec2::new(10.0, 4.0);
@@ -1632,10 +1644,13 @@ fn paint_panel_drag_ghosts(ctx: &egui::Context, screen: Rect, studio: &HudStudio
 fn render_zen_floating_pill(
     ctx: &egui::Context,
     screen: Rect,
+    lang: UiLanguage,
     layout_editor: &mut bool,
     studio: &mut HudStudioState,
     actions: &mut Vec<UiAction>,
 ) -> Rect {
+    let st = &lang.text().studio;
+    let cmn = &lang.text().common;
     let default_pos = Pos2::new(
         (screen.center().x - 165.0).max(screen.min.x + 12.0),
         screen.min.y + 10.0,
@@ -1659,7 +1674,7 @@ fn render_zen_floating_pill(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let (_, grip) =
-                            ui.allocate_exact_size(Vec2::new(72.0, 20.0), Sense::click_and_drag());
+                            ui.allocate_exact_size(Vec2::new(92.0, 20.0), Sense::click_and_drag());
                         if grip.hovered() {
                             ctx.set_cursor_icon(egui::CursorIcon::Grab);
                         }
@@ -1676,16 +1691,15 @@ fn render_zen_floating_pill(
                         ui.painter().text(
                             grip.rect.center(),
                             Align2::CENTER_CENTER,
-                            ":: CLEAN VIEW",
+                            st.clean_view,
                             font_accent(10.5),
                             COLOR_GOLD,
                         );
-                        if wt_small_button(ui, "Show Panels (Tab)", WtButtonTone::Standard)
-                            .clicked()
+                        if wt_small_button(ui, st.show_panels_tab, WtButtonTone::Standard).clicked()
                         {
                             studio.zen_mode = false;
                         }
-                        if wt_small_button(ui, "Done", WtButtonTone::PrimaryBlue).clicked() {
+                        if wt_small_button(ui, cmn.done, WtButtonTone::PrimaryBlue).clicked() {
                             *layout_editor = false;
                             actions.push(UiAction::SaveHudWorkspace);
                             actions.push(UiAction::CloseEditMode);
@@ -1703,10 +1717,12 @@ fn render_selection_quick_pill(
     ctx: &egui::Context,
     screen: Rect,
     profile: &mut HudProfile,
+    lang: UiLanguage,
     hit_map: &FrameHitMap,
     viewport: [f32; 2],
     studio: &mut HudStudioState,
 ) -> Option<Rect> {
+    let st = &lang.text().studio;
     if studio.selected_ids.is_empty() {
         return None;
     }
@@ -1744,12 +1760,13 @@ fn render_selection_quick_pill(
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        if wt_small_button(ui, "Inspect", WtButtonTone::PrimaryBlue).clicked() {
+                        if wt_small_button(ui, st.inspect_btn, WtButtonTone::PrimaryBlue).clicked()
+                        {
                             studio.zen_mode = false;
                             studio.show_right_drawer = true;
                             studio.dodge_panels_around(screen, union);
                         }
-                        if wt_small_button(ui, "Dup", WtButtonTone::Standard).clicked() {
+                        if wt_small_button(ui, st.dup_btn, WtButtonTone::Standard).clicked() {
                             studio.push_undo(profile);
                             let mut new_sel = Vec::new();
                             for id in studio.selected_ids.clone() {
@@ -1765,14 +1782,17 @@ fn render_selection_quick_pill(
                             }
                         }
                         if single_group {
-                            if wt_small_button(ui, "Ungroup", WtButtonTone::Standard).clicked() {
+                            if wt_small_button(ui, st.ungroup_btn, WtButtonTone::Standard).clicked()
+                            {
                                 studio.push_undo(profile);
                                 let gid = studio.selected_ids[0].clone();
                                 let sr = hit_map_to_snap_rects(hit_map);
                                 studio.selected_ids = profile.ungroup_node(&gid, &sr, viewport);
                                 studio.dirty_workspace = true;
                             }
-                        } else if wt_small_button(ui, "Group", WtButtonTone::Standard).clicked() {
+                        } else if wt_small_button(ui, st.group_btn, WtButtonTone::Standard)
+                            .clicked()
+                        {
                             studio.push_undo(profile);
                             let sr = hit_map_to_snap_rects(hit_map);
                             if let Some(gid) = profile.group_nodes(
@@ -1785,7 +1805,7 @@ fn render_selection_quick_pill(
                                 studio.dirty_workspace = true;
                             }
                         }
-                        if wt_small_button(ui, "Del", WtButtonTone::GhostDanger).clicked() {
+                        if wt_small_button(ui, st.del_btn, WtButtonTone::GhostDanger).clicked() {
                             studio.push_undo(profile);
                             for id in studio.selected_ids.clone() {
                                 profile.delete_node_recursive(&id);
@@ -1803,6 +1823,7 @@ fn render_selection_quick_pill(
 fn render_studio_toolbar(
     ctx: &egui::Context,
     workspace: &mut HudWorkspace,
+    lang: UiLanguage,
     hit_map: &FrameHitMap,
     viewport: [f32; 2],
     layout_editor: &mut bool,
@@ -1810,6 +1831,8 @@ fn render_studio_toolbar(
     actions: &mut Vec<UiAction>,
     extra_chrome_rects: &mut Vec<Rect>,
 ) -> Rect {
+    let st = &lang.text().studio;
+    let cmn = &lang.text().common;
     let screen = ctx.screen_rect();
     let max_bar_w = (screen.width() - 360.0).clamp(480.0, 1280.0);
     let est_w = if studio.toolbar_collapsed {
@@ -1847,10 +1870,8 @@ fn render_studio_toolbar(
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
 
                         // Draggable toolbar grip (drag anywhere on screen; double-click re-centers!)
-                        let (grip_r, grip_resp) = ui.allocate_exact_size(
-                            Vec2::new(66.0, 22.0),
-                            Sense::click_and_drag(),
-                        );
+                        let (grip_r, grip_resp) =
+                            ui.allocate_exact_size(Vec2::new(74.0, 22.0), Sense::click_and_drag());
                         if grip_resp.double_clicked() {
                             studio.toolbar_pos = None;
                         } else if grip_resp.dragged() {
@@ -1866,27 +1887,26 @@ fn render_studio_toolbar(
                         ui.painter().text(
                             grip_r.center(),
                             Align2::CENTER_CENTER,
-                            ":: STUDIO",
+                            st.studio_grip,
                             font_accent(11.0),
                             COLOR_TEXT_BRIGHT,
                         );
-                        let _ = grip_resp.on_hover_text(
-                            "Drag bar anywhere on screen (double-click to re-center)",
-                        );
+                        let _ = grip_resp.on_hover_text(st.studio_grip_tip);
 
                         let fold_lbl = if studio.toolbar_collapsed { "+" } else { "-" };
                         if wt_small_button(ui, fold_lbl, WtButtonTone::Standard)
-                            .on_hover_text("Collapse / expand toolbar")
+                            .on_hover_text(st.fold_toolbar_tip)
                             .clicked()
                         {
                             studio.toolbar_collapsed = !studio.toolbar_collapsed;
                         }
 
                         if studio.toolbar_collapsed {
-                            if wt_small_button(ui, "Zen (Tab)", WtButtonTone::Standard).clicked() {
+                            if wt_small_button(ui, st.zen_tab_btn, WtButtonTone::Standard).clicked()
+                            {
                                 studio.zen_mode = true;
                             }
-                            if wt_small_button(ui, "Done", WtButtonTone::PrimaryBlue).clicked() {
+                            if wt_small_button(ui, cmn.done, WtButtonTone::PrimaryBlue).clicked() {
                                 *layout_editor = false;
                                 actions.push(UiAction::SaveHudWorkspace);
                                 actions.push(UiAction::CloseEditMode);
@@ -1895,13 +1915,16 @@ fn render_studio_toolbar(
                         }
 
                         // Profile selector popover
-                        let active_name = workspace.active_profile().name.clone();
+                        let active_prof = workspace.active_profile();
+                        let active_name = lang
+                            .template_meta(&active_prof.id)
+                            .map_or_else(|| active_prof.name.clone(), |(n, _)| n.to_owned());
                         let prof_btn = wt_small_button(
                             ui,
                             &format!("{active_name} v"),
                             WtButtonTone::Standard,
                         )
-                        .on_hover_text("Switch, create blank, clone, or delete HUD profiles");
+                        .on_hover_text(st.profile_picker_tip);
                         if prof_btn.clicked() {
                             studio.profile_picker_open = !studio.profile_picker_open;
                         }
@@ -1915,6 +1938,7 @@ fn render_studio_toolbar(
                                 ctx,
                                 Pos2::new(prof_btn.rect.min.x, pop_y),
                                 workspace,
+                                lang,
                                 studio,
                             );
                             extra_chrome_rects.push(pr);
@@ -1923,9 +1947,9 @@ fn render_studio_toolbar(
                         // Unlimited Templates shortcut -> opens floating Palette straight to Templates tab
                         let tmpl_count = workspace.user_templates.len();
                         let tmpl_label = if tmpl_count > 0 {
-                            format!("Tmpl ({tmpl_count})")
+                            format!("{} ({tmpl_count})", st.tmpl_btn)
                         } else {
-                            "Tmpl".to_owned()
+                            st.tmpl_btn.to_owned()
                         };
                         let tmpl_active =
                             studio.show_left_drawer && studio.left_tab == StudioLeftTab::Templates;
@@ -1938,7 +1962,7 @@ fn render_studio_toolbar(
                                 WtButtonTone::Standard
                             },
                         )
-                        .on_hover_text("Open unlimited custom & factory Templates library")
+                        .on_hover_text(st.tmpl_btn_tip)
                         .clicked()
                         {
                             studio.show_left_drawer = true;
@@ -1947,7 +1971,7 @@ fn render_studio_toolbar(
                         }
 
                         if wt_small_button(ui, "JSON", WtButtonTone::Standard)
-                            .on_hover_text("Import or export profile / template JSON")
+                            .on_hover_text(st.json_btn_tip)
                             .clicked()
                         {
                             studio.json_buffer = workspace
@@ -1960,23 +1984,23 @@ fn render_studio_toolbar(
 
                         // Preview mode switcher
                         let prev_opts = [
-                            (StudioPreviewMode::Auto, "Auto", false),
-                            (StudioPreviewMode::Air, "Air", false),
-                            (StudioPreviewMode::Ground, "Tank", false),
-                            (StudioPreviewMode::Heli, "Heli", false),
-                            (StudioPreviewMode::Hangar, "Hangar", false),
-                            (StudioPreviewMode::LiveOnly, "Live", false),
+                            (StudioPreviewMode::Auto, st.preview_auto, false),
+                            (StudioPreviewMode::Air, st.preview_air, false),
+                            (StudioPreviewMode::Ground, st.preview_tank, false),
+                            (StudioPreviewMode::Heli, st.preview_heli, false),
+                            (StudioPreviewMode::Hangar, st.preview_hangar, false),
+                            (StudioPreviewMode::LiveOnly, st.preview_live, false),
                         ];
                         wt_segmented_control(ui, &mut studio.simulator.preview_mode, &prev_opts);
 
                         let profile = workspace.active_profile_mut();
-                        if wt_toggle_chip(ui, &mut profile.snap.magnetic_enabled, "Snap") {
+                        if wt_toggle_chip(ui, &mut profile.snap.magnetic_enabled, st.snap_chip) {
                             studio.dirty_workspace = true;
                         }
-                        if wt_toggle_chip(ui, &mut profile.snap.grid_enabled, "Grid") {
+                        if wt_toggle_chip(ui, &mut profile.snap.grid_enabled, st.grid_chip) {
                             studio.dirty_workspace = true;
                         }
-                        wt_toggle_chip(ui, &mut studio.show_hidden_widgets, "All");
+                        wt_toggle_chip(ui, &mut studio.show_hidden_widgets, st.all_chip);
 
                         let has_sel = !studio.selected_ids.is_empty();
                         let is_single_group = studio.selected_ids.len() == 1
@@ -1984,8 +2008,8 @@ fn render_studio_toolbar(
                                 .node(&studio.selected_ids[0])
                                 .is_some_and(HudNode::is_group);
 
-                        if wt_small_button_enabled(ui, has_sel, "Grp", WtButtonTone::Standard)
-                            .on_hover_text("Wrap selected elements into a Group (Ctrl+G)")
+                        if wt_small_button_enabled(ui, has_sel, st.grp_btn, WtButtonTone::Standard)
+                            .on_hover_text(st.grp_btn_tip)
                             .clicked()
                         {
                             studio.push_undo(profile);
@@ -2001,10 +2025,8 @@ fn render_studio_toolbar(
                             }
                         }
                         if is_single_group
-                            && wt_small_button(ui, "Ungrp", WtButtonTone::Standard)
-                                .on_hover_text(
-                                    "Dissolve group keeping element positions (Ctrl+Shift+G)",
-                                )
+                            && wt_small_button(ui, st.ungrp_btn, WtButtonTone::Standard)
+                                .on_hover_text(st.ungrp_btn_tip)
                                 .clicked()
                         {
                             studio.push_undo(profile);
@@ -2016,10 +2038,10 @@ fn render_studio_toolbar(
                         if wt_small_button_enabled(
                             ui,
                             !studio.undo_stack.is_empty(),
-                            "Undo",
+                            st.undo_btn,
                             WtButtonTone::Standard,
                         )
-                        .on_hover_text("Undo (Ctrl+Z)")
+                        .on_hover_text(st.undo_tip)
                         .clicked()
                         {
                             let _ = studio.undo(profile);
@@ -2027,19 +2049,19 @@ fn render_studio_toolbar(
                         if wt_small_button_enabled(
                             ui,
                             !studio.redo_stack.is_empty(),
-                            "Redo",
+                            st.redo_btn,
                             WtButtonTone::Standard,
                         )
-                        .on_hover_text("Redo (Ctrl+Y)")
+                        .on_hover_text(st.redo_tip)
                         .clicked()
                         {
                             let _ = studio.redo(profile);
                         }
 
                         // Floating panel visibility, Auto-Dodge, Chrome opacity, Zen & Done
-                        wt_toggle_chip(ui, &mut studio.show_left_drawer, "Lib");
-                        wt_toggle_chip(ui, &mut studio.show_right_drawer, "Insp");
-                        wt_toggle_chip(ui, &mut studio.auto_dodge, "Dodge");
+                        wt_toggle_chip(ui, &mut studio.show_left_drawer, st.lib_chip);
+                        wt_toggle_chip(ui, &mut studio.show_right_drawer, st.insp_chip);
+                        wt_toggle_chip(ui, &mut studio.auto_dodge, st.dodge_chip);
 
                         let op_lbl = format!("{:.0}%", studio.chrome_opacity * 100.0);
                         wt_slider_f32(
@@ -2051,24 +2073,22 @@ fn render_studio_toolbar(
                             62.0,
                         );
 
-                        if wt_small_button(ui, "Zen", WtButtonTone::Standard)
-                            .on_hover_text(
-                                "Hide all panels for 100% unobstructed edge editing (Tab; or hold Space to peek)",
-                            )
+                        if wt_small_button(ui, st.zen_btn, WtButtonTone::Standard)
+                            .on_hover_text(st.zen_tip)
                             .clicked()
                         {
                             studio.zen_mode = true;
                             studio.profile_picker_open = false;
                         }
-                        if wt_small_button(ui, "Cfg", WtButtonTone::Standard)
-                            .on_hover_text("Return to Settings modal")
+                        if wt_small_button(ui, st.cfg_btn, WtButtonTone::Standard)
+                            .on_hover_text(st.cfg_tip)
                             .clicked()
                         {
                             *layout_editor = false;
                             actions.push(UiAction::SaveHudWorkspaceQuiet);
                         }
-                        if wt_small_button(ui, "Done", WtButtonTone::PrimaryBlue)
-                            .on_hover_text("Save HUD layout & return to game")
+                        if wt_small_button(ui, cmn.done, WtButtonTone::PrimaryBlue)
+                            .on_hover_text(st.done_tip)
                             .clicked()
                         {
                             *layout_editor = false;
@@ -2091,8 +2111,12 @@ fn render_profile_popover(
     ctx: &egui::Context,
     pos: Pos2,
     workspace: &mut HudWorkspace,
+    lang: UiLanguage,
     studio: &mut HudStudioState,
 ) -> Rect {
+    let st = &lang.text().studio;
+    let set_t = &lang.text().settings;
+    let cmn = &lang.text().common;
     let area = egui::Area::new(egui::Id::new("studio_profile_popover"))
         .fixed_pos(pos)
         .order(egui::Order::Tooltip)
@@ -2106,7 +2130,7 @@ fn render_profile_popover(
                     ui.set_min_width(248.0);
                     ui.spacing_mut().item_spacing.y = 4.0;
                     ui.label(rt_accent(
-                        format!("Profiles ({})", workspace.profiles.len()),
+                        format!("{} ({})", st.profiles_title, workspace.profiles.len()),
                         11.5,
                         COLOR_TEXT_BRIGHT,
                     ));
@@ -2121,6 +2145,9 @@ fn render_profile_popover(
                             ui.spacing_mut().item_spacing.y = 3.0;
                             for p in &workspace.profiles {
                                 let is_cur = p.id == active_id;
+                                let disp_name = lang
+                                    .template_meta(&p.id)
+                                    .map_or(p.name.as_str(), |(n, _)| n);
                                 ui.horizontal(|ui| {
                                     let tone = if is_cur {
                                         WtButtonTone::PrimaryBlue
@@ -2129,7 +2156,7 @@ fn render_profile_popover(
                                     };
                                     if wt_small_button(
                                         ui,
-                                        &format!("{} ({})", p.name, p.nodes.len()),
+                                        &format!("{disp_name} ({})", p.nodes.len()),
                                         tone,
                                     )
                                     .clicked()
@@ -2163,11 +2190,13 @@ fn render_profile_popover(
                     wt_text_input(
                         ui,
                         &mut studio.new_profile_name,
-                        "New profile name...",
+                        set_t.new_profile_placeholder,
                         232.0,
                     );
                     ui.horizontal(|ui| {
-                        if wt_small_button(ui, "+ Blank", WtButtonTone::PrimaryBlue).clicked() {
+                        if wt_small_button(ui, set_t.blank_plus_btn, WtButtonTone::PrimaryBlue)
+                            .clicked()
+                        {
                             let name = std::mem::take(&mut studio.new_profile_name);
                             workspace.create_blank_profile(&name);
                             studio.selected_ids.clear();
@@ -2176,12 +2205,14 @@ fn render_profile_popover(
                             studio.profile_picker_open = false;
                             studio.dirty_workspace = true;
                         }
-                        if wt_small_button(ui, "+ Clone Active", WtButtonTone::Standard).clicked() {
+                        if wt_small_button(ui, st.clone_active_btn, WtButtonTone::Standard)
+                            .clicked()
+                        {
                             workspace.duplicate_active_profile();
                             studio.profile_picker_open = false;
                             studio.dirty_workspace = true;
                         }
-                        if wt_small_button(ui, "Close", WtButtonTone::Standard).clicked() {
+                        if wt_small_button(ui, cmn.close, WtButtonTone::Standard).clicked() {
                             studio.profile_picker_open = false;
                         }
                     });
@@ -2199,6 +2230,7 @@ fn show_floating_studio_window(
     ctx: &egui::Context,
     id_str: &str,
     title: &str,
+    lang: UiLanguage,
     screen: Rect,
     pos_slot: &mut Option<Pos2>,
     size_slot: &mut Vec2,
@@ -2210,6 +2242,7 @@ fn show_floating_studio_window(
     bg_color: Color32,
     add_contents: impl FnOnce(&mut egui::Ui, f32, f32),
 ) -> Rect {
+    let st = &lang.text().studio;
     let max_w = (screen.width() - 24.0).max(min_size.x);
     let max_h = (screen.height() - 24.0).max(min_size.y);
     size_slot.x = size_slot
@@ -2293,26 +2326,19 @@ fn show_floating_studio_window(
                             font_accent(11.0),
                             COLOR_TEXT_BRIGHT,
                         );
-                        let _ = drag_resp.on_hover_text(
-                            "Drag window anywhere (double-click header to fold/unfold)",
-                        );
+                        let _ = drag_resp.on_hover_text(st.drag_window_tip);
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_space(5.0);
                             ui.spacing_mut().item_spacing.x = 2.0;
-                            if tiny_icon_btn(ui, "X", COLOR_MUTED, "Hide panel") {
+                            if tiny_icon_btn(ui, "X", COLOR_MUTED, st.hide_panel_tip) {
                                 *visible_slot = false;
                             }
                             let shade_lbl = if *shaded_slot { "+" } else { "-" };
-                            if tiny_icon_btn(ui, shade_lbl, COLOR_LABEL, "Fold / unfold panel") {
+                            if tiny_icon_btn(ui, shade_lbl, COLOR_LABEL, st.fold_panel_tip) {
                                 *shaded_slot = !*shaded_slot;
                             }
-                            if tiny_icon_btn(
-                                ui,
-                                "<>",
-                                COLOR_ACCENT,
-                                "Flip panel to opposite side of screen",
-                            ) {
+                            if tiny_icon_btn(ui, "<>", COLOR_ACCENT, st.flip_panel_tip) {
                                 flip_floating_panel_side(screen, pos_slot, win_sz, default_right);
                             }
                         });
@@ -2397,9 +2423,11 @@ fn render_left_drawer(
     ctx: &egui::Context,
     screen: Rect,
     workspace: &mut HudWorkspace,
+    lang: UiLanguage,
     viewport: [f32; 2],
     studio: &mut HudStudioState,
 ) -> Rect {
+    let st = &lang.text().studio;
     let mut pos = studio.left_pos;
     let mut sz = studio.left_size;
     let mut shaded = studio.left_shaded;
@@ -2409,7 +2437,8 @@ fn render_left_drawer(
     let rect = show_floating_studio_window(
         ctx,
         "hud_studio_left_drawer",
-        "LIBRARY",
+        st.library_title,
+        lang,
         screen,
         &mut pos,
         &mut sz,
@@ -2421,9 +2450,9 @@ fn render_left_drawer(
         BG_SIDEBAR,
         |ui, inner_w, inner_h| {
             let tab_opts = [
-                (StudioLeftTab::Widgets, "Widgets", false),
-                (StudioLeftTab::Layers, "Layers", false),
-                (StudioLeftTab::Templates, "Templates", false),
+                (StudioLeftTab::Widgets, st.tab_widgets, false),
+                (StudioLeftTab::Layers, st.tab_layers, false),
+                (StudioLeftTab::Templates, st.tab_templates, false),
             ];
             wt_segmented_control(ui, &mut studio.left_tab, &tab_opts);
 
@@ -2435,6 +2464,7 @@ fn render_left_drawer(
                         inner_w,
                         content_h,
                         workspace.active_profile_mut(),
+                        lang,
                         viewport,
                         studio,
                     );
@@ -2445,11 +2475,12 @@ fn render_left_drawer(
                         inner_w,
                         content_h,
                         workspace.active_profile_mut(),
+                        lang,
                         studio,
                     );
                 }
                 StudioLeftTab::Templates => {
-                    render_templates_tab(ui, inner_w, content_h, workspace, studio);
+                    render_templates_tab(ui, inner_w, content_h, workspace, lang, studio);
                 }
             }
         },
@@ -2467,31 +2498,33 @@ fn render_widget_palette(
     inner_w: f32,
     avail_h: f32,
     profile: &mut HudProfile,
+    lang: UiLanguage,
     viewport: [f32; 2],
     studio: &mut HudStudioState,
 ) {
+    let st = &lang.text().studio;
     wt_text_input(
         ui,
         &mut studio.widget_search,
-        "Search 50+ atomic widgets...",
+        st.search_widgets_placeholder,
         (inner_w - 4.0).max(140.0),
     );
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
         let mut all_sel = studio.widget_category.is_none();
-        if wt_toggle_chip(ui, &mut all_sel, "All") {
+        if wt_toggle_chip(ui, &mut all_sel, st.all_chip) {
             studio.widget_category = None;
         }
         for cat in CatalogCategory::ALL {
             let mut active = studio.widget_category == Some(cat);
-            if wt_toggle_chip(ui, &mut active, short_cat_label(cat)) {
+            if wt_toggle_chip(ui, &mut active, lang.catalog_category_short(cat)) {
                 studio.widget_category = if active { Some(cat) } else { None };
             }
         }
     });
 
-    let q = studio.widget_search.trim().to_ascii_lowercase();
+    let q = studio.widget_search.trim().to_lowercase();
     let target_group = studio
         .selected_ids
         .first()
@@ -2502,7 +2535,7 @@ fn render_widget_palette(
         && let Some(gn) = profile.node(gid)
     {
         ui.label(rt_micro(
-            format!("Spawning into group: {}", gn.name),
+            format!("{}: {}", st.spawning_into_group, gn.name),
             10.0,
             COLOR_GOLD,
         ));
@@ -2521,10 +2554,15 @@ fn render_widget_palette(
                 {
                     continue;
                 }
+                let (disp_name, disp_desc) = lang
+                    .catalog_entry_meta(entry.key)
+                    .unwrap_or((entry.name, entry.description));
                 if !q.is_empty()
-                    && !entry.name.to_ascii_lowercase().contains(&q)
-                    && !entry.description.to_ascii_lowercase().contains(&q)
-                    && !entry.key.to_ascii_lowercase().contains(&q)
+                    && !disp_name.to_lowercase().contains(&q)
+                    && !disp_desc.to_lowercase().contains(&q)
+                    && !entry.name.to_lowercase().contains(&q)
+                    && !entry.description.to_lowercase().contains(&q)
+                    && !entry.key.to_lowercase().contains(&q)
                 {
                     continue;
                 }
@@ -2558,14 +2596,14 @@ fn render_widget_palette(
                     clip.text(
                         Pos2::new(row_r.min.x + 7.0, row_r.min.y + 10.0),
                         Align2::LEFT_CENTER,
-                        entry.name,
+                        disp_name,
                         font_accent(11.5),
                         COLOR_TEXT_BRIGHT,
                     );
                     clip.text(
                         Pos2::new(row_r.min.x + 7.0, row_r.min.y + 24.0),
                         Align2::LEFT_CENTER,
-                        entry.description,
+                        disp_desc,
                         font_ui(9.5),
                         COLOR_MUTED,
                     );
@@ -2615,27 +2653,31 @@ fn render_templates_tab(
     inner_w: f32,
     avail_h: f32,
     workspace: &mut HudWorkspace,
+    lang: UiLanguage,
     studio: &mut HudStudioState,
 ) {
+    let st = &lang.text().studio;
+    let set_t = &lang.text().settings;
+    let cmn = &lang.text().common;
     let field_w = (inner_w - 6.0).max(160.0);
 
     // ── Create New Template Form (Unlimited) ──
     wt_text_input(
         ui,
         &mut studio.new_template_name,
-        "Template name...",
+        set_t.template_name_placeholder,
         field_w,
     );
     wt_text_input(
         ui,
         &mut studio.new_template_desc,
-        "Short description (optional)...",
+        st.template_desc_placeholder,
         field_w,
     );
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-        if wt_small_button(ui, "+ Save Current", WtButtonTone::PrimaryBlue)
-            .on_hover_text("Save the current HUD layout as a new reusable custom template")
+        if wt_small_button(ui, st.save_current_btn, WtButtonTone::PrimaryBlue)
+            .on_hover_text(st.save_current_tip)
             .clicked()
         {
             let name = std::mem::take(&mut studio.new_template_name);
@@ -2643,8 +2685,8 @@ fn render_templates_tab(
             workspace.save_active_as_template(&name, &desc);
             studio.dirty_workspace = true;
         }
-        if wt_small_button(ui, "+ Blank Tmpl", WtButtonTone::Standard)
-            .on_hover_text("Create a new empty reusable template")
+        if wt_small_button(ui, st.blank_tmpl_btn, WtButtonTone::Standard)
+            .on_hover_text(st.blank_tmpl_tip)
             .clicked()
         {
             let name = std::mem::take(&mut studio.new_template_name);
@@ -2652,8 +2694,8 @@ fn render_templates_tab(
             workspace.create_blank_template(&name, &desc);
             studio.dirty_workspace = true;
         }
-        if wt_small_button(ui, "+ Blank Prof", WtButtonTone::Standard)
-            .on_hover_text("Create a new blank HUD profile and start editing it")
+        if wt_small_button(ui, st.blank_prof_btn, WtButtonTone::Standard)
+            .on_hover_text(st.blank_prof_tip)
             .clicked()
         {
             let name = std::mem::take(&mut studio.new_template_name);
@@ -2668,11 +2710,11 @@ fn render_templates_tab(
     wt_text_input(
         ui,
         &mut studio.template_search,
-        "Filter templates...",
+        st.filter_templates_placeholder,
         field_w,
     );
 
-    let q = studio.template_search.trim().to_ascii_lowercase();
+    let q = studio.template_search.trim().to_lowercase();
     let mut action_load: Option<HudProfile> = None;
     let mut action_new_prof: Option<HudProfile> = None;
     let mut action_overwrite_id: Option<String> = None;
@@ -2691,19 +2733,19 @@ fn render_templates_tab(
 
             inspector_heading(
                 ui,
-                &format!("My Templates ({})", workspace.user_templates.len()),
+                &format!(
+                    "{} ({})",
+                    set_t.my_templates_prefix,
+                    workspace.user_templates.len()
+                ),
             );
             if workspace.user_templates.is_empty() {
-                ui.label(rt_micro(
-                    "No custom templates yet. Click '+ Save Current' above to create as many reusable templates as you want!",
-                    10.0,
-                    COLOR_MUTED,
-                ));
+                ui.label(rt_micro(st.no_custom_templates, 10.0, COLOR_MUTED));
             }
             for tmpl in &workspace.user_templates {
                 if !q.is_empty()
-                    && !tmpl.name.to_ascii_lowercase().contains(&q)
-                    && !tmpl.description.to_ascii_lowercase().contains(&q)
+                    && !tmpl.name.to_lowercase().contains(&q)
+                    && !tmpl.description.to_lowercase().contains(&q)
                 {
                     continue;
                 }
@@ -2720,24 +2762,27 @@ fn render_templates_tab(
                             wt_text_input(
                                 ui,
                                 &mut studio.editing_template_name,
-                                "Template name",
+                                st.template_name_short,
                                 (inner_w - 26.0).max(140.0),
                             );
                             wt_text_input(
                                 ui,
                                 &mut studio.editing_template_desc,
-                                "Description",
+                                st.description_short,
                                 (inner_w - 26.0).max(140.0),
                             );
                             ui.horizontal(|ui| {
-                                if wt_small_button(ui, "Save", WtButtonTone::PrimaryBlue).clicked() {
+                                if wt_small_button(ui, cmn.save, WtButtonTone::PrimaryBlue)
+                                    .clicked()
+                                {
                                     action_commit_rename = Some((
                                         tmpl.id.clone(),
                                         studio.editing_template_name.clone(),
                                         studio.editing_template_desc.clone(),
                                     ));
                                 }
-                                if wt_small_button(ui, "Cancel", WtButtonTone::Standard).clicked() {
+                                if wt_small_button(ui, cmn.cancel, WtButtonTone::Standard).clicked()
+                                {
                                     studio.editing_template_id = None;
                                 }
                             });
@@ -2748,7 +2793,7 @@ fn render_templates_tab(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         ui.label(rt_mono(
-                                            format!("{} items", tmpl.nodes.len()),
+                                            lang.format_items(tmpl.nodes.len()),
                                             9.5,
                                             COLOR_DIM,
                                         ));
@@ -2760,32 +2805,32 @@ fn render_templates_tab(
                             }
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-                                if wt_small_button(ui, "Load", WtButtonTone::PrimaryBlue)
-                                    .on_hover_text("Replace active HUD with this template (Ctrl+Z undoable)")
+                                if wt_small_button(ui, st.load_btn, WtButtonTone::PrimaryBlue)
+                                    .on_hover_text(st.load_tmpl_tip)
                                     .clicked()
                                 {
                                     action_load = Some(tmpl.clone());
                                 }
-                                if wt_small_button(ui, "+Prof", WtButtonTone::Standard)
-                                    .on_hover_text("Create a new independent profile from this template")
+                                if wt_small_button(ui, st.plus_prof_btn, WtButtonTone::Standard)
+                                    .on_hover_text(st.plus_prof_tip)
                                     .clicked()
                                 {
                                     action_new_prof = Some(tmpl.clone());
                                 }
-                                if wt_small_button(ui, "Upd", WtButtonTone::Standard)
-                                    .on_hover_text("Overwrite this template with your current active HUD")
+                                if wt_small_button(ui, st.upd_btn, WtButtonTone::Standard)
+                                    .on_hover_text(st.upd_tip)
                                     .clicked()
                                 {
                                     action_overwrite_id = Some(tmpl.id.clone());
                                 }
-                                if wt_small_button(ui, "Dup", WtButtonTone::Standard)
-                                    .on_hover_text("Duplicate this template")
+                                if wt_small_button(ui, st.dup_btn, WtButtonTone::Standard)
+                                    .on_hover_text(st.dup_tmpl_tip)
                                     .clicked()
                                 {
                                     action_clone_id = Some(tmpl.id.clone());
                                 }
-                                if wt_small_button(ui, "Ren", WtButtonTone::Standard)
-                                    .on_hover_text("Rename template")
+                                if wt_small_button(ui, st.ren_btn, WtButtonTone::Standard)
+                                    .on_hover_text(st.ren_tip)
                                     .clicked()
                                 {
                                     studio.editing_template_id = Some(tmpl.id.clone());
@@ -2793,13 +2838,13 @@ fn render_templates_tab(
                                     studio.editing_template_desc.clone_from(&tmpl.description);
                                 }
                                 if wt_small_button(ui, "JSON", WtButtonTone::Standard)
-                                    .on_hover_text("Open JSON export for this template")
+                                    .on_hover_text(st.json_tmpl_tip)
                                     .clicked()
                                 {
                                     action_export_json = Some(tmpl.clone());
                                 }
-                                if wt_small_button(ui, "Del", WtButtonTone::GhostDanger)
-                                    .on_hover_text("Delete this custom template")
+                                if wt_small_button(ui, st.del_btn, WtButtonTone::GhostDanger)
+                                    .on_hover_text(st.del_tmpl_tip)
                                     .clicked()
                                 {
                                     action_delete_id = Some(tmpl.id.clone());
@@ -2809,11 +2854,16 @@ fn render_templates_tab(
                     });
             }
 
-            inspector_heading(ui, "Built-in Factory Templates");
+            inspector_heading(ui, set_t.grp_builtin_templates);
             for tmpl in builtin_templates() {
+                let (disp_name, disp_desc) = lang
+                    .template_meta(&tmpl.id)
+                    .unwrap_or((tmpl.name.as_str(), tmpl.description.as_str()));
                 if !q.is_empty()
-                    && !tmpl.name.to_ascii_lowercase().contains(&q)
-                    && !tmpl.description.to_ascii_lowercase().contains(&q)
+                    && !disp_name.to_lowercase().contains(&q)
+                    && !disp_desc.to_lowercase().contains(&q)
+                    && !tmpl.name.to_lowercase().contains(&q)
+                    && !tmpl.description.to_lowercase().contains(&q)
                 {
                     continue;
                 }
@@ -2826,29 +2876,31 @@ fn render_templates_tab(
                         ui.set_min_width((inner_w - 22.0).max(150.0));
                         ui.spacing_mut().item_spacing.y = 3.0;
                         ui.horizontal(|ui| {
-                            ui.label(rt_ui(&tmpl.name, 11.5, COLOR_TEXT));
+                            ui.label(rt_ui(disp_name, 11.5, COLOR_TEXT));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.label(rt_mono(
-                                        format!("{} items", tmpl.nodes.len()),
+                                        lang.format_items(tmpl.nodes.len()),
                                         9.5,
                                         COLOR_DIM,
                                     ));
                                 },
                             );
                         });
-                        ui.label(rt_micro(&tmpl.description, 9.5, COLOR_MUTED));
+                        ui.label(rt_micro(disp_desc, 9.5, COLOR_MUTED));
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if wt_small_button(ui, "Load", WtButtonTone::Standard).clicked() {
+                            if wt_small_button(ui, st.load_btn, WtButtonTone::Standard).clicked() {
                                 action_load = Some(tmpl.clone());
                             }
-                            if wt_small_button(ui, "+Prof", WtButtonTone::Standard).clicked() {
+                            if wt_small_button(ui, st.plus_prof_btn, WtButtonTone::Standard)
+                                .clicked()
+                            {
                                 action_new_prof = Some(tmpl.clone());
                             }
-                            if wt_small_button(ui, "+Copy to Mine", WtButtonTone::Standard)
-                                .on_hover_text("Copy into your editable My Templates list")
+                            if wt_small_button(ui, st.copy_to_mine_btn, WtButtonTone::Standard)
+                                .on_hover_text(st.copy_to_mine_tip)
                                 .clicked()
                             {
                                 action_copy_factory = Some(tmpl.clone());
@@ -2893,7 +2945,7 @@ fn render_templates_tab(
     }
     if let Some(tmpl) = action_export_json {
         studio.json_buffer = tmpl.to_share_json().unwrap_or_default();
-        studio.json_status = Some(format!("Exported template '{}'.", tmpl.name));
+        studio.json_status = Some(format!("{} '{}'.", st.exported_template_prefix, tmpl.name));
         studio.json_modal_open = true;
     }
     if let Some(id) = action_delete_id
@@ -2906,30 +2958,21 @@ fn render_templates_tab(
     }
 }
 
-fn short_cat_label(cat: CatalogCategory) -> &'static str {
-    match cat {
-        CatalogCategory::Telemetry => "Telem",
-        CatalogCategory::Gauges => "Gauges",
-        CatalogCategory::Alerts => "Alerts",
-        CatalogCategory::BattleForce => "Force",
-        CatalogCategory::EnemyIntel => "Scout",
-        CatalogCategory::Squadron => "Squad",
-        CatalogCategory::Map => "Map",
-        CatalogCategory::CalloutsFeed => "Feed",
-        CatalogCategory::Hangar => "Hangar",
-        CatalogCategory::CustomDecor => "Custom",
-    }
-}
-
 fn render_layers_tree(
     ui: &mut egui::Ui,
     inner_w: f32,
     avail_h: f32,
     profile: &mut HudProfile,
+    lang: UiLanguage,
     studio: &mut HudStudioState,
 ) {
+    let st = &lang.text().studio;
     ui.label(rt_micro(
-        format!("{} elements in profile", profile.nodes.len()),
+        format!(
+            "{} {}",
+            lang.format_count(profile.nodes.len() as u64, st.elements_plural),
+            st.in_profile_suffix
+        ),
         10.5,
         COLOR_MUTED,
     ));
@@ -2954,6 +2997,7 @@ fn render_layers_tree(
                     profile,
                     ri,
                     0,
+                    lang,
                     studio,
                     &mut toggle_enabled,
                     &mut toggle_locked,
@@ -3007,6 +3051,7 @@ fn render_layer_row_recursive(
     profile: &HudProfile,
     idx: usize,
     depth: usize,
+    lang: UiLanguage,
     studio: &HudStudioState,
     toggle_enabled: &mut Option<String>,
     toggle_locked: &mut Option<String>,
@@ -3014,6 +3059,7 @@ fn render_layer_row_recursive(
     move_order: &mut Option<(String, i32)>,
     click_select: &mut Option<(String, bool)>,
 ) {
+    let st = &lang.text().studio;
     let node = &profile.nodes[idx];
     let selected = studio.is_selected(&node.id);
     #[allow(clippy::cast_precision_loss)]
@@ -3079,7 +3125,7 @@ fn render_layer_row_recursive(
             ui,
             eye_lbl,
             if node.enabled { COLOR_OK } else { COLOR_DIM },
-            "Show / Hide",
+            st.show_hide_tip,
         ) {
             *toggle_enabled = Some(node.id.clone());
         }
@@ -3088,14 +3134,14 @@ fn render_layer_row_recursive(
             ui,
             lock_lbl,
             if node.locked { COLOR_WARN } else { COLOR_DIM },
-            "Lock / Unlock",
+            st.lock_unlock_tip,
         ) {
             *toggle_locked = Some(node.id.clone());
         }
-        if tiny_icon_btn(ui, "^", COLOR_MUTED, "Move Up") {
+        if tiny_icon_btn(ui, "^", COLOR_MUTED, st.move_up_tip) {
             *move_order = Some((node.id.clone(), -2));
         }
-        if node.parent_id.is_some() && tiny_icon_btn(ui, "<", COLOR_ACCENT, "Move out of group") {
+        if node.parent_id.is_some() && tiny_icon_btn(ui, "<", COLOR_ACCENT, st.unparent_tip) {
             *unparent_id = Some(node.id.clone());
         }
     });
@@ -3108,6 +3154,7 @@ fn render_layer_row_recursive(
                 profile,
                 ci,
                 depth + 1,
+                lang,
                 studio,
                 toggle_enabled,
                 toggle_locked,
@@ -3142,12 +3189,14 @@ fn render_right_inspector(
     screen: Rect,
     preview_snap: &AppSnapshot,
     profile: &mut HudProfile,
+    lang: UiLanguage,
     hit_map: &FrameHitMap,
     viewport: [f32; 2],
     formula_cache: &mut FormulaCache,
     time_sec: f64,
     studio: &mut HudStudioState,
 ) -> Rect {
+    let st = &lang.text().studio;
     let mut pos = studio.right_pos;
     let mut sz = studio.right_size;
     let mut shaded = studio.right_shaded;
@@ -3155,20 +3204,26 @@ fn render_right_inspector(
     let alpha = studio.chrome_opacity;
 
     let title = if studio.selected_ids.is_empty() {
-        "INSPECTOR".to_owned()
+        st.inspector_title.to_owned()
     } else if studio.selected_ids.len() == 1 {
         profile.node(&studio.selected_ids[0]).map_or_else(
-            || "INSPECTOR".to_owned(),
-            |n| format!("INSPECT · {}", n.name),
+            || st.inspector_title.to_owned(),
+            |n| format!("{} · {}", st.inspect_prefix, n.name),
         )
     } else {
-        format!("INSPECT · {} ITEMS", studio.selected_ids.len())
+        format!(
+            "{} · {} {}",
+            st.inspect_prefix,
+            studio.selected_ids.len(),
+            st.inspect_items_suffix
+        )
     };
 
     let rect = show_floating_studio_window(
         ctx,
         "hud_studio_right_inspector",
         &title,
+        lang,
         screen,
         &mut pos,
         &mut sz,
@@ -3180,10 +3235,10 @@ fn render_right_inspector(
         BG_MODAL_CANVAS,
         |ui, inner_w, inner_h| {
             let tabs = [
-                (StudioInspectorTab::Data, "Data", false),
-                (StudioInspectorTab::Style, "Style", false),
-                (StudioInspectorTab::Layout, "Layout", false),
-                (StudioInspectorTab::Rules, "Rules", false),
+                (StudioInspectorTab::Data, st.tab_data, false),
+                (StudioInspectorTab::Style, st.tab_style, false),
+                (StudioInspectorTab::Layout, st.tab_layout, false),
+                (StudioInspectorTab::Rules, st.tab_rules, false),
             ];
             wt_segmented_control(ui, &mut studio.inspector_tab, &tabs);
 
@@ -3210,9 +3265,9 @@ fn render_right_inspector(
                     ui.spacing_mut().item_spacing.y = 6.0;
 
                     if studio.selected_ids.is_empty() {
-                        render_profile_overview_inspector(ui, profile, studio);
+                        render_profile_overview_inspector(ui, profile, lang, studio);
                     } else if studio.selected_ids.len() > 1 {
-                        render_multi_select_inspector(ui, profile, hit_map, viewport, studio);
+                        render_multi_select_inspector(ui, profile, lang, hit_map, viewport, studio);
                     } else {
                         let sel_id = studio.selected_ids[0].clone();
                         let self_val = eval_ctx.get_widget_val(&sel_id);
@@ -3222,6 +3277,7 @@ fn render_right_inspector(
                                     ui,
                                     profile,
                                     &sel_id,
+                                    lang,
                                     &eval_ctx,
                                     formula_cache,
                                     studio,
@@ -3232,6 +3288,7 @@ fn render_right_inspector(
                                     ui,
                                     profile,
                                     &sel_id,
+                                    lang,
                                     &eval_ctx,
                                     self_val,
                                     formula_cache,
@@ -3241,7 +3298,7 @@ fn render_right_inspector(
                             }
                             StudioInspectorTab::Layout => {
                                 render_inspector_layout(
-                                    ui, profile, &sel_id, hit_map, viewport, studio,
+                                    ui, profile, &sel_id, lang, hit_map, viewport, studio,
                                 );
                             }
                             StudioInspectorTab::Rules => {
@@ -3249,6 +3306,7 @@ fn render_right_inspector(
                                     ui,
                                     profile,
                                     &sel_id,
+                                    lang,
                                     &eval_ctx,
                                     self_val,
                                     formula_cache,
@@ -3271,24 +3329,22 @@ fn render_right_inspector(
 fn render_profile_overview_inspector(
     ui: &mut egui::Ui,
     profile: &mut HudProfile,
+    lang: UiLanguage,
     studio: &mut HudStudioState,
 ) {
-    inspector_heading(ui, "Profile Settings");
-    ui.label(rt_micro(
-        "Click any widget or group on the canvas (or Layers) to edit its formulas, gradients, colors, and opacity.",
-        10.5,
-        COLOR_MUTED,
-    ));
+    let st = &lang.text().studio;
+    inspector_heading(ui, st.profile_settings);
+    ui.label(rt_micro(st.profile_overview_hint, 10.5, COLOR_MUTED));
 
     ui.horizontal(|ui| {
-        ui.label(rt_ui("Name", 11.5, COLOR_LABEL));
-        if wt_text_input(ui, &mut profile.name, "Profile name", 210.0).changed() {
+        ui.label(rt_ui(st.name_label, 11.5, COLOR_LABEL));
+        if wt_text_input(ui, &mut profile.name, st.profile_name_placeholder, 210.0).changed() {
             studio.dirty_workspace = true;
         }
     });
 
     ui.horizontal(|ui| {
-        ui.label(rt_ui("Master opacity", 11.5, COLOR_LABEL));
+        ui.label(rt_ui(st.master_opacity, 11.5, COLOR_LABEL));
         let lbl = format!("{:.0}%", profile.master_opacity * 100.0);
         if wt_slider_f32(
             ui,
@@ -3304,23 +3360,32 @@ fn render_profile_overview_inspector(
         }
     });
 
-    render_snap_settings_section(ui, profile, studio);
-    render_live_simulator_section(ui, studio);
+    render_snap_settings_section(ui, profile, lang, studio);
+    render_live_simulator_section(ui, lang, studio);
 }
 
 fn render_multi_select_inspector(
     ui: &mut egui::Ui,
     profile: &mut HudProfile,
+    lang: UiLanguage,
     hit_map: &FrameHitMap,
     viewport: [f32; 2],
     studio: &mut HudStudioState,
 ) {
+    let st = &lang.text().studio;
     let n = studio.selected_ids.len();
-    inspector_heading(ui, &format!("{n} Elements Selected"));
+    inspector_heading(
+        ui,
+        &format!(
+            "{} {}",
+            lang.format_count(n as u64, st.elements_plural),
+            st.elements_selected_suffix
+        ),
+    );
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-        if wt_small_button(ui, "Group Free", WtButtonTone::PrimaryBlue).clicked() {
+        if wt_small_button(ui, st.group_free, WtButtonTone::PrimaryBlue).clicked() {
             studio.push_undo(profile);
             let sr = hit_map_to_snap_rects(hit_map);
             if let Some(gid) =
@@ -3330,7 +3395,7 @@ fn render_multi_select_inspector(
                 studio.dirty_workspace = true;
             }
         }
-        if wt_small_button(ui, "Group Vertical", WtButtonTone::Standard).clicked() {
+        if wt_small_button(ui, st.group_vertical, WtButtonTone::Standard).clicked() {
             studio.push_undo(profile);
             let sr = hit_map_to_snap_rects(hit_map);
             if let Some(gid) = profile.group_nodes(
@@ -3347,7 +3412,7 @@ fn render_multi_select_inspector(
                 studio.dirty_workspace = true;
             }
         }
-        if wt_small_button(ui, "Group Horizontal", WtButtonTone::Standard).clicked() {
+        if wt_small_button(ui, st.group_horizontal, WtButtonTone::Standard).clicked() {
             studio.push_undo(profile);
             let sr = hit_map_to_snap_rects(hit_map);
             if let Some(gid) = profile.group_nodes(
@@ -3367,7 +3432,7 @@ fn render_multi_select_inspector(
         }
     });
 
-    inspector_heading(ui, "Align Selected");
+    inspector_heading(ui, st.align_selected);
     let rects: Vec<(String, Rect)> = studio
         .selected_ids
         .iter()
@@ -3377,12 +3442,12 @@ fn render_multi_select_inspector(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             for (lbl, mode) in [
-                ("Left", 0_u8),
-                ("Center X", 1),
-                ("Right", 2),
-                ("Top", 3),
-                ("Mid Y", 4),
-                ("Bottom", 5),
+                (st.align_left, 0_u8),
+                (st.align_center_x, 1),
+                (st.align_right, 2),
+                (st.align_top, 3),
+                (st.align_mid_y, 4),
+                (st.align_bottom, 5),
             ] {
                 if wt_small_button(ui, lbl, WtButtonTone::Standard).clicked() {
                     studio.push_undo(profile);
@@ -3407,7 +3472,7 @@ fn render_multi_select_inspector(
     }
 
     if let Some(copied) = studio.clipboard_style.clone()
-        && wt_small_button(ui, "Paste Style to All Selected", WtButtonTone::Standard).clicked()
+        && wt_small_button(ui, st.paste_style_all, WtButtonTone::Standard).clicked()
     {
         studio.push_undo(profile);
         for id in &studio.selected_ids {
@@ -3418,7 +3483,7 @@ fn render_multi_select_inspector(
         studio.dirty_workspace = true;
     }
 
-    if wt_small_button(ui, "Delete All Selected", WtButtonTone::GhostDanger).clicked() {
+    if wt_small_button(ui, st.delete_all_selected, WtButtonTone::GhostDanger).clicked() {
         studio.push_undo(profile);
         for id in studio.selected_ids.clone() {
             profile.delete_node_recursive(&id);
@@ -3437,10 +3502,15 @@ fn render_inspector_data(
     ui: &mut egui::Ui,
     profile: &mut HudProfile,
     node_id: &str,
+    lang: UiLanguage,
     eval_ctx: &HudEvalContext<'_>,
     formula_cache: &mut FormulaCache,
     studio: &mut HudStudioState,
 ) {
+    let st = &lang.text().studio;
+    let cmn = &lang.text().common;
+    let mm = &lang.text().minimap;
+    let sc = &lang.text().scout;
     let Some(mut node) = profile.node(node_id).cloned() else {
         return;
     };
@@ -3450,30 +3520,30 @@ fn render_inspector_data(
     inspector_heading(
         ui,
         if node.is_group() {
-            "Group Container"
+            st.group_container
         } else {
-            "Widget Identity"
+            st.widget_identity
         },
     );
     ui.horizontal(|ui| {
-        ui.label(rt_ui("Name", 11.0, COLOR_LABEL));
-        if wt_text_input(ui, &mut node.name, "Element name", 220.0).changed() {
+        ui.label(rt_ui(st.name_label, 11.0, COLOR_LABEL));
+        if wt_text_input(ui, &mut node.name, st.element_name_placeholder, 220.0).changed() {
             changed = true;
         }
     });
     ui.horizontal(|ui| {
         ui.label(rt_mono(format!("ID: @{}", node.id), 10.5, COLOR_MUTED));
-        if wt_toggle_chip(ui, &mut node.enabled, "Enabled") {
+        if wt_toggle_chip(ui, &mut node.enabled, st.enabled_chip) {
             changed = true;
         }
-        if wt_toggle_chip(ui, &mut node.locked, "Lock") {
+        if wt_toggle_chip(ui, &mut node.locked, st.lock_chip) {
             changed = true;
         }
     });
 
     match &mut node.content {
         NodeContent::Group(gcfg) => {
-            inspector_heading(ui, "Group Auto-Layout");
+            inspector_heading(ui, st.group_auto_layout);
             let mut mode_tag = match gcfg.layout {
                 GroupLayoutMode::Free => 0_u8,
                 GroupLayoutMode::Vertical { .. } => 1,
@@ -3481,10 +3551,10 @@ fn render_inspector_data(
                 GroupLayoutMode::Grid { .. } => 3,
             };
             let opts = [
-                (0_u8, "Free", false),
-                (1, "Vertical", false),
-                (2, "Horiz", false),
-                (3, "Grid", false),
+                (0_u8, st.layout_free, false),
+                (1, st.layout_vertical, false),
+                (2, st.layout_horiz, false),
+                (3, st.layout_grid, false),
             ];
             if wt_segmented_control(ui, &mut mode_tag, &opts) {
                 gcfg.layout = match mode_tag {
@@ -3512,11 +3582,7 @@ fn render_inspector_data(
 
             match &mut gcfg.layout {
                 GroupLayoutMode::Free => {
-                    ui.label(rt_micro(
-                        "Children keep independent [X, Y] coordinates inside this group.",
-                        10.0,
-                        COLOR_MUTED,
-                    ));
+                    ui.label(rt_micro(st.free_layout_hint, 10.0, COLOR_MUTED));
                 }
                 GroupLayoutMode::Vertical {
                     gap,
@@ -3528,14 +3594,18 @@ fn render_inspector_data(
                         changed = true;
                     }
                     let aopts = [
-                        (StackAlign::Start, "Left", false),
-                        (StackAlign::Center, "Center", false),
-                        (StackAlign::End, "Right", false),
+                        (StackAlign::Start, st.align_left, false),
+                        (
+                            StackAlign::Center,
+                            lang.stack_align_label(StackAlign::Center),
+                            false,
+                        ),
+                        (StackAlign::End, st.align_right, false),
                     ];
                     if wt_segmented_control(ui, align, &aopts) {
                         changed = true;
                     }
-                    if wt_toggle_chip(ui, collapse_hidden, "Collapse Hidden Children") {
+                    if wt_toggle_chip(ui, collapse_hidden, st.collapse_hidden_children) {
                         changed = true;
                     }
                 }
@@ -3550,18 +3620,22 @@ fn render_inspector_data(
                         changed = true;
                     }
                     let aopts = [
-                        (StackAlign::Start, "Top", false),
-                        (StackAlign::Center, "Mid", false),
-                        (StackAlign::End, "Bot", false),
+                        (StackAlign::Start, st.align_top, false),
+                        (
+                            StackAlign::Center,
+                            lang.stack_align_label(StackAlign::Center),
+                            false,
+                        ),
+                        (StackAlign::End, st.align_bot, false),
                     ];
                     if wt_segmented_control(ui, align, &aopts) {
                         changed = true;
                     }
                     ui.horizontal(|ui| {
-                        if wt_toggle_chip(ui, wrap, "Wrap") {
+                        if wt_toggle_chip(ui, wrap, st.wrap_chip) {
                             changed = true;
                         }
-                        if wt_toggle_chip(ui, collapse_hidden, "Collapse Hidden") {
+                        if wt_toggle_chip(ui, collapse_hidden, st.collapse_hidden) {
                             changed = true;
                         }
                     });
@@ -3573,7 +3647,7 @@ fn render_inspector_data(
                     collapse_hidden,
                 } => {
                     let mut cols_f = f32::from(*columns);
-                    let clbl = format!("{columns} cols");
+                    let clbl = lang.format_count(u64::from(*columns), st.cols_plural);
                     if wt_slider_f32(ui, &mut cols_f, 1.0..=8.0, Some(1.0), &clbl, 250.0).changed()
                     {
                         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -3590,17 +3664,17 @@ fn render_inspector_data(
                     if wt_slider_f32(ui, gap_y, 0.0..=32.0, Some(1.0), &gyl, 250.0).changed() {
                         changed = true;
                     }
-                    if wt_toggle_chip(ui, collapse_hidden, "Collapse Hidden") {
+                    if wt_toggle_chip(ui, collapse_hidden, st.collapse_hidden) {
                         changed = true;
                     }
                 }
             }
 
-            if wt_toggle_chip(ui, &mut gcfg.hide_when_empty, "Hide Group When Empty") {
+            if wt_toggle_chip(ui, &mut gcfg.hide_when_empty, st.hide_group_empty) {
                 changed = true;
             }
-            if wt_small_button(ui, "Make Children Inherit Group Style", WtButtonTone::Standard)
-                .on_hover_text("Sets direct children's colors & outline to Inherit so group style controls all of them")
+            if wt_small_button(ui, st.make_children_inherit, WtButtonTone::Standard)
+                .on_hover_text(st.make_children_inherit_tip)
                 .clicked()
             {
                 reset_children_inherit = true;
@@ -3608,7 +3682,7 @@ fn render_inspector_data(
         }
 
         NodeContent::Widget(kind) => {
-            inspector_heading(ui, kind.type_label());
+            inspector_heading(ui, lang.widget_kind_label(kind));
             match kind {
                 WidgetKind::MetricReadout {
                     label,
@@ -3619,39 +3693,56 @@ fn render_inspector_data(
                     label_width,
                 } => {
                     ui.horizontal(|ui| {
-                        ui.label(rt_ui("Label", 11.0, COLOR_LABEL));
+                        ui.label(rt_ui(st.label_field, 11.0, COLOR_LABEL));
                         if wt_text_input(ui, label, "IAS", 90.0).changed() {
                             changed = true;
                         }
-                        ui.label(rt_ui("Unit", 11.0, COLOR_LABEL));
-                        if wt_text_input(ui, unit, "km/h", 75.0).changed() {
+                        ui.label(rt_ui(st.unit_field, 11.0, COLOR_LABEL));
+                        if wt_text_input(ui, unit, cmn.units.kmh, 75.0).changed() {
                             changed = true;
                         }
                     });
                     changed |= render_formula_input_box(
                         ui,
-                        "Value Formula",
+                        st.value_formula,
                         expr,
+                        lang,
                         eval_ctx,
                         formula_cache,
                     );
                     ui.horizontal(|ui| {
-                        ui.label(rt_ui("Format", 11.0, COLOR_LABEL));
+                        ui.label(rt_ui(st.format_field, 11.0, COLOR_LABEL));
                         if wt_text_input(ui, format, ".0 / +.1 / mmss / gear", 120.0).changed() {
                             changed = true;
                         }
                     });
                     let lopts = [
-                        (MetricLayout::Inline, "Inline", false),
-                        (MetricLayout::Stacked, "Stack", false),
-                        (MetricLayout::ValueOnly, "Value", false),
-                        (MetricLayout::DottedLeader, "Dotted", false),
+                        (
+                            MetricLayout::Inline,
+                            lang.metric_layout_label(MetricLayout::Inline),
+                            false,
+                        ),
+                        (
+                            MetricLayout::Stacked,
+                            lang.metric_layout_label(MetricLayout::Stacked),
+                            false,
+                        ),
+                        (
+                            MetricLayout::ValueOnly,
+                            lang.metric_layout_label(MetricLayout::ValueOnly),
+                            false,
+                        ),
+                        (
+                            MetricLayout::DottedLeader,
+                            lang.metric_layout_label(MetricLayout::DottedLeader),
+                            false,
+                        ),
                     ];
                     if wt_segmented_control(ui, layout, &lopts) {
                         changed = true;
                     }
                     if matches!(layout, MetricLayout::Inline) {
-                        let lbl = format!("Lbl W {:.0}px", *label_width);
+                        let lbl = format!("{} {:.0}px", st.lbl_width_prefix, *label_width);
                         if wt_slider_f32(ui, label_width, 0.0..=96.0, Some(2.0), &lbl, 250.0)
                             .changed()
                         {
@@ -3671,45 +3762,62 @@ fn render_inspector_data(
                     ..
                 } => {
                     ui.horizontal(|ui| {
-                        ui.label(rt_ui("Label", 11.0, COLOR_LABEL));
+                        ui.label(rt_ui(st.label_field, 11.0, COLOR_LABEL));
                         if wt_text_input(ui, label, "THR", 90.0).changed() {
                             changed = true;
                         }
-                        if wt_toggle_chip(ui, show_value, "Value") {
+                        if wt_toggle_chip(ui, show_value, st.value_chip) {
                             changed = true;
                         }
                     });
                     changed |= render_formula_input_box(
                         ui,
-                        "Value Formula",
+                        st.value_formula,
                         value_expr,
+                        lang,
                         eval_ctx,
                         formula_cache,
                     );
                     ui.horizontal(|ui| {
-                        ui.label(rt_ui("Min", 11.0, COLOR_LABEL));
+                        ui.label(rt_ui(st.min_label, 11.0, COLOR_LABEL));
                         if wt_text_input(ui, min_expr, "0", 80.0).changed() {
                             changed = true;
                         }
-                        ui.label(rt_ui("Max", 11.0, COLOR_LABEL));
+                        ui.label(rt_ui(st.max_label, 11.0, COLOR_LABEL));
                         if wt_text_input(ui, max_expr, "100", 80.0).changed() {
                             changed = true;
                         }
                     });
                     let oopts = [
-                        (BarOrientation::LeftToRight, "L->R", false),
-                        (BarOrientation::RightToLeft, "R->L", false),
-                        (BarOrientation::BottomToTop, "Up", false),
-                        (BarOrientation::CenterBidirectional, "+/-", false),
+                        (
+                            BarOrientation::LeftToRight,
+                            lang.bar_orientation_label(BarOrientation::LeftToRight),
+                            false,
+                        ),
+                        (
+                            BarOrientation::RightToLeft,
+                            lang.bar_orientation_label(BarOrientation::RightToLeft),
+                            false,
+                        ),
+                        (
+                            BarOrientation::BottomToTop,
+                            lang.bar_orientation_label(BarOrientation::BottomToTop),
+                            false,
+                        ),
+                        (
+                            BarOrientation::CenterBidirectional,
+                            lang.bar_orientation_label(BarOrientation::CenterBidirectional),
+                            false,
+                        ),
                     ];
                     if wt_segmented_control(ui, orientation, &oopts) {
                         changed = true;
                     }
                     let mut seg_f = f32::from(*segments);
                     let slbl = if *segments <= 1 {
-                        "Smooth".to_owned()
+                        st.smooth_label.to_owned()
                     } else {
-                        format!("{segments} segs")
+                        lang.format_count(u64::from(*segments), st.segs_plural)
                     };
                     if wt_slider_f32(ui, &mut seg_f, 0.0..=24.0, Some(1.0), &slbl, 250.0).changed()
                     {
@@ -3720,7 +3828,7 @@ fn render_inspector_data(
                         changed = true;
                     }
                     ui.horizontal(|ui| {
-                        ui.label(rt_ui("Format", 11.0, COLOR_LABEL));
+                        ui.label(rt_ui(st.format_field, 11.0, COLOR_LABEL));
                         if wt_text_input(ui, format, ".0", 90.0).changed() {
                             changed = true;
                         }
@@ -3739,49 +3847,50 @@ fn render_inspector_data(
                     ..
                 } => {
                     ui.horizontal(|ui| {
-                        ui.label(rt_ui("Label", 11.0, COLOR_LABEL));
+                        ui.label(rt_ui(st.label_field, 11.0, COLOR_LABEL));
                         if wt_text_input(ui, label, "G", 80.0).changed() {
                             changed = true;
                         }
-                        if wt_toggle_chip(ui, show_value, "Value") {
+                        if wt_toggle_chip(ui, show_value, st.value_chip) {
                             changed = true;
                         }
                     });
                     changed |= render_formula_input_box(
                         ui,
-                        "Value Formula",
+                        st.value_formula,
                         value_expr,
+                        lang,
                         eval_ctx,
                         formula_cache,
                     );
                     ui.horizontal(|ui| {
-                        ui.label(rt_ui("Min", 11.0, COLOR_LABEL));
+                        ui.label(rt_ui(st.min_label, 11.0, COLOR_LABEL));
                         if wt_text_input(ui, min_expr, "0", 75.0).changed() {
                             changed = true;
                         }
-                        ui.label(rt_ui("Max", 11.0, COLOR_LABEL));
+                        ui.label(rt_ui(st.max_label, 11.0, COLOR_LABEL));
                         if wt_text_input(ui, max_expr, "12", 75.0).changed() {
                             changed = true;
                         }
                     });
-                    let al = format!("Start {start_angle_deg:.0}°");
+                    let al = format!("{} {start_angle_deg:.0}°", st.start_prefix);
                     if wt_slider_f32(ui, start_angle_deg, -180.0..=360.0, Some(5.0), &al, 250.0)
                         .changed()
                     {
                         changed = true;
                     }
-                    let sw = format!("Sweep {sweep_angle_deg:.0}°");
+                    let sw = format!("{} {sweep_angle_deg:.0}°", st.sweep_prefix);
                     if wt_slider_f32(ui, sweep_angle_deg, 60.0..=360.0, Some(5.0), &sw, 250.0)
                         .changed()
                     {
                         changed = true;
                     }
-                    let th = format!("Arc {thickness:.1}px");
+                    let th = format!("{} {thickness:.1}px", st.arc_prefix);
                     if wt_slider_f32(ui, thickness, 2.0..=18.0, Some(0.5), &th, 250.0).changed() {
                         changed = true;
                     }
                     ui.horizontal(|ui| {
-                        ui.label(rt_ui("Format", 11.0, COLOR_LABEL));
+                        ui.label(rt_ui(st.format_field, 11.0, COLOR_LABEL));
                         if wt_text_input(ui, format, "+.1", 80.0).changed() {
                             changed = true;
                         }
@@ -3799,39 +3908,40 @@ fn render_inspector_data(
                     ..
                 } => {
                     ui.horizontal(|ui| {
-                        ui.label(rt_ui("Label", 11.0, COLOR_LABEL));
+                        ui.label(rt_ui(st.label_field, 11.0, COLOR_LABEL));
                         if wt_text_input(ui, label, "SEP", 100.0).changed() {
                             changed = true;
                         }
-                        if wt_toggle_chip(ui, show_current, "Current") {
+                        if wt_toggle_chip(ui, show_current, st.current_chip) {
                             changed = true;
                         }
                     });
                     changed |= render_formula_input_box(
                         ui,
-                        "Series Formula",
+                        st.series_formula,
                         expr,
+                        lang,
                         eval_ctx,
                         formula_cache,
                     );
-                    let wl = format!("Window {window_sec:.0}s");
+                    let wl = format!("{} {window_sec:.0}{}", st.window_prefix, cmn.units.sec);
                     if wt_slider_f32(ui, window_sec, 5.0..=120.0, Some(5.0), &wl, 250.0).changed() {
                         changed = true;
                     }
-                    let lwl = format!("Line {line_width:.1}px");
+                    let lwl = format!("{} {line_width:.1}px", st.line_prefix);
                     if wt_slider_f32(ui, line_width, 0.8..=4.0, Some(0.2), &lwl, 250.0).changed() {
                         changed = true;
                     }
                     ui.horizontal(|ui| {
-                        if wt_toggle_chip(ui, fill_area, "Area Fill") {
+                        if wt_toggle_chip(ui, fill_area, st.area_fill) {
                             changed = true;
                         }
-                        if wt_toggle_chip(ui, show_zero_line, "Zero Line") {
+                        if wt_toggle_chip(ui, show_zero_line, st.zero_line) {
                             changed = true;
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label(rt_ui("Format", 11.0, COLOR_LABEL));
+                        ui.label(rt_ui(st.format_field, 11.0, COLOR_LABEL));
                         if wt_text_input(ui, format, "+.0", 80.0).changed() {
                             changed = true;
                         }
@@ -3842,11 +3952,11 @@ fn render_inspector_data(
                     show_heading_readout,
                     ..
                 } => {
-                    let sl = format!("Span {span_deg:.0}°");
+                    let sl = format!("{} {span_deg:.0}°", st.span_prefix);
                     if wt_slider_f32(ui, span_deg, 60.0..=210.0, Some(10.0), &sl, 250.0).changed() {
                         changed = true;
                     }
-                    if wt_toggle_chip(ui, show_heading_readout, "Center Heading Box") {
+                    if wt_toggle_chip(ui, show_heading_readout, st.center_heading_box) {
                         changed = true;
                     }
                 }
@@ -3856,10 +3966,10 @@ fn render_inspector_data(
                     ..
                 } => {
                     ui.horizontal(|ui| {
-                        if wt_toggle_chip(ui, show_pitch_ladder, "Pitch Ladder") {
+                        if wt_toggle_chip(ui, show_pitch_ladder, st.pitch_ladder) {
                             changed = true;
                         }
-                        if wt_toggle_chip(ui, show_aoa, "AoA Readout") {
+                        if wt_toggle_chip(ui, show_aoa, st.aoa_readout) {
                             changed = true;
                         }
                     });
@@ -3872,57 +3982,60 @@ fn render_inspector_data(
                     pulse_when_active,
                 } => {
                     ui.horizontal(|ui| {
-                        ui.label(rt_ui("Text", 11.0, COLOR_LABEL));
-                        if wt_text_input(ui, custom_label, badge.label(), 190.0).changed() {
+                        ui.label(rt_ui(st.text_field, 11.0, COLOR_LABEL));
+                        if wt_text_input(ui, custom_label, lang.status_badge_label(*badge), 190.0)
+                            .changed()
+                        {
                             changed = true;
                         }
                     });
                     if matches!(badge, StatusBadgeKind::Custom) {
                         changed |= render_formula_input_box(
                             ui,
-                            "Active Condition",
+                            st.active_condition,
                             custom_expr,
+                            lang,
                             eval_ctx,
                             formula_cache,
                         );
                     }
                     ui.horizontal(|ui| {
-                        if wt_toggle_chip(ui, show_icon, "Icon") {
+                        if wt_toggle_chip(ui, show_icon, st.icon_chip) {
                             changed = true;
                         }
-                        if wt_toggle_chip(ui, pulse_when_active, "Pulse Active") {
+                        if wt_toggle_chip(ui, pulse_when_active, st.pulse_active) {
                             changed = true;
                         }
                     });
                 }
                 WidgetKind::EnemyRoster(rcfg) => {
-                    ui.label(rt_micro("Visible Columns", 10.5, COLOR_LABEL));
+                    ui.label(rt_micro(st.visible_columns, 10.5, COLOR_LABEL));
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                        changed |= wt_toggle_chip(ui, &mut rcfg.show_class_icon, "Icon");
-                        changed |= wt_toggle_chip(ui, &mut rcfg.show_opening_index, "#Pin");
-                        changed |= wt_toggle_chip(ui, &mut rcfg.show_nick, "Nick");
-                        changed |= wt_toggle_chip(ui, &mut rcfg.show_vehicle, "Vehicle");
+                        changed |= wt_toggle_chip(ui, &mut rcfg.show_class_icon, st.icon_chip);
+                        changed |= wt_toggle_chip(ui, &mut rcfg.show_opening_index, st.col_pin);
+                        changed |= wt_toggle_chip(ui, &mut rcfg.show_nick, st.col_nick);
+                        changed |= wt_toggle_chip(ui, &mut rcfg.show_vehicle, st.col_vehicle);
                         changed |= wt_toggle_chip(ui, &mut rcfg.show_probability, "%");
-                        changed |= wt_toggle_chip(ui, &mut rcfg.show_second_vehicle, "2nd");
-                        changed |= wt_toggle_chip(ui, &mut rcfg.show_crit_badge, "CRIT");
-                        changed |= wt_toggle_chip(ui, &mut rcfg.show_ground_only_tag, "GND");
+                        changed |= wt_toggle_chip(ui, &mut rcfg.show_second_vehicle, st.col_second);
+                        changed |= wt_toggle_chip(ui, &mut rcfg.show_crit_badge, cmn.crit);
+                        changed |= wt_toggle_chip(ui, &mut rcfg.show_ground_only_tag, sc.gnd_tag);
                         changed |= wt_toggle_chip(ui, &mut rcfg.show_kd, "K/D");
-                        changed |= wt_toggle_chip(ui, &mut rcfg.show_captures, "Caps");
-                        changed |= wt_toggle_chip(ui, &mut rcfg.show_air_role, "Role");
-                        changed |= wt_toggle_chip(ui, &mut rcfg.show_ordnance, "Ord");
-                        changed |= wt_toggle_chip(ui, &mut rcfg.show_opening_sector, "Sector");
+                        changed |= wt_toggle_chip(ui, &mut rcfg.show_captures, st.col_caps);
+                        changed |= wt_toggle_chip(ui, &mut rcfg.show_air_role, st.col_role);
+                        changed |= wt_toggle_chip(ui, &mut rcfg.show_ordnance, st.col_ord);
+                        changed |= wt_toggle_chip(ui, &mut rcfg.show_opening_sector, st.col_sector);
                     });
                     let fopts = [
-                        (EnemyRosterFilter::All, "All", false),
-                        (EnemyRosterFilter::AliveOnly, "Alive", false),
-                        (EnemyRosterFilter::AirOnly, "Air", false),
-                        (EnemyRosterFilter::GroundOnly, "Gnd", false),
+                        (EnemyRosterFilter::All, st.all_chip, false),
+                        (EnemyRosterFilter::AliveOnly, st.filter_alive, false),
+                        (EnemyRosterFilter::AirOnly, st.preview_air, false),
+                        (EnemyRosterFilter::GroundOnly, st.filter_gnd, false),
                     ];
                     if wt_segmented_control(ui, &mut rcfg.filter, &fopts) {
                         changed = true;
                     }
-                    let nl = format!("Nick {:.0}px", rcfg.nick_width);
+                    let nl = format!("{} {:.0}px", st.nick_width_prefix, rcfg.nick_width);
                     if wt_slider_f32(
                         ui,
                         &mut rcfg.nick_width,
@@ -3936,7 +4049,7 @@ fn render_inspector_data(
                         changed = true;
                     }
                     let mut mr = f32::from(rcfg.max_rows);
-                    let mrl = format!("Rows {}", rcfg.max_rows);
+                    let mrl = format!("{} {}", st.rows_prefix, rcfg.max_rows);
                     if wt_slider_f32(ui, &mut mr, 1.0..=8.0, Some(1.0), &mrl, 250.0).changed() {
                         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                         {
@@ -3946,41 +4059,45 @@ fn render_inspector_data(
                     }
                 }
                 WidgetKind::AllyRoster(acfg) => {
-                    ui.label(rt_micro("Visible Columns", 10.5, COLOR_LABEL));
+                    ui.label(rt_micro(st.visible_columns, 10.5, COLOR_LABEL));
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                        changed |= wt_toggle_chip(ui, &mut acfg.show_color_swatch, "Color");
-                        changed |= wt_toggle_chip(ui, &mut acfg.show_status_icon, "Icon");
-                        changed |= wt_toggle_chip(ui, &mut acfg.show_nick, "Nick");
-                        changed |= wt_toggle_chip(ui, &mut acfg.show_vehicle, "Vehicle");
-                        changed |= wt_toggle_chip(ui, &mut acfg.show_sector, "Grid");
-                        changed |= wt_toggle_chip(ui, &mut acfg.show_alerts, "Alerts");
-                        changed |= wt_toggle_chip(ui, &mut acfg.show_damaged_modules, "Dmg");
-                        changed |= wt_toggle_chip(ui, &mut acfg.show_crew, "Crew");
-                        changed |= wt_toggle_chip(ui, &mut acfg.show_ammo, "Ammo");
-                        changed |= wt_toggle_chip(ui, &mut acfg.show_altitude, "Alt");
-                        changed |= wt_toggle_chip(ui, &mut acfg.show_speed, "Spd");
-                        changed |= wt_toggle_chip(ui, &mut acfg.show_fuel, "Fuel");
+                        changed |= wt_toggle_chip(ui, &mut acfg.show_color_swatch, st.col_color);
+                        changed |= wt_toggle_chip(ui, &mut acfg.show_status_icon, st.icon_chip);
+                        changed |= wt_toggle_chip(ui, &mut acfg.show_nick, st.col_nick);
+                        changed |= wt_toggle_chip(ui, &mut acfg.show_vehicle, st.col_vehicle);
+                        changed |= wt_toggle_chip(ui, &mut acfg.show_sector, st.col_grid);
+                        changed |= wt_toggle_chip(ui, &mut acfg.show_alerts, st.col_alerts);
+                        changed |= wt_toggle_chip(ui, &mut acfg.show_damaged_modules, st.col_dmg);
+                        changed |= wt_toggle_chip(ui, &mut acfg.show_crew, st.col_crew);
+                        changed |= wt_toggle_chip(ui, &mut acfg.show_ammo, st.col_ammo);
+                        changed |= wt_toggle_chip(ui, &mut acfg.show_altitude, st.col_alt);
+                        changed |= wt_toggle_chip(ui, &mut acfg.show_speed, st.col_spd);
+                        changed |= wt_toggle_chip(ui, &mut acfg.show_fuel, st.col_fuel);
                     });
                     let fopts = [
-                        (AllyRosterFilter::All, "All", false),
-                        (AllyRosterFilter::SquadmatesOnly, "Squad", false),
-                        (AllyRosterFilter::InBattleOnly, "Battle", false),
-                        (AllyRosterFilter::AliveOnly, "Alive", false),
+                        (AllyRosterFilter::All, st.all_chip, false),
+                        (AllyRosterFilter::SquadmatesOnly, st.filter_squad, false),
+                        (AllyRosterFilter::InBattleOnly, st.filter_battle, false),
+                        (AllyRosterFilter::AliveOnly, st.filter_alive, false),
                     ];
                     if wt_segmented_control(ui, &mut acfg.filter, &fopts) {
                         changed = true;
                     }
                 }
                 WidgetKind::TacticalMap(mcfg) => {
-                    let sl = format!("Size {:.0}px", mcfg.size_px);
+                    let sl = format!("{} {:.0}px", st.size_prefix, mcfg.size_px);
                     if wt_slider_f32(ui, &mut mcfg.size_px, 140.0..=560.0, Some(10.0), &sl, 250.0)
                         .changed()
                     {
                         node.size = [Some(mcfg.size_px), Some(mcfg.size_px)];
                         changed = true;
                     }
-                    let ol = format!("Map {:.0}%", mcfg.texture_opacity * 100.0);
+                    let ol = format!(
+                        "{} {:.0}%",
+                        st.map_opacity_prefix,
+                        mcfg.texture_opacity * 100.0
+                    );
                     if wt_slider_f32(
                         ui,
                         &mut mcfg.texture_opacity,
@@ -3995,32 +4112,37 @@ fn render_inspector_data(
                     }
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                        changed |= wt_toggle_chip(ui, &mut mcfg.show_ally_trails, "Trails");
-                        changed |= wt_toggle_chip(ui, &mut mcfg.show_detection_zones, "Detect");
-                        changed |= wt_toggle_chip(ui, &mut mcfg.show_spaa_rings, "SPAA");
-                        changed |= wt_toggle_chip(ui, &mut mcfg.show_positions, "Openings");
-                        changed |= wt_toggle_chip(ui, &mut mcfg.full_map_zoom, "Full Map");
+                        changed |= wt_toggle_chip(ui, &mut mcfg.show_ally_trails, mm.toggle_trails);
+                        changed |=
+                            wt_toggle_chip(ui, &mut mcfg.show_detection_zones, mm.toggle_detect);
+                        changed |= wt_toggle_chip(ui, &mut mcfg.show_spaa_rings, mm.toggle_spaa);
+                        changed |= wt_toggle_chip(ui, &mut mcfg.show_positions, st.openings_chip);
+                        changed |= wt_toggle_chip(ui, &mut mcfg.full_map_zoom, st.full_map_chip);
                     });
+                    let s_unit = cmn.units.sec;
+                    let l60 = format!("60{s_unit}");
+                    let l90 = format!("90{s_unit}");
+                    let l120 = format!("120{s_unit}");
                     let hopts = [
-                        (60_u32, "60s", false),
-                        (90, "90s", false),
-                        (120, "120s", false),
+                        (60_u32, l60.as_str(), false),
+                        (90, l90.as_str(), false),
+                        (120, l120.as_str(), false),
                     ];
                     if wt_segmented_control(ui, &mut mcfg.opening_horizon_sec, &hopts) {
                         changed = true;
                     }
                 }
                 WidgetKind::CustomText { template } => {
-                    ui.label(rt_micro(
-                        "Template (use {expr:fmt}, e.g. {ias:.0} / {aoa:.1}°)",
-                        10.0,
-                        COLOR_MUTED,
-                    ));
+                    ui.label(rt_micro(st.template_formula_hint, 10.0, COLOR_MUTED));
                     if wt_text_input(ui, template, "IAS {ias:.0} km/h", 275.0).changed() {
                         changed = true;
                     }
                     let preview = overlay_core::formula::format_template(template, eval_ctx);
-                    ui.label(rt_mono(format!("Preview: {preview}"), 10.5, COLOR_OK));
+                    ui.label(rt_mono(
+                        format!("{}: {preview}", st.preview_prefix),
+                        10.5,
+                        COLOR_OK,
+                    ));
                 }
                 WidgetKind::CaptureZoneDiamond {
                     diamond_radius,
@@ -4028,27 +4150,28 @@ fn render_inspector_data(
                     spacing,
                     ..
                 } => {
-                    let rl = format!("Radius {diamond_radius:.0}px");
+                    let rl = format!("{} {diamond_radius:.0}px", st.radius_prefix);
                     if wt_slider_f32(ui, diamond_radius, 6.0..=22.0, Some(1.0), &rl, 250.0)
                         .changed()
                     {
                         changed = true;
                     }
-                    let sl = format!("Gap {spacing:.0}px");
+                    let sl = format!("{} {spacing:.0}px", st.gap_prefix);
                     if wt_slider_f32(ui, spacing, 2.0..=28.0, Some(1.0), &sl, 250.0).changed() {
                         changed = true;
                     }
-                    changed |= wt_toggle_chip(ui, show_timer, "Show Zone Timer");
+                    changed |= wt_toggle_chip(ui, show_timer, st.show_zone_timer);
                 }
                 WidgetKind::ForceCounter { counter, show_icon } => {
+                    let fb = &lang.text().force_bar;
                     let opts = [
-                        (ForceCounterKind::AlliesCluster, "Allies", false),
-                        (ForceCounterKind::EnemiesCluster, "Enemies", false),
-                        (ForceCounterKind::AlliesAlive, "A", false),
-                        (ForceCounterKind::EnemiesAlive, "E", false),
+                        (ForceCounterKind::AlliesCluster, st.allies_opt, false),
+                        (ForceCounterKind::EnemiesCluster, st.enemies_opt, false),
+                        (ForceCounterKind::AlliesAlive, fb.ally_short, false),
+                        (ForceCounterKind::EnemiesAlive, fb.enemy_short, false),
                     ];
                     changed |= wt_segmented_control(ui, counter, &opts);
-                    changed |= wt_toggle_chip(ui, show_icon, "Show Icons");
+                    changed |= wt_toggle_chip(ui, show_icon, st.show_icons);
                 }
                 WidgetKind::DividerLine {
                     vertical,
@@ -4056,12 +4179,12 @@ fn render_inspector_data(
                     length,
                     ..
                 } => {
-                    changed |= wt_toggle_chip(ui, vertical, "Vertical");
-                    let ll = format!("Len {length:.0}px");
+                    changed |= wt_toggle_chip(ui, vertical, st.vertical_chip);
+                    let ll = format!("{} {length:.0}px", st.len_prefix);
                     if wt_slider_f32(ui, length, 12.0..=600.0, Some(4.0), &ll, 250.0).changed() {
                         changed = true;
                     }
-                    let tl = format!("Thick {thickness:.1}px");
+                    let tl = format!("{} {thickness:.1}px", st.thick_prefix);
                     if wt_slider_f32(ui, thickness, 0.5..=8.0, Some(0.5), &tl, 250.0).changed() {
                         changed = true;
                     }
@@ -4080,7 +4203,7 @@ fn render_inspector_data(
                 }
                 WidgetKind::KillFeedLog { max_lines } => {
                     let mut lf = f32::from(*max_lines);
-                    let lbl = format!("{max_lines} lines");
+                    let lbl = lang.format_count(u64::from(*max_lines), st.lines_plural);
                     if wt_slider_f32(ui, &mut lf, 1.0..=15.0, Some(1.0), &lbl, 250.0).changed() {
                         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                         {
@@ -4090,11 +4213,7 @@ fn render_inspector_data(
                     }
                 }
                 _ => {
-                    ui.label(rt_micro(
-                        "Customize colors, formulas, gradients, outline, opacity & visibility in Style / Layout / Rules tabs.",
-                        10.5,
-                        COLOR_MUTED,
-                    ));
+                    ui.label(rt_micro(st.customize_style_hint, 10.5, COLOR_MUTED));
                 }
             }
         }
@@ -4135,35 +4254,38 @@ fn render_inspector_style(
     ui: &mut egui::Ui,
     profile: &mut HudProfile,
     node_id: &str,
+    lang: UiLanguage,
     eval_ctx: &HudEvalContext<'_>,
     self_val: Option<f64>,
     formula_cache: &mut FormulaCache,
     numeric_widgets: &[String],
     studio: &mut HudStudioState,
 ) {
+    let st = &lang.text().studio;
+    let cmn = &lang.text().common;
     let Some(mut node) = profile.node(node_id).cloned() else {
         return;
     };
     let mut changed = false;
 
     ui.horizontal(|ui| {
-        if wt_small_button(ui, "Copy Style", WtButtonTone::Standard).clicked() {
+        if wt_small_button(ui, st.copy_style, WtButtonTone::Standard).clicked() {
             studio.clipboard_style = Some(node.style.clone());
         }
         if let Some(clip) = studio.clipboard_style.clone()
-            && wt_small_button(ui, "Paste Style", WtButtonTone::Standard).clicked()
+            && wt_small_button(ui, st.paste_style, WtButtonTone::Standard).clicked()
         {
             node.style = clip;
             changed = true;
         }
-        if wt_small_button(ui, "Reset", WtButtonTone::GhostDanger).clicked() {
+        if wt_small_button(ui, cmn.reset, WtButtonTone::GhostDanger).clicked() {
             node.style = StyleSpec::default();
             changed = true;
         }
     });
 
     // ── Opacity (Element / Group Cascade + Formula) ─────────────────────────
-    inspector_heading(ui, "Opacity (Element & Group)");
+    inspector_heading(ui, st.opacity_section);
     let mut op_mode = match node.style.opacity {
         OpacitySource::Inherit => 0_u8,
         OpacitySource::Static { .. } => 1,
@@ -4173,9 +4295,9 @@ fn render_inspector_style(
         ui,
         &mut op_mode,
         &[
-            (0, "Inherit", false),
-            (1, "Static", false),
-            (2, "Formula", false),
+            (0, st.mode_inherit, false),
+            (1, st.mode_static, false),
+            (2, st.mode_formula, false),
         ],
     ) {
         node.style.opacity = match op_mode {
@@ -4191,11 +4313,7 @@ fn render_inspector_style(
     }
     match &mut node.style.opacity {
         OpacitySource::Inherit => {
-            ui.label(rt_micro(
-                "Inherits parent group opacity (100% multiplier).",
-                10.0,
-                COLOR_MUTED,
-            ));
+            ui.label(rt_micro(st.inherit_opacity_hint, 10.0, COLOR_MUTED));
         }
         OpacitySource::Static { value } => {
             let lbl = format!("{:.0}%", *value * 100.0);
@@ -4206,23 +4324,28 @@ fn render_inspector_style(
         OpacitySource::Formula { expr, min, max } => {
             changed |= render_formula_input_box(
                 ui,
-                "Opacity Formula (0..1)",
+                st.opacity_formula_label,
                 expr,
+                lang,
                 eval_ctx,
                 formula_cache,
             );
-            let min_l = format!("Min {:.0}%", *min * 100.0);
+            let min_l = format!("{} {:.0}%", st.min_label, *min * 100.0);
             if wt_slider_f32(ui, min, 0.0..=1.0, Some(0.05), &min_l, 270.0).changed() {
                 changed = true;
             }
-            let max_l = format!("Max {:.0}%", *max * 100.0);
+            let max_l = format!("{} {:.0}%", st.max_label, *max * 100.0);
             if wt_slider_f32(ui, max, 0.0..=1.0, Some(0.05), &max_l, 270.0).changed() {
                 changed = true;
             }
         }
     }
 
-    let bgl = format!("BG {:.0}%", node.style.bg_opacity * 100.0);
+    let bgl = format!(
+        "{} {:.0}%",
+        st.bg_opacity_prefix,
+        node.style.bg_opacity * 100.0
+    );
     if wt_slider_f32(
         ui,
         &mut node.style.bg_opacity,
@@ -4237,13 +4360,14 @@ fn render_inspector_style(
     }
 
     // ── Text, Label, Unit & Accent Colors (Static or Formula Gradient) ──────
-    inspector_heading(ui, "Text & Semantic Colors");
+    inspector_heading(ui, st.text_semantic_colors);
     changed |= render_color_source_editor(
         ui,
         "text_color",
-        "Text / Value Color",
+        st.ch_text_color,
         &mut node.style.text_color,
         RgbaColor::WHITE,
+        lang,
         eval_ctx,
         self_val,
         formula_cache,
@@ -4253,9 +4377,10 @@ fn render_inspector_style(
     changed |= render_color_source_editor(
         ui,
         "label_color",
-        "Label Color",
+        st.ch_label_color,
         &mut node.style.label_color,
         RgbaColor::LABEL,
+        lang,
         eval_ctx,
         self_val,
         formula_cache,
@@ -4265,9 +4390,10 @@ fn render_inspector_style(
     changed |= render_color_source_editor(
         ui,
         "unit_color",
-        "Unit / Secondary",
+        st.ch_unit_color,
         &mut node.style.unit_color,
         RgbaColor::MUTED,
+        lang,
         eval_ctx,
         self_val,
         formula_cache,
@@ -4277,9 +4403,10 @@ fn render_inspector_style(
     changed |= render_color_source_editor(
         ui,
         "accent_color",
-        "Accent / Gauge Fill",
+        st.ch_accent_color,
         &mut node.style.accent_color,
         RgbaColor::ACCENT,
+        lang,
         eval_ctx,
         self_val,
         formula_cache,
@@ -4297,9 +4424,10 @@ fn render_inspector_style(
             changed |= render_color_source_editor(
                 ui,
                 "gauge_fill",
-                "Arc Fill Color",
+                st.ch_arc_fill,
                 fill_color,
                 RgbaColor::ACCENT,
+                lang,
                 eval_ctx,
                 self_val,
                 formula_cache,
@@ -4309,9 +4437,10 @@ fn render_inspector_style(
             changed |= render_color_source_editor(
                 ui,
                 "gauge_track",
-                "Arc Track Color",
+                st.ch_arc_track,
                 track_color,
                 RgbaColor::rgba(255, 255, 255, 36),
+                lang,
                 eval_ctx,
                 self_val,
                 formula_cache,
@@ -4323,9 +4452,10 @@ fn render_inspector_style(
             changed |= render_color_source_editor(
                 ui,
                 "spark_line",
-                "Graph Line Color",
+                st.ch_graph_line,
                 line_color,
                 RgbaColor::ACCENT,
+                lang,
                 eval_ctx,
                 self_val,
                 formula_cache,
@@ -4339,8 +4469,9 @@ fn render_inspector_style(
             changed |= render_fill_style_editor(
                 ui,
                 "bar_fill",
-                "Bar Fill",
+                st.ch_bar_fill,
                 fill,
+                lang,
                 eval_ctx,
                 self_val,
                 formula_cache,
@@ -4350,9 +4481,10 @@ fn render_inspector_style(
             changed |= render_color_source_editor(
                 ui,
                 "bar_track",
-                "Bar Track",
+                st.ch_bar_track,
                 track_color,
                 RgbaColor::rgba(14, 19, 25, 190),
+                lang,
                 eval_ctx,
                 self_val,
                 formula_cache,
@@ -4364,9 +4496,10 @@ fn render_inspector_style(
             changed |= render_color_source_editor(
                 ui,
                 "div_col",
-                "Line Color",
+                st.ch_line_color,
                 color,
                 RgbaColor::rgba(255, 255, 255, 70),
+                lang,
                 eval_ctx,
                 self_val,
                 formula_cache,
@@ -4378,14 +4511,14 @@ fn render_inspector_style(
     }
 
     // ── Text Outline & Drop Shadow ──────────────────────────────────────────
-    inspector_heading(ui, "Text Outline & Shadow");
+    inspector_heading(ui, st.text_outline_shadow);
     let om_opts = [
-        (OutlineMode::Inherit, "Inh", false),
-        (OutlineMode::None, "Off", false),
+        (OutlineMode::Inherit, st.outline_inh, false),
+        (OutlineMode::None, st.outline_off, false),
         (OutlineMode::Outline4Way, "4W", false),
         (OutlineMode::Outline8Way, "8W", false),
-        (OutlineMode::ShadowOnly, "Shd", false),
-        (OutlineMode::OutlineAndShadow, "All", false),
+        (OutlineMode::ShadowOnly, st.outline_shd, false),
+        (OutlineMode::OutlineAndShadow, st.all_chip, false),
     ];
     if wt_segmented_control(ui, &mut node.style.outline.mode, &om_opts) {
         changed = true;
@@ -4394,7 +4527,7 @@ fn render_inspector_style(
         node.style.outline.mode,
         OutlineMode::None | OutlineMode::Inherit
     ) {
-        let owl = format!("Width {:.1}px", node.style.outline.width);
+        let owl = format!("{} {:.1}px", st.width_prefix, node.style.outline.width);
         if wt_slider_f32(
             ui,
             &mut node.style.outline.width,
@@ -4410,9 +4543,10 @@ fn render_inspector_style(
         changed |= render_color_source_editor(
             ui,
             "outline_color",
-            "Outline Color",
+            st.ch_outline_color,
             &mut node.style.outline.color,
             RgbaColor::HALO,
+            lang,
             eval_ctx,
             self_val,
             formula_cache,
@@ -4422,9 +4556,10 @@ fn render_inspector_style(
         changed |= render_color_source_editor(
             ui,
             "shadow_color",
-            "Shadow Color",
+            st.ch_shadow_color,
             &mut node.style.outline.shadow_color,
             RgbaColor::SHADOW,
+            lang,
             eval_ctx,
             self_val,
             formula_cache,
@@ -4434,12 +4569,13 @@ fn render_inspector_style(
     }
 
     // ── Background Fill (None | Solid | 2D Spatial Linear Gradient) ─────────
-    inspector_heading(ui, "Background Fill");
+    inspector_heading(ui, st.background_fill_section);
     changed |= render_fill_style_editor(
         ui,
         "node_bg",
-        "Background",
+        st.ch_background,
         &mut node.style.background,
+        lang,
         eval_ctx,
         self_val,
         formula_cache,
@@ -4448,35 +4584,39 @@ fn render_inspector_style(
     );
 
     // ── Typography ──────────────────────────────────────────────────────────
-    inspector_heading(ui, "Typography");
+    inspector_heading(ui, st.typography_section);
     let fopts = [
-        (FontChoice::Inherit, "Inh", false),
-        (FontChoice::Accent, "Cond", false),
-        (FontChoice::Body, "Light", false),
-        (FontChoice::Ui, "Sans", false),
-        (FontChoice::Mono, "Mono", false),
+        (FontChoice::Inherit, st.font_inh, false),
+        (FontChoice::Accent, st.font_cond, false),
+        (FontChoice::Body, st.font_light, false),
+        (FontChoice::Ui, st.font_sans, false),
+        (FontChoice::Mono, st.font_mono, false),
     ];
     if wt_segmented_control(ui, &mut node.style.font_family, &fopts) {
         changed = true;
     }
     let mut fsz = node.style.font_size.unwrap_or(13.0);
-    let flbl = format!("Size {fsz:.0}px");
+    let flbl = format!("{} {fsz:.0}px", st.size_prefix);
     if wt_slider_f32(ui, &mut fsz, 8.0..=48.0, Some(0.5), &flbl, 270.0).changed() {
         node.style.font_size = Some(fsz);
         changed = true;
     }
     let alopts = [
-        (TextAlign::Left, "Left", false),
-        (TextAlign::Center, "Center", false),
-        (TextAlign::Right, "Right", false),
+        (TextAlign::Left, st.align_left, false),
+        (
+            TextAlign::Center,
+            lang.stack_align_label(StackAlign::Center),
+            false,
+        ),
+        (TextAlign::Right, st.align_right, false),
     ];
     if wt_segmented_control(ui, &mut node.style.text_align, &alopts) {
         changed = true;
     }
 
     // ── Border, Corner Radius, Padding & Card Shadow ────────────────────────
-    inspector_heading(ui, "Border, Radius & Padding");
-    let bwl = format!("Border {:.1}px", node.style.border.width);
+    inspector_heading(ui, st.border_radius_padding);
+    let bwl = format!("{} {:.1}px", st.border_prefix, node.style.border.width);
     if wt_slider_f32(
         ui,
         &mut node.style.border.width,
@@ -4492,17 +4632,18 @@ fn render_inspector_style(
     if node.style.border.width > 0.05 {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            changed |= wt_toggle_chip(ui, &mut node.style.border.sides.top, "Top");
-            changed |= wt_toggle_chip(ui, &mut node.style.border.sides.right, "Right");
-            changed |= wt_toggle_chip(ui, &mut node.style.border.sides.bottom, "Bot");
-            changed |= wt_toggle_chip(ui, &mut node.style.border.sides.left, "Left");
+            changed |= wt_toggle_chip(ui, &mut node.style.border.sides.top, st.align_top);
+            changed |= wt_toggle_chip(ui, &mut node.style.border.sides.right, st.align_right);
+            changed |= wt_toggle_chip(ui, &mut node.style.border.sides.bottom, st.align_bot);
+            changed |= wt_toggle_chip(ui, &mut node.style.border.sides.left, st.align_left);
         });
         changed |= render_color_source_editor(
             ui,
             "border_color",
-            "Border Color",
+            st.ch_border_color,
             &mut node.style.border.color,
             RgbaColor::BORDER,
+            lang,
             eval_ctx,
             self_val,
             formula_cache,
@@ -4510,7 +4651,10 @@ fn render_inspector_style(
             studio,
         );
     }
-    let crl = format!("Radius {:.0}px", node.style.border.corner_radius);
+    let crl = format!(
+        "{} {:.0}px",
+        st.radius_prefix, node.style.border.corner_radius
+    );
     if wt_slider_f32(
         ui,
         &mut node.style.border.corner_radius,
@@ -4524,20 +4668,24 @@ fn render_inspector_style(
         changed = true;
     }
     let mut pad_h = node.style.border.padding[1];
-    let phl = format!("Pad X {pad_h:.0}px");
+    let phl = format!("{} {pad_h:.0}px", st.pad_x_prefix);
     if wt_slider_f32(ui, &mut pad_h, 0.0..=24.0, Some(1.0), &phl, 270.0).changed() {
         node.style.border.padding[1] = pad_h;
         node.style.border.padding[3] = pad_h;
         changed = true;
     }
     let mut pad_v = node.style.border.padding[0];
-    let pvl = format!("Pad Y {pad_v:.0}px");
+    let pvl = format!("{} {pad_v:.0}px", st.pad_y_prefix);
     if wt_slider_f32(ui, &mut pad_v, 0.0..=24.0, Some(1.0), &pvl, 270.0).changed() {
         node.style.border.padding[0] = pad_v;
         node.style.border.padding[2] = pad_v;
         changed = true;
     }
-    let dsl = format!("Shadow {:.0}%", node.style.border.drop_shadow * 100.0);
+    let dsl = format!(
+        "{} {:.0}%",
+        st.shadow_prefix,
+        node.style.border.drop_shadow * 100.0
+    );
     if wt_slider_f32(
         ui,
         &mut node.style.border.drop_shadow,
@@ -4568,12 +4716,15 @@ fn render_fill_style_editor(
     key_prefix: &str,
     label: &str,
     fill: &mut FillStyle,
+    lang: UiLanguage,
     eval_ctx: &HudEvalContext<'_>,
     self_val: Option<f64>,
     formula_cache: &mut FormulaCache,
     numeric_widgets: &[String],
     studio: &mut HudStudioState,
 ) -> bool {
+    let st = &lang.text().studio;
+    let cmn = &lang.text().common;
     let mut changed = false;
     let mut mode = match fill {
         FillStyle::Inherit => 0_u8,
@@ -4585,10 +4736,10 @@ fn render_fill_style_editor(
         ui,
         &mut mode,
         &[
-            (0, "Inherit", false),
-            (1, "None", false),
-            (2, "Solid", false),
-            (3, "2D Grad", false),
+            (0, st.mode_inherit, false),
+            (1, cmn.none, false),
+            (2, st.fill_solid, false),
+            (3, st.fill_2d_grad, false),
         ],
     ) {
         *fill = match mode {
@@ -4623,6 +4774,7 @@ fn render_fill_style_editor(
                 label,
                 color,
                 RgbaColor::GLASS_BG,
+                lang,
                 eval_ctx,
                 self_val,
                 formula_cache,
@@ -4631,7 +4783,7 @@ fn render_fill_style_editor(
             );
         }
         FillStyle::LinearGradient { angle_deg, stops } => {
-            let al = format!("Angle {angle_deg:.0}°");
+            let al = format!("{} {angle_deg:.0}°", st.angle_prefix);
             if wt_slider_f32(ui, angle_deg, 0.0..=360.0, Some(5.0), &al, 270.0).changed() {
                 changed = true;
             }
@@ -4653,9 +4805,10 @@ fn render_fill_style_editor(
                 changed |= render_color_source_editor(
                     ui,
                     &format!("{key_prefix}_stop_{i}"),
-                    &format!("Stop {}", i + 1),
+                    &format!("{} {}", st.stop_prefix, i + 1),
                     &mut stop.color,
                     RgbaColor::GLASS_BG,
+                    lang,
                     eval_ctx,
                     self_val,
                     formula_cache,
@@ -4668,7 +4821,7 @@ fn render_fill_style_editor(
                 changed = true;
             }
             if stops.len() < 6
-                && wt_small_button(ui, "+ Add Spatial Stop", WtButtonTone::Standard).clicked()
+                && wt_small_button(ui, st.add_spatial_stop, WtButtonTone::Standard).clicked()
             {
                 stops.push(SpatialGradientStop {
                     pos: 0.5,
@@ -4690,12 +4843,14 @@ fn render_color_source_editor(
     label: &str,
     src: &mut ColorSource,
     fallback: RgbaColor,
+    lang: UiLanguage,
     eval_ctx: &HudEvalContext<'_>,
     self_val: Option<f64>,
     formula_cache: &mut FormulaCache,
     numeric_widgets: &[String],
     studio: &mut HudStudioState,
 ) -> bool {
+    let st = &lang.text().studio;
     let mut changed = false;
     let is_expanded = studio.expanded_color_key.as_deref() == Some(key);
 
@@ -4712,8 +4867,8 @@ fn render_color_source_editor(
     let live_c32 = rgba_to_color32(live_rgba, 1.0);
 
     let mode_tag = match src {
-        ColorSource::Inherit => "Inh",
-        ColorSource::Static { .. } => "Col",
+        ColorSource::Inherit => st.tag_inh,
+        ColorSource::Static { .. } => st.tag_col,
         ColorSource::Gradient { .. } => "f(x)",
     };
 
@@ -4811,9 +4966,9 @@ fn render_color_source_editor(
                 ui,
                 &mut mode,
                 &[
-                    (0, "Inherit", false),
-                    (1, "Static", false),
-                    (2, "Formula Gradient", false),
+                    (0, st.mode_inherit, false),
+                    (1, st.mode_static, false),
+                    (2, st.mode_formula_gradient, false),
                 ],
             ) {
                 *src = match mode {
@@ -4842,11 +4997,7 @@ fn render_color_source_editor(
 
             match src {
                 ColorSource::Inherit => {
-                    ui.label(rt_micro(
-                        "Inherits color from parent group or semantic default.",
-                        10.0,
-                        COLOR_MUTED,
-                    ));
+                    ui.label(rt_micro(st.inherit_color_hint, 10.0, COLOR_MUTED));
                 }
                 ColorSource::Static { color } => {
                     changed |= render_rgba_picker_inline(ui, key, color, &mut studio.hex_drafts);
@@ -4856,8 +5007,9 @@ fn render_color_source_editor(
                     let scoped = eval_ctx.with_self_val(self_val);
                     changed |= render_formula_input_box(
                         ui,
-                        "Gradient Formula",
+                        st.gradient_formula_label,
                         &mut gradient.expr,
+                        lang,
                         &scoped,
                         formula_cache,
                     );
@@ -4881,7 +5033,8 @@ fn render_color_source_editor(
                             "force_diff",
                             "pulse(3)",
                         ] {
-                            if tiny_chip_btn(ui, v, COLOR_ACCENT) {
+                            let tip = lang.variable_label(v);
+                            if tiny_chip_btn_tip(ui, v, COLOR_ACCENT, tip) {
                                 if !gradient.expr.trim().is_empty()
                                     && !gradient.expr.ends_with(' ')
                                     && !gradient.expr.ends_with('(')
@@ -4908,11 +5061,14 @@ fn render_color_source_editor(
                     });
 
                     // 3. One-click formula gradient recipes
-                    ui.label(rt_micro("Quick Presets:", 10.0, COLOR_MUTED));
+                    ui.label(rt_micro(st.quick_presets, 10.0, COLOR_MUTED));
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-                        for preset in builtin_gradient_presets() {
-                            if tiny_chip_btn(ui, preset.name, COLOR_TEXT) {
+                        for (idx, preset) in builtin_gradient_presets().into_iter().enumerate() {
+                            let (pname, pdesc) = lang
+                                .gradient_preset_meta(idx)
+                                .unwrap_or((preset.name, preset.description));
+                            if tiny_chip_btn_tip(ui, pname, COLOR_TEXT, Some(pdesc)) {
                                 *gradient = preset.gradient;
                                 changed = true;
                             }
@@ -4921,10 +5077,26 @@ fn render_color_source_editor(
 
                     // 4. Interpolation space selector
                     let sopts = [
-                        (GradientSpace::Oklab, "Oklab", false),
-                        (GradientSpace::LinearRgb, "RGB", false),
-                        (GradientSpace::Hsv, "HSV", false),
-                        (GradientSpace::Step, "Step", false),
+                        (
+                            GradientSpace::Oklab,
+                            lang.gradient_space_label(GradientSpace::Oklab),
+                            false,
+                        ),
+                        (
+                            GradientSpace::LinearRgb,
+                            lang.gradient_space_label(GradientSpace::LinearRgb),
+                            false,
+                        ),
+                        (
+                            GradientSpace::Hsv,
+                            lang.gradient_space_label(GradientSpace::Hsv),
+                            false,
+                        ),
+                        (
+                            GradientSpace::Step,
+                            lang.gradient_space_label(GradientSpace::Step),
+                            false,
+                        ),
                     ];
                     if wt_segmented_control(ui, &mut gradient.space, &sopts) {
                         changed = true;
@@ -4942,7 +5114,11 @@ fn render_color_source_editor(
                             ui.spacing_mut().item_spacing.x = 4.0;
                             ui.label(rt_mono(format!("#{}", si + 1), 10.0, COLOR_DIM));
                             if ui
-                                .add(egui::DragValue::new(&mut stop.at).speed(0.5).prefix("at "))
+                                .add(
+                                    egui::DragValue::new(&mut stop.at)
+                                        .speed(0.5)
+                                        .prefix(st.stop_at_prefix),
+                                )
                                 .changed()
                             {
                                 changed = true;
@@ -4995,7 +5171,8 @@ fn render_color_source_editor(
                     }
                     ui.horizontal(|ui| {
                         if gradient.stops.len() < 10
-                            && wt_small_button(ui, "+ Add Stop", WtButtonTone::Standard).clicked()
+                            && wt_small_button(ui, st.add_stop_btn, WtButtonTone::Standard)
+                                .clicked()
                         {
                             let next_at = gradient.stops.last().map_or(50.0, |s| s.at + 10.0);
                             gradient.stops.push(GradientStop {
@@ -5004,7 +5181,8 @@ fn render_color_source_editor(
                             });
                             changed = true;
                         }
-                        if wt_small_button(ui, "Sort Stops", WtButtonTone::Standard).clicked() {
+                        if wt_small_button(ui, st.sort_stops_btn, WtButtonTone::Standard).clicked()
+                        {
                             gradient.normalize();
                             changed = true;
                         }
@@ -5162,9 +5340,11 @@ fn render_formula_input_box(
     ui: &mut egui::Ui,
     label: &str,
     expr: &mut String,
+    lang: UiLanguage,
     vars: &dyn overlay_core::formula::FormulaVars,
     formula_cache: &mut FormulaCache,
 ) -> bool {
+    let st = &lang.text().studio;
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.label(rt_ui(label, 11.0, COLOR_LABEL));
@@ -5184,16 +5364,20 @@ fn render_formula_input_box(
             }
         }
     });
-    if wt_text_input(ui, expr, "e.g. max(water_temp, oil_temp)", 265.0).changed() {
+    if wt_text_input(ui, expr, st.formula_placeholder, 265.0).changed() {
         changed = true;
     }
     changed
 }
 
 fn tiny_chip_btn(ui: &mut egui::Ui, text: &str, col: Color32) -> bool {
+    tiny_chip_btn_tip(ui, text, col, None)
+}
+
+fn tiny_chip_btn_tip(ui: &mut egui::Ui, text: &str, col: Color32, tip: Option<&str>) -> bool {
     let font = font_mono(9.5);
     let g = ui.painter().layout_no_wrap(text.to_owned(), font, col);
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 8.0, 17.0), Sense::click());
+    let (r, mut resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 8.0, 17.0), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -5216,6 +5400,9 @@ fn tiny_chip_btn(ui: &mut egui::Ui, text: &str, col: Color32) -> bool {
             col,
         );
     }
+    if let Some(t) = tip {
+        resp = resp.on_hover_text(t);
+    }
     resp.clicked()
 }
 
@@ -5223,21 +5410,24 @@ fn tiny_chip_btn(ui: &mut egui::Ui, text: &str, col: Color32) -> bool {
 // Inspector Tab 3: LAYOUT (Anchor9, Exact Coordinates, Size, Z-Index, Snap Config)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn render_inspector_layout(
     ui: &mut egui::Ui,
     profile: &mut HudProfile,
     node_id: &str,
+    lang: UiLanguage,
     hit_map: &FrameHitMap,
     viewport: [f32; 2],
     studio: &mut HudStudioState,
 ) {
+    let st = &lang.text().studio;
     let Some(mut node) = profile.node(node_id).cloned() else {
         return;
     };
     let mut changed = false;
 
     if node.parent_id.is_none() {
-        inspector_heading(ui, "Screen Anchor (9-Point Responsive)");
+        inspector_heading(ui, st.screen_anchor_section);
         let cur_rect = hit_map.rects.get(node_id).copied();
         egui::Grid::new("studio_anchor9_grid")
             .num_columns(3)
@@ -5250,7 +5440,9 @@ fn render_inspector_layout(
                     } else {
                         WtButtonTone::Standard
                     };
-                    if wt_small_button(ui, anchor.short_label(), tone).clicked() && !active {
+                    if wt_small_button(ui, lang.anchor9_short_label(anchor), tone).clicked()
+                        && !active
+                    {
                         if let Some(r) = cur_rect {
                             node.offset = anchor.offset_from_top_left(
                                 viewport,
@@ -5267,8 +5459,8 @@ fn render_inspector_layout(
                 }
             });
 
-        inspector_heading(ui, "Quick Snap to Screen Edge");
-        let mlbl = format!("Edge margin {:.0}px", studio.edge_snap_margin);
+        inspector_heading(ui, st.quick_edge_snap);
+        let mlbl = format!("{} {:.0}px", st.edge_margin_prefix, studio.edge_snap_margin);
         wt_slider_f32(
             ui,
             &mut studio.edge_snap_margin,
@@ -5285,7 +5477,7 @@ fn render_inspector_layout(
         let m = studio.edge_snap_margin;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if wt_small_button(ui, "|< Left", WtButtonTone::Standard).clicked() {
+            if wt_small_button(ui, st.snap_left, WtButtonTone::Standard).clicked() {
                 node.anchor = match node.anchor {
                     Anchor9::TopLeft | Anchor9::TopCenter | Anchor9::TopRight => Anchor9::TopLeft,
                     Anchor9::MidLeft | Anchor9::Center | Anchor9::MidRight => Anchor9::MidLeft,
@@ -5298,7 +5490,7 @@ fn render_inspector_layout(
                     .offset_from_top_left(viewport, [m, cur_tl[1]], sz);
                 changed = true;
             }
-            if wt_small_button(ui, "<> Center X", WtButtonTone::Standard).clicked() {
+            if wt_small_button(ui, st.snap_center_x, WtButtonTone::Standard).clicked() {
                 node.anchor = match node.anchor {
                     Anchor9::TopLeft | Anchor9::TopCenter | Anchor9::TopRight => Anchor9::TopCenter,
                     Anchor9::MidLeft | Anchor9::Center | Anchor9::MidRight => Anchor9::Center,
@@ -5312,7 +5504,7 @@ fn render_inspector_layout(
                     .offset_from_top_left(viewport, [cx, cur_tl[1]], sz);
                 changed = true;
             }
-            if wt_small_button(ui, "Right >|", WtButtonTone::Standard).clicked() {
+            if wt_small_button(ui, st.snap_right, WtButtonTone::Standard).clicked() {
                 node.anchor = match node.anchor {
                     Anchor9::TopLeft | Anchor9::TopCenter | Anchor9::TopRight => Anchor9::TopRight,
                     Anchor9::MidLeft | Anchor9::Center | Anchor9::MidRight => Anchor9::MidRight,
@@ -5329,7 +5521,7 @@ fn render_inspector_layout(
         });
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if wt_small_button(ui, "^ Top", WtButtonTone::Standard).clicked() {
+            if wt_small_button(ui, st.snap_top, WtButtonTone::Standard).clicked() {
                 node.anchor = match node.anchor {
                     Anchor9::TopLeft | Anchor9::MidLeft | Anchor9::BottomLeft => Anchor9::TopLeft,
                     Anchor9::TopCenter | Anchor9::Center | Anchor9::BottomCenter => {
@@ -5344,7 +5536,7 @@ fn render_inspector_layout(
                     .offset_from_top_left(viewport, [cur_tl[0], m], sz);
                 changed = true;
             }
-            if wt_small_button(ui, "Center Y", WtButtonTone::Standard).clicked() {
+            if wt_small_button(ui, st.snap_center_y, WtButtonTone::Standard).clicked() {
                 node.anchor = match node.anchor {
                     Anchor9::TopLeft | Anchor9::MidLeft | Anchor9::BottomLeft => Anchor9::MidLeft,
                     Anchor9::TopCenter | Anchor9::Center | Anchor9::BottomCenter => Anchor9::Center,
@@ -5358,7 +5550,7 @@ fn render_inspector_layout(
                     .offset_from_top_left(viewport, [cur_tl[0], cy], sz);
                 changed = true;
             }
-            if wt_small_button(ui, "v Bottom", WtButtonTone::Standard).clicked() {
+            if wt_small_button(ui, st.snap_bottom, WtButtonTone::Standard).clicked() {
                 node.anchor = match node.anchor {
                     Anchor9::TopLeft | Anchor9::MidLeft | Anchor9::BottomLeft => {
                         Anchor9::BottomLeft
@@ -5378,14 +5570,10 @@ fn render_inspector_layout(
             }
         });
     } else {
-        ui.label(rt_micro(
-            "Child node — position controlled by parent group.",
-            10.5,
-            COLOR_MUTED,
-        ));
+        ui.label(rt_micro(st.child_node_hint, 10.5, COLOR_MUTED));
     }
 
-    inspector_heading(ui, "Position & Size");
+    inspector_heading(ui, st.position_size_section);
     ui.horizontal(|ui| {
         ui.label(rt_ui("X", 11.0, COLOR_LABEL));
         if ui
@@ -5413,7 +5601,7 @@ fn render_inspector_layout(
 
     ui.horizontal(|ui| {
         let mut custom_w = node.size[0].is_some();
-        if wt_toggle_chip(ui, &mut custom_w, "Fixed W") {
+        if wt_toggle_chip(ui, &mut custom_w, st.fixed_w) {
             node.size[0] = custom_w.then(|| hit_map.rects.get(node_id).map_or(140.0, Rect::width));
             changed = true;
         }
@@ -5432,7 +5620,7 @@ fn render_inspector_layout(
     });
     ui.horizontal(|ui| {
         let mut custom_h = node.size[1].is_some();
-        if wt_toggle_chip(ui, &mut custom_h, "Fixed H") {
+        if wt_toggle_chip(ui, &mut custom_h, st.fixed_h) {
             node.size[1] = custom_h.then(|| hit_map.rects.get(node_id).map_or(32.0, Rect::height));
             changed = true;
         }
@@ -5451,14 +5639,14 @@ fn render_inspector_layout(
     });
 
     ui.horizontal(|ui| {
-        ui.label(rt_ui("Z-Order", 11.0, COLOR_LABEL));
+        ui.label(rt_ui(st.z_order, 11.0, COLOR_LABEL));
         if ui
             .add(egui::DragValue::new(&mut node.z_index).speed(1))
             .changed()
         {
             changed = true;
         }
-        ui.label(rt_ui("Order", 11.0, COLOR_LABEL));
+        ui.label(rt_ui(st.order_label, 11.0, COLOR_LABEL));
         if ui
             .add(egui::DragValue::new(&mut node.order).speed(1))
             .changed()
@@ -5476,31 +5664,33 @@ fn render_inspector_layout(
         studio.dirty_workspace = true;
     }
 
-    render_snap_settings_section(ui, profile, studio);
+    render_snap_settings_section(ui, profile, lang, studio);
 }
 
 fn render_snap_settings_section(
     ui: &mut egui::Ui,
     profile: &mut HudProfile,
+    lang: UiLanguage,
     studio: &mut HudStudioState,
 ) {
-    inspector_heading(ui, "Magnetic Snapping & Grid");
+    let st = &lang.text().studio;
+    inspector_heading(ui, st.magnetic_snapping_section);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-        if wt_toggle_chip(ui, &mut profile.snap.magnetic_enabled, "Magnetic") {
+        if wt_toggle_chip(ui, &mut profile.snap.magnetic_enabled, st.magnetic_chip) {
             studio.dirty_workspace = true;
         }
-        if wt_toggle_chip(ui, &mut profile.snap.snap_to_viewport, "Viewport") {
+        if wt_toggle_chip(ui, &mut profile.snap.snap_to_viewport, st.viewport_chip) {
             studio.dirty_workspace = true;
         }
-        if wt_toggle_chip(ui, &mut profile.snap.grid_enabled, "Grid") {
+        if wt_toggle_chip(ui, &mut profile.snap.grid_enabled, st.grid_chip) {
             studio.dirty_workspace = true;
         }
-        if wt_toggle_chip(ui, &mut profile.snap.show_guides, "Guides") {
+        if wt_toggle_chip(ui, &mut profile.snap.show_guides, st.guides_chip) {
             studio.dirty_workspace = true;
         }
     });
-    let tl = format!("Pull {:.0}px", profile.snap.snap_threshold_px);
+    let tl = format!("{} {:.0}px", st.pull_prefix, profile.snap.snap_threshold_px);
     if wt_slider_f32(
         ui,
         &mut profile.snap.snap_threshold_px,
@@ -5513,7 +5703,7 @@ fn render_snap_settings_section(
     {
         studio.dirty_workspace = true;
     }
-    let dl = format!("Dock {:.0}px", profile.snap.dock_gap_px);
+    let dl = format!("{} {:.0}px", st.dock_prefix, profile.snap.dock_gap_px);
     if wt_slider_f32(
         ui,
         &mut profile.snap.dock_gap_px,
@@ -5527,7 +5717,7 @@ fn render_snap_settings_section(
         studio.dirty_workspace = true;
     }
     if profile.snap.grid_enabled {
-        let gl = format!("Grid {:.0}px", profile.snap.grid_size_px);
+        let gl = format!("{} {:.0}px", st.grid_chip, profile.snap.grid_size_px);
         if wt_slider_f32(
             ui,
             &mut profile.snap.grid_size_px,
@@ -5541,57 +5731,56 @@ fn render_snap_settings_section(
             studio.dirty_workspace = true;
         }
     }
-    ui.label(rt_micro(
-        "Hold Alt while dragging to bypass snap for 1px free placement.",
-        9.5,
-        COLOR_MUTED,
-    ));
+    ui.label(rt_micro(st.alt_bypass_hint, 9.5, COLOR_MUTED));
 }
 
 // ---------------------------------------------------------------------------
 // Inspector Tab 4: RULES (Context Visibility, Formula Visibility, Live Simulator)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn render_inspector_rules(
     ui: &mut egui::Ui,
     profile: &mut HudProfile,
     node_id: &str,
+    lang: UiLanguage,
     eval_ctx: &HudEvalContext<'_>,
     self_val: Option<f64>,
     formula_cache: &mut FormulaCache,
     studio: &mut HudStudioState,
 ) {
+    let st = &lang.text().studio;
     let Some(mut node) = profile.node(node_id).cloned() else {
         return;
     };
     let mut changed = false;
 
-    inspector_heading(ui, "Context Visibility");
+    inspector_heading(ui, st.context_visibility_section);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-        changed |= wt_toggle_chip(ui, &mut node.visibility.in_battle, "Battle");
-        changed |= wt_toggle_chip(ui, &mut node.visibility.in_hangar, "Hangar");
-        changed |= wt_toggle_chip(ui, &mut node.visibility.in_air, "Air");
-        changed |= wt_toggle_chip(ui, &mut node.visibility.in_heli, "Heli");
-        changed |= wt_toggle_chip(ui, &mut node.visibility.in_ground, "Ground");
-        changed |= wt_toggle_chip(ui, &mut node.visibility.in_spawn_screen, "Spawn");
-        changed |= wt_toggle_chip(ui, &mut node.visibility.hide_when_unavailable, "Hide N/A");
+        changed |= wt_toggle_chip(ui, &mut node.visibility.in_battle, st.vis_battle);
+        changed |= wt_toggle_chip(ui, &mut node.visibility.in_hangar, st.vis_hangar);
+        changed |= wt_toggle_chip(ui, &mut node.visibility.in_air, st.vis_air);
+        changed |= wt_toggle_chip(ui, &mut node.visibility.in_heli, st.vis_heli);
+        changed |= wt_toggle_chip(ui, &mut node.visibility.in_ground, st.vis_ground);
+        changed |= wt_toggle_chip(ui, &mut node.visibility.in_spawn_screen, st.vis_spawn);
+        changed |= wt_toggle_chip(
+            ui,
+            &mut node.visibility.hide_when_unavailable,
+            st.vis_hide_na,
+        );
     });
 
-    inspector_heading(ui, "Visibility Formula");
-    ui.label(rt_micro(
-        "Leave empty to always show, or enter a condition (e.g. lws || burns, fuel_pct < 30).",
-        10.0,
-        COLOR_MUTED,
-    ));
+    inspector_heading(ui, st.visibility_formula_section);
+    ui.label(rt_micro(st.visibility_formula_hint, 10.0, COLOR_MUTED));
     let scoped = eval_ctx.with_self_val(self_val);
     if !node.visibility.formula.trim().is_empty() {
         let active = formula_cache.eval_bool(&node.visibility.formula, &scoped);
         ui.label(rt_mono(
             if active {
-                "Condition: VISIBLE (true)"
+                st.cond_visible
             } else {
-                "Condition: HIDDEN (false)"
+                st.cond_hidden
             },
             10.5,
             if active { COLOR_OK } else { COLOR_WARN },
@@ -5617,26 +5806,24 @@ fn render_inspector_rules(
         studio.dirty_workspace = true;
     }
 
-    render_live_simulator_section(ui, studio);
+    render_live_simulator_section(ui, lang, studio);
 }
 
-fn render_live_simulator_section(ui: &mut egui::Ui, studio: &mut HudStudioState) {
-    inspector_heading(ui, "Live Formula & Gradient Simulator");
+fn render_live_simulator_section(ui: &mut egui::Ui, lang: UiLanguage, studio: &mut HudStudioState) {
+    let st = &lang.text().studio;
+    let cmn = &lang.text().common;
+    inspector_heading(ui, st.live_simulator_section);
     ui.horizontal(|ui| {
-        ui.label(rt_ui("Override telemetry", 11.5, COLOR_TEXT));
+        ui.label(rt_ui(st.override_telemetry, 11.5, COLOR_TEXT));
         wt_toggle_switch(ui, &mut studio.simulator.overrides_enabled);
         if studio.simulator.overrides_enabled
-            && wt_small_button(ui, "Reset", WtButtonTone::Standard).clicked()
+            && wt_small_button(ui, cmn.reset, WtButtonTone::Standard).clicked()
         {
             studio.simulator.overrides.clear();
         }
     });
     if !studio.simulator.overrides_enabled {
-        ui.label(rt_micro(
-            "Enable to scrub AoA, G-load, temperatures, fuel, LWS, fire, or force advantage and watch gradients react live.",
-            10.0,
-            COLOR_MUTED,
-        ));
+        ui.label(rt_micro(st.simulator_hint, 10.0, COLOR_MUTED));
         return;
     }
 
@@ -5671,16 +5858,18 @@ fn render_live_simulator_section(ui: &mut egui::Ui, studio: &mut HudStudioState)
             } else {
                 ((desc.sim_max - desc.sim_min) / 100.0).max(0.1)
             };
-            if wt_slider_f32(
+            let mut resp = wt_slider_f32(
                 ui,
                 &mut val,
                 desc.sim_min..=desc.sim_max,
                 Some(step),
                 &lbl,
                 270.0,
-            )
-            .changed()
-            {
+            );
+            if let Some(tip) = lang.variable_label(desc.name) {
+                resp = resp.on_hover_text(tip);
+            }
+            if resp.changed() {
                 studio
                     .simulator
                     .overrides
@@ -5735,10 +5924,13 @@ fn inspector_heading(ui: &mut egui::Ui, title: &str) {
 fn render_context_menu(
     ctx: &egui::Context,
     profile: &mut HudProfile,
+    lang: UiLanguage,
     hit_map: &FrameHitMap,
     viewport: [f32; 2],
     studio: &mut HudStudioState,
 ) -> Option<Rect> {
+    let st = &lang.text().studio;
+    let cmn = &lang.text().common;
     let (pos, node_id) = studio.context_menu.clone()?;
     let is_group = profile.node(&node_id).is_some_and(HudNode::is_group);
 
@@ -5754,7 +5946,8 @@ fn render_context_menu(
                 .show(ui, |ui| {
                     ui.set_min_width(150.0);
                     ui.spacing_mut().item_spacing.y = 3.0;
-                    if wt_small_button(ui, "Group Selected", WtButtonTone::Standard).clicked() {
+                    if wt_small_button(ui, st.ctx_group_selected, WtButtonTone::Standard).clicked()
+                    {
                         studio.push_undo(profile);
                         let sr = hit_map_to_snap_rects(hit_map);
                         if let Some(gid) = profile.group_nodes(
@@ -5768,7 +5961,8 @@ fn render_context_menu(
                         }
                         studio.context_menu = None;
                     }
-                    if is_group && wt_small_button(ui, "Ungroup", WtButtonTone::Standard).clicked()
+                    if is_group
+                        && wt_small_button(ui, st.ungroup_btn, WtButtonTone::Standard).clicked()
                     {
                         studio.push_undo(profile);
                         let sr = hit_map_to_snap_rects(hit_map);
@@ -5776,7 +5970,7 @@ fn render_context_menu(
                         studio.dirty_workspace = true;
                         studio.context_menu = None;
                     }
-                    if wt_small_button(ui, "Duplicate", WtButtonTone::Standard).clicked() {
+                    if wt_small_button(ui, st.ctx_duplicate, WtButtonTone::Standard).clicked() {
                         studio.push_undo(profile);
                         if let Some(nid) = profile.duplicate_node_recursive(&node_id, [14.0, 14.0])
                         {
@@ -5785,14 +5979,14 @@ fn render_context_menu(
                         }
                         studio.context_menu = None;
                     }
-                    if wt_small_button(ui, "Copy Style", WtButtonTone::Standard).clicked() {
+                    if wt_small_button(ui, st.copy_style, WtButtonTone::Standard).clicked() {
                         if let Some(n) = profile.node(&node_id) {
                             studio.clipboard_style = Some(n.style.clone());
                         }
                         studio.context_menu = None;
                     }
                     if let Some(clip) = studio.clipboard_style.clone()
-                        && wt_small_button(ui, "Paste Style", WtButtonTone::Standard).clicked()
+                        && wt_small_button(ui, st.paste_style, WtButtonTone::Standard).clicked()
                     {
                         studio.push_undo(profile);
                         if let Some(n) = profile.node_mut(&node_id) {
@@ -5801,7 +5995,7 @@ fn render_context_menu(
                         }
                         studio.context_menu = None;
                     }
-                    if wt_small_button(ui, "Bring Front", WtButtonTone::Standard).clicked() {
+                    if wt_small_button(ui, st.ctx_bring_front, WtButtonTone::Standard).clicked() {
                         studio.push_undo(profile);
                         let max_z = profile.nodes.iter().map(|n| n.z_index).max().unwrap_or(0);
                         if let Some(n) = profile.node_mut(&node_id) {
@@ -5810,7 +6004,7 @@ fn render_context_menu(
                         }
                         studio.context_menu = None;
                     }
-                    if wt_small_button(ui, "Send Back", WtButtonTone::Standard).clicked() {
+                    if wt_small_button(ui, st.ctx_send_back, WtButtonTone::Standard).clicked() {
                         studio.push_undo(profile);
                         let min_z = profile.nodes.iter().map(|n| n.z_index).min().unwrap_or(0);
                         if let Some(n) = profile.node_mut(&node_id) {
@@ -5819,7 +6013,7 @@ fn render_context_menu(
                         }
                         studio.context_menu = None;
                     }
-                    if wt_small_button(ui, "Delete", WtButtonTone::GhostDanger).clicked() {
+                    if wt_small_button(ui, cmn.delete, WtButtonTone::GhostDanger).clicked() {
                         studio.push_undo(profile);
                         profile.delete_node_recursive(&node_id);
                         studio.selected_ids.retain(|s| s != &node_id);
@@ -5835,8 +6029,10 @@ fn render_json_modal(
     ctx: &egui::Context,
     screen: Rect,
     workspace: &mut HudWorkspace,
+    lang: UiLanguage,
     studio: &mut HudStudioState,
 ) -> Rect {
+    let st = &lang.text().studio;
     let modal_sz = Vec2::new(
         560.0_f32.min(screen.width() - 40.0),
         420.0_f32.min(screen.height() - 60.0),
@@ -5859,11 +6055,7 @@ fn render_json_modal(
                     ui.spacing_mut().item_spacing.y = 8.0;
 
                     ui.horizontal(|ui| {
-                        ui.label(rt_accent(
-                            "Profile JSON — Import / Export",
-                            13.0,
-                            COLOR_TEXT_BRIGHT,
-                        ));
+                        ui.label(rt_accent(st.json_modal_title, 13.0, COLOR_TEXT_BRIGHT));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if wt_close_button(ui).clicked() {
                                 studio.json_modal_open = false;
@@ -5882,20 +6074,18 @@ fn render_json_modal(
                             );
                         });
 
-                    if let Some(st) = &studio.json_status {
-                        ui.label(rt_ui(st, 11.0, COLOR_GOLD));
+                    if let Some(status) = &studio.json_status {
+                        ui.label(rt_ui(status, 11.0, COLOR_GOLD));
                     }
 
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                        if wt_small_button(ui, "Copy JSON", WtButtonTone::Standard).clicked() {
+                        if wt_small_button(ui, st.copy_json, WtButtonTone::Standard).clicked() {
                             ctx.copy_text(studio.json_buffer.clone());
-                            studio.json_status = Some("Copied JSON to clipboard.".to_owned());
+                            studio.json_status = Some(st.copied_json_status.to_owned());
                         }
-                        if wt_small_button(ui, "Import as Template", WtButtonTone::PrimaryBlue)
-                            .on_hover_text(
-                                "Save this JSON into your unlimited My Templates library",
-                            )
+                        if wt_small_button(ui, st.import_as_template, WtButtonTone::PrimaryBlue)
+                            .on_hover_text(st.import_as_template_tip)
                             .clicked()
                         {
                             match HudProfile::from_share_json(&studio.json_buffer) {
@@ -5911,7 +6101,7 @@ fn render_json_modal(
                                 }
                             }
                         }
-                        if wt_small_button(ui, "Import as Profile", WtButtonTone::Standard)
+                        if wt_small_button(ui, st.import_as_profile, WtButtonTone::Standard)
                             .clicked()
                         {
                             match HudProfile::from_share_json(&studio.json_buffer) {
@@ -5926,7 +6116,8 @@ fn render_json_modal(
                                 }
                             }
                         }
-                        if wt_small_button(ui, "Replace Active", WtButtonTone::Standard).clicked() {
+                        if wt_small_button(ui, st.replace_active, WtButtonTone::Standard).clicked()
+                        {
                             match HudProfile::from_share_json(&studio.json_buffer) {
                                 Ok(imported) => {
                                     studio.push_undo(workspace.active_profile());
@@ -6168,10 +6359,11 @@ fn sample_scout_view() -> OverlayScoutView {
     }
 }
 
-fn sample_allies() -> Vec<AllyStatus> {
+fn sample_allies(lang: UiLanguage) -> Vec<AllyStatus> {
+    let st = &lang.text().studio;
     vec![
         AllyStatus {
-            display_name: "Pilot".to_owned(),
+            display_name: st.preview_pilot.to_owned(),
             wt_user_id: Some("1001".to_owned()),
             in_battle: true,
             is_squadmate: true,
@@ -6251,7 +6443,8 @@ fn sample_allies() -> Vec<AllyStatus> {
     ]
 }
 
-fn sample_tactical_advice() -> TacticalAdviceView {
+fn sample_tactical_advice(lang: UiLanguage) -> TacticalAdviceView {
+    let st = &lang.text().studio;
     TacticalAdviceView {
         match_key: Some("preview".to_owned()),
         gate: TacticalGate::C,
@@ -6263,8 +6456,8 @@ fn sample_tactical_advice() -> TacticalAdviceView {
             gate: TacticalGate::C,
             severity: TacticalSeverity::Action,
             trigger: "enemy_cas".to_owned(),
-            title: "Release SPAA reserve — enemy F-15E AGM confirmed".to_owned(),
-            detail: "Keep Pantsir radar in TWS sector NW; cover B cap push.".to_owned(),
+            title: st.preview_rec_title.to_owned(),
+            detail: st.preview_rec_detail.to_owned(),
             same_nation_slotted_only: true,
             runway_takeoff_note: false,
             expires_at_ms: 0,
@@ -6273,8 +6466,8 @@ fn sample_tactical_advice() -> TacticalAdviceView {
             id: "c1".to_owned(),
             kind: "cap_contest".to_owned(),
             severity: TacticalSeverity::Critical,
-            title: "POINT B CONTESTED — ENEMY PUSH".to_owned(),
-            detail: "2 ground units spotted near D5.".to_owned(),
+            title: st.preview_callout_title.to_owned(),
+            detail: st.preview_callout_detail.to_owned(),
             created_at_ms: 0,
             expires_at_ms: 0,
         }],
@@ -6282,7 +6475,8 @@ fn sample_tactical_advice() -> TacticalAdviceView {
     }
 }
 
-fn sample_hangar_checklist() -> HangarChecklistView {
+fn sample_hangar_checklist(lang: UiLanguage) -> HangarChecklistView {
+    let st = &lang.text().studio;
     HangarChecklistView {
         max_br: Some(12.7),
         ready: true,
@@ -6291,7 +6485,7 @@ fn sample_hangar_checklist() -> HangarChecklistView {
             severity: TacticalSeverity::Action,
             code: "ordnance".to_owned(),
             vehicle_id: Some("su_30sm".to_owned()),
-            message: "Verify Kh-38MT preset before queue".to_owned(),
+            message: st.preview_checklist_issue.to_owned(),
         }],
         air_loadout_roles: vec![AirLoadoutRoleView {
             vehicle_id: "Su-30SM".to_owned(),
@@ -6305,7 +6499,7 @@ fn sample_hangar_checklist() -> HangarChecklistView {
         }),
         clanmates_online: vec![
             ClanmateRadarEntry {
-                nick: "Pilot".to_owned(),
+                nick: st.preview_pilot.to_owned(),
                 status: "hangar".to_owned(),
                 source: "overlay".to_owned(),
             },
@@ -6318,7 +6512,8 @@ fn sample_hangar_checklist() -> HangarChecklistView {
     }
 }
 
-fn sample_setup_hints() -> OverlaySetupHintsView {
+fn sample_setup_hints(lang: UiLanguage) -> OverlaySetupHintsView {
+    let st = &lang.text().studio;
     OverlaySetupHintsView {
         decision_id: Some("dec-1".to_owned()),
         mode: "PSR MAX".to_owned(),
@@ -6328,7 +6523,7 @@ fn sample_setup_hints() -> OverlaySetupHintsView {
         seats: vec![
             OverlaySetupHintSeat {
                 wt_user_id: Some("1001".to_owned()),
-                nick: "Pilot".to_owned(),
+                nick: st.preview_pilot.to_owned(),
                 role: "CAP".to_owned(),
                 vehicle_id: Some("su_30sm".to_owned()),
                 vehicle_name: "Su-30SM".to_owned(),
@@ -6346,9 +6541,9 @@ fn sample_setup_hints() -> OverlaySetupHintsView {
             },
         ],
         reslot_hints: Vec::new(),
-        playbook_gate_b: Some("2 CAP high NW, 4 MBT split A/B".to_owned()),
-        playbook_gate_c: Some("Hold Pantsir reserve until first enemy air".to_owned()),
-        nash_mix_summary: Some("60% air-heavy / 40% ground rush".to_owned()),
+        playbook_gate_b: Some(st.preview_gate_b.to_owned()),
+        playbook_gate_c: Some(st.preview_gate_c.to_owned()),
+        nash_mix_summary: Some(st.preview_nash_mix.to_owned()),
         updated_at_ms: 0,
     }
 }

@@ -50,6 +50,12 @@ RAM, <1% CPU):
   a zero-GTK Linux system tray (`StatusNotifierItem`), supports global
   `Alt+Shift+Q` quit, and offers `--settings`, `--toggle`, `--quit`, and
   `--quit-all` CLI flags.
+- **Multi-language UI (English & Russian, extensible i18n):** instant runtime
+  language switching under `Alt+O -> General -> Interface` (`Auto` OS locale
+  detection, `English`, `Русский`) or via `--lang en|ru|auto`, decoupled from
+  War Thunder's local kill-feed parser locale (`[war_thunder].locale`), with
+  offline Cyrillic font fallback, localized Linux tray & Wayland shortcuts, and
+  HTTP `Accept-Language` negotiation for companion servers.
 - **Signed automatic updates:** checks GitHub Releases on startup and
   periodically (default every 15 minutes), verifies Ed25519 + SHA-256,
   never restarts mid-battle, and automatically relaunches into the new version.

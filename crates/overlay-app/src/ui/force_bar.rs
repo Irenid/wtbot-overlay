@@ -5,6 +5,7 @@
 
 use egui::{Color32, Rect, Vec2};
 use overlay_core::config::ClientConfig;
+use overlay_core::i18n::UiLanguage;
 use overlay_core::permissions::Capability;
 use overlay_core::protocol::{EnemyLiveStatus, TacticalGate, VehicleClass, ZoneOwner};
 use overlay_core::state::AppSnapshot;
@@ -19,10 +20,12 @@ use super::wt_widgets::{
 };
 
 /// Renders the live force-bar contents inside any container (frameless overlay strip or windowed bar).
-pub(crate) fn render_force_bar_contents(ui: &mut egui::Ui, snap: &AppSnapshot) {
+pub(crate) fn render_force_bar_contents(ui: &mut egui::Ui, snap: &AppSnapshot, lang: UiLanguage) {
     let perms = snap.permissions();
     let bs = snap.battle_state.as_ref();
     let advice = snap.tactical_advice.as_ref();
+    let cmn = &lang.text().common;
+    let fb = &lang.text().force_bar;
 
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
@@ -32,13 +35,18 @@ pub(crate) fn render_force_bar_contents(ui: &mut egui::Ui, snap: &AppSnapshot) {
             ui.spacing_mut().item_spacing.x = 7.0;
 
             if let Some(adv) = advice {
-                let (gate_lbl, gate_col) = match adv.gate {
-                    TacticalGate::A => ("Gate A", COLOR_MUTED),
-                    TacticalGate::B => ("Gate B", COLOR_ACCENT),
-                    TacticalGate::C => ("Gate C", COLOR_GOLD),
-                    TacticalGate::D => ("Gate D", COLOR_OK),
+                let (gate_letter, gate_col) = match adv.gate {
+                    TacticalGate::A => ("A", COLOR_MUTED),
+                    TacticalGate::B => ("B", COLOR_ACCENT),
+                    TacticalGate::C => ("C", COLOR_GOLD),
+                    TacticalGate::D => ("D", COLOR_OK),
                 };
-                wt_hud_label(ui, gate_lbl, font_accent(12.0), gate_col);
+                wt_hud_label(
+                    ui,
+                    &format!("{} {gate_letter}", cmn.gate),
+                    font_accent(12.0),
+                    gate_col,
+                );
             }
 
             if let Some(bs) = bs {
@@ -52,14 +60,14 @@ pub(crate) fn render_force_bar_contents(ui: &mut egui::Ui, snap: &AppSnapshot) {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         wt_hud_label(
                             ui,
-                            &format!("{}A", a.alive_count),
+                            &format!("{}{}", a.alive_count, fb.ally_short),
                             font_accent(13.0),
                             COLOR_FRIENDLY,
                         );
                         if a.unspawned_count > 0 {
                             wt_hud_label(
                                 ui,
-                                &format!("+{}R", a.unspawned_count),
+                                &format!("+{}{}", a.unspawned_count, fb.reserve_short),
                                 font_body(12.0),
                                 COLOR_ACCENT,
                             );
@@ -163,14 +171,24 @@ pub(crate) fn render_force_bar_contents(ui: &mut egui::Ui, snap: &AppSnapshot) {
 
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
-                        wt_hud_label(ui, &format!("{alive}E"), font_accent(13.0), COLOR_ENEMY);
+                        wt_hud_label(
+                            ui,
+                            &format!("{alive}{}", fb.enemy_short),
+                            font_accent(13.0),
+                            COLOR_ENEMY,
+                        );
                         if dead > 0 {
-                            wt_hud_label(ui, &format!("{dead} KIA"), font_body(12.0), COLOR_MUTED);
+                            wt_hud_label(
+                                ui,
+                                &format!("{dead} {}", cmn.kia),
+                                font_body(12.0),
+                                COLOR_MUTED,
+                            );
                         }
                         if crit > 0 {
                             wt_hud_label(
                                 ui,
-                                &format!("{crit} CRIT"),
+                                &format!("{crit} {}", cmn.crit),
                                 font_accent(12.0),
                                 COLOR_DANGER,
                             );
@@ -179,19 +197,39 @@ pub(crate) fn render_force_bar_contents(ui: &mut egui::Ui, snap: &AppSnapshot) {
                 }
 
                 if bs.wants_flags_refresh && perms.contains(Capability::SubmitScoutImage) {
-                    wt_hud_label(ui, "TAB", font_accent(11.5), COLOR_GOLD);
+                    wt_hud_label(ui, cmn.tab, font_accent(11.5), COLOR_GOLD);
                 }
             } else if snap.edit_mode {
-                wt_hud_label(ui, "Gate B", font_accent(12.0), COLOR_ACCENT);
-                wt_hud_label(ui, "7A", font_accent(13.0), COLOR_FRIENDLY);
-                wt_hud_label(ui, "+1R", font_body(12.0), COLOR_ACCENT);
+                wt_hud_label(
+                    ui,
+                    &format!("{} B", cmn.gate),
+                    font_accent(12.0),
+                    COLOR_ACCENT,
+                );
+                wt_hud_label(
+                    ui,
+                    &format!("7{}", fb.ally_short),
+                    font_accent(13.0),
+                    COLOR_FRIENDLY,
+                );
+                wt_hud_label(
+                    ui,
+                    &format!("+1{}", fb.reserve_short),
+                    font_body(12.0),
+                    COLOR_ACCENT,
+                );
                 paint_opposing_ticket_bar(ui, 108.0, 4.5, 0.85, 0.72);
                 wt_hud_label(ui, "4:18", font_accent(13.5), COLOR_TEXT_BRIGHT);
-                wt_hud_label(ui, "6E", font_accent(13.0), COLOR_ENEMY);
+                wt_hud_label(
+                    ui,
+                    &format!("6{}", fb.enemy_short),
+                    font_accent(13.0),
+                    COLOR_ENEMY,
+                );
             }
 
             if snap.audio_muted {
-                wt_hud_label(ui, "MUTED", font_accent(11.5), COLOR_DANGER);
+                wt_hud_label(ui, cmn.muted, font_accent(11.5), COLOR_DANGER);
             }
         });
 
@@ -236,6 +274,7 @@ pub(crate) fn render_force_bar(
     ctx: &egui::Context,
     snap: &AppSnapshot,
     config: &ClientConfig,
+    lang: UiLanguage,
     reset_pos: bool,
 ) -> Option<egui::Rect> {
     if !config.squadron.show_force_bar {
@@ -261,7 +300,7 @@ pub(crate) fn render_force_bar(
                     .fill(Color32::TRANSPARENT)
                     .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
-                        render_force_bar_contents(ui, snap);
+                        render_force_bar_contents(ui, snap, lang);
                     });
             });
             let rect = resp.response.rect;
@@ -269,7 +308,7 @@ pub(crate) fn render_force_bar(
                 ui.painter(),
                 Rect::from_min_max(rect.min, rect.max + Vec2::ZERO),
                 true,
-                Some("Force Bar"),
+                Some(lang.text().force_bar.edit_handle),
             );
         } else {
             // Live battle: 100% frameless, borderless outlined HUD cluster
@@ -277,7 +316,7 @@ pub(crate) fn render_force_bar(
                 .fill(Color32::TRANSPARENT)
                 .inner_margin(egui::Margin::symmetric(4, 2))
                 .show(ui, |ui| {
-                    render_force_bar_contents(ui, snap);
+                    render_force_bar_contents(ui, snap, lang);
                 });
         }
     });

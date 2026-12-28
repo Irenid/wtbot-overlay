@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
 use overlay_core::config::ClientConfig;
+use overlay_core::i18n::UiLanguage;
 use overlay_core::permissions::Capability;
 use overlay_core::protocol::{
     EnemyLiveStatus, EnemySquadronInfo, OverlayEnemyLiveView, OverlayScoutView, ScoutState,
@@ -100,8 +101,11 @@ fn render_live_battle_scout_view(
     snap: &AppSnapshot,
     config: &ClientConfig,
     view: &OverlayScoutView,
+    lang: UiLanguage,
 ) {
     let perms = snap.permissions();
+    let cmn = &lang.text().common;
+    let sc = &lang.text().scout;
     let live_by_uid: HashMap<&str, &OverlayEnemyLiveView> = snap
         .battle_state
         .as_ref()
@@ -114,7 +118,7 @@ fn render_live_battle_scout_view(
         let sq_lbl = if let Some(sq) = &view.enemy_squadron {
             format_enemy_squadron_title(sq, snap.wt_fonts_loaded)
         } else {
-            "Enemy".to_owned()
+            sc.enemy.to_owned()
         };
         wt_hud_label(ui, &sq_lbl, font_accent(13.0), COLOR_ENEMY);
         if let Some(br) = view.br_cap {
@@ -182,7 +186,7 @@ fn render_live_battle_scout_view(
         if (snap.wants_flags_refresh || view.wants_flags_refresh)
             && perms.contains(Capability::SubmitScoutImage)
         {
-            wt_hud_label(ui, "TAB", font_accent(11.5), COLOR_GOLD);
+            wt_hud_label(ui, cmn.tab, font_accent(11.5), COLOR_GOLD);
         }
     });
 
@@ -309,13 +313,13 @@ fn render_live_battle_scout_view(
                 if let Some(l) = live {
                     if matches!(l.status, EnemyLiveStatus::Crit) {
                         let lbl = l.crit_elapsed_sec.map_or_else(
-                            || "CRIT".to_owned(),
-                            |s| format!("CRIT {}", format_duration_mmss(s)),
+                            || cmn.crit.to_owned(),
+                            |s| format!("{} {}", cmn.crit, format_duration_mmss(s)),
                         );
                         wt_hud_label(ui, &lbl, font_accent(11.0), COLOR_DANGER);
                     }
                     if l.ground_only && player.confirmed_vehicle.is_none() && !dimmed {
-                        wt_hud_label(ui, "GND", font_accent(10.5), COLOR_ACCENT);
+                        wt_hud_label(ui, sc.gnd_tag, font_accent(10.5), COLOR_ACCENT);
                     }
                     if let Some(kd) = format_enemy_kd(l) {
                         let kd_col = if dimmed {
@@ -330,7 +334,7 @@ fn render_live_battle_scout_view(
                     if l.captures > 0 && !dimmed {
                         wt_hud_label(
                             ui,
-                            &format!("C{}", l.captures),
+                            &format!("{}{}", sc.cap_prefix, l.captures),
                             font_accent(10.5),
                             COLOR_GOLD,
                         );
@@ -374,7 +378,7 @@ fn render_live_battle_scout_view(
             let air = pos
                 .air_approach
                 .as_deref()
-                .map_or_else(String::new, |a| format!("  |  Air: {a}"));
+                .map_or_else(String::new, |a| format!("  |  {}: {a}", cmn.air));
             wt_hud_label(
                 ui,
                 &format!("{}  {sectors}{air}", pos.side),
@@ -390,9 +394,12 @@ pub(crate) fn render_scout_panel_contents(
     ui: &mut egui::Ui,
     snap: &AppSnapshot,
     config: &ClientConfig,
+    lang: UiLanguage,
 ) {
     let perms = snap.permissions();
     let opacity = config.overlay.opacity;
+    let cmn = &lang.text().common;
+    let sc = &lang.text().scout;
     let live_by_uid: HashMap<&str, &OverlayEnemyLiveView> = snap
         .battle_state
         .as_ref()
@@ -401,12 +408,12 @@ pub(crate) fn render_scout_panel_contents(
 
     match &snap.scout_view {
         None => {
-            wt_panel_header(ui, "Enemy Intel", opacity, |ui| {
+            wt_panel_header(ui, sc.enemy_intel, opacity, |ui| {
                 if snap.member.is_some() {
                     let badge = match snap.scout_state {
-                        ScoutState::Needed => "Awaiting Tab",
-                        ScoutState::Processing => "Analyzing",
-                        ScoutState::Ready => "Syncing",
+                        ScoutState::Needed => sc.awaiting_tab,
+                        ScoutState::Processing => sc.analyzing,
+                        ScoutState::Ready => sc.syncing,
                     };
                     ui.label(rt_body(badge, 11.5, COLOR_GOLD));
                 }
@@ -416,21 +423,21 @@ pub(crate) fn render_scout_panel_contents(
                 .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     let status_text = if snap.member.is_none() {
-                        "Connecting to squadron scouting server...".to_owned()
+                        sc.connecting_server.to_owned()
                     } else {
                         match snap.scout_state {
                             ScoutState::Needed => {
                                 if perms.contains(Capability::SubmitScoutImage) {
-                                    "Hold Tab (or press F9) to capture enemy scoreboard".to_owned()
+                                    sc.hold_tab_capture.to_owned()
                                 } else {
-                                    "Waiting for teammate Tab scoreboard capture...".to_owned()
+                                    sc.waiting_teammate_tab.to_owned()
                                 }
                             }
                             ScoutState::Processing => match &snap.scout_submitted_by {
-                                Some(who) => format!("Analyzing scoreboard ({who})..."),
-                                None => "Analyzing scoreboard & vehicle forecast...".to_owned(),
+                                Some(who) => format!("{} ({who})...", sc.analyzing_by_prefix),
+                                None => sc.analyzing_forecast.to_owned(),
                             },
-                            ScoutState::Ready => "Awaiting forecast payload...".to_owned(),
+                            ScoutState::Ready => sc.awaiting_payload.to_owned(),
                         }
                     };
                     let color = if snap.member.is_none() {
@@ -445,7 +452,7 @@ pub(crate) fn render_scout_panel_contents(
             let header_title = if let Some(sq) = &view.enemy_squadron {
                 format_enemy_squadron_title(sq, snap.wt_fonts_loaded)
             } else {
-                "Enemy Squadron".to_owned()
+                sc.enemy_squadron.to_owned()
             };
             wt_panel_header(ui, &header_title, opacity, |ui| {
                 if !live_by_uid.is_empty() {
@@ -464,20 +471,28 @@ pub(crate) fn render_scout_panel_contents(
                 if (snap.wants_flags_refresh || view.wants_flags_refresh)
                     && perms.contains(Capability::SubmitScoutImage)
                 {
-                    wt_micro_tag(ui, "Tab: Flags", COLOR_GOLD);
+                    wt_micro_tag(ui, sc.tab_flags_tag, COLOR_GOLD);
                 }
                 if view.stat_shark_pending {
-                    wt_micro_tag(ui, "Sync", COLOR_ACCENT);
+                    wt_micro_tag(ui, sc.sync_tag, COLOR_ACCENT);
                 }
                 if view.unread_count > 0 {
-                    wt_micro_tag(ui, &format!("{} Unread", view.unread_count), COLOR_WARN);
+                    wt_micro_tag(
+                        ui,
+                        &format!("{} {}", view.unread_count, sc.unread_suffix),
+                        COLOR_WARN,
+                    );
                 }
                 ui.label(rt_micro(format!("r{}", view.revision), 10.5, COLOR_DIM));
                 if let Some(map) = &view.map_level {
                     ui.label(rt_body(map, 12.0, COLOR_LABEL));
                 }
                 if let Some(br) = view.br_cap {
-                    ui.label(rt_accent(format!("BR {br:.1}"), 12.0, COLOR_GOLD));
+                    ui.label(rt_accent(
+                        format!("{} {br:.1}", cmn.units.br),
+                        12.0,
+                        COLOR_GOLD,
+                    ));
                 }
             });
 
@@ -539,8 +554,8 @@ pub(crate) fn render_scout_panel_contents(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.add_space(18.0);
-                    wt_left_cell(ui, 174.0, 15.0, rt_body("Player", 11.5, COLOR_LABEL));
-                    ui.label(rt_body("Vehicle / Forecast", 11.5, COLOR_LABEL));
+                    wt_left_cell(ui, 174.0, 15.0, rt_body(sc.col_player, 11.5, COLOR_LABEL));
+                    ui.label(rt_body(sc.col_vehicle_forecast, 11.5, COLOR_LABEL));
                 });
             });
 
@@ -652,10 +667,11 @@ pub(crate) fn render_scout_panel_contents(
                                             match l.status {
                                                 EnemyLiveStatus::Crit => {
                                                     let lbl = l.crit_elapsed_sec.map_or_else(
-                                                        || "CRIT".to_owned(),
+                                                        || cmn.crit.to_owned(),
                                                         |s| {
                                                             format!(
-                                                                "CRIT {}",
+                                                                "{} {}",
+                                                                cmn.crit,
                                                                 format_duration_mmss(s)
                                                             )
                                                         },
@@ -663,7 +679,7 @@ pub(crate) fn render_scout_panel_contents(
                                                     wt_micro_tag(ui, &lbl, COLOR_DANGER);
                                                 }
                                                 EnemyLiveStatus::Disconnected => {
-                                                    wt_micro_tag(ui, "DC", COLOR_DIM);
+                                                    wt_micro_tag(ui, sc.dc_tag, COLOR_DIM);
                                                 }
                                                 _ => {}
                                             }
@@ -671,7 +687,7 @@ pub(crate) fn render_scout_panel_contents(
                                                 && player.confirmed_vehicle.is_none()
                                                 && !dimmed
                                             {
-                                                wt_micro_tag(ui, "GND", COLOR_ACCENT);
+                                                wt_micro_tag(ui, sc.gnd_tag, COLOR_ACCENT);
                                             }
                                             if let Some(kd) = format_enemy_kd(l) {
                                                 ui.label(rt_micro(
@@ -683,7 +699,7 @@ pub(crate) fn render_scout_panel_contents(
                                             if l.captures > 0 && !dimmed {
                                                 wt_micro_tag(
                                                     ui,
-                                                    &format!("C{}", l.captures),
+                                                    &format!("{}{}", sc.cap_prefix, l.captures),
                                                     COLOR_GOLD,
                                                 );
                                             }
@@ -745,7 +761,7 @@ pub(crate) fn render_scout_panel_contents(
                                         ui,
                                         76.0,
                                         16.0,
-                                        rt_micro("no history", 11.0, COLOR_DIM),
+                                        rt_micro(sc.no_history, 11.0, COLOR_DIM),
                                     );
                                 }
 
@@ -814,10 +830,10 @@ pub(crate) fn render_scout_panel_contents(
                             let air = pos
                                 .air_approach
                                 .as_deref()
-                                .map_or_else(String::new, |a| format!("  |  Air: {a}"));
+                                .map_or_else(String::new, |a| format!("  |  {}: {a}", cmn.air));
                             ui.add(
                                 egui::Label::new(rt_micro(
-                                    format!("Side {}  {sectors}{air}", pos.side),
+                                    format!("{} {}  {sectors}{air}", sc.side_prefix, pos.side),
                                     11.0,
                                     COLOR_MUTED,
                                 ))
@@ -845,6 +861,7 @@ pub(crate) fn render_scout_panel(
     ctx: &egui::Context,
     snap: &AppSnapshot,
     config: &ClientConfig,
+    lang: UiLanguage,
     reset_pos: bool,
 ) -> Option<egui::Rect> {
     if !config.squadron.show_scout_panel {
@@ -872,6 +889,10 @@ pub(crate) fn render_scout_panel(
         area_builder = area_builder.current_pos(config.overlay.scout_pos);
     }
 
+    let cmn = &lang.text().common;
+    let sc = &lang.text().scout;
+    let conf_sample = format!("{} · 1/0", sc.conf_short);
+
     let area = area_builder.show(ctx, |ui| {
         if snap.edit_mode {
             let frame_resp = hud_frame(config.overlay.opacity).show(ui, |ui| {
@@ -882,7 +903,7 @@ pub(crate) fn render_scout_panel(
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         if let Some(view) = &snap.scout_view {
-                            render_live_battle_scout_view(ui, snap, config, view);
+                            render_live_battle_scout_view(ui, snap, config, view, lang);
                         } else {
                             // Realistic Layout Editor sample enemy forecast
                             ui.vertical(|ui| {
@@ -891,7 +912,7 @@ pub(crate) fn render_scout_panel(
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     wt_hud_label(ui, "[NASHI] #7", font_accent(13.0), COLOR_ENEMY);
                                     wt_hud_label(ui, "12.7", font_accent(12.0), COLOR_GOLD);
-                                    wt_hud_label(ui, "PREVIEW", font_body(10.0), COLOR_MUTED);
+                                    wt_hud_label(ui, cmn.preview, font_body(10.0), COLOR_MUTED);
                                 });
                                 paint_setup_ratio_bar(ui, 3.0, 1.2, 3.8, 220.0);
                                 ui.add_space(2.0);
@@ -901,7 +922,7 @@ pub(crate) fn render_scout_panel(
                                         "Valkyrie_Ace",
                                         "F-15E",
                                         COLOR_OK,
-                                        "CONF · 1/0",
+                                        conf_sample.as_str(),
                                         "B2",
                                     ),
                                     (
@@ -955,7 +976,7 @@ pub(crate) fn render_scout_panel(
                 ui.painter(),
                 frame_resp.response.rect,
                 true,
-                Some("Enemy Intel"),
+                Some(sc.enemy_intel),
             );
         } else if let Some(view) = &snap.scout_view {
             egui::Frame::new()
@@ -964,14 +985,14 @@ pub(crate) fn render_scout_panel(
                 .inner_margin(egui::Margin::symmetric(7, 5))
                 .show(ui, |ui| {
                     ui.set_max_width(540.0);
-                    render_live_battle_scout_view(ui, snap, config, view);
+                    render_live_battle_scout_view(ui, snap, config, view, lang);
                 });
         } else {
             let hint = match snap.scout_state {
                 ScoutState::Needed if perms.contains(Capability::SubmitScoutImage) => {
-                    "Hold Tab / F9 — scout enemy team"
+                    sc.hold_tab_hint_compact
                 }
-                ScoutState::Processing => "Analyzing scoreboard...",
+                ScoutState::Processing => sc.analyzing_compact,
                 _ => "",
             };
             if !hint.is_empty() {

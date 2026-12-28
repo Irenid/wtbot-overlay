@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use overlay_core::config::ConfigStore;
+use overlay_core::i18n::UiLanguage;
 use overlay_core::permissions::Capability;
 use overlay_core::protocol::ScoutState;
 use overlay_core::state::StateStore;
@@ -37,6 +38,7 @@ struct WindowedHostApp {
     window: Option<Arc<Window>>,
     modifiers: winit::keyboard::ModifiersState,
     next_egui_repaint: Option<Instant>,
+    last_title_lang: Option<UiLanguage>,
     init_error: Option<String>,
 }
 
@@ -45,8 +47,13 @@ impl ApplicationHandler for WindowedHostApp {
         if self.window.is_some() {
             return;
         }
+        let initial_lang = self
+            .config_store
+            .load()
+            .effective_language(self.store.load().system_language);
+        self.last_title_lang = Some(initial_lang);
         let attrs = WindowAttributes::default()
-            .with_title("wtbot-overlay — Tactical Companion")
+            .with_title(initial_lang.text().windowed.window_title)
             .with_decorations(true)
             .with_transparent(false)
             .with_inner_size(LogicalSize::new(1240.0_f64, 780.0_f64))
@@ -149,6 +156,10 @@ impl ApplicationHandler for WindowedHostApp {
             }
             WindowEvent::RedrawRequested => {
                 let snap = self.store.load();
+                let current_lang = self
+                    .config_store
+                    .load()
+                    .effective_language(snap.system_language);
                 let (Some(win), Some(renderer), Some(egui_state)) = (
                     self.window.as_ref(),
                     self.renderer.as_mut(),
@@ -156,6 +167,10 @@ impl ApplicationHandler for WindowedHostApp {
                 ) else {
                     return;
                 };
+                if self.last_title_lang != Some(current_lang) {
+                    win.set_title(current_lang.text().windowed.window_title);
+                    self.last_title_lang = Some(current_lang);
+                }
                 let raw_input = egui_state.take_egui_input(win);
                 #[allow(clippy::cast_possible_truncation)]
                 let ppp = win.scale_factor() as f32;
@@ -257,6 +272,7 @@ pub(crate) fn run_windowed_host(
         egui_winit: None,
         modifiers: winit::keyboard::ModifiersState::empty(),
         next_egui_repaint: None,
+        last_title_lang: None,
         init_error: None,
     };
     event_loop

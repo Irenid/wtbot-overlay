@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use egui::{Color32, CornerRadius, Pos2, Rect};
 use overlay_core::config::ClientConfig;
+use overlay_core::i18n::UiLanguage;
 use overlay_core::permissions::Capability;
 use overlay_core::state::AppSnapshot;
 
@@ -99,6 +100,7 @@ fn render_wt_toast_card(
 pub(crate) fn render_tactical_toast_contents(
     ui: &mut egui::Ui,
     snap: &AppSnapshot,
+    lang: UiLanguage,
     opacity: f32,
     keep_ping_visible: bool,
 ) -> bool {
@@ -106,6 +108,8 @@ pub(crate) fn render_tactical_toast_contents(
     let now_ms = now_unix_ms();
     let mut rendered_any = false;
     let mut next_expiry_ms: Option<u64> = None;
+    let cmn = &lang.text().common;
+    let tt = &lang.text().toasts;
 
     let mut track_expiry = |exp_ms: u64| {
         if now_ms > 0 && exp_ms > now_ms {
@@ -138,7 +142,7 @@ pub(crate) fn render_tactical_toast_contents(
                 .note
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
-                .map_or_else(|| format!("{:?}", ping.action), str::to_owned);
+                .unwrap_or_else(|| lang.commander_action_label(ping.action));
             ui.add(egui::Label::new(rt_body(note, 12.0, COLOR_TEXT)).wrap());
         });
     }
@@ -176,7 +180,7 @@ pub(crate) fn render_tactical_toast_contents(
             let ttl = ttl_fraction(0, rec.expires_at_ms, now_ms);
             render_wt_toast_card(ui, opacity, col, ttl, |ui| {
                 ui.label(rt_accent(
-                    format!("Gate {:?} · {}", rec.gate, rec.title),
+                    format!("{} {:?} · {}", cmn.gate, rec.gate, rec.title),
                     12.5,
                     COLOR_TEXT_BRIGHT,
                 ));
@@ -196,19 +200,11 @@ pub(crate) fn render_tactical_toast_contents(
         let resp = hud_frame(opacity).show(ui, |ui| {
             ui.set_min_width(252.0);
             render_wt_toast_card(ui, opacity.max(0.55), COLOR_GOLD, Some(0.68), |ui| {
-                ui.label(rt_accent(
-                    "Gate C · Release SPAA reserve",
-                    12.0,
-                    COLOR_TEXT_BRIGHT,
-                ));
-                ui.label(rt_body(
-                    "Enemy F-15E AGM confirmed — sector NW",
-                    11.5,
-                    COLOR_TEXT,
-                ));
+                ui.label(rt_accent(tt.sample_title, 12.0, COLOR_TEXT_BRIGHT));
+                ui.label(rt_body(tt.sample_detail, 11.5, COLOR_TEXT));
             });
         });
-        paint_panel_chrome(ui.painter(), resp.response.rect, true, Some("Callouts"));
+        paint_panel_chrome(ui.painter(), resp.response.rect, true, Some(tt.edit_handle));
         return true;
     }
 
@@ -221,6 +217,7 @@ pub(crate) fn render_tactical_toasts(
     ctx: &egui::Context,
     snap: &AppSnapshot,
     config: &ClientConfig,
+    lang: UiLanguage,
     reset_pos: bool,
 ) -> Option<egui::Rect> {
     if !config.squadron.show_tactical_toasts {
@@ -259,14 +256,14 @@ pub(crate) fn render_tactical_toasts(
         ui.set_max_width(330.0);
         let stack_resp = ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
-            render_tactical_toast_contents(ui, snap, config.overlay.opacity, false);
+            render_tactical_toast_contents(ui, snap, lang, config.overlay.opacity, false);
         });
         if snap.edit_mode && has_active_cards {
             paint_panel_chrome(
                 ui.painter(),
                 stack_resp.response.rect.expand(2.0),
                 true,
-                Some("Callouts"),
+                Some(lang.text().toasts.edit_handle),
             );
         }
     });

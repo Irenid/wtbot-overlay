@@ -39,6 +39,7 @@ use overlay_core::config::{
     normalize_server_url,
 };
 use overlay_core::hud_schema::HudWorkspace;
+use overlay_core::i18n::{StatusBanner, UiLanguageSetting};
 #[cfg(unix)]
 use overlay_core::permissions::Capability;
 #[cfg(unix)]
@@ -73,6 +74,7 @@ use crate::ui::edit_mode::UiAction;
 #[derive(Debug, Default)]
 struct CliOptions {
     config_path: Option<PathBuf>,
+    language_override: Option<UiLanguageSetting>,
     display_mode_override: Option<DisplayMode>,
     backend_override: Option<OverlayBackend>,
     server_override: Option<String>,
@@ -120,6 +122,15 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliOptions, Strin
             "--settings" => opts.open_settings = true,
             "-h" | "--help" => opts.show_help = true,
             "-V" | "--version" => opts.show_version = true,
+            "--lang" | "--language" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --lang".to_owned())?;
+                opts.language_override =
+                    Some(UiLanguageSetting::parse(&value).ok_or_else(|| {
+                        format!("invalid --lang value: {value} (expected auto, en, or ru)")
+                    })?);
+            }
             "--mode" => {
                 let value = iter
                     .next()
@@ -182,6 +193,7 @@ USAGE:
 
 OPTIONS:
     --config <PATH>      Path to config.toml (default: ~/.config/wtbot-overlay/config.toml)
+    --lang <CODE>        Overlay UI language: auto | en | ru (separate from game /hudmsg locale)
     --mode <MODE>        Display mode: overlay | windowed (2nd monitor / GNOME / commander)
     --windowed           Shorthand for --mode windowed
     --overlay            Shorthand for --mode overlay
@@ -422,7 +434,10 @@ fn spawn_session_tasks(
     let server_url = normalize_server_url(cfg.server_url()?).ok()?;
     let token = cfg.session_token()?.to_owned();
     let is_open_session = token.starts_with("wto_open_");
-    let client = OverlayApiClient::new(&server_url, Some(token)).ok()?;
+    let ui_lang = cfg.effective_language(store.load().system_language);
+    let client = OverlayApiClient::new(&server_url, Some(token))
+        .ok()?
+        .with_language(ui_lang);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (wt_forward_tx, wt_forward_rx) = mpsc::channel(128);
@@ -481,7 +496,8 @@ async fn establish_open_session(
         device_name: device_hostname(),
     };
     let bound_uid = req.wt_user_id.clone();
-    let anon_client = OverlayApiClient::new(&server_url, None)?;
+    let anon_client = OverlayApiClient::new(&server_url, None)?
+        .with_language(cfg.effective_language(snap.system_language));
     let resp = anon_client.open_session(&req).await?;
     let saved = config_store.update(|c| {
         c.server.url.clone_from(&server_url);
@@ -592,10 +608,10 @@ async fn attempt_capture_and_queue(
             }
             if !frame.looks_like_table {
                 store.update(|s| {
-                    s.status_banner = Some(format!(
-                        "Captured {}x{} frame, but scoreboard table was not detected (hold Tab first).",
-                        frame.width, frame.height
-                    ));
+                    s.status_banner = Some(StatusBanner::CapturedNoTable {
+                        width: frame.width,
+                        height: frame.height,
+                    });
                 });
                 return;
             }
@@ -619,32 +635,32 @@ async fn attempt_capture_and_queue(
                     Ok(()) => {
                         if matches!(upload_kind, TabUploadKind::FullScout) {
                             store.update(|s| {
-                                s.status_banner = Some(format!(
-                                    "Uploading {}x{} scoreboard PNG to squadron room...",
-                                    frame.width, frame.height
-                                ));
+                                s.status_banner = Some(StatusBanner::UploadingScoreboard {
+                                    width: frame.width,
+                                    height: frame.height,
+                                });
                             });
                         }
                     }
                     Err(_) => {
                         store.update(|s| {
-                            s.status_banner = Some("Upload queue busy; try again.".to_owned());
+                            s.status_banner = Some(StatusBanner::UploadQueueBusy);
                         });
                     }
                 }
             } else {
                 store.update(|s| {
-                    s.status_banner = Some(format!(
-                        "Scoreboard verified ({}x{} PNG), waiting for server connection...",
-                        frame.width, frame.height
-                    ));
+                    s.status_banner = Some(StatusBanner::ScoreboardVerifiedWaitingServer {
+                        width: frame.width,
+                        height: frame.height,
+                    });
                 });
             }
         }
         Err(err) => {
             if !require_wt_focus {
                 store.update(|s| {
-                    s.status_banner = Some(format!("Capture failed: {err}"));
+                    s.status_banner = Some(StatusBanner::CaptureFailed(err));
                 });
             }
         }
@@ -666,7 +682,7 @@ fn spawn_apply_verified_update(
 ) {
     if store.load().in_battle {
         store.update(|s| {
-            s.status_banner = Some("Wait until hangar to apply update.".to_owned());
+            s.status_banner = Some(StatusBanner::WaitHangarForUpdate);
         });
         on_repaint();
         return;
@@ -674,14 +690,14 @@ fn spawn_apply_verified_update(
     let repo = config_store.load().updater.github_repo.trim().to_owned();
     if repo.is_empty() {
         store.update(|s| {
-            s.status_banner = Some("Updater repository not configured.".to_owned());
+            s.status_banner = Some(StatusBanner::UpdaterRepoMissing);
         });
         on_repaint();
         return;
     }
     let Some(pubkey) = parse_release_pubkey() else {
         store.update(|s| {
-            s.status_banner = Some("Release public key not configured in this build.".to_owned());
+            s.status_banner = Some(StatusBanner::ReleasePubkeyMissing);
         });
         on_repaint();
         return;
@@ -694,7 +710,7 @@ fn spawn_apply_verified_update(
     }
     store.update(|s| {
         s.update_apply_in_progress = true;
-        s.status_banner = Some("Downloading verified update...".to_owned());
+        s.status_banner = Some(StatusBanner::DownloadingUpdate);
     });
     on_repaint();
 
@@ -725,8 +741,7 @@ fn spawn_apply_verified_update(
                                 s.available_update_version = None;
                                 s.available_update_notes = None;
                                 s.update_required = false;
-                                s.status_banner =
-                                    Some(format!("Updated to v{version} — restarting..."));
+                                s.status_banner = Some(StatusBanner::UpdatedRestarting(version));
                             });
                             on_repaint();
                             // Signal main loop to tear down GPU + `.instance`, then relaunch cleanly.
@@ -735,21 +750,21 @@ fn spawn_apply_verified_update(
                         Err(err) => {
                             store.update(|s| {
                                 s.update_apply_in_progress = false;
-                                s.status_banner = Some(format!("Update failed: {err}"));
+                                s.status_banner = Some(StatusBanner::UpdateFailed(err));
                             });
                         }
                     }
                 } else {
                     store.update(|s| {
                         s.update_apply_in_progress = false;
-                        s.status_banner = Some(format!("No release asset for {target}."));
+                        s.status_banner = Some(StatusBanner::NoReleaseAsset(target.to_owned()));
                     });
                 }
             }
             Err(err) => {
                 store.update(|s| {
                     s.update_apply_in_progress = false;
-                    s.status_banner = Some(format!("Manifest verify failed: {err}"));
+                    s.status_banner = Some(StatusBanner::ManifestVerifyFailed(err));
                 });
             }
         }
@@ -774,7 +789,7 @@ async fn check_for_updates_once(
     if repo.is_empty() {
         if manual_feedback {
             store.update(|s| {
-                s.status_banner = Some("Updater repository not configured.".to_owned());
+                s.status_banner = Some(StatusBanner::UpdaterRepoMissing);
             });
             on_repaint();
         }
@@ -783,8 +798,7 @@ async fn check_for_updates_once(
     let Some(pubkey) = parse_release_pubkey() else {
         if manual_feedback {
             store.update(|s| {
-                s.status_banner =
-                    Some("Release public key not configured in this build.".to_owned());
+                s.status_banner = Some(StatusBanner::ReleasePubkeyMissing);
             });
             on_repaint();
         }
@@ -823,7 +837,8 @@ async fn check_for_updates_once(
                             s.update_required = true;
                         }
                         if manual_feedback {
-                            s.status_banner = Some(format!("Update v{target_version} available."));
+                            s.status_banner =
+                                Some(StatusBanner::UpdateAvailable(target_version.clone()));
                         }
                     });
                     on_repaint();
@@ -857,7 +872,7 @@ async fn check_for_updates_once(
                             s.update_required = true;
                         }
                         if manual_feedback {
-                            s.status_banner = Some(format!("Update v{target_version} available."));
+                            s.status_banner = Some(StatusBanner::UpdateAvailable(target_version));
                         }
                     });
                     on_repaint();
@@ -869,7 +884,8 @@ async fn check_for_updates_once(
                         s.available_update_version = None;
                         s.available_update_notes = None;
                         if manual_feedback {
-                            s.status_banner = Some(format!("Up to date (v{CURRENT_VERSION})."));
+                            s.status_banner =
+                                Some(StatusBanner::UpToDate(CURRENT_VERSION.to_owned()));
                         }
                     });
                     on_repaint();
@@ -881,7 +897,7 @@ async fn check_for_updates_once(
             store.update(|s| {
                 s.update_check_in_progress = false;
                 if manual_feedback {
-                    s.status_banner = Some(format!("Update check failed: {err}"));
+                    s.status_banner = Some(StatusBanner::UpdateCheckFailed(err));
                 }
             });
             on_repaint();
@@ -1018,7 +1034,7 @@ async fn run_coordinator(
                         fail_streak = 0;
                         if manual_trigger {
                             ac_store.update(|s| {
-                                s.status_banner = Some("Connected to overlay server.".to_owned());
+                                s.status_banner = Some(StatusBanner::ConnectedToServer);
                             });
                         }
                         ac_repaint();
@@ -1027,7 +1043,7 @@ async fn run_coordinator(
                         fail_streak = fail_streak.saturating_add(1);
                         if manual_trigger {
                             ac_store.update(|s| {
-                                s.status_banner = Some(format!("Connection failed: {err}"));
+                                s.status_banner = Some(StatusBanner::ConnectionFailed(err));
                             });
                             ac_repaint();
                         }
@@ -1297,7 +1313,7 @@ async fn run_coordinator(
                         config_store.update(|c| c.server.session_token.clear());
                         store.update(|s| {
                             s.connection = ConnectionState::Connecting;
-                            s.status_banner = Some("Connecting to server...".to_owned());
+                            s.status_banner = Some(StatusBanner::ConnectingToServer);
                         });
                         on_repaint();
                         reconnect_notify.notify_one();
@@ -1336,12 +1352,13 @@ async fn run_coordinator(
                                     Ok(resp) => {
                                         task_store.update(|s| {
                                             s.last_commander_ping = Some(resp.ping);
-                                            s.status_banner = Some("Commander action sent.".to_owned());
+                                            s.status_banner = Some(StatusBanner::CommanderActionSent);
                                         });
                                     }
                                     Err(err) => {
                                         task_store.update(|s| {
-                                            s.status_banner = Some(format!("Commander action failed: {err}"));
+                                            s.status_banner =
+                                                Some(StatusBanner::CommanderActionFailed(err));
                                         });
                                     }
                                 }
@@ -1349,7 +1366,7 @@ async fn run_coordinator(
                             });
                         } else {
                             store.update(|s| {
-                                s.status_banner = Some("Not connected to server yet.".to_owned());
+                                s.status_banner = Some(StatusBanner::NotConnectedYet);
                             });
                             on_repaint();
                         }
@@ -1370,12 +1387,13 @@ async fn run_coordinator(
                             {
                                 Ok(()) => {
                                     task_store.update(|s| {
-                                        s.status_banner = Some(format!("Opened replay {session_id} in War Thunder."));
+                                        s.status_banner =
+                                            Some(StatusBanner::ReplayOpened(session_id));
                                     });
                                 }
                                 Err(err) => {
                                     task_store.update(|s| {
-                                        s.status_banner = Some(format!("Replay jump failed: {err}"));
+                                        s.status_banner = Some(StatusBanner::ReplayJumpFailed(err));
                                     });
                                 }
                             }
@@ -1410,15 +1428,14 @@ async fn run_coordinator(
                                 match client.confirm_setup_loadouts(&req).await {
                                     Ok(()) => {
                                         task_store.update(|s| {
-                                            s.status_banner = Some(format!(
-                                                "Confirmed pre-battle loadout: {vehicle_id}"
-                                            ));
+                                            s.status_banner =
+                                                Some(StatusBanner::LoadoutConfirmed(vehicle_id));
                                         });
                                     }
                                     Err(err) => {
                                         task_store.update(|s| {
                                             s.status_banner =
-                                                Some(format!("Confirm loadout failed: {err}"));
+                                                Some(StatusBanner::ConfirmLoadoutFailed(err));
                                         });
                                     }
                                 }
@@ -1455,13 +1472,13 @@ async fn run_coordinator(
                                     Ok(()) => {
                                         task_store.update(|s| {
                                             s.status_banner =
-                                                Some("Reserve hold logged for DR-OPE.".to_owned());
+                                                Some(StatusBanner::ReserveHoldLogged);
                                         });
                                     }
                                     Err(err) => {
                                         task_store.update(|s| {
                                             s.status_banner =
-                                                Some(format!("Reserve hold log failed: {err}"));
+                                                Some(StatusBanner::ReserveHoldFailed(err));
                                         });
                                     }
                                 }
@@ -1535,28 +1552,24 @@ async fn run_coordinator(
                                     let _ = saved.save(&save_path);
                                     task_store.update(|s| {
                                         s.autostart_registered = status.enabled;
-                                        s.autostart_status.clone_from(&status.detail);
+                                        s.autostart_status = status.detail;
                                         s.watcher_active = watcher_active;
                                         s.status_banner = Some(if enable {
-                                            format!(
-                                                "Auto-launch enabled ({}) — game watcher active.",
-                                                status.detail
-                                            )
+                                            StatusBanner::AutoLaunchEnabled(status.detail)
                                         } else {
-                                            "Auto-launch disabled and game watcher stopped."
-                                                .to_owned()
+                                            StatusBanner::AutoLaunchDisabled
                                         });
                                     });
                                 }
                                 Ok(Err(err)) => {
                                     task_store.update(|s| {
-                                        s.status_banner = Some(format!("Auto-launch error: {err}"));
+                                        s.status_banner = Some(StatusBanner::AutoLaunchError(err));
                                     });
                                 }
                                 Err(err) => {
                                     task_store.update(|s| {
                                         s.status_banner =
-                                            Some(format!("Auto-launch task error: {err}"));
+                                            Some(StatusBanner::AutoLaunchError(err.to_string()));
                                     });
                                 }
                             }
@@ -1579,9 +1592,9 @@ async fn run_coordinator(
                             task_store.update(|s| {
                                 s.watcher_active = false;
                                 s.status_banner = Some(if stopped {
-                                    "Background game watcher stopped.".to_owned()
+                                    StatusBanner::WatcherStopped
                                 } else {
-                                    "Background game watcher was not running.".to_owned()
+                                    StatusBanner::WatcherNotRunning
                                 });
                             });
                             task_repaint();
@@ -1599,12 +1612,13 @@ async fn run_coordinator(
                                 match client.reset_room().await {
                                     Ok(()) => {
                                         task_store.update(|s| {
-                                            s.status_banner = Some("Squadron room reset.".to_owned());
+                                            s.status_banner = Some(StatusBanner::RoomReset);
                                         });
                                     }
                                     Err(err) => {
                                         task_store.update(|s| {
-                                            s.status_banner = Some(format!("Room reset failed: {err}"));
+                                            s.status_banner =
+                                                Some(StatusBanner::RoomResetFailed(err));
                                         });
                                     }
                                 }
@@ -1614,12 +1628,17 @@ async fn run_coordinator(
                     }
                     UiAction::SaveConfig => {
                         let current_cfg = config_store.load();
+                        let active_lang =
+                            current_cfg.effective_language(store.load().system_language);
                         match current_cfg.save(&config_path) {
                             Ok(()) => {
                                 let desired_url = current_cfg
                                     .server_url()
                                     .and_then(|u| normalize_server_url(u).ok());
                                 let mut guard = session_slot.lock().await;
+                                if let Some(active) = guard.as_ref() {
+                                    active.client.set_language(active_lang);
+                                }
                                 let needs_restart = match (guard.as_ref(), desired_url.as_deref()) {
                                     (Some(active), Some(url)) => active.server_url != url,
                                     (None, Some(_)) | (Some(_), None) => true,
@@ -1634,20 +1653,29 @@ async fn run_coordinator(
                                     reconnect_notify.notify_one();
                                 }
                                 store.update(|s| {
-                                    s.status_banner = Some(format!("Saved {}", config_path.display()));
+                                    s.status_banner = Some(StatusBanner::ConfigSaved(
+                                        config_path.display().to_string(),
+                                    ));
                                 });
                             }
                             Err(err) => {
-                                store.update(|s| s.status_banner = Some(format!("Save failed: {err}")));
+                                store.update(|s| {
+                                    s.status_banner = Some(StatusBanner::ConfigSaveFailed(err));
+                                });
                             }
                         }
                         on_repaint();
                     }
                     UiAction::SaveConfigQuiet => {
                         let current_cfg = config_store.load();
+                        let active_lang =
+                            current_cfg.effective_language(store.load().system_language);
+                        if let Some(active) = session_slot.lock().await.as_ref() {
+                            active.client.set_language(active_lang);
+                        }
                         if let Err(err) = current_cfg.save(&config_path) {
                             store.update(|s| {
-                                s.status_banner = Some(format!("Save failed: {err}"));
+                                s.status_banner = Some(StatusBanner::ConfigSaveFailed(err));
                             });
                             on_repaint();
                         }
@@ -1657,12 +1685,14 @@ async fn run_coordinator(
                         match config_store.hud_workspace().load().save(&hud_path) {
                             Ok(()) => {
                                 store.update(|s| {
-                                    s.status_banner = Some(format!("Saved HUD layout ({})", hud_path.display()));
+                                    s.status_banner = Some(StatusBanner::HudSaved(
+                                        hud_path.display().to_string(),
+                                    ));
                                 });
                             }
                             Err(err) => {
                                 store.update(|s| {
-                                    s.status_banner = Some(format!("HUD save failed: {err}"));
+                                    s.status_banner = Some(StatusBanner::HudSaveFailed(err));
                                 });
                             }
                         }
@@ -1672,14 +1702,14 @@ async fn run_coordinator(
                         let hud_path = HudWorkspace::path_for_config(&config_path);
                         if let Err(err) = config_store.hud_workspace().load().save(&hud_path) {
                             store.update(|s| {
-                                s.status_banner = Some(format!("HUD save failed: {err}"));
+                                s.status_banner = Some(StatusBanner::HudSaveFailed(err));
                             });
                             on_repaint();
                         }
                     }
                     UiAction::CheckForUpdates => {
                         store.update(|s| {
-                            s.status_banner = Some("Checking for updates...".to_owned());
+                            s.status_banner = Some(StatusBanner::CheckingForUpdates);
                         });
                         on_repaint();
                         let upd_cfg = config_store.clone();
@@ -1883,6 +1913,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(lang) = opts.language_override {
+        config.overlay.language = lang;
+    }
     if let Some(mode) = opts.display_mode_override {
         config.overlay.display_mode = mode;
         if opts.backend_override.is_none() {
@@ -2025,12 +2058,16 @@ fn main() -> ExitCode {
         false
     };
 
+    let system_language = platform::detect_system_language();
+    let initial_ui_lang = config_store.load().effective_language(system_language);
+
     let initial_banner = opts
         .after_update
-        .then(|| format!("Updated to v{CURRENT_VERSION}!"));
+        .then(|| StatusBanner::UpdatedToVersion(CURRENT_VERSION.to_owned()));
 
     let store = Arc::new(StateStore::new(AppSnapshot {
         edit_mode: auto_open_edit,
+        system_language,
         wt_fonts_loaded,
         autostart_registered: autostart_status.enabled,
         autostart_status: autostart_status.detail,
@@ -2129,6 +2166,7 @@ fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
     if opts.duration_secs.is_none() && !matches!(resolved_backend, OverlayBackend::NoOverlay) {
         rt.spawn(tray::run_linux_tray(
+            config_store.clone(),
             store.clone(),
             on_repaint.clone(),
             action_tx.clone(),
@@ -2176,9 +2214,12 @@ fn main() -> ExitCode {
             store.clone(),
             on_repaint.clone(),
             action_tx.clone(),
+            initial_ui_lang,
             shutdown_rx.clone(),
         ));
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = initial_ui_lang;
 
     #[cfg(unix)]
     {
@@ -2261,6 +2302,7 @@ fn main() -> ExitCode {
         let srv_url = config_store.load().server_url().map(str::to_owned);
         rt.block_on(web_fallback::run_no_overlay_daemon(
             srv_url.as_deref(),
+            config_store,
             store,
             exit_flag.clone(),
             max_duration,

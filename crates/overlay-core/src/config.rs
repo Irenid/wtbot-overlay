@@ -8,6 +8,7 @@ use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 
 use crate::hud_schema::{HudWorkspace, HudWorkspaceStore};
+use crate::i18n::{UiLanguage, UiLanguageSetting};
 use crate::wt8111::HudVehiclePreset;
 
 /// Default War Thunder official local HTTP telemetry endpoint.
@@ -182,6 +183,9 @@ impl HudLayoutPreset {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OverlaySection {
+    /// Overlay UI language (`"auto"` for OS locale detection, or `"en"`, `"ru"`, ...).
+    /// Intentionally decoupled from `[war_thunder].locale` (game `/hudmsg` kill-feed parsing).
+    pub language: UiLanguageSetting,
     pub display_mode: DisplayMode,
     pub backend: OverlayBackend,
     pub monitor: String,
@@ -209,6 +213,7 @@ pub struct OverlaySection {
 impl Default for OverlaySection {
     fn default() -> Self {
         Self {
+            language: UiLanguageSetting::Auto,
             display_mode: DisplayMode::Overlay,
             backend: OverlayBackend::Auto,
             monitor: String::new(),
@@ -569,6 +574,11 @@ impl ClientConfig {
         }
     }
 
+    /// Resolves the active overlay UI language from `[overlay].language` and the detected OS hint.
+    pub const fn effective_language(&self, system_hint: Option<UiLanguage>) -> UiLanguage {
+        self.overlay.language.resolve(system_hint)
+    }
+
     /// Loads `config.toml` if present, otherwise returns clamped defaults.
     pub fn load_or_default(path: &Path) -> Result<Self, String> {
         if !path.exists() {
@@ -797,6 +807,24 @@ mod tests {
                 .layout_for(Some(HudVehiclePreset::Air))
                 .hud_pos,
             [120.0, 80.0]
+        );
+    }
+
+    #[test]
+    fn overlay_ui_language_roundtrips_and_resolves_system_hint() {
+        let mut cfg = ClientConfig::default();
+        assert_eq!(cfg.overlay.language, UiLanguageSetting::Auto);
+        assert_eq!(cfg.effective_language(None), UiLanguage::En);
+        assert_eq!(cfg.effective_language(Some(UiLanguage::Ru)), UiLanguage::Ru);
+
+        cfg.overlay.language = UiLanguageSetting::Fixed(UiLanguage::Ru);
+        assert_eq!(cfg.effective_language(Some(UiLanguage::En)), UiLanguage::Ru);
+        let encoded = toml::to_string_pretty(&cfg).expect("serialize language");
+        assert!(encoded.contains("language = \"ru\""));
+        let reparsed: ClientConfig = toml::from_str(&encoded).expect("parse language");
+        assert_eq!(
+            reparsed.overlay.language,
+            UiLanguageSetting::Fixed(UiLanguage::Ru)
         );
     }
 }

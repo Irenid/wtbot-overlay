@@ -6,6 +6,7 @@
 
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
 use overlay_core::config::ClientConfig;
+use overlay_core::i18n::UiLanguage;
 use overlay_core::protocol::{VehicleClass, ZoneOwner};
 use overlay_core::state::{AppSnapshot, ConnectionState};
 use overlay_core::tactical_map::MapViewZoom;
@@ -30,21 +31,6 @@ fn format_gear(gear: i32) -> String {
         std::cmp::Ordering::Less => format!("R{}", gear.unsigned_abs()),
         std::cmp::Ordering::Greater => format!("{gear}"),
     }
-}
-
-fn format_compass(deg: f32) -> String {
-    let norm = deg.rem_euclid(360.0);
-    let cardinal = match norm {
-        d if !(22.5..337.5).contains(&d) => "N",
-        d if d < 67.5 => "NE",
-        d if d < 112.5 => "E",
-        d if d < 157.5 => "SE",
-        d if d < 202.5 => "S",
-        d if d < 247.5 => "SW",
-        d if d < 292.5 => "W",
-        _ => "NW",
-    };
-    format!("{norm:03.0}° {cardinal}")
 }
 
 /// Converts raw War Thunder `/indicators` slugs (`us_hstv_l`, `ussr_t_90m_2020`, `germ_leopard_2a7v`)
@@ -185,12 +171,15 @@ fn render_frameless_ground_alerts(
     ui: &mut egui::Ui,
     snap: &AppSnapshot,
     t: &LocalVehicleTelemetry,
+    lang: UiLanguage,
 ) {
+    let cmn = &lang.text().common;
+    let h = &lang.text().hud;
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
 
         if t.lws == Some(true) {
-            wt_hud_label(ui, "LWS · LASER LOCK", font_accent(14.0), COLOR_DANGER);
+            wt_hud_label(ui, h.lws_laser_lock, font_accent(14.0), COLOR_DANGER);
         }
 
         if t.burns || !t.damaged_modules.is_empty() || t.is_repairing {
@@ -204,14 +193,18 @@ fn render_frameless_ground_alerts(
                 }
                 let mut parts: Vec<String> = Vec::new();
                 if t.burns {
-                    parts.push("FIRE".to_owned());
+                    parts.push(cmn.fire.to_owned());
                 }
-                parts.extend(t.damaged_modules.iter().cloned());
+                parts.extend(
+                    t.damaged_modules
+                        .iter()
+                        .map(|m| lang.damage_module_label(m).to_owned()),
+                );
                 if t.is_repairing {
                     if let Some(sec) = t.repair_time_sec {
-                        parts.push(format!("REP {sec:.0}s"));
+                        parts.push(format!("{} {sec:.0}{}", cmn.repair_short, cmn.units.sec));
                     } else {
-                        parts.push("REPAIR".to_owned());
+                        parts.push(cmn.repair_full.to_owned());
                     }
                 }
                 wt_hud_label(
@@ -240,18 +233,33 @@ fn render_frameless_ground_alerts(
                     } else {
                         COLOR_WARN
                     };
-                    wt_hud_label(ui, &format!("CREW {cur}/{tot}"), font_accent(12.5), col);
+                    wt_hud_label(
+                        ui,
+                        &format!("{} {cur}/{tot}", h.crew_label),
+                        font_accent(12.5),
+                        col,
+                    );
                     paint_crew_pips(ui, cur, tot, col);
                 }
                 if let Some(ammo) = show_ammo {
                     let col = if ammo == 0 { COLOR_DANGER } else { COLOR_WARN };
-                    wt_hud_label(ui, &format!("1ST {ammo}"), font_accent(12.5), col);
+                    wt_hud_label(
+                        ui,
+                        &format!("{} {ammo}", h.first_stage_label),
+                        font_accent(12.5),
+                        col,
+                    );
                 }
                 if let Some(cc) = show_cc {
-                    wt_hud_label(ui, &format!("CC {cc:+}"), font_accent(12.5), COLOR_GOLD);
+                    wt_hud_label(
+                        ui,
+                        &format!("{} {cc:+}", h.cc_label),
+                        font_accent(12.5),
+                        COLOR_GOLD,
+                    );
                 }
                 if show_ircm {
-                    wt_hud_label(ui, "IRCM", font_accent(12.5), COLOR_ACCENT);
+                    wt_hud_label(ui, cmn.ircm, font_accent(12.5), COLOR_ACCENT);
                 }
             });
         }
@@ -285,10 +293,13 @@ fn render_telemetry_metrics_grid(
     ui: &mut egui::Ui,
     snap: &AppSnapshot,
     config: &ClientConfig,
+    lang: UiLanguage,
     frameless: bool,
 ) {
     let t = &snap.telemetry;
     let preset = t.hud_preset();
+    let cmn = &lang.text().common;
+    let h = &lang.text().hud;
 
     egui::Grid::new(if frameless {
         "wtrti_metrics_frameless"
@@ -302,7 +313,11 @@ fn render_telemetry_metrics_grid(
         if config.hud.show_speed {
             if let Some(ias) = t.ias_kmh {
                 let warn = t.has_speed_warning == Some(true);
-                hud_metric_label(ui, "IAS", if warn { COLOR_DANGER } else { COLOR_LABEL });
+                hud_metric_label(
+                    ui,
+                    h.ias_label,
+                    if warn { COLOR_DANGER } else { COLOR_LABEL },
+                );
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let spd_col = if warn {
@@ -319,21 +334,25 @@ fn render_telemetry_metrics_grid(
                         );
                     }
                     if warn {
-                        hud_metric_value(ui, "OVER", COLOR_DANGER);
+                        hud_metric_value(ui, h.overspeed_short, COLOR_DANGER);
                     }
                 });
                 ui.end_row();
             } else if let Some(spd) = t.ground_speed_kmh {
-                hud_metric_label(ui, "SPD", COLOR_LABEL);
+                hud_metric_label(ui, h.spd_label, COLOR_LABEL);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 7.0;
-                    hud_metric_value(ui, &format!("{spd:.0} km/h"), COLOR_TEXT_BRIGHT);
+                    hud_metric_value(
+                        ui,
+                        &format!("{spd:.0} {}", cmn.units.kmh),
+                        COLOR_TEXT_BRIGHT,
+                    );
                     if let Some(g) = t.gear {
                         let gcol = if g < 0 { COLOR_WARN } else { COLOR_TEXT };
                         hud_metric_value(ui, &format!("G{}", format_gear(g)), gcol);
                     }
                     if let Some(cc) = t.cruise_control.filter(|&c| c != 0) {
-                        hud_metric_value(ui, &format!("CC{cc:+}"), COLOR_GOLD);
+                        hud_metric_value(ui, &format!("{}{cc:+}", h.cc_label), COLOR_GOLD);
                     }
                 });
                 ui.end_row();
@@ -345,7 +364,7 @@ fn render_telemetry_metrics_grid(
             && let Some(rpm) = t.rpm
             && rpm > 0.0
         {
-            hud_metric_label(ui, "RPM", COLOR_LABEL);
+            hud_metric_label(ui, h.rpm_label, COLOR_LABEL);
             hud_metric_value(ui, &format!("{rpm:.0}"), COLOR_TEXT);
             ui.end_row();
         }
@@ -353,10 +372,10 @@ fn render_telemetry_metrics_grid(
         if config.hud.show_altitude
             && let Some(alt) = t.altitude_m
         {
-            hud_metric_label(ui, "ALT", COLOR_LABEL);
+            hud_metric_label(ui, h.alt_label, COLOR_LABEL);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                hud_metric_value(ui, &format!("{alt:.0} m"), COLOR_TEXT_BRIGHT);
+                hud_metric_value(ui, &format!("{alt:.0} {}", cmn.units.m), COLOR_TEXT_BRIGHT);
                 if let Some(vy) = t.climb_ms {
                     let vy_col = if vy >= 8.0 {
                         COLOR_OK
@@ -374,7 +393,7 @@ fn render_telemetry_metrics_grid(
         if matches!(preset, HudVehiclePreset::Air | HudVehiclePreset::Heli)
             && let Some(es) = t.specific_excess_power_ms
         {
-            hud_metric_label(ui, "SEP", COLOR_LABEL);
+            hud_metric_label(ui, h.sep_label, COLOR_LABEL);
             let col = if es >= 15.0 {
                 COLOR_OK
             } else if es <= -15.0 {
@@ -382,7 +401,7 @@ fn render_telemetry_metrics_grid(
             } else {
                 COLOR_TEXT_BRIGHT
             };
-            hud_metric_value(ui, &format!("{es:+.0} m/s"), col);
+            hud_metric_value(ui, &format!("{es:+.0} {}", cmn.units.ms), col);
             ui.end_row();
         }
 
@@ -397,7 +416,11 @@ fn render_telemetry_metrics_grid(
             } else {
                 COLOR_TEXT_BRIGHT
             };
-            hud_metric_label(ui, "G", if g_abs >= 5.5 { g_col } else { COLOR_LABEL });
+            hud_metric_label(
+                ui,
+                h.g_label,
+                if g_abs >= 5.5 { g_col } else { COLOR_LABEL },
+            );
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 hud_metric_value(ui, &format!("{g:+.1}"), g_col);
@@ -409,29 +432,29 @@ fn render_telemetry_metrics_grid(
         }
 
         if let Some(sector) = own_grid_sector(snap) {
-            hud_metric_label(ui, "GRID", COLOR_LABEL);
+            hud_metric_label(ui, h.grid_label, COLOR_LABEL);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;
                 hud_metric_value(ui, &sector, COLOR_GOLD);
                 if !frameless && let Some(hdg) = t.compass_deg {
-                    hud_metric_value(ui, &format_compass(hdg), COLOR_TEXT);
+                    hud_metric_value(ui, &lang.format_compass(hdg), COLOR_TEXT);
                 }
             });
             ui.end_row();
         } else if !frameless && let Some(hdg) = t.compass_deg {
-            hud_metric_label(ui, "HDG", COLOR_LABEL);
-            hud_metric_value(ui, &format_compass(hdg), COLOR_TEXT);
+            hud_metric_label(ui, h.hdg_label, COLOR_LABEL);
+            hud_metric_value(ui, &lang.format_compass(hdg), COLOR_TEXT);
             ui.end_row();
         }
 
         if let Some(thr) = t.throttle_pct {
             let is_wep = thr > 100.5;
             let lbl = if matches!(preset, HudVehiclePreset::Heli) {
-                "COL"
+                h.col_label
             } else if is_wep {
-                "WEP"
+                h.wep_label
             } else {
-                "THR"
+                h.thr_label
             };
             let thr_col = if is_wep {
                 COLOR_DANGER
@@ -444,7 +467,7 @@ fn render_telemetry_metrics_grid(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let val_txt = if is_wep {
-                    format!("{thr:.0}% WEP")
+                    format!("{thr:.0}% {}", h.wep_label)
                 } else {
                     format!("{thr:.0}%")
                 };
@@ -475,13 +498,17 @@ fn render_telemetry_metrics_grid(
             } else {
                 COLOR_TEXT
             };
-            hud_metric_label(ui, "TMP", if hot { COLOR_DANGER } else { COLOR_LABEL });
+            hud_metric_label(
+                ui,
+                h.tmp_label,
+                if hot { COLOR_DANGER } else { COLOR_LABEL },
+            );
             let w = t
                 .water_temp_c
-                .map_or_else(|| "-".to_owned(), |v| format!("W{v:.0}°"));
+                .map_or_else(|| "-".to_owned(), |v| format!("{}{v:.0}°", h.water_prefix));
             let o = t
                 .oil_temp_c
-                .map_or_else(|| "-".to_owned(), |v| format!("O{v:.0}°"));
+                .map_or_else(|| "-".to_owned(), |v| format!("{}{v:.0}°", h.oil_prefix));
             hud_metric_value(ui, &format!("{w} {o}"), temp_col);
             ui.end_row();
         }
@@ -496,7 +523,11 @@ fn render_telemetry_metrics_grid(
             } else {
                 COLOR_TEXT_BRIGHT
             };
-            hud_metric_label(ui, "FUEL", if pct <= 25 { fuel_col } else { COLOR_LABEL });
+            hud_metric_label(
+                ui,
+                h.fuel_label,
+                if pct <= 25 { fuel_col } else { COLOR_LABEL },
+            );
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -516,7 +547,7 @@ fn render_telemetry_metrics_grid(
             } else {
                 COLOR_TEXT_BRIGHT
             };
-            hud_metric_label(ui, "CREW", COLOR_LABEL);
+            hud_metric_label(ui, h.crew_label, COLOR_LABEL);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 hud_metric_value(ui, &format!("{cur}/{tot}"), col);
@@ -533,28 +564,28 @@ fn render_telemetry_metrics_grid(
             } else {
                 COLOR_TEXT_BRIGHT
             };
-            hud_metric_label(ui, "1ST", COLOR_LABEL);
-            hud_metric_value(ui, &format!("{ammo} rds"), col);
+            hud_metric_label(ui, h.first_stage_label, COLOR_LABEL);
+            hud_metric_value(ui, &format!("{ammo} {}", cmn.units.rds), col);
             ui.end_row();
         }
 
         if t.lws == Some(true) || t.ircm == Some(true) || (!frameless && t.stabilizer.is_some()) {
-            hud_metric_label(ui, "SYS", COLOR_LABEL);
+            hud_metric_label(ui, h.sys_label, COLOR_LABEL);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;
                 if !frameless && let Some(stab) = t.stabilizer {
                     wt_hud_label(
                         ui,
-                        "STAB",
+                        cmn.stab,
                         font_accent(12.0),
                         if stab { COLOR_TEXT_BRIGHT } else { COLOR_DIM },
                     );
                 }
                 if t.lws == Some(true) {
-                    wt_hud_label(ui, "LWS", font_accent(12.5), COLOR_DANGER);
+                    wt_hud_label(ui, cmn.lws, font_accent(12.5), COLOR_DANGER);
                 }
                 if t.ircm == Some(true) {
-                    wt_hud_label(ui, "IRCM", font_accent(12.5), COLOR_ACCENT);
+                    wt_hud_label(ui, cmn.ircm, font_accent(12.5), COLOR_ACCENT);
                 }
             });
             ui.end_row();
@@ -573,14 +604,18 @@ fn render_telemetry_metrics_grid(
             }
             let mut parts: Vec<String> = Vec::new();
             if t.burns {
-                parts.push("FIRE".to_owned());
+                parts.push(cmn.fire.to_owned());
             }
-            parts.extend(t.damaged_modules.iter().cloned());
+            parts.extend(
+                t.damaged_modules
+                    .iter()
+                    .map(|m| lang.damage_module_label(m).to_owned()),
+            );
             if t.is_repairing {
                 if let Some(sec) = t.repair_time_sec {
-                    parts.push(format!("REP {sec:.0}s"));
+                    parts.push(format!("{} {sec:.0}{}", cmn.repair_short, cmn.units.sec));
                 } else {
-                    parts.push("REPAIR".to_owned());
+                    parts.push(cmn.repair_full.to_owned());
                 }
             }
             wt_hud_label(
@@ -612,20 +647,27 @@ fn render_telemetry_metrics_grid(
 }
 
 /// Renders full WTRTI telemetry inside the `--windowed` companion `Telemetry & Feed` workspace.
-pub(crate) fn render_hud_contents(ui: &mut egui::Ui, snap: &AppSnapshot, config: &ClientConfig) {
+pub(crate) fn render_hud_contents(
+    ui: &mut egui::Ui,
+    snap: &AppSnapshot,
+    config: &ClientConfig,
+    lang: UiLanguage,
+) {
     let t = &snap.telemetry;
+    let cmn = &lang.text().common;
+    let h = &lang.text().hud;
 
     let title = if snap.in_battle && t.valid {
         t.display_vehicle_name().map_or_else(
-            || "Telemetry".to_owned(),
+            || h.telemetry_title.to_owned(),
             |n| truncate(&prettify_vehicle_label(&n), 24),
         )
     } else if snap.in_battle {
-        "Battle Telemetry".to_owned()
+        h.battle_telemetry_title.to_owned()
     } else if snap.wt_connected {
-        "Hangar".to_owned()
+        cmn.hangar.to_owned()
     } else {
-        "Waiting for Game".to_owned()
+        h.waiting_for_game.to_owned()
     };
 
     let right_tag: Option<(String, Color32)> = match &snap.connection {
@@ -633,9 +675,9 @@ pub(crate) fn render_hud_contents(ui: &mut egui::Ui, snap: &AppSnapshot, config:
             .member
             .as_ref()
             .map(|m| (format!("[{}]", m.clan_tag), COLOR_SQUAD)),
-        ConnectionState::Connecting => Some(("Syncing".to_owned(), COLOR_WARN)),
-        ConnectionState::Revoked { .. } => Some(("Revoked".to_owned(), COLOR_DANGER)),
-        ConnectionState::Disconnected => Some(("Local".to_owned(), COLOR_MUTED)),
+        ConnectionState::Connecting => Some((h.syncing.to_owned(), COLOR_WARN)),
+        ConnectionState::Revoked { .. } => Some((h.revoked.to_owned(), COLOR_DANGER)),
+        ConnectionState::Disconnected => Some((h.local.to_owned(), COLOR_MUTED)),
     };
 
     wt_panel_header_with_icon(
@@ -665,12 +707,8 @@ pub(crate) fn render_hud_contents(ui: &mut egui::Ui, snap: &AppSnapshot, config:
         .show(ui, |ui| {
             if !snap.in_battle || !t.valid {
                 if snap.in_battle && snap.webui_hud_degraded {
-                    ui.label(rt_accent("8111 HUD uninitialized", 12.0, COLOR_WARN));
-                    ui.label(rt_micro(
-                        "Open WT Assistant QR or restart game with overlay",
-                        10.5,
-                        COLOR_MUTED,
-                    ));
+                    ui.label(rt_accent(h.hud_uninitialized, 12.0, COLOR_WARN));
+                    ui.label(rt_micro(h.hud_uninitialized_hint, 10.5, COLOR_MUTED));
                 } else if snap.in_battle && t.in_spawn_screen {
                     ui.horizontal(|ui| {
                         paint_status_icon(
@@ -679,23 +717,15 @@ pub(crate) fn render_hud_contents(ui: &mut egui::Ui, snap: &AppSnapshot, config:
                             COLOR_PARACHUTE,
                             12.0,
                         );
-                        ui.label(rt_body(
-                            "Spawn screen — holding reserve",
-                            12.0,
-                            COLOR_ACCENT,
-                        ));
+                        ui.label(rt_body(h.spawn_holding_reserve, 12.0, COLOR_ACCENT));
                     });
                 } else {
-                    ui.label(rt_micro(
-                        "Flight and ground telemetry activates on spawn",
-                        11.0,
-                        COLOR_MUTED,
-                    ));
+                    ui.label(rt_micro(h.telemetry_activates_on_spawn, 11.0, COLOR_MUTED));
                 }
                 return;
             }
 
-            render_telemetry_metrics_grid(ui, snap, config, false);
+            render_telemetry_metrics_grid(ui, snap, config, lang, false);
 
             if let Some(last_line) = snap.recent_hud_lines.last() {
                 wt_divider(ui);
@@ -713,6 +743,7 @@ pub(crate) fn render_hud(
     ctx: &egui::Context,
     snap: &AppSnapshot,
     config: &ClientConfig,
+    lang: UiLanguage,
     reset_pos: bool,
 ) -> Option<egui::Rect> {
     if !config.hud.enabled {
@@ -745,6 +776,9 @@ pub(crate) fn render_hud(
         area_builder = area_builder.current_pos(config.overlay.hud_pos);
     }
 
+    let cmn = &lang.text().common;
+    let h = &lang.text().hud;
+
     let area = area_builder.show(ctx, |ui| {
         if snap.edit_mode {
             let frame_resp = hud_frame(config.overlay.opacity).show(ui, |ui| {
@@ -759,16 +793,12 @@ pub(crate) fn render_hud(
                                 && config.hud.ground_alerts_only
                             {
                                 if ground_has_actionable_telemetry(snap, t) {
-                                    render_frameless_ground_alerts(ui, snap, t);
+                                    render_frameless_ground_alerts(ui, snap, t, lang);
                                 } else {
-                                    ui.label(rt_body(
-                                        "Ground alerts (LWS · Fire · Repair)",
-                                        11.5,
-                                        COLOR_LABEL,
-                                    ));
+                                    ui.label(rt_body(h.ground_alerts_preview, 11.5, COLOR_LABEL));
                                 }
                             } else {
-                                render_telemetry_metrics_grid(ui, snap, config, true);
+                                render_telemetry_metrics_grid(ui, snap, config, lang, true);
                             }
                         } else {
                             // Realistic Layout Editor sample preview honoring active instrument toggles
@@ -788,35 +818,43 @@ pub(crate) fn render_hud(
                                         font_accent(12.5),
                                         COLOR_TEXT_BRIGHT,
                                     );
-                                    wt_hud_label(ui, "PREVIEW", font_body(10.0), COLOR_MUTED);
+                                    wt_hud_label(ui, cmn.preview, font_body(10.0), COLOR_MUTED);
                                 });
                                 if config.hud.show_speed {
                                     ui.horizontal(|ui| {
-                                        hud_metric_label(ui, "IAS", COLOR_LABEL);
-                                        hud_metric_value(ui, "892 km/h", COLOR_TEXT_BRIGHT);
+                                        hud_metric_label(ui, h.ias_label, COLOR_LABEL);
+                                        hud_metric_value(
+                                            ui,
+                                            &format!("892 {}", cmn.units.kmh),
+                                            COLOR_TEXT_BRIGHT,
+                                        );
                                     });
                                 }
                                 if config.hud.show_altitude {
                                     ui.horizontal(|ui| {
-                                        hud_metric_label(ui, "ALT", COLOR_LABEL);
-                                        hud_metric_value(ui, "3420 m", COLOR_TEXT_BRIGHT);
+                                        hud_metric_label(ui, h.alt_label, COLOR_LABEL);
+                                        hud_metric_value(
+                                            ui,
+                                            &format!("3420 {}", cmn.units.m),
+                                            COLOR_TEXT_BRIGHT,
+                                        );
                                     });
                                 }
                                 if config.hud.show_g_load {
                                     ui.horizontal(|ui| {
-                                        hud_metric_label(ui, "G", COLOR_LABEL);
+                                        hud_metric_label(ui, h.g_label, COLOR_LABEL);
                                         hud_metric_value(ui, "4.2 G", COLOR_ACCENT);
                                     });
                                 }
                                 if config.hud.show_engine_temps {
                                     ui.horizontal(|ui| {
-                                        hud_metric_label(ui, "TEMP", COLOR_LABEL);
+                                        hud_metric_label(ui, h.tmp_label, COLOR_LABEL);
                                         hud_metric_value(ui, "98° / 106°C", COLOR_TEXT);
                                     });
                                 }
                                 if config.hud.show_fuel {
                                     ui.horizontal(|ui| {
-                                        hud_metric_label(ui, "FUEL", COLOR_LABEL);
+                                        hud_metric_label(ui, h.fuel_label, COLOR_LABEL);
                                         hud_metric_value(ui, "62% · 8:12", COLOR_OK);
                                     });
                                 }
@@ -828,7 +866,7 @@ pub(crate) fn render_hud(
                 ui.painter(),
                 frame_resp.response.rect,
                 true,
-                Some("Telemetry HUD"),
+                Some(h.edit_handle),
             );
         } else {
             // Live battle: 100% frameless, borderless native War Thunder HUD text
@@ -838,12 +876,7 @@ pub(crate) fn render_hud(
                 .show(ui, |ui| {
                     if !t.valid {
                         if snap.webui_hud_degraded {
-                            wt_hud_label(
-                                ui,
-                                "8111 HUD inactive — open WT Assistant QR",
-                                font_accent(12.0),
-                                COLOR_WARN,
-                            );
+                            wt_hud_label(ui, h.hud_inactive_compact, font_accent(12.0), COLOR_WARN);
                         } else if t.in_spawn_screen {
                             ui.horizontal(|ui| {
                                 paint_status_icon(
@@ -852,15 +885,15 @@ pub(crate) fn render_hud(
                                     COLOR_PARACHUTE,
                                     12.0,
                                 );
-                                wt_hud_label(ui, "Reserve", font_accent(12.0), COLOR_ACCENT);
+                                wt_hud_label(ui, cmn.reserve, font_accent(12.0), COLOR_ACCENT);
                             });
                         }
                     } else if matches!(t.hud_preset(), HudVehiclePreset::Ground)
                         && config.hud.ground_alerts_only
                     {
-                        render_frameless_ground_alerts(ui, snap, t);
+                        render_frameless_ground_alerts(ui, snap, t, lang);
                     } else {
-                        render_telemetry_metrics_grid(ui, snap, config, true);
+                        render_telemetry_metrics_grid(ui, snap, config, lang, true);
                     }
                 });
         }

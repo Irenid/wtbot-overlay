@@ -25,6 +25,8 @@ use egui::{Stroke, ViewportId};
 use egui_wgpu::ScreenDescriptor;
 use overlay_core::config::{ClientConfig, ConfigStore, HudLayoutPreset, OverlaySection};
 use overlay_core::hud_schema::HudWorkspace;
+#[cfg(test)]
+use overlay_core::i18n::UiLanguage;
 use overlay_core::state::AppSnapshot;
 use overlay_core::wt8111::HudVehiclePreset;
 
@@ -414,6 +416,7 @@ impl OverlayRenderer {
             config_store.update(|live| {
                 live.server.url.clone_from(&cfg.server.url);
                 live.war_thunder.locale = cfg.war_thunder.locale;
+                live.overlay.language = cfg.overlay.language;
                 live.overlay.display_mode = cfg.overlay.display_mode;
                 live.overlay.monitor.clone_from(&cfg.overlay.monitor);
                 live.overlay.hide_when_unfocused = cfg.overlay.hide_when_unfocused;
@@ -608,6 +611,8 @@ fn render_windowed_workspace(
     result: &mut FrameResult,
 ) {
     minimap.sync_battle_state(ctx, snap);
+    let lang = cfg.effective_language(snap.system_language);
+    let wt = &lang.text().windowed;
     let top_bar_frame = egui::Frame::new()
         .fill(BG_HEADER)
         .stroke(Stroke::new(1.0_f32, BORDER_RULE))
@@ -624,13 +629,13 @@ fn render_windowed_workspace(
                 paint_left_chevron(ui, COLOR_MUTED);
                 ui.label(rt_body("WTBot", 13.5, COLOR_MUTED));
                 ui.label(rt_body("|", 13.5, COLOR_DIM));
-                ui.label(rt_accent("Command", 16.0, COLOR_TEXT_BRIGHT));
+                ui.label(rt_accent(wt.header_command, 16.0, COLOR_TEXT_BRIGHT));
                 ui.add_space(10.0);
 
                 if wt_tab_button(
                     ui,
                     tabs.workspace_tab == WorkspaceTab::Battle,
-                    "Battle",
+                    wt.tab_battle,
                     snap.in_battle.then_some(COLOR_OK),
                 ) {
                     tabs.workspace_tab = WorkspaceTab::Battle;
@@ -638,7 +643,7 @@ fn render_windowed_workspace(
                 if wt_tab_button(
                     ui,
                     tabs.workspace_tab == WorkspaceTab::HangarSetup,
-                    "Hangar & Setup",
+                    wt.tab_hangar_setup,
                     None,
                 ) {
                     tabs.workspace_tab = WorkspaceTab::HangarSetup;
@@ -646,7 +651,7 @@ fn render_windowed_workspace(
                 if wt_tab_button(
                     ui,
                     tabs.workspace_tab == WorkspaceTab::TelemetryLog,
-                    "Telemetry & Feed",
+                    wt.tab_telemetry_feed,
                     None,
                 ) {
                     tabs.workspace_tab = WorkspaceTab::TelemetryLog;
@@ -655,9 +660,9 @@ fn render_windowed_workspace(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let settings_lbl = if snap.edit_mode {
-                        "Close Options"
+                        wt.close_options
                     } else {
-                        "Options"
+                        wt.options
                     };
                     let settings_tone = if snap.edit_mode {
                         WtButtonTone::PrimaryBlue
@@ -669,11 +674,11 @@ fn render_windowed_workspace(
                     }
                     if let Some(ver) = &snap.available_update_version {
                         let upd_lbl = if snap.in_battle {
-                            format!("v{ver} (hangar)")
+                            format!("v{ver} {}", wt.update_hangar_suffix)
                         } else if snap.update_required {
-                            format!("Update Required: v{ver}")
+                            format!("{} v{ver}", wt.update_required_prefix)
                         } else {
-                            format!("Update v{ver}")
+                            format!("{} v{ver}", wt.update_prefix)
                         };
                         let tone = if snap.update_required {
                             WtButtonTone::DangerCrimson
@@ -687,11 +692,11 @@ fn render_windowed_workspace(
                         }
                     }
                     let (mute_lbl, mute_tone) = if snap.audio_muted {
-                        ("Audio: Muted", WtButtonTone::DangerCrimson)
+                        (wt.audio_muted, WtButtonTone::DangerCrimson)
                     } else if cfg.audio.enabled {
-                        ("Audio: On", WtButtonTone::Standard)
+                        (wt.audio_on, WtButtonTone::Standard)
                     } else {
-                        ("Audio: Off", WtButtonTone::Standard)
+                        (wt.audio_off, WtButtonTone::Standard)
                     };
                     if wt_small_button(ui, mute_lbl, mute_tone).clicked() {
                         result.actions.push(UiAction::ToggleAudioMute);
@@ -701,9 +706,9 @@ fn render_windowed_workspace(
             wt_widgets::wt_divider(ui);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
-                force_bar::render_force_bar_contents(ui, snap);
+                force_bar::render_force_bar_contents(ui, snap, lang);
             });
-            commander_bar.render(ui, snap, &mut result.actions);
+            commander_bar.render(ui, snap, lang, &mut result.actions);
         });
 
     egui::CentralPanel::default()
@@ -714,22 +719,26 @@ fn render_windowed_workspace(
                     ui.columns(2, |cols| {
                         cols[0].vertical(|ui| {
                             let r = workspace_panel_frame().show(ui, |ui| {
-                                minimap.render(ui, snap, cfg);
+                                minimap.render(ui, snap, cfg, lang);
                             });
                             paint_panel_chrome(ui.painter(), r.response.rect, false, None);
                             ui.add_space(10.0);
                             let r = workspace_panel_frame().show(ui, |ui| {
-                                squad_panel::render_squad_panel_contents(ui, snap, minimap, 0.95);
+                                squad_panel::render_squad_panel_contents(
+                                    ui, snap, minimap, lang, 0.95,
+                                );
                             });
                             paint_panel_chrome(ui.painter(), r.response.rect, false, None);
                         });
                         cols[1].vertical(|ui| {
                             let r = workspace_panel_frame().show(ui, |ui| {
-                                scout_panel::render_scout_panel_contents(ui, snap, cfg);
+                                scout_panel::render_scout_panel_contents(ui, snap, cfg, lang);
                             });
                             paint_panel_chrome(ui.painter(), r.response.rect, false, None);
                             ui.add_space(10.0);
-                            tactical_toast::render_tactical_toast_contents(ui, snap, 0.95, true);
+                            tactical_toast::render_tactical_toast_contents(
+                                ui, snap, lang, 0.95, true,
+                            );
                         });
                     });
                 });
@@ -738,7 +747,7 @@ fn render_windowed_workspace(
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if !snap.allies.is_empty() {
                         let r = workspace_panel_frame().show(ui, |ui| {
-                            squad_panel::render_squad_panel_contents(ui, snap, minimap, 0.95);
+                            squad_panel::render_squad_panel_contents(ui, snap, minimap, lang, 0.95);
                         });
                         paint_panel_chrome(ui.painter(), r.response.rect, false, None);
                         ui.add_space(10.0);
@@ -747,6 +756,7 @@ fn render_windowed_workspace(
                         hangar_panel::render_hangar_panel_contents(
                             ui,
                             snap,
+                            lang,
                             &mut result.actions,
                             true,
                             0.95,
@@ -759,21 +769,17 @@ fn render_windowed_workspace(
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.columns(2, |cols| {
                         let r0 = workspace_panel_frame().show(&mut cols[0], |ui| {
-                            hud_wtrti::render_hud_contents(ui, snap, cfg);
+                            hud_wtrti::render_hud_contents(ui, snap, cfg, lang);
                         });
                         paint_panel_chrome(cols[0].painter(), r0.response.rect, false, None);
                         let r1 = workspace_panel_frame().show(&mut cols[1], |ui| {
-                            wt_panel_header(ui, "Battle Feed (/hudmsg)", 0.95, |_| {});
+                            wt_panel_header(ui, wt.battle_feed_title, 0.95, |_| {});
                             egui::Frame::new()
                                 .fill(egui::Color32::TRANSPARENT)
                                 .inner_margin(egui::Margin::symmetric(10, 8))
                                 .show(ui, |ui| {
                                     if snap.recent_hud_lines.is_empty() {
-                                        ui.label(rt_micro(
-                                            "No kill-feed or battle messages yet.",
-                                            11.0,
-                                            COLOR_MUTED,
-                                        ));
+                                        ui.label(rt_micro(wt.battle_feed_empty, 11.0, COLOR_MUTED));
                                     } else {
                                         for line in &snap.recent_hud_lines {
                                             ui.add(
@@ -801,6 +807,7 @@ fn render_windowed_workspace(
             snap,
             cfg,
             hud_ws,
+            lang,
             &mut tabs.settings_tab,
             &mut tabs.layout_editor,
             false,
@@ -823,12 +830,13 @@ fn render_transparent_overlay(
     studio: &mut HudStudioState,
     result: &mut FrameResult,
 ) -> atomic_renderer::FrameHitMap {
+    let lang = cfg.effective_language(snap.system_language);
     let ui_scale = cfg.overlay.ui_scale.clamp(0.75, 2.0);
     let studio_active = snap.edit_mode && tabs.layout_editor;
 
     let preview_owned;
     let effective_snap: &AppSnapshot = if studio_active {
-        preview_owned = build_studio_preview_snapshot(snap, studio.simulator.preview_mode);
+        preview_owned = build_studio_preview_snapshot(snap, studio.simulator.preview_mode, lang);
         &preview_owned
     } else {
         snap
@@ -863,6 +871,7 @@ fn render_transparent_overlay(
         cfg,
         minimap,
         atomic_runtime,
+        lang,
         &render_opts,
         &mut result.actions,
     );
@@ -873,6 +882,7 @@ fn render_transparent_overlay(
             ctx,
             effective_snap,
             hud_ws,
+            lang,
             &hit_map,
             &mut atomic_runtime.formula_cache,
             time_sec,
@@ -888,10 +898,11 @@ fn render_transparent_overlay(
             && !snap.in_battle
             && let Some(ver) = &snap.available_update_version
         {
+            let st = &lang.text().settings;
             let text = if snap.update_required {
-                format!("Required update v{ver} ready — press")
+                format!("{} v{ver}", st.update_banner_required)
             } else {
-                format!("Update v{ver} available — press")
+                format!("{} v{ver}", st.update_banner_available)
             };
             let color = if snap.update_required {
                 COLOR_DANGER
@@ -912,7 +923,7 @@ fn render_transparent_overlay(
                                     ui.label(rt_accent(text, 12.0, color));
                                     wt_keycap_badge(ui, "Alt+O", true, color);
                                     wt_widgets::paint_right_chevron(ui, COLOR_MUTED);
-                                    ui.label(rt_body("Updates", 11.5, COLOR_MUTED));
+                                    ui.label(rt_body(st.tab_updates, 11.5, COLOR_MUTED));
                                 });
                             });
                     });
@@ -932,6 +943,7 @@ fn render_transparent_overlay(
             snap,
             cfg,
             hud_ws,
+            lang,
             &mut tabs.settings_tab,
             &mut tabs.layout_editor,
             true,
@@ -969,6 +981,7 @@ fn pos_changed(a: [f32; 2], b: [f32; 2]) -> bool {
 
 fn ui_non_url_config_changed(a: &ClientConfig, b: &ClientConfig) -> bool {
     a.war_thunder.locale != b.war_thunder.locale
+        || a.overlay.language != b.overlay.language
         || a.overlay.display_mode != b.overlay.display_mode
         || a.overlay.monitor != b.overlay.monitor
         || a.overlay.hide_when_unfocused != b.overlay.hide_when_unfocused
@@ -2535,6 +2548,116 @@ mod tests {
                 if let Some(img) = image::RgbaImage::from_raw(w, h, rgba) {
                     let _ = img.save(out_dir.join(filename));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn renders_all_ui_modes_and_tabs_in_every_supported_language() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::wt_fonts::default_egui_font_definitions());
+
+        for &lang in UiLanguage::ALL {
+            let mut cfg = ClientConfig::default();
+            cfg.overlay.language = overlay_core::i18n::UiLanguageSetting::Fixed(lang);
+            let mut hud_ws = HudWorkspace::default();
+            let mut minimap = MiniMapState::new();
+            let mut cmd = CommanderBarState::default();
+            let mut atomic_rt = AtomicHudRuntime::default();
+            let mut studio = HudStudioState::default();
+            let mut edit_state = EditModeState::default();
+
+            let raw = || egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1920.0, 1080.0),
+                )),
+                ..egui::RawInput::default()
+            };
+
+            // 1. Settings modal across all 5 tabs
+            let snap_edit = rich_battle_snapshot(true, true);
+            for tab in [
+                SettingsTab::Overview,
+                SettingsTab::HudLayout,
+                SettingsTab::BattleAudio,
+                SettingsTab::DisplayStartup,
+                SettingsTab::Updates,
+            ] {
+                let mut tabs = UiTabState {
+                    settings_tab: tab,
+                    workspace_tab: WorkspaceTab::Battle,
+                    layout_editor: false,
+                };
+                let mut res = FrameResult::default();
+                let out = ctx.run(raw(), |ctx| {
+                    let _ = render_transparent_overlay(
+                        ctx,
+                        &snap_edit,
+                        &mut cfg,
+                        &mut hud_ws,
+                        &mut tabs,
+                        &mut edit_state,
+                        &mut minimap,
+                        &mut atomic_rt,
+                        &mut studio,
+                        &mut res,
+                    );
+                });
+                assert_ne!(out.shapes.len(), 0);
+            }
+
+            // 2. Full HUD Studio in this language
+            studio.selected_ids = vec!["m_ias".to_owned()];
+            let mut studio_tabs = UiTabState {
+                settings_tab: SettingsTab::HudLayout,
+                workspace_tab: WorkspaceTab::Battle,
+                layout_editor: true,
+            };
+            let mut res = FrameResult::default();
+            let out_studio = ctx.run(raw(), |ctx| {
+                let _ = render_transparent_overlay(
+                    ctx,
+                    &snap_edit,
+                    &mut cfg,
+                    &mut hud_ws,
+                    &mut studio_tabs,
+                    &mut edit_state,
+                    &mut minimap,
+                    &mut atomic_rt,
+                    &mut studio,
+                    &mut res,
+                );
+            });
+            assert_ne!(out_studio.shapes.len(), 0);
+
+            // 3. Windowed companion workspace across all 3 tabs
+            let snap_win = rich_battle_snapshot(false, true);
+            for ws_tab in [
+                WorkspaceTab::Battle,
+                WorkspaceTab::HangarSetup,
+                WorkspaceTab::TelemetryLog,
+            ] {
+                let mut tabs = UiTabState {
+                    settings_tab: SettingsTab::Overview,
+                    workspace_tab: ws_tab,
+                    layout_editor: false,
+                };
+                let mut res = FrameResult::default();
+                let out_win = ctx.run(raw(), |ctx| {
+                    render_windowed_workspace(
+                        ctx,
+                        &snap_win,
+                        &mut cfg,
+                        &mut hud_ws,
+                        &mut tabs,
+                        &mut edit_state,
+                        &mut minimap,
+                        &mut cmd,
+                        &mut res,
+                    );
+                });
+                assert_ne!(out_win.shapes.len(), 0);
             }
         }
     }

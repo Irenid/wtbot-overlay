@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 
+use crate::i18n::{AutostartDetail, StatusBanner, UiLanguage};
 use crate::permissions::Permissions;
 use crate::protocol::{
     AllyStatus, HangarChecklistView, MemberSessionInfo, OverlayBattleStateView,
@@ -76,8 +77,10 @@ pub struct AppSnapshot {
     pub available_monitors: Vec<MonitorChoice>,
     pub active_monitor_name: Option<String>,
     pub wt_monitor_name: Option<String>,
+    /// Detected OS/environment UI language used when `[overlay].language = "auto"`.
+    pub system_language: Option<UiLanguage>,
     pub autostart_registered: bool,
-    pub autostart_status: String,
+    pub autostart_status: AutostartDetail,
     pub watcher_active: bool,
     pub available_update_version: Option<String>,
     pub available_update_notes: Option<String>,
@@ -89,7 +92,7 @@ pub struct AppSnapshot {
     pub server_fonts_version: Option<String>,
     pub wt_fonts_loaded: bool,
     pub evdev_active: bool,
-    pub status_banner: Option<String>,
+    pub status_banner: Option<StatusBanner>,
     pub active_link_code: Option<String>,
     pub active_wt_verify_code: Option<String>,
     pub edit_mode: bool,
@@ -140,8 +143,9 @@ impl Default for AppSnapshot {
             available_monitors: Vec::new(),
             active_monitor_name: None,
             wt_monitor_name: None,
+            system_language: None,
             autostart_registered: false,
-            autostart_status: "Off".to_owned(),
+            autostart_status: AutostartDetail::Off,
             watcher_active: false,
             available_update_version: None,
             available_update_notes: None,

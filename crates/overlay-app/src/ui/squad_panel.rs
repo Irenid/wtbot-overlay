@@ -6,6 +6,7 @@
 
 use egui::{Color32, CornerRadius, Pos2, Stroke};
 use overlay_core::config::ClientConfig;
+use overlay_core::i18n::UiLanguage;
 use overlay_core::permissions::Capability;
 use overlay_core::protocol::{NormalizedMapPos, VehicleClass};
 use overlay_core::state::AppSnapshot;
@@ -71,16 +72,24 @@ fn ordered_ally_indices(snap: &AppSnapshot) -> Vec<usize> {
     indices
 }
 
-fn repair_badge_label(repair_time_sec: Option<u16>) -> String {
+fn repair_badge_label(repair_time_sec: Option<u16>, lang: UiLanguage) -> String {
+    let cmn = &lang.text().common;
     match repair_time_sec {
-        Some(sec) if sec > 0 => format!("REP {sec}s"),
-        _ => "REP".to_owned(),
+        Some(sec) if sec > 0 => format!("{} {sec}{}", cmn.repair_short, cmn.units.sec),
+        _ => cmn.repair_short.to_owned(),
     }
 }
 
 /// Renders compact frameless dark-outlined ally & squadmate situation rows for live HUD.
 #[allow(dead_code)]
-fn render_live_battle_squad_rows(ui: &mut egui::Ui, snap: &AppSnapshot, minimap: &MiniMapState) {
+fn render_live_battle_squad_rows(
+    ui: &mut egui::Ui,
+    snap: &AppSnapshot,
+    minimap: &MiniMapState,
+    lang: UiLanguage,
+) {
+    let cmn = &lang.text().common;
+    let sq = &lang.text().squad;
     let total_allies = snap.allies.len().max(1);
     let ordered = ordered_ally_indices(snap);
 
@@ -122,7 +131,11 @@ fn render_live_battle_squad_rows(ui: &mut egui::Ui, snap: &AppSnapshot, minimap:
                 if is_hangar {
                     wt_hud_label(
                         ui,
-                        if ally.is_squadmate { "SQ" } else { "H" },
+                        if ally.is_squadmate {
+                            sq.squad_tag
+                        } else {
+                            sq.hangar_tag
+                        },
                         font_accent(10.0),
                         COLOR_SQUAD,
                     );
@@ -158,16 +171,16 @@ fn render_live_battle_squad_rows(ui: &mut egui::Ui, snap: &AppSnapshot, minimap:
 
                 let veh_owned;
                 let veh: &str = if is_hangar {
-                    "Hangar"
+                    cmn.hangar
                 } else if is_kia {
                     if let Some(sec) = kia_time {
-                        veh_owned = format!("KIA {}", format_duration_mmss(sec));
+                        veh_owned = format!("{} {}", cmn.kia, format_duration_mmss(sec));
                         veh_owned.as_str()
                     } else {
-                        "KIA"
+                        cmn.kia
                     }
                 } else if is_reserve {
-                    "Reserve"
+                    cmn.reserve
                 } else {
                     ally.vehicle_name
                         .as_deref()
@@ -191,19 +204,24 @@ fn render_live_battle_squad_rows(ui: &mut egui::Ui, snap: &AppSnapshot, minimap:
                         wt_hud_label(ui, sec, font_accent(11.0), COLOR_LABEL);
                     }
                     if ally.lws {
-                        wt_hud_label(ui, "LWS", font_accent(11.0), COLOR_DANGER);
+                        wt_hud_label(ui, cmn.lws, font_accent(11.0), COLOR_DANGER);
                     }
                     if ally.burns {
-                        wt_hud_label(ui, "FIRE", font_accent(11.0), COLOR_DANGER);
+                        wt_hud_label(ui, cmn.fire, font_accent(11.0), COLOR_DANGER);
                     } else if ally.is_repairing {
-                        let rep_lbl = repair_badge_label(ally.repair_time_sec);
+                        let rep_lbl = repair_badge_label(ally.repair_time_sec, lang);
                         wt_hud_label(ui, &rep_lbl, font_accent(11.0), COLOR_WARN);
                     }
                     if ally.ircm {
-                        wt_hud_label(ui, "IRCM", font_accent(10.5), COLOR_ACCENT);
+                        wt_hud_label(ui, cmn.ircm, font_accent(10.5), COLOR_ACCENT);
                     }
                     for dmg in ally.damaged_modules.iter().take(2) {
-                        wt_hud_label(ui, dmg, font_accent(10.5), COLOR_WARN);
+                        wt_hud_label(
+                            ui,
+                            lang.damage_module_label(dmg),
+                            font_accent(10.5),
+                            COLOR_WARN,
+                        );
                     }
                     if let (Some(c), Some(t)) = (ally.crew_current, ally.crew_total)
                         && c < t
@@ -216,23 +234,43 @@ fn render_live_battle_squad_rows(ui: &mut egui::Ui, snap: &AppSnapshot, minimap:
                         && ally.alive
                     {
                         let col = if ammo == 0 { COLOR_DANGER } else { COLOR_WARN };
-                        wt_hud_label(ui, &format!("R{ammo}"), font_accent(10.5), col);
+                        wt_hud_label(
+                            ui,
+                            &format!("{}{ammo}", sq.rack_short_prefix),
+                            font_accent(10.5),
+                            col,
+                        );
                     }
                     if let Some(alt) = ally.altitude_m {
-                        wt_hud_label(ui, &format!("{alt:.0}m"), font_body(11.5), COLOR_TEXT);
+                        wt_hud_label(
+                            ui,
+                            &format!("{alt:.0}{}", cmn.units.m),
+                            font_body(11.5),
+                            COLOR_TEXT,
+                        );
                     }
                     if matches!(cls, VehicleClass::Fighter | VehicleClass::Helicopter)
                         && let Some(ias) = ally.ias_kmh
                         && ias >= 10.0
                     {
-                        wt_hud_label(ui, &format!("{ias:.0}k"), font_body(11.0), COLOR_MUTED);
+                        wt_hud_label(
+                            ui,
+                            &format!("{ias:.0}{}", cmn.units.kmh_short),
+                            font_body(11.0),
+                            COLOR_MUTED,
+                        );
                     } else if let Some(spd) = ally.ground_speed_kmh
                         && spd >= 8.0
                         && ally.damaged_modules.is_empty()
                         && !ally.is_repairing
                         && !ally.burns
                     {
-                        wt_hud_label(ui, &format!("{spd:.0}k"), font_body(11.0), COLOR_MUTED);
+                        wt_hud_label(
+                            ui,
+                            &format!("{spd:.0}{}", cmn.units.kmh_short),
+                            font_body(11.0),
+                            COLOR_MUTED,
+                        );
                     }
                     if let Some(fuel) = ally.fuel_pct {
                         let col = if fuel <= 15 { COLOR_WARN } else { COLOR_MUTED };
@@ -260,15 +298,18 @@ pub(crate) fn render_squad_panel_contents(
     ui: &mut egui::Ui,
     snap: &AppSnapshot,
     minimap: &MiniMapState,
+    lang: UiLanguage,
     opacity: f32,
 ) {
+    let cmn = &lang.text().common;
+    let sq = &lang.text().squad;
     let squadmate_count = snap.allies.iter().filter(|a| a.is_squadmate).count();
     let clan_hdr = if squadmate_count >= 2 && snap.allies.len() == squadmate_count {
-        "Active Squad".to_owned()
+        sq.active_squad.to_owned()
     } else {
         snap.member.as_ref().map_or_else(
-            || "Squadron Allies".to_owned(),
-            |m| format!("Squadron · [{}]", m.clan_tag),
+            || sq.squadron_allies.to_owned(),
+            |m| format!("{} · [{}]", sq.squadron, m.clan_tag),
         )
     };
     wt_panel_header(ui, &clan_hdr, opacity, |ui| {
@@ -280,9 +321,13 @@ pub(crate) fn render_squad_panel_contents(
                 .filter(|a| a.in_battle && a.alive)
                 .count();
             let badge = if in_battle == 0 {
-                format!("{} in hangar", snap.allies.len())
+                format!("{} {}", snap.allies.len(), sq.in_hangar_suffix)
             } else if in_battle < snap.allies.len() {
-                format!("{alive}/{in_battle} battle · {}", snap.allies.len())
+                format!(
+                    "{alive}/{in_battle} {} · {}",
+                    sq.battle_label,
+                    snap.allies.len()
+                )
             } else {
                 format!("{alive}/{}", snap.allies.len())
             };
@@ -296,9 +341,9 @@ pub(crate) fn render_squad_panel_contents(
             .inner_margin(egui::Margin::symmetric(10, 7))
             .show(ui, |ui| {
                 let msg = if snap.member.is_none() {
-                    "Squadron Allies (preview): drag to position"
+                    sq.preview_drag
                 } else {
-                    "Join a War Thunder squad or battle to auto-sync live squadmate telemetry..."
+                    sq.join_squad_hint
                 };
                 ui.label(rt_micro(msg, 11.0, COLOR_MUTED));
             });
@@ -350,7 +395,7 @@ pub(crate) fn render_squad_panel_contents(
                         paint_color_swatch(ui, swatch_col, 14.0);
 
                         if is_hangar {
-                            wt_micro_tag(ui, "SQ", COLOR_SQUAD);
+                            wt_micro_tag(ui, sq.squad_tag, COLOR_SQUAD);
                         } else if is_kia {
                             paint_status_icon(ui, WtStatusIcon::KiaCross, route_col, 11.5);
                         } else if ally.burns {
@@ -381,16 +426,17 @@ pub(crate) fn render_squad_panel_contents(
 
                         let veh_owned;
                         let veh: &str = if is_hangar {
-                            "Hangar"
+                            cmn.hangar
                         } else if is_kia {
                             if let Some(sec) = kia_time {
-                                veh_owned = format!("died {}", format_duration_mmss(sec));
+                                veh_owned =
+                                    format!("{} {}", sq.died_prefix, format_duration_mmss(sec));
                                 veh_owned.as_str()
                             } else {
-                                "KIA"
+                                cmn.kia
                             }
                         } else if is_reserve {
-                            "Reserve"
+                            cmn.reserve
                         } else {
                             ally.vehicle_name
                                 .as_deref()
@@ -416,7 +462,7 @@ pub(crate) fn render_squad_panel_contents(
                                 if let Some(src) = ally.squad_source.as_deref() {
                                     wt_micro_tag(ui, src, COLOR_MUTED);
                                 }
-                                wt_micro_tag(ui, "Ready", COLOR_SQUAD);
+                                wt_micro_tag(ui, cmn.ready, COLOR_SQUAD);
                                 return;
                             }
                             if let Some(sec) = &grid_sector {
@@ -427,24 +473,36 @@ pub(crate) fn render_squad_panel_contents(
                                 ui.label(rt_body(format!("{fuel}%"), 11.5, col));
                             }
                             if let Some(alt) = ally.altitude_m {
-                                ui.label(rt_body(format!("{alt:.0} m"), 11.5, info_col));
+                                ui.label(rt_body(
+                                    format!("{alt:.0} {}", cmn.units.m),
+                                    11.5,
+                                    info_col,
+                                ));
                             }
                             if matches!(cls, VehicleClass::Fighter | VehicleClass::Helicopter)
                                 && let Some(ias) = ally.ias_kmh
                                 && ias >= 10.0
                             {
-                                ui.label(rt_body(format!("{ias:.0} km/h"), 11.5, info_col));
+                                ui.label(rt_body(
+                                    format!("{ias:.0} {}", cmn.units.kmh),
+                                    11.5,
+                                    info_col,
+                                ));
                             } else if let Some(spd) = ally.ground_speed_kmh
                                 && spd >= 5.0
                             {
-                                ui.label(rt_body(format!("{spd:.0} km/h"), 11.5, info_col));
+                                ui.label(rt_body(
+                                    format!("{spd:.0} {}", cmn.units.kmh),
+                                    11.5,
+                                    info_col,
+                                ));
                             }
                             if let Some(ammo) = ally.first_stage_ammo
                                 && ammo <= 3
                                 && ally.alive
                             {
                                 let col = if ammo == 0 { COLOR_DANGER } else { COLOR_WARN };
-                                wt_micro_tag(ui, &format!("Rack {ammo}"), col);
+                                wt_micro_tag(ui, &format!("{} {ammo}", sq.rack_prefix), col);
                             }
                             if let (Some(c), Some(t)) = (ally.crew_current, ally.crew_total)
                                 && c < t
@@ -453,19 +511,19 @@ pub(crate) fn render_squad_panel_contents(
                                 ui.label(rt_accent(format!("{c}/{t}"), 11.5, col));
                             }
                             for dmg in ally.damaged_modules.iter().take(2) {
-                                wt_micro_tag(ui, dmg, COLOR_WARN);
+                                wt_micro_tag(ui, lang.damage_module_label(dmg), COLOR_WARN);
                             }
                             if ally.ircm {
-                                wt_micro_tag(ui, "IRCM", COLOR_ACCENT);
+                                wt_micro_tag(ui, cmn.ircm, COLOR_ACCENT);
                             }
                             if ally.burns {
-                                wt_micro_tag(ui, "Fire", COLOR_DANGER);
+                                wt_micro_tag(ui, cmn.fire, COLOR_DANGER);
                             } else if ally.is_repairing {
-                                let rep_lbl = repair_badge_label(ally.repair_time_sec);
+                                let rep_lbl = repair_badge_label(ally.repair_time_sec, lang);
                                 wt_micro_tag(ui, &rep_lbl, COLOR_WARN);
                             }
                             if ally.lws {
-                                wt_micro_tag(ui, "LWS", COLOR_DANGER);
+                                wt_micro_tag(ui, cmn.lws, COLOR_DANGER);
                             }
                         });
                     });
@@ -501,6 +559,7 @@ pub(crate) fn render_squad_panel(
     snap: &AppSnapshot,
     config: &ClientConfig,
     minimap: &MiniMapState,
+    lang: UiLanguage,
     reset_pos: bool,
 ) -> Option<egui::Rect> {
     if !config.squadron.show_ally_bar {
@@ -522,6 +581,14 @@ pub(crate) fn render_squad_panel(
         area_builder = area_builder.current_pos(config.overlay.squad_pos);
     }
 
+    let cmn = &lang.text().common;
+    let sample_alt = format!("3420{}", cmn.units.m);
+    let sample_rep = format!(
+        "{} 2/3 · {}",
+        cmn.repair_short,
+        lang.damage_module_label("BREECH")
+    );
+
     let area = area_builder.show(ctx, |ui| {
         if snap.edit_mode {
             let frame_resp = hud_frame(config.overlay.opacity).show(ui, |ui| {
@@ -541,7 +608,7 @@ pub(crate) fn render_squad_panel(
                                         "Eternal man",
                                         "Su-30SM",
                                         "C4",
-                                        "3420m",
+                                        sample_alt.as_str(),
                                         COLOR_GOLD,
                                         COLOR_TEXT,
                                     ),
@@ -550,7 +617,7 @@ pub(crate) fn render_squad_panel(
                                         "Horvate",
                                         "T-90M",
                                         "E5",
-                                        "REP 2/3 · BREECH",
+                                        sample_rep.as_str(),
                                         COLOR_SQUAD,
                                         COLOR_WARN,
                                     ),
@@ -593,7 +660,7 @@ pub(crate) fn render_squad_panel(
                                 }
                             });
                         } else {
-                            render_live_battle_squad_rows(ui, snap, minimap);
+                            render_live_battle_squad_rows(ui, snap, minimap, lang);
                         }
                     });
             });
@@ -601,7 +668,7 @@ pub(crate) fn render_squad_panel(
                 ui.painter(),
                 frame_resp.response.rect,
                 true,
-                Some("Squadron"),
+                Some(lang.text().squad.squadron),
             );
         } else {
             egui::Frame::new()
@@ -610,7 +677,7 @@ pub(crate) fn render_squad_panel(
                 .inner_margin(egui::Margin::symmetric(7, 4))
                 .show(ui, |ui| {
                     ui.set_max_width(430.0);
-                    render_live_battle_squad_rows(ui, snap, minimap);
+                    render_live_battle_squad_rows(ui, snap, minimap, lang);
                 });
         }
     });

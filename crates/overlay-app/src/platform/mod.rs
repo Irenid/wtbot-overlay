@@ -18,6 +18,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use overlay_core::config::{ConfigStore, DisplayMode, OverlayBackend};
+use overlay_core::i18n::UiLanguage;
 use overlay_core::state::StateStore;
 use tokio::sync::mpsc;
 
@@ -39,6 +40,24 @@ pub(crate) struct InteractiveRect {
 #[allow(dead_code)]
 pub(crate) fn is_war_thunder_window_name(class: &str, title: &str) -> bool {
     wt_detect::war_thunder_window_score(class, "", title, None) > 0
+}
+
+/// Detects the user's preferred OS UI language for `[overlay].language = "auto"`.
+///
+/// Checks `WTBOT_OVERLAY_LANG` and POSIX `LC_ALL`/`LC_MESSAGES`/`LANGUAGE`/`LANG` first, then
+/// falls back to the Windows Registry `HKCU\Control Panel\International\LocaleName` on Windows.
+pub(crate) fn detect_system_language() -> Option<UiLanguage> {
+    if let Some(env_lang) = UiLanguage::detect_from_env() {
+        return Some(env_lang);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        win32::detect_windows_ui_language()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
 }
 
 /// Collects OS-specific War Thunder `Saves/` and Steam path hints (e.g. Windows Registry

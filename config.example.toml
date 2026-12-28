@@ -19,6 +19,9 @@ battle_poll_ms = 50
 hangar_poll_ms = 1000
 
 [overlay]
+# Overlay UI language: "auto" (follow OS locale), "en" (English), or "ru" (Русский).
+# Separate from [war_thunder].locale which controls War Thunder /hudmsg kill-feed parsing.
+language = "auto"
 # Display mode: "overlay" (transparent click-through HUD) or "windowed" (dark 2nd-monitor / commander window).
 display_mode = "overlay"
 # Backend selection: "auto", "win32", "linux_x11", "linux_wayland", "windowed", or "no_overlay".
