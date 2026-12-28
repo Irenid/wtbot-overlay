@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.1"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.88"
 license = "AGPL-3.0-or-later"
@@ -44,9 +44,11 @@ raw-window-handle = "0.6"
 libc = "0.2"
 smithay-client-toolkit = "0.19"
 wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 x11rb = { version = "0.13", features = ["shape", "shm"] }
 ashpd = { version = "0.11", default-features = false, features = ["tokio"] }
 evdev = "0.13"
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 # Windows Win32 & capture
 windows = { version = "0.58", features = [

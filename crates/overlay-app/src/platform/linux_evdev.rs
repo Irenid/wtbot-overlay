@@ -54,6 +54,7 @@ pub(crate) fn spawn_evdev_watcher(
         let mut pressed_at: Option<Instant> = None;
         let mut fired_for_hold = false;
         let mut alt_held = false;
+        let mut shift_held = false;
         let mut ctrl_held = false;
         let mut meta_held = false;
 
@@ -85,6 +86,9 @@ pub(crate) fn spawn_evdev_watcher(
                                         pressed_at = None;
                                         fired_for_hold = false;
                                     }
+                                }
+                                KeyCode::KEY_LEFTSHIFT | KeyCode::KEY_RIGHTSHIFT => {
+                                    shift_held = val != 0;
                                 }
                                 KeyCode::KEY_LEFTCTRL | KeyCode::KEY_RIGHTCTRL => {
                                     ctrl_held = val != 0;
@@ -138,6 +142,15 @@ pub(crate) fn spawn_evdev_watcher(
                                     store.update(|s| s.overlay_visible = !s.overlay_visible);
                                     on_repaint();
                                 }
+                                KeyCode::KEY_Q
+                                    if handle_global_hotkeys
+                                        && is_down
+                                        && alt_held
+                                        && shift_held
+                                        && !ctrl_held =>
+                                {
+                                    let _ = action_tx.try_send(UiAction::ExitOverlay);
+                                }
                                 KeyCode::KEY_F9
                                     if handle_global_hotkeys
                                         && is_down
@@ -168,6 +181,7 @@ pub(crate) fn spawn_evdev_watcher(
                 pressed_at = None;
                 fired_for_hold = false;
                 alt_held = false;
+                shift_held = false;
                 ctrl_held = false;
                 meta_held = false;
                 last_rescan = Instant::now();

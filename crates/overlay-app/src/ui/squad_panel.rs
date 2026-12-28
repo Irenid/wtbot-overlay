@@ -79,6 +79,7 @@ fn repair_badge_label(repair_time_sec: Option<u16>) -> String {
 }
 
 /// Renders compact frameless dark-outlined ally & squadmate situation rows for live HUD.
+#[allow(dead_code)]
 fn render_live_battle_squad_rows(ui: &mut egui::Ui, snap: &AppSnapshot, minimap: &MiniMapState) {
     let total_allies = snap.allies.len().max(1);
     let ordered = ordered_ally_indices(snap);
@@ -494,6 +495,7 @@ pub(crate) fn render_squad_panel_contents(
 }
 
 /// Renders the minimal floating ally status list in live battle (zero header slab or border).
+#[allow(dead_code)]
 pub(crate) fn render_squad_panel(
     ctx: &egui::Context,
     snap: &AppSnapshot,

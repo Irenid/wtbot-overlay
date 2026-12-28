@@ -1,15 +1,18 @@
 //! Shared OS-independent `egui` + `wgpu` renderer supporting both transparent `overlay`
 //! HUD mode and dark tabbed `windowed` 2nd-monitor / commander workspace mode.
 
+pub(crate) mod atomic_renderer;
 pub(crate) mod commander_bar;
 pub(crate) mod edit_mode;
 pub(crate) mod force_bar;
 pub(crate) mod hangar_panel;
+pub(crate) mod hud_studio;
 pub(crate) mod hud_wtrti;
 pub(crate) mod minimap_panel;
 pub(crate) mod scout_panel;
 pub(crate) mod squad_panel;
 pub(crate) mod tactical_toast;
+pub(crate) mod telemetry_ctx;
 pub(crate) mod theme;
 pub(crate) mod wt_widgets;
 
@@ -21,12 +24,15 @@ use std::time::{Duration, Instant};
 use egui::{Stroke, ViewportId};
 use egui_wgpu::ScreenDescriptor;
 use overlay_core::config::{ClientConfig, ConfigStore, HudLayoutPreset, OverlaySection};
+use overlay_core::hud_schema::HudWorkspace;
 use overlay_core::state::AppSnapshot;
 use overlay_core::wt8111::HudVehiclePreset;
 
 use crate::platform::InteractiveRect;
+use atomic_renderer::{AtomicHudRuntime, AtomicRenderOptions, render_atomic_profile};
 use commander_bar::CommanderBarState;
 use edit_mode::{EditModeState, SettingsTab, UiAction};
+use hud_studio::{HudStudioState, build_studio_preview_snapshot, render_hud_studio};
 use minimap_panel::MiniMapState;
 use theme::{
     BG_HEADER, BG_OBSIDIAN, BORDER_RULE, COLOR_DANGER, COLOR_DIM, COLOR_GOLD, COLOR_MUTED,
@@ -92,11 +98,14 @@ pub(crate) struct OverlayRenderer {
     windowed_mode: bool,
     minimap: MiniMapState,
     commander_bar: CommanderBarState,
+    atomic_runtime: AtomicHudRuntime,
+    studio: HudStudioState,
     tabs: UiTabState,
     pending_reset_layout: bool,
     last_active_layout_preset: Option<HudVehiclePreset>,
     edit_state: EditModeState,
     pending_autosave_at: Option<Instant>,
+    pending_hud_autosave_at: Option<Instant>,
     applied_font_generation: u64,
 }
 
@@ -213,11 +222,14 @@ impl OverlayRenderer {
             windowed_mode,
             minimap: MiniMapState::new(),
             commander_bar: CommanderBarState::default(),
+            atomic_runtime: AtomicHudRuntime::default(),
+            studio: HudStudioState::default(),
             tabs: UiTabState::default(),
             pending_reset_layout: false,
             last_active_layout_preset: None,
             edit_state: EditModeState::default(),
             pending_autosave_at: None,
+            pending_hud_autosave_at: None,
             applied_font_generation,
         })
     }
@@ -267,6 +279,8 @@ impl OverlayRenderer {
         let mut result = FrameResult::default();
         let initial_cfg = config_store.load();
         let mut cfg = (*initial_cfg).clone();
+        let initial_hud_ws = config_store.hud_workspace().load();
+        let mut hud_ws = (*initial_hud_ws).clone();
 
         let native_ppp = if native_pixels_per_point.is_finite() {
             native_pixels_per_point.clamp(0.5, 4.0)
@@ -315,8 +329,13 @@ impl OverlayRenderer {
         let windowed_mode = self.windowed_mode;
         let minimap = &mut self.minimap;
         let commander_bar = &mut self.commander_bar;
+        let atomic_runtime = &mut self.atomic_runtime;
+        let studio = &mut self.studio;
         let tabs = &mut self.tabs;
         let edit_state = &mut self.edit_state;
+        let mut needs_settle_repaint = false;
+        let mut animated_repaint = false;
+        let mut min_ttl_repaint_ms: Option<u64> = None;
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
             if should_hide {
                 return;
@@ -326,6 +345,7 @@ impl OverlayRenderer {
                     ctx,
                     snap,
                     &mut cfg,
+                    &mut hud_ws,
                     tabs,
                     edit_state,
                     minimap,
@@ -333,19 +353,24 @@ impl OverlayRenderer {
                     &mut result,
                 );
             } else {
-                render_transparent_overlay(
+                let frame_meta = render_transparent_overlay(
                     ctx,
                     snap,
                     &mut cfg,
-                    active_preset,
+                    &mut hud_ws,
                     tabs,
                     edit_state,
                     minimap,
-                    reset_layout,
+                    atomic_runtime,
+                    studio,
                     &mut result,
                 );
+                needs_settle_repaint = frame_meta.needs_layout_settle;
+                animated_repaint = frame_meta.any_animated;
+                min_ttl_repaint_ms = frame_meta.next_ttl_repaint_ms;
             }
         });
+        let _ = reset_layout;
         result.platform_output = full_output.platform_output;
 
         let mut explicit_save_or_close = false;
@@ -426,24 +451,53 @@ impl OverlayRenderer {
             }
         }
 
+        let hud_ws_changed = *initial_hud_ws != hud_ws;
+        if hud_ws_changed {
+            config_store.hud_workspace().replace(hud_ws);
+            self.pending_hud_autosave_at = Some(Instant::now() + Duration::from_millis(350));
+        }
+
         if explicit_save_or_close {
             self.pending_autosave_at = None;
+            self.pending_hud_autosave_at = None;
             self.edit_state.last_saved_at = Some(Instant::now());
-        } else if let Some(due) = self.pending_autosave_at {
-            let now = Instant::now();
-            if now >= due {
-                self.pending_autosave_at = None;
-                self.edit_state.last_saved_at = Some(now);
-                result.actions.push(UiAction::SaveConfigQuiet);
+        } else {
+            if let Some(due) = self.pending_autosave_at {
+                let now = Instant::now();
+                if now >= due {
+                    self.pending_autosave_at = None;
+                    self.edit_state.last_saved_at = Some(now);
+                    result.actions.push(UiAction::SaveConfigQuiet);
+                }
+            }
+            if let Some(due) = self.pending_hud_autosave_at {
+                let now = Instant::now();
+                if now >= due {
+                    self.pending_hud_autosave_at = None;
+                    self.edit_state.last_saved_at = Some(now);
+                    result.actions.push(UiAction::SaveHudWorkspaceQuiet);
+                }
             }
         }
 
-        if self.pending_reset_layout {
+        if self.pending_reset_layout || needs_settle_repaint {
             result.repaint_after = Duration::ZERO;
         } else if let Some(vp) = full_output.viewport_output.get(&ViewportId::ROOT) {
             result.repaint_after = vp.repaint_delay;
         }
+        if animated_repaint {
+            result.repaint_after = result.repaint_after.min(Duration::from_millis(33));
+        }
+        if let Some(ttl_ms) = min_ttl_repaint_ms {
+            result.repaint_after = result
+                .repaint_after
+                .min(Duration::from_millis(ttl_ms.clamp(100, 250)));
+        }
         if let Some(due) = self.pending_autosave_at {
+            let rem = due.saturating_duration_since(Instant::now());
+            result.repaint_after = result.repaint_after.min(rem);
+        }
+        if let Some(due) = self.pending_hud_autosave_at {
             let rem = due.saturating_duration_since(Instant::now());
             result.repaint_after = result.repaint_after.min(rem);
         }
@@ -546,6 +600,7 @@ fn render_windowed_workspace(
     ctx: &egui::Context,
     snap: &AppSnapshot,
     cfg: &mut ClientConfig,
+    hud_ws: &mut HudWorkspace,
     tabs: &mut UiTabState,
     edit_state: &mut EditModeState,
     minimap: &mut MiniMapState,
@@ -745,6 +800,7 @@ fn render_windowed_workspace(
             ctx,
             snap,
             cfg,
+            hud_ws,
             &mut tabs.settings_tab,
             &mut tabs.layout_editor,
             false,
@@ -754,166 +810,140 @@ fn render_windowed_workspace(
     }
 }
 
-fn snap_pos_if_enabled(pos: [f32; 2], snap: bool) -> [f32; 2] {
-    if snap {
-        [(pos[0] / 8.0).round() * 8.0, (pos[1] / 8.0).round() * 8.0]
-    } else {
-        pos
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_transparent_overlay(
     ctx: &egui::Context,
     snap: &AppSnapshot,
     cfg: &mut ClientConfig,
-    active_preset: Option<HudVehiclePreset>,
+    hud_ws: &mut HudWorkspace,
     tabs: &mut UiTabState,
     edit_state: &mut EditModeState,
     minimap: &mut MiniMapState,
-    reset_layout: bool,
+    atomic_runtime: &mut AtomicHudRuntime,
+    studio: &mut HudStudioState,
     result: &mut FrameResult,
-) {
-    minimap.sync_battle_state(ctx, snap);
-
+) -> atomic_renderer::FrameHitMap {
     let ui_scale = cfg.overlay.ui_scale.clamp(0.75, 2.0);
-    let layout_edit_active = snap.edit_mode && tabs.layout_editor;
+    let studio_active = snap.edit_mode && tabs.layout_editor;
 
-    // While viewing the Settings modal (not Layout Editor), suppress empty debug placeholder
-    // boxes behind the modal so the screen stays clean and calm.
-    let quiet_snap;
-    let panel_snap: &AppSnapshot = if snap.edit_mode && !layout_edit_active {
-        let mut s = snap.clone();
-        s.edit_mode = false;
-        quiet_snap = s;
-        &quiet_snap
+    let preview_owned;
+    let effective_snap: &AppSnapshot = if studio_active {
+        preview_owned = build_studio_preview_snapshot(snap, studio.simulator.preview_mode);
+        &preview_owned
     } else {
         snap
     };
+    minimap.sync_battle_state(ctx, effective_snap);
 
-    let base_layout = cfg.overlay.layout_for(active_preset);
-    let mut working_cfg = cfg.clone();
-    working_cfg.overlay.hud_pos = base_layout.hud_pos;
-    working_cfg.overlay.force_bar_pos = base_layout.force_bar_pos;
-    working_cfg.overlay.scout_pos = base_layout.scout_pos;
-    working_cfg.overlay.squad_pos = base_layout.squad_pos;
-    working_cfg.overlay.toast_pos = base_layout.toast_pos;
-    working_cfg.overlay.minimap_pos = base_layout.minimap_pos;
+    let vehicle_preset = if effective_snap.in_battle && effective_snap.telemetry.valid {
+        Some(effective_snap.telemetry.hud_preset())
+    } else {
+        None
+    };
 
-    let snap_grid = edit_state.snap_to_grid;
-    let mut next_layout = base_layout.clone();
-    if let Some(r) = hud_wtrti::render_hud(ctx, panel_snap, &working_cfg, reset_layout) {
-        next_layout.hud_pos = snap_pos_if_enabled([r.min.x, r.min.y], snap_grid);
-        if layout_edit_active {
-            result.interactive_rects.push(to_logical_rect(r, ui_scale));
-        }
-    }
-    if let Some(r) = force_bar::render_force_bar(ctx, panel_snap, &working_cfg, reset_layout) {
-        next_layout.force_bar_pos = snap_pos_if_enabled([r.min.x, r.min.y], snap_grid);
-        if layout_edit_active {
-            result.interactive_rects.push(to_logical_rect(r, ui_scale));
-        }
-    }
-    if let Some(r) = scout_panel::render_scout_panel(ctx, panel_snap, &working_cfg, reset_layout) {
-        next_layout.scout_pos = snap_pos_if_enabled([r.min.x, r.min.y], snap_grid);
-        if layout_edit_active {
-            result.interactive_rects.push(to_logical_rect(r, ui_scale));
-        }
-    }
-    if let Some(r) =
-        squad_panel::render_squad_panel(ctx, panel_snap, &working_cfg, minimap, reset_layout)
-    {
-        next_layout.squad_pos = snap_pos_if_enabled([r.min.x, r.min.y], snap_grid);
-        if layout_edit_active {
-            result.interactive_rects.push(to_logical_rect(r, ui_scale));
-        }
-    }
-    if let Some(r) = minimap.render_overlay(ctx, panel_snap, &working_cfg, reset_layout) {
-        next_layout.minimap_pos = snap_pos_if_enabled([r.min.x, r.min.y], snap_grid);
-        if layout_edit_active {
-            result.interactive_rects.push(to_logical_rect(r, ui_scale));
-        }
-    }
-    if let Some(r) =
-        tactical_toast::render_tactical_toasts(ctx, panel_snap, &working_cfg, reset_layout)
-    {
-        next_layout.toast_pos = snap_pos_if_enabled([r.min.x, r.min.y], snap_grid);
-        if layout_edit_active {
-            result.interactive_rects.push(to_logical_rect(r, ui_scale));
-        }
-    }
-    if layout_edit_active && layout_changed(&base_layout, &next_layout) {
-        cfg.overlay.set_layout_for(active_preset, next_layout);
-    }
-    if (!snap.edit_mode || layout_edit_active)
-        && let Some(r) = hangar_panel::render_hangar_panel(
-            ctx,
-            panel_snap,
-            cfg,
-            reset_layout,
-            &mut result.actions,
-        )
-        && layout_edit_active
-    {
-        cfg.overlay.hangar_pos = snap_pos_if_enabled([r.min.x, r.min.y], snap_grid);
-        result.interactive_rects.push(to_logical_rect(r, ui_scale));
-    }
-    if !snap.edit_mode
-        && !snap.in_battle
-        && let Some(ver) = &snap.available_update_version
-    {
-        let text = if snap.update_required {
-            format!("Required update v{ver} ready — press")
-        } else {
-            format!("Update v{ver} available — press")
-        };
-        let color = if snap.update_required {
-            COLOR_DANGER
-        } else {
-            COLOR_GOLD
-        };
-        egui::Area::new(egui::Id::new("update_notice_banner"))
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 12.0])
-            .interactable(false)
-            .show(ctx, |ui| {
-                let r = panel_frame(cfg.overlay.opacity.max(0.88)).show(ui, |ui| {
-                    egui::Frame::new()
-                        .fill(egui::Color32::TRANSPARENT)
-                        .inner_margin(egui::Margin::symmetric(12, 6))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                ui.label(rt_accent(text, 12.0, color));
-                                wt_keycap_badge(ui, "Alt+O", true, color);
-                                wt_widgets::paint_right_chevron(ui, COLOR_MUTED);
-                                ui.label(rt_body("Updates", 11.5, COLOR_MUTED));
-                            });
-                        });
-                });
-                let rect = r.response.rect;
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_max(
-                        rect.min,
-                        egui::Pos2::new(rect.max.x, rect.min.y + 2.0),
-                    ),
-                    egui::CornerRadius::ZERO,
-                    color,
-                );
-            });
-    }
-    let edit_out = edit_mode::render_edit_mode(
+    let render_profile = if studio_active {
+        hud_ws.active_profile().clone()
+    } else {
+        hud_ws
+            .resolve_profile(effective_snap.in_battle, vehicle_preset)
+            .clone()
+    };
+
+    let render_opts = AtomicRenderOptions {
+        studio_mode: studio_active,
+        studio_show_hidden: studio.show_hidden_widgets,
+        interactive_widgets: snap.edit_mode && !studio_active,
+        simulator: studio_active.then_some(&studio.simulator),
+    };
+
+    let hit_map = render_atomic_profile(
         ctx,
-        snap,
+        &render_profile,
+        effective_snap,
         cfg,
-        &mut tabs.settings_tab,
-        &mut tabs.layout_editor,
-        true,
-        edit_state,
+        minimap,
+        atomic_runtime,
+        &render_opts,
         &mut result.actions,
     );
-    for r in edit_out.interactive_rects {
-        result.interactive_rects.push(to_logical_rect(r, ui_scale));
+
+    if studio_active {
+        let time_sec = atomic_runtime.start_instant.elapsed().as_secs_f64();
+        let studio_out = render_hud_studio(
+            ctx,
+            effective_snap,
+            hud_ws,
+            &hit_map,
+            &mut atomic_runtime.formula_cache,
+            time_sec,
+            &mut tabs.layout_editor,
+            studio,
+            &mut result.actions,
+        );
+        for r in studio_out.interactive_rects {
+            result.interactive_rects.push(to_logical_rect(r, ui_scale));
+        }
+    } else {
+        if !snap.edit_mode
+            && !snap.in_battle
+            && let Some(ver) = &snap.available_update_version
+        {
+            let text = if snap.update_required {
+                format!("Required update v{ver} ready — press")
+            } else {
+                format!("Update v{ver} available — press")
+            };
+            let color = if snap.update_required {
+                COLOR_DANGER
+            } else {
+                COLOR_GOLD
+            };
+            egui::Area::new(egui::Id::new("update_notice_banner"))
+                .anchor(egui::Align2::CENTER_TOP, [0.0, 12.0])
+                .interactable(false)
+                .show(ctx, |ui| {
+                    let r = panel_frame(cfg.overlay.opacity.max(0.88)).show(ui, |ui| {
+                        egui::Frame::new()
+                            .fill(egui::Color32::TRANSPARENT)
+                            .inner_margin(egui::Margin::symmetric(12, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(rt_accent(text, 12.0, color));
+                                    wt_keycap_badge(ui, "Alt+O", true, color);
+                                    wt_widgets::paint_right_chevron(ui, COLOR_MUTED);
+                                    ui.label(rt_body("Updates", 11.5, COLOR_MUTED));
+                                });
+                            });
+                    });
+                    let rect = r.response.rect;
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_max(
+                            rect.min,
+                            egui::Pos2::new(rect.max.x, rect.min.y + 2.0),
+                        ),
+                        egui::CornerRadius::ZERO,
+                        color,
+                    );
+                });
+        }
+        let edit_out = edit_mode::render_edit_mode(
+            ctx,
+            snap,
+            cfg,
+            hud_ws,
+            &mut tabs.settings_tab,
+            &mut tabs.layout_editor,
+            true,
+            edit_state,
+            &mut result.actions,
+        );
+        for r in edit_out.interactive_rects {
+            result.interactive_rects.push(to_logical_rect(r, ui_scale));
+        }
     }
+
+    hit_map
 }
 
 fn layout_changed(a: &HudLayoutPreset, b: &HudLayoutPreset) -> bool {
@@ -1850,12 +1880,15 @@ mod tests {
         }
 
         let mut cfg = ClientConfig::default();
+        let mut hud_ws = HudWorkspace::default();
         let mut tabs = UiTabState::default();
         let mut edit_state = EditModeState::default();
         let mut minimap = MiniMapState::new();
         let mut cmd_bar = CommanderBarState::default();
+        let mut atomic_rt = AtomicHudRuntime::default();
+        let mut studio = HudStudioState::default();
 
-        // 1. Live Battle transparent overlay
+        // 1. Live Battle transparent overlay (atomic default profile)
         let battle_snap = rich_battle_snapshot(false, true);
         let mut res = FrameResult::default();
         let raw = egui::RawInput {
@@ -1866,15 +1899,16 @@ mod tests {
             ..egui::RawInput::default()
         };
         let out_battle = ctx.run(raw.clone(), |ctx| {
-            render_transparent_overlay(
+            let _ = render_transparent_overlay(
                 ctx,
                 &battle_snap,
                 &mut cfg,
-                None,
+                &mut hud_ws,
                 &mut tabs,
                 &mut edit_state,
                 &mut minimap,
-                true,
+                &mut atomic_rt,
+                &mut studio,
                 &mut res,
             );
         });
@@ -1893,15 +1927,16 @@ mod tests {
             tabs.layout_editor = false;
             let mut edit_res = FrameResult::default();
             let out = ctx.run(raw.clone(), |ctx| {
-                render_transparent_overlay(
+                let _ = render_transparent_overlay(
                     ctx,
                     &edit_snap,
                     &mut cfg,
-                    None,
+                    &mut hud_ws,
                     &mut tabs,
                     &mut edit_state,
                     &mut minimap,
-                    false,
+                    &mut atomic_rt,
+                    &mut studio,
                     &mut edit_res,
                 );
             });
@@ -1912,42 +1947,70 @@ mod tests {
             );
         }
 
-        // 2b. HUD Layout Editor Mode (floating bottom dock + all draggable HUD panels)
+        // 2b. Full Interactive HUD Studio Mode (Canvas + Top Toolbar + Palette + Inspector)
         tabs.layout_editor = true;
+        studio.selected_ids = vec!["m_ias".to_owned()];
+        studio.inspector_tab = hud_studio::StudioInspectorTab::Style;
+        studio.expanded_color_key = Some("text_color".to_owned());
         let mut layout_res = FrameResult::default();
         let out_layout = ctx.run(raw.clone(), |ctx| {
-            render_transparent_overlay(
+            let _ = render_transparent_overlay(
                 ctx,
                 &edit_snap,
                 &mut cfg,
-                None,
+                &mut hud_ws,
                 &mut tabs,
                 &mut edit_state,
                 &mut minimap,
-                false,
+                &mut atomic_rt,
+                &mut studio,
                 &mut layout_res,
             );
         });
         assert_ne!(out_layout.shapes.len(), 0);
         assert!(
             layout_res.interactive_rects.len() >= 2,
-            "layout editor must emit interactive rects for both dock and draggable HUD panels"
+            "HUD Studio must emit interactive rects for toolbar, drawers, and canvas"
         );
         tabs.layout_editor = false;
+
+        // 2c. All 5 factory templates render cleanly without panicking
+        for tmpl in overlay_core::hud_presets::builtin_templates() {
+            hud_ws.profiles.push(tmpl.clone());
+            hud_ws.active_profile_id = tmpl.id;
+            let mut tmpl_res = FrameResult::default();
+            let out = ctx.run(raw.clone(), |ctx| {
+                let _ = render_transparent_overlay(
+                    ctx,
+                    &battle_snap,
+                    &mut cfg,
+                    &mut hud_ws,
+                    &mut tabs,
+                    &mut edit_state,
+                    &mut minimap,
+                    &mut atomic_rt,
+                    &mut studio,
+                    &mut tmpl_res,
+                );
+            });
+            let _ = out;
+        }
+        hud_ws = HudWorkspace::default();
 
         // 3. Hangar transparent overlay
         let hangar_snap = rich_battle_snapshot(false, false);
         let mut hangar_res = FrameResult::default();
         let out_hangar = ctx.run(raw.clone(), |ctx| {
-            render_transparent_overlay(
+            let _ = render_transparent_overlay(
                 ctx,
                 &hangar_snap,
                 &mut cfg,
-                None,
+                &mut hud_ws,
                 &mut tabs,
                 &mut edit_state,
                 &mut minimap,
-                true,
+                &mut atomic_rt,
+                &mut studio,
                 &mut hangar_res,
             );
         });
@@ -1966,6 +2029,7 @@ mod tests {
                     ctx,
                     &battle_snap,
                     &mut cfg,
+                    &mut hud_ws,
                     &mut tabs,
                     &mut edit_state,
                     &mut minimap,
@@ -2201,6 +2265,30 @@ mod tests {
                 workspace_tab: WorkspaceTab::Battle,
                 ground_tank: true,
             },
+            AuditScenario {
+                filename: "06_air_rb_pro.png",
+                w: 1920,
+                h: 1080,
+                edit_mode: false,
+                layout_editor: false,
+                in_battle: true,
+                windowed: false,
+                settings_tab: SettingsTab::Overview,
+                workspace_tab: WorkspaceTab::Battle,
+                ground_tank: false,
+            },
+            AuditScenario {
+                filename: "07_ground_minimal.png",
+                w: 1920,
+                h: 1080,
+                edit_mode: false,
+                layout_editor: false,
+                in_battle: true,
+                windowed: false,
+                settings_tab: SettingsTab::Overview,
+                workspace_tab: WorkspaceTab::Battle,
+                ground_tank: true,
+            },
         ];
 
         for sc in scenarios {
@@ -2274,11 +2362,22 @@ mod tests {
             let mut edit_state = EditModeState::default();
             let mut minimap = MiniMapState::new();
             let mut cmd = CommanderBarState::default();
+            let mut atomic_rt = AtomicHudRuntime::default();
+            let mut studio = HudStudioState::default();
+            let mut hud_ws = HudWorkspace::default();
+            if filename == "06_air_rb_pro.png" {
+                hud_ws.active_profile_id = "air_rb_pro".to_owned();
+            } else if filename == "07_ground_minimal.png" {
+                hud_ws.active_profile_id = "ground_minimal".to_owned();
+            } else if filename == "02g_hud_layout_editor.png" {
+                studio.selected_ids = vec!["m_ias".to_owned()];
+                studio.inspector_tab = hud_studio::StudioInspectorTab::Style;
+                studio.expanded_color_key = Some("text_color".to_owned());
+            }
             let mut f_res = FrameResult::default();
-            // Run 3 frames advancing time so egui Area fade-in animations reach 100% settled opacity.
+            // Run 3 frames advancing time so egui Area fade-in & anchor sizes settle cleanly.
             let mut last_out = None;
             for pass in 0..3 {
-                let reset = pass == 0;
                 let raw = egui::RawInput {
                     time: Some(f64::from(pass) * 0.5),
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -2294,6 +2393,7 @@ mod tests {
                             ctx,
                             &snap,
                             &mut cfg,
+                            &mut hud_ws,
                             &mut tabs,
                             &mut edit_state,
                             &mut minimap,
@@ -2301,15 +2401,16 @@ mod tests {
                             &mut f_res,
                         );
                     } else {
-                        render_transparent_overlay(
+                        let _ = render_transparent_overlay(
                             ctx,
                             &snap,
                             &mut cfg,
-                            None,
+                            &mut hud_ws,
                             &mut tabs,
                             &mut edit_state,
                             &mut minimap,
-                            reset,
+                            &mut atomic_rt,
+                            &mut studio,
                             &mut f_res,
                         );
                     }

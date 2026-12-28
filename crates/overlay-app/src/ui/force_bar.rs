@@ -231,6 +231,7 @@ pub(crate) fn render_force_bar_contents(ui: &mut egui::Ui, snap: &AppSnapshot) {
 
 /// Renders the frameless top Force Bar directly beneath War Thunder's compass (no dark box or
 /// border in live battle; clean draggable guide only while `Alt+O` Edit Mode is open).
+#[allow(dead_code)]
 pub(crate) fn render_force_bar(
     ctx: &egui::Context,
     snap: &AppSnapshot,

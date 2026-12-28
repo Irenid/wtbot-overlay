@@ -39,22 +39,27 @@ const XK_ESCAPE: u32 = 0xff1b;
 const XK_F9: u32 = 0xffc6;
 const XK_ALT_L: u32 = 0xffe9;
 const XK_ALT_R: u32 = 0xffea;
+const XK_SHIFT_L: u32 = 0xffe1;
+const XK_SHIFT_R: u32 = 0xffe2;
 const XK_CTRL_L: u32 = 0xffe3;
 const XK_CTRL_R: u32 = 0xffe4;
 const XK_SUPER_L: u32 = 0xffeb;
 const XK_SUPER_R: u32 = 0xffec;
 const XK_O_LOWER: u32 = 0x006f;
 const XK_H_LOWER: u32 = 0x0068;
+const XK_Q_LOWER: u32 = 0x0071;
 
 struct X11Keycodes {
     tab: Vec<u8>,
     escape: Vec<u8>,
     f9: Vec<u8>,
     alt: Vec<u8>,
+    shift: Vec<u8>,
     ctrl: Vec<u8>,
     super_key: Vec<u8>,
     key_o: Vec<u8>,
     key_h: Vec<u8>,
+    key_q: Vec<u8>,
 }
 
 impl X11Keycodes {
@@ -69,10 +74,12 @@ impl X11Keycodes {
             escape: Vec::new(),
             f9: Vec::new(),
             alt: Vec::new(),
+            shift: Vec::new(),
             ctrl: Vec::new(),
             super_key: Vec::new(),
             key_o: Vec::new(),
             key_h: Vec::new(),
+            key_q: Vec::new(),
         };
 
         let Ok(cookie) = conn.get_keyboard_mapping(min_kc, count) else {
@@ -95,10 +102,12 @@ impl X11Keycodes {
                     XK_ESCAPE => push_unique(&mut codes.escape, kc),
                     XK_F9 => push_unique(&mut codes.f9, kc),
                     XK_ALT_L | XK_ALT_R => push_unique(&mut codes.alt, kc),
+                    XK_SHIFT_L | XK_SHIFT_R => push_unique(&mut codes.shift, kc),
                     XK_CTRL_L | XK_CTRL_R => push_unique(&mut codes.ctrl, kc),
                     XK_SUPER_L | XK_SUPER_R => push_unique(&mut codes.super_key, kc),
                     XK_O_LOWER => push_unique(&mut codes.key_o, kc),
                     XK_H_LOWER => push_unique(&mut codes.key_h, kc),
+                    XK_Q_LOWER => push_unique(&mut codes.key_q, kc),
                     _ => {}
                 }
             }
@@ -444,6 +453,7 @@ struct X11OverlayApp {
     next_egui_repaint: Option<Instant>,
     prev_alt_o: bool,
     prev_alt_h: bool,
+    prev_alt_shift_q: bool,
     prev_f9: bool,
     prev_esc: bool,
     tab_held_since: Option<Instant>,
@@ -543,6 +553,7 @@ impl X11OverlayApp {
             return;
         };
         let alt = any_keycode_down(&keymap, &x11.keycodes.alt);
+        let shift = any_keycode_down(&keymap, &x11.keycodes.shift);
         let ctrl = any_keycode_down(&keymap, &x11.keycodes.ctrl);
         let sup = any_keycode_down(&keymap, &x11.keycodes.super_key);
 
@@ -569,6 +580,12 @@ impl X11OverlayApp {
             self.repaint_flag.store(true, Ordering::Release);
         }
         self.prev_alt_h = alt_h;
+
+        let alt_shift_q = alt && shift && !ctrl && any_keycode_down(&keymap, &x11.keycodes.key_q);
+        if alt_shift_q && !self.prev_alt_shift_q {
+            let _ = self.action_tx.try_send(UiAction::ExitOverlay);
+        }
+        self.prev_alt_shift_q = alt_shift_q;
 
         let f9 = !alt && !ctrl && any_keycode_down(&keymap, &x11.keycodes.f9);
         if f9 && !self.prev_f9 {
@@ -844,6 +861,7 @@ pub(crate) fn run_x11_overlay(
         next_egui_repaint: None,
         prev_alt_o: false,
         prev_alt_h: false,
+        prev_alt_shift_q: false,
         prev_f9: false,
         prev_esc: false,
         tab_held_since: None,

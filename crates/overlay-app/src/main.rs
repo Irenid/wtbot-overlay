@@ -21,6 +21,8 @@ mod autostart;
 mod capture;
 mod instance;
 mod platform;
+#[cfg(target_os = "linux")]
+mod tray;
 mod ui;
 mod watcher;
 mod web_fallback;
@@ -36,6 +38,7 @@ use overlay_core::config::{
     ClientConfig, ConfigStore, DEFAULT_SERVER_URL, DisplayMode, OverlayBackend,
     normalize_server_url,
 };
+use overlay_core::hud_schema::HudWorkspace;
 #[cfg(unix)]
 use overlay_core::permissions::Capability;
 #[cfg(unix)]
@@ -82,6 +85,10 @@ struct CliOptions {
     probe_8111: bool,
     test_capture: bool,
     cleanup_old: bool,
+    quit_gui: bool,
+    quit_all: bool,
+    toggle_visibility: bool,
+    open_settings: bool,
     show_help: bool,
     show_version: bool,
 }
@@ -107,6 +114,10 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliOptions, Strin
             "--probe-8111" => opts.probe_8111 = true,
             "--test-capture" => opts.test_capture = true,
             "--cleanup-old" => opts.cleanup_old = true,
+            "--quit" => opts.quit_gui = true,
+            "--quit-all" => opts.quit_all = true,
+            "--toggle" => opts.toggle_visibility = true,
+            "--settings" => opts.open_settings = true,
             "-h" | "--help" => opts.show_help = true,
             "-V" | "--version" => opts.show_version = true,
             "--mode" => {
@@ -177,6 +188,10 @@ OPTIONS:
     --backend <MODE>     Host backend: auto | win32 | x11 | wayland | windowed | no-overlay
     --no-overlay         Run headless companion mode (console only)
     --watch-game         Run lightweight zero-GPU background watcher that launches overlay with War Thunder
+    --quit               Cleanly close a running overlay GUI instance
+    --quit-all           Cleanly close both the running overlay GUI and the background game watcher
+    --toggle             Toggle visibility of a running overlay GUI (Alt+H equivalent)
+    --settings           Open Settings / HUD Studio in a running overlay GUI (Alt+O equivalent)
     --server <URL>       Override server base URL for this run
     --token <TOKEN>      Override overlay session token (or set WTBOT_OVERLAY_TOKEN)
     --edit               Start in interactive Alt+O tabbed Settings & layout mode
@@ -195,6 +210,10 @@ fn attach_parent_console_if_cli(opts: &CliOptions) {
         || opts.show_version
         || opts.probe_8111
         || opts.test_capture
+        || opts.quit_gui
+        || opts.quit_all
+        || opts.toggle_visibility
+        || opts.open_settings
         || matches!(opts.backend_override, Some(OverlayBackend::NoOverlay));
     if wants_console {
         use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
@@ -1467,6 +1486,8 @@ async fn run_coordinator(
                         store.update(|s| s.edit_mode = !closing);
                         if closing {
                             let _ = config_store.load().save(&config_path);
+                            let hud_path = HudWorkspace::path_for_config(&config_path);
+                            let _ = config_store.hud_workspace().load().save(&hud_path);
                             if pending_idle_close.swap(false, Ordering::AcqRel) {
                                 exit_flag.store(true, Ordering::Release);
                             }
@@ -1631,6 +1652,31 @@ async fn run_coordinator(
                             on_repaint();
                         }
                     }
+                    UiAction::SaveHudWorkspace => {
+                        let hud_path = HudWorkspace::path_for_config(&config_path);
+                        match config_store.hud_workspace().load().save(&hud_path) {
+                            Ok(()) => {
+                                store.update(|s| {
+                                    s.status_banner = Some(format!("Saved HUD layout ({})", hud_path.display()));
+                                });
+                            }
+                            Err(err) => {
+                                store.update(|s| {
+                                    s.status_banner = Some(format!("HUD save failed: {err}"));
+                                });
+                            }
+                        }
+                        on_repaint();
+                    }
+                    UiAction::SaveHudWorkspaceQuiet => {
+                        let hud_path = HudWorkspace::path_for_config(&config_path);
+                        if let Err(err) = config_store.hud_workspace().load().save(&hud_path) {
+                            store.update(|s| {
+                                s.status_banner = Some(format!("HUD save failed: {err}"));
+                            });
+                            on_repaint();
+                        }
+                    }
                     UiAction::CheckForUpdates => {
                         store.update(|s| {
                             s.status_banner = Some("Checking for updates...".to_owned());
@@ -1677,6 +1723,8 @@ async fn run_coordinator(
                     UiAction::CloseEditMode => {
                         store.update(|s| s.edit_mode = false);
                         let _ = config_store.load().save(&config_path);
+                        let hud_path = HudWorkspace::path_for_config(&config_path);
+                        let _ = config_store.hud_workspace().load().save(&hud_path);
                         if pending_idle_close.swap(false, Ordering::AcqRel) {
                             exit_flag.store(true, Ordering::Release);
                         }
@@ -1684,8 +1732,76 @@ async fn run_coordinator(
                     }
                     UiAction::ExitOverlay => {
                         let _ = config_store.load().save(&config_path);
+                        let hud_path = HudWorkspace::path_for_config(&config_path);
+                        let _ = config_store.hud_workspace().load().save(&hud_path);
                         exit_flag.store(true, Ordering::Release);
                         on_repaint();
+                    }
+                    UiAction::ExitOverlayAndWatcher => {
+                        let _ = config_store.load().save(&config_path);
+                        let hud_path = HudWorkspace::path_for_config(&config_path);
+                        let _ = config_store.hud_workspace().load().save(&hud_path);
+                        let cfg_clone = config_path.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            instance::request_stop_instance(&cfg_clone, InstanceKind::Watcher)
+                        })
+                        .await;
+                        exit_flag.store(true, Ordering::Release);
+                        on_repaint();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Self-reliant auto-close watchdog for `--managed-by-watcher` GUI processes.
+///
+/// Guarantees the overlay still exits cleanly when War Thunder closes even if the parent
+/// watcher reloaded (`--after-update`) or IPC delivery was missed.
+async fn run_managed_auto_close_watchdog(
+    config_store: Arc<ConfigStore>,
+    store: Arc<StateStore>,
+    on_repaint: Arc<dyn Fn() + Send + Sync>,
+    exit_flag: Arc<AtomicBool>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    const STARTUP_GRACE: Duration = Duration::from_secs(15);
+    const POLL_INTERVAL: Duration = Duration::from_secs(3);
+    const ABSENT_EXIT_DEBOUNCE: Duration = Duration::from_secs(8);
+
+    tokio::select! {
+        _ = shutdown.changed() => return,
+        () = tokio::time::sleep(STARTUP_GRACE) => {}
+    }
+
+    let mut absent_since: Option<Instant> = None;
+    let mut tick = tokio::time::interval(POLL_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            _ = tick.tick() => {
+                let cfg = config_store.load();
+                let snap = store.load();
+                if !cfg.startup.auto_close_with_game || snap.edit_mode || snap.in_battle {
+                    absent_since = None;
+                    continue;
+                }
+                let wt = platform::wt_detect::detect_war_thunder_running(
+                    &cfg.war_thunder.local_api_url,
+                )
+                .await;
+                if wt.running {
+                    absent_since = None;
+                } else {
+                    let since = *absent_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= ABSENT_EXIT_DEBOUNCE {
+                        println!("[overlay] War Thunder exited — closing managed overlay");
+                        exit_flag.store(true, Ordering::Release);
+                        on_repaint();
+                        return;
                     }
                 }
             }
@@ -1719,6 +1835,47 @@ fn main() -> ExitCode {
 
     let custom_config_path = opts.config_path.clone();
     let config_path = opts.config_path.unwrap_or_else(default_config_path);
+
+    if opts.quit_all {
+        let stopped_gui = instance::request_stop_instance(&config_path, InstanceKind::Gui);
+        let stopped_watcher = instance::request_stop_instance(&config_path, InstanceKind::Watcher);
+        match (stopped_gui, stopped_watcher) {
+            (true, true) => println!("Stopped wtbot-overlay GUI and background watcher."),
+            (true, false) => {
+                println!("Stopped wtbot-overlay GUI (background watcher was not running).");
+            }
+            (false, true) => {
+                println!("Stopped wtbot-overlay background watcher (GUI was not running).");
+            }
+            (false, false) => println!("wtbot-overlay is not running."),
+        }
+        return ExitCode::SUCCESS;
+    }
+    if opts.quit_gui {
+        if instance::request_stop_instance(&config_path, InstanceKind::Gui) {
+            println!("Stopped wtbot-overlay GUI.");
+        } else {
+            println!("wtbot-overlay GUI is not running.");
+        }
+        return ExitCode::SUCCESS;
+    }
+    if opts.toggle_visibility {
+        if instance::request_toggle_visibility(&config_path) {
+            println!("Toggled wtbot-overlay visibility.");
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("wtbot-overlay GUI is not running.");
+        return ExitCode::FAILURE;
+    }
+    if opts.open_settings {
+        if instance::try_activate_existing(&config_path) {
+            println!("Opened wtbot-overlay Settings.");
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("wtbot-overlay GUI is not running.");
+        return ExitCode::FAILURE;
+    }
+
     let mut config = match ClientConfig::load_or_default(&config_path) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -1846,7 +2003,18 @@ fn main() -> ExitCode {
     let watcher_active = opts.managed_by_watcher
         || instance::is_instance_running(&config_path, InstanceKind::Watcher);
 
-    let config_store = Arc::new(ConfigStore::new(config));
+    let hud_layout_path = HudWorkspace::path_for_config(&config_path);
+    let hud_workspace = match HudWorkspace::load_or_default(&hud_layout_path) {
+        Ok(ws) => ws,
+        Err(err) => {
+            eprintln!(
+                "[overlay] warning: failed to load {}: {err}; using defaults",
+                hud_layout_path.display()
+            );
+            HudWorkspace::default()
+        }
+    };
+    let config_store = Arc::new(ConfigStore::new_with_hud_workspace(config, hud_workspace));
 
     let auto_open_edit = opts.start_edit_mode;
 
@@ -1937,6 +2105,7 @@ fn main() -> ExitCode {
         if opts.duration_secs.is_none() && !matches!(resolved_backend, OverlayBackend::NoOverlay) {
             rt.block_on(instance::start_gui_instance_server(
                 &config_path,
+                opts.managed_by_watcher,
                 store.clone(),
                 on_repaint.clone(),
                 exit_flag.clone(),
@@ -1946,6 +2115,26 @@ fn main() -> ExitCode {
         } else {
             None
         };
+
+    if opts.managed_by_watcher && opts.duration_secs.is_none() {
+        rt.spawn(run_managed_auto_close_watchdog(
+            config_store.clone(),
+            store.clone(),
+            on_repaint.clone(),
+            exit_flag.clone(),
+            shutdown_rx.clone(),
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    if opts.duration_secs.is_none() && !matches!(resolved_backend, OverlayBackend::NoOverlay) {
+        rt.spawn(tray::run_linux_tray(
+            store.clone(),
+            on_repaint.clone(),
+            action_tx.clone(),
+            shutdown_rx.clone(),
+        ));
+    }
 
     rt.spawn(run_coordinator(
         config_store.clone(),
@@ -2093,7 +2282,7 @@ fn main() -> ExitCode {
         }
         if matches!(resolved_backend, OverlayBackend::LinuxWayland) && !evdev_active {
             println!(
-                "Wayland controls: XDG GlobalShortcuts (Alt+O / F9 / Alt+H), SIGUSR1 (Settings), SIGUSR2 (Capture Tab), SIGHUP (Hide/Show), or --edit / --windowed"
+                "Wayland controls: System Tray, XDG GlobalShortcuts (Alt+O / F9 / Alt+H / Alt+Shift+Q), CLI (--settings / --toggle / --quit / --quit-all), or SIGUSR1/SIGUSR2/SIGHUP"
             );
         }
         platform::run_overlay_host(

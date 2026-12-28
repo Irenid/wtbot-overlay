@@ -135,6 +135,42 @@ impl MiniMapState {
         self.trails.death_time_for(display_name)
     }
 
+    /// Renders an atomic `TacticalMap` widget inside any custom HUD Studio / overlay container,
+    /// honoring per-widget layer toggles, zoom mode, horizon, and texture opacity.
+    pub(crate) fn paint_atomic_widget(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        snap: &AppSnapshot,
+        base_config: &ClientConfig,
+        widget_cfg: &overlay_core::hud_schema::TacticalMapWidgetConfig,
+        preview_mode: bool,
+    ) {
+        let mut effective_cfg = base_config.clone();
+        effective_cfg.squadron.show_ally_trails = widget_cfg.show_ally_trails;
+        effective_cfg.squadron.show_detection_zones = widget_cfg.show_detection_zones;
+        effective_cfg.squadron.show_spaa_rings = widget_cfg.show_spaa_rings;
+        effective_cfg.squadron.show_positions = widget_cfg.show_positions;
+        effective_cfg.overlay.opacity = widget_cfg.texture_opacity.clamp(0.0, 0.95);
+
+        if preview_mode && !snap.in_battle {
+            paint_edit_mode_preview_map(ui, rect, &effective_cfg);
+            return;
+        }
+        let prev_zoom = self.zoom;
+        let prev_horizon = self.selected_horizon_sec;
+        self.zoom = if widget_cfg.full_map_zoom {
+            MapViewZoom::FullMap
+        } else {
+            MapViewZoom::BattleArea
+        };
+        self.selected_horizon_sec = widget_cfg.opening_horizon_sec;
+        let proj = active_projection(snap, self.zoom);
+        self.paint_map_canvas(ui, rect, snap, &effective_cfg, proj.as_ref(), true, None);
+        self.zoom = prev_zoom;
+        self.selected_horizon_sec = prev_horizon;
+    }
+
     fn sync_texture(&mut self, ctx: &egui::Context, snap: &AppSnapshot) {
         if !snap.in_battle {
             self.cached_generation = None;
@@ -279,6 +315,7 @@ impl MiniMapState {
     }
 
     /// Renders the floating draggable Tactical Map widget in transparent `--overlay` mode.
+    #[allow(dead_code)]
     pub(crate) fn render_overlay(
         &mut self,
         ctx: &egui::Context,

@@ -1,0 +1,2010 @@
+//! Atomic HUD Scene Graph, Group auto-layout containers, responsive 9-point anchors,
+//! pure magnetic snapping engine, workspace persistence (`hud_layout.json`), and
+//! DAG integrity / import-export helpers.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use arc_swap::ArcSwap;
+use serde::{Deserialize, Serialize};
+
+use crate::color_engine::{ColorSource, FillStyle, RgbaColor, StyleSpec};
+use crate::hud_presets::default_workspace;
+use crate::wt8111::HudVehiclePreset;
+
+/// Current JSON schema version for `hud_layout.json`.
+pub const HUD_SCHEMA_VERSION: u32 = 1;
+/// Maximum group nesting depth enforced during sanitization.
+const MAX_GROUP_DEPTH: usize = 8;
+/// Maximum nodes allowed in a single profile (guards against corrupted imports).
+const MAX_PROFILE_NODES: usize = 512;
+
+/// 9-point responsive screen anchor so widgets stay properly positioned across
+/// 1080p, 1440p, 4K, and Ultrawide resolutions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Anchor9 {
+    #[default]
+    TopLeft,
+    TopCenter,
+    TopRight,
+    MidLeft,
+    Center,
+    MidRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+impl Anchor9 {
+    pub const ALL: [Self; 9] = [
+        Self::TopLeft,
+        Self::TopCenter,
+        Self::TopRight,
+        Self::MidLeft,
+        Self::Center,
+        Self::MidRight,
+        Self::BottomLeft,
+        Self::BottomCenter,
+        Self::BottomRight,
+    ];
+
+    pub const fn factors(self) -> [f32; 2] {
+        match self {
+            Self::TopLeft => [0.0, 0.0],
+            Self::TopCenter => [0.5, 0.0],
+            Self::TopRight => [1.0, 0.0],
+            Self::MidLeft => [0.0, 0.5],
+            Self::Center => [0.5, 0.5],
+            Self::MidRight => [1.0, 0.5],
+            Self::BottomLeft => [0.0, 1.0],
+            Self::BottomCenter => [0.5, 1.0],
+            Self::BottomRight => [1.0, 1.0],
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::TopLeft => "TL",
+            Self::TopCenter => "TC",
+            Self::TopRight => "TR",
+            Self::MidLeft => "ML",
+            Self::Center => "C",
+            Self::MidRight => "MR",
+            Self::BottomLeft => "BL",
+            Self::BottomCenter => "BC",
+            Self::BottomRight => "BR",
+        }
+    }
+
+    /// Resolves a node's top-left screen coordinate `[x, y]` from viewport size, anchor offset,
+    /// and known widget size `[w, h]`.
+    pub fn resolve_top_left(
+        self,
+        viewport: [f32; 2],
+        offset: [f32; 2],
+        size: [f32; 2],
+    ) -> [f32; 2] {
+        let [fx, fy] = self.factors();
+        [
+            viewport[0] * fx - size[0] * fx + offset[0],
+            viewport[1] * fy - size[1] * fy + offset[1],
+        ]
+    }
+
+    /// Inverse of `resolve_top_left`: converts a dragged top-left coordinate back into an
+    /// anchor-relative offset.
+    pub fn offset_from_top_left(
+        self,
+        viewport: [f32; 2],
+        top_left: [f32; 2],
+        size: [f32; 2],
+    ) -> [f32; 2] {
+        let [fx, fy] = self.factors();
+        [
+            top_left[0] - (viewport[0] * fx - size[0] * fx),
+            top_left[1] - (viewport[1] * fy - size[1] * fy),
+        ]
+    }
+}
+
+/// Cross-axis alignment inside `Vertical` or `Horizontal` auto-layout groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StackAlign {
+    #[default]
+    Start,
+    Center,
+    End,
+    Stretch,
+}
+
+impl StackAlign {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Start => "Start",
+            Self::Center => "Center",
+            Self::End => "End",
+            Self::Stretch => "Stretch",
+        }
+    }
+}
+
+/// Layout behavior of a `Group` container node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum GroupLayoutMode {
+    /// Children keep independent free `[x, y]` positions relative to the group origin.
+    Free,
+    /// Children stack vertically with automatic gap; hidden children optionally collapse to zero height.
+    Vertical {
+        gap: f32,
+        align: StackAlign,
+        collapse_hidden: bool,
+    },
+    /// Children stack horizontally with automatic gap and optional wrapping.
+    Horizontal {
+        gap: f32,
+        align: StackAlign,
+        wrap: bool,
+        collapse_hidden: bool,
+    },
+    /// Children flow into an aligned multi-column grid (ideal for custom WTRTI telemetry tables).
+    Grid {
+        columns: u8,
+        gap_x: f32,
+        gap_y: f32,
+        collapse_hidden: bool,
+    },
+}
+
+impl Default for GroupLayoutMode {
+    fn default() -> Self {
+        Self::Vertical {
+            gap: 3.0,
+            align: StackAlign::Start,
+            collapse_hidden: true,
+        }
+    }
+}
+
+/// Configuration specific to a `Group` container node.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GroupConfig {
+    pub layout: GroupLayoutMode,
+    /// Hide the entire group backdrop/border if zero child widgets are visible this frame.
+    pub hide_when_empty: bool,
+}
+
+/// Context and formula-driven visibility rule attached to every widget and group.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VisibilityRule {
+    pub in_battle: bool,
+    pub in_hangar: bool,
+    pub in_air: bool,
+    pub in_heli: bool,
+    pub in_ground: bool,
+    pub in_spawn_screen: bool,
+    /// Hide automatically (and collapse slot in stack groups) when underlying data is unavailable.
+    pub hide_when_unavailable: bool,
+    /// Optional custom formula (e.g. `lws || burns`, `fuel_pct < 30`, `abs(g) > 4`). Empty = always true.
+    pub formula: String,
+}
+
+impl Default for VisibilityRule {
+    fn default() -> Self {
+        Self::battle_all()
+    }
+}
+
+impl VisibilityRule {
+    pub fn battle_all() -> Self {
+        Self {
+            in_battle: true,
+            in_hangar: false,
+            in_air: true,
+            in_heli: true,
+            in_ground: true,
+            in_spawn_screen: true,
+            hide_when_unavailable: true,
+            formula: String::new(),
+        }
+    }
+
+    pub fn air_and_heli() -> Self {
+        Self {
+            in_battle: true,
+            in_hangar: false,
+            in_air: true,
+            in_heli: true,
+            in_ground: false,
+            in_spawn_screen: false,
+            hide_when_unavailable: true,
+            formula: String::new(),
+        }
+    }
+
+    pub fn ground_only() -> Self {
+        Self {
+            in_battle: true,
+            in_hangar: false,
+            in_air: false,
+            in_heli: false,
+            in_ground: true,
+            in_spawn_screen: false,
+            hide_when_unavailable: true,
+            formula: String::new(),
+        }
+    }
+
+    pub fn hangar_only() -> Self {
+        Self {
+            in_battle: false,
+            in_hangar: true,
+            in_air: true,
+            in_heli: true,
+            in_ground: true,
+            in_spawn_screen: true,
+            hide_when_unavailable: true,
+            formula: String::new(),
+        }
+    }
+
+    pub fn always() -> Self {
+        Self {
+            in_battle: true,
+            in_hangar: true,
+            in_air: true,
+            in_heli: true,
+            in_ground: true,
+            in_spawn_screen: true,
+            hide_when_unavailable: false,
+            formula: String::new(),
+        }
+    }
+}
+
+/// Visual layout for an atomic `MetricReadout`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricLayout {
+    #[default]
+    Inline,
+    Stacked,
+    ValueOnly,
+    DottedLeader,
+}
+
+impl MetricLayout {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Inline => "Inline",
+            Self::Stacked => "Stacked",
+            Self::ValueOnly => "Value Only",
+            Self::DottedLeader => "Dotted Row",
+        }
+    }
+}
+
+/// Orientation of an atomic `ProgressBar`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BarOrientation {
+    #[default]
+    LeftToRight,
+    RightToLeft,
+    BottomToTop,
+    TopToBottom,
+    CenterBidirectional,
+}
+
+impl BarOrientation {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LeftToRight => "Left -> Right",
+            Self::RightToLeft => "Right -> Left",
+            Self::BottomToTop => "Bottom -> Top",
+            Self::TopToBottom => "Top -> Bottom",
+            Self::CenterBidirectional => "Bidirectional (+/-)",
+        }
+    }
+}
+
+/// Built-in or custom condition for an atomic `StatusBadge`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusBadgeKind {
+    #[default]
+    Lws,
+    Fire,
+    Repair,
+    Ircm,
+    Stabilizer,
+    Overspeed,
+    Wep,
+    CruiseControl,
+    ReserveSpawn,
+    RollCritical,
+    GunnerReplacing,
+    DriverReplacing,
+    HudDegraded,
+    AudioMuted,
+    TabRefreshHint,
+    Custom,
+}
+
+impl StatusBadgeKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Lws => "LWS Laser Lock",
+            Self::Fire => "Fire Alert",
+            Self::Repair => "Repair Timer",
+            Self::Ircm => "IRCM Active",
+            Self::Stabilizer => "Stabilizer",
+            Self::Overspeed => "Overspeed Warning",
+            Self::Wep => "WEP Active",
+            Self::CruiseControl => "Cruise Control",
+            Self::ReserveSpawn => "Reserve Spawn",
+            Self::RollCritical => "Roll Critical",
+            Self::GunnerReplacing => "Gunner Replacing",
+            Self::DriverReplacing => "Driver Replacing",
+            Self::HudDegraded => "8111 HUD Degraded",
+            Self::AudioMuted => "Audio Muted",
+            Self::TabRefreshHint => "Tab Flags Refresh",
+            Self::Custom => "Custom Formula",
+        }
+    }
+}
+
+/// Atomic force-bar counter slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForceCounterKind {
+    #[default]
+    AlliesAlive,
+    AlliesReserve,
+    AlliesAir,
+    AlliesSpaa,
+    EnemiesAlive,
+    EnemiesKia,
+    EnemiesCrit,
+    AlliesCluster,
+    EnemiesCluster,
+}
+
+impl ForceCounterKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AlliesAlive => "Allies Alive",
+            Self::AlliesReserve => "Allies Reserve",
+            Self::AlliesAir => "Allies Air",
+            Self::AlliesSpaa => "Allies SPAA",
+            Self::EnemiesAlive => "Enemies Alive",
+            Self::EnemiesKia => "Enemies KIA",
+            Self::EnemiesCrit => "Enemies Crit",
+            Self::AlliesCluster => "Allies Full Cluster",
+            Self::EnemiesCluster => "Enemies Full Cluster",
+        }
+    }
+}
+
+/// Row filter for atomic `EnemyRoster`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnemyRosterFilter {
+    #[default]
+    All,
+    AliveOnly,
+    AirOnly,
+    GroundOnly,
+}
+
+/// Column & row configuration for atomic `EnemyRoster`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EnemyRosterConfig {
+    pub show_class_icon: bool,
+    pub show_opening_index: bool,
+    pub show_nick: bool,
+    pub show_vehicle: bool,
+    pub show_probability: bool,
+    pub show_second_vehicle: bool,
+    pub show_crit_badge: bool,
+    pub show_ground_only_tag: bool,
+    pub show_kd: bool,
+    pub show_captures: bool,
+    pub show_air_role: bool,
+    pub show_ordnance: bool,
+    pub show_opening_sector: bool,
+    pub nick_width: f32,
+    pub row_spacing: f32,
+    pub row_start: u8,
+    pub max_rows: u8,
+    pub filter: EnemyRosterFilter,
+}
+
+impl Default for EnemyRosterConfig {
+    fn default() -> Self {
+        Self {
+            show_class_icon: true,
+            show_opening_index: true,
+            show_nick: true,
+            show_vehicle: true,
+            show_probability: true,
+            show_second_vehicle: true,
+            show_crit_badge: true,
+            show_ground_only_tag: true,
+            show_kd: true,
+            show_captures: true,
+            show_air_role: true,
+            show_ordnance: true,
+            show_opening_sector: true,
+            nick_width: 132.0,
+            row_spacing: 1.5,
+            row_start: 0,
+            max_rows: 8,
+            filter: EnemyRosterFilter::All,
+        }
+    }
+}
+
+/// Row filter for atomic `AllyRoster`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllyRosterFilter {
+    #[default]
+    All,
+    SquadmatesOnly,
+    InBattleOnly,
+    AliveOnly,
+}
+
+/// Column & row configuration for atomic `AllyRoster`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AllyRosterConfig {
+    pub show_color_swatch: bool,
+    pub show_status_icon: bool,
+    pub show_nick: bool,
+    pub show_vehicle: bool,
+    pub show_sector: bool,
+    pub show_alerts: bool,
+    pub show_damaged_modules: bool,
+    pub show_crew: bool,
+    pub show_ammo: bool,
+    pub show_altitude: bool,
+    pub show_speed: bool,
+    pub show_fuel: bool,
+    pub nick_width: f32,
+    pub vehicle_width: f32,
+    pub row_spacing: f32,
+    pub row_start: u8,
+    pub max_rows: u8,
+    pub filter: AllyRosterFilter,
+}
+
+impl Default for AllyRosterConfig {
+    fn default() -> Self {
+        Self {
+            show_color_swatch: true,
+            show_status_icon: true,
+            show_nick: true,
+            show_vehicle: true,
+            show_sector: true,
+            show_alerts: true,
+            show_damaged_modules: true,
+            show_crew: true,
+            show_ammo: true,
+            show_altitude: true,
+            show_speed: true,
+            show_fuel: true,
+            nick_width: 98.0,
+            vehicle_width: 86.0,
+            row_spacing: 1.5,
+            row_start: 0,
+            max_rows: 8,
+            filter: AllyRosterFilter::All,
+        }
+    }
+}
+
+/// Per-widget layer configuration for atomic `TacticalMap`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TacticalMapWidgetConfig {
+    pub size_px: f32,
+    pub texture_opacity: f32,
+    pub show_grid: bool,
+    pub show_ally_trails: bool,
+    pub show_detection_zones: bool,
+    pub show_spaa_rings: bool,
+    pub show_positions: bool,
+    pub full_map_zoom: bool,
+    pub opening_horizon_sec: u32,
+}
+
+impl Default for TacticalMapWidgetConfig {
+    fn default() -> Self {
+        Self {
+            size_px: 300.0,
+            texture_opacity: 0.90,
+            show_grid: true,
+            show_ally_trails: true,
+            show_detection_zones: true,
+            show_spaa_rings: true,
+            show_positions: true,
+            full_map_zoom: false,
+            opening_horizon_sec: 90,
+        }
+    }
+}
+
+/// Complete catalog of all 35 atomic composable UI widgets (every non-Settings overlay element).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WidgetKind {
+    /// Atomic key/value/unit readout driven by ANY variable or mathematical formula.
+    MetricReadout {
+        label: String,
+        expr: String,
+        unit: String,
+        format: String,
+        layout: MetricLayout,
+        label_width: f32,
+    },
+    /// Atomic horizontal, vertical, or bidirectional bar gauge driven by any formulas.
+    ProgressBar {
+        label: String,
+        value_expr: String,
+        min_expr: String,
+        max_expr: String,
+        orientation: BarOrientation,
+        segments: u8,
+        fill: FillStyle,
+        track_color: ColorSource,
+        show_value: bool,
+        format: String,
+    },
+    /// Atomic circular arc / speedometer / G-ring dial driven by any formulas.
+    RadialGauge {
+        label: String,
+        value_expr: String,
+        min_expr: String,
+        max_expr: String,
+        start_angle_deg: f32,
+        sweep_angle_deg: f32,
+        thickness: f32,
+        fill_color: ColorSource,
+        track_color: ColorSource,
+        show_value: bool,
+        format: String,
+    },
+    /// Atomic real-time scrolling history sparkline plot of any formula.
+    Sparkline {
+        label: String,
+        expr: String,
+        window_sec: f32,
+        min_val: Option<f32>,
+        max_val: Option<f32>,
+        line_width: f32,
+        line_color: ColorSource,
+        fill_area: bool,
+        show_zero_line: bool,
+        show_current: bool,
+        format: String,
+    },
+    /// Atomic scrolling horizontal compass tape (`N / NE / E / ...`).
+    CompassTape {
+        span_deg: f32,
+        show_heading_readout: bool,
+        tick_color: ColorSource,
+    },
+    /// Atomic aviation artificial horizon / pitch-roll / `AoA` indicator.
+    AttitudeIndicator {
+        show_pitch_ladder: bool,
+        show_aoa: bool,
+        horizon_color: ColorSource,
+    },
+    /// Atomic conditional status badge / combat alert lamp (built-in or arbitrary formula).
+    StatusBadge {
+        badge: StatusBadgeKind,
+        custom_label: String,
+        custom_expr: String,
+        show_icon: bool,
+        pulse_when_active: bool,
+    },
+    /// Atomic damaged tank modules readout (all damaged modules or one filtered module).
+    DamagedModules {
+        filter_module: Option<String>,
+        separator: String,
+        show_icon: bool,
+    },
+    /// Atomic segmented crew pip indicator + optional `cur/tot` text.
+    CrewPips {
+        show_count: bool,
+        pip_width: f32,
+        pip_height: f32,
+        pip_gap: f32,
+        alive_color: ColorSource,
+        dead_color: ColorSource,
+    },
+    /// Atomic current vehicle class icon and/or prettified vehicle name.
+    VehicleIdentity {
+        show_icon: bool,
+        show_name: bool,
+        prettify_name: bool,
+    },
+    /// Atomic alphanumeric own map grid square (`D5`) + optional compass heading.
+    GridSectorBadge {
+        show_label: bool,
+        show_heading: bool,
+    },
+    /// Atomic battle elapsed clock (`MM:SS`).
+    BattleClock { show_prefix: bool },
+    /// Atomic SRE Tactical Gate indicator (`Gate A` .. `Gate D`).
+    TacticalGateBadge { show_prefix: bool },
+    /// Atomic opposing Allied Blue vs Enemy Crimson ticket/force bar.
+    OpposingTicketBar {
+        bar_width: f32,
+        bar_height: f32,
+        ally_color: ColorSource,
+        enemy_color: ColorSource,
+        track_color: ColorSource,
+    },
+    /// Atomic ally or enemy force counter chip (`7A`, `+1R`, `6E`, `2 KIA`, `1 CRIT`, etc.).
+    ForceCounter {
+        counter: ForceCounterKind,
+        show_icon: bool,
+    },
+    /// Atomic capture zone diamond (single zone by index `Some(0..3)` or all zones `None`).
+    CaptureZoneDiamond {
+        zone_index: Option<u8>,
+        diamond_radius: f32,
+        show_timer: bool,
+        spacing: f32,
+        friendly_color: ColorSource,
+        enemy_color: ColorSource,
+        neutral_color: ColorSource,
+        contested_color: ColorSource,
+    },
+    /// Atomic enemy squadron header (`[TAG] #rank · BR · alive/total`).
+    EnemySquadronHeader {
+        show_br: bool,
+        show_alive_count: bool,
+        show_map_name: bool,
+        show_tab_hint: bool,
+    },
+    /// Atomic expected enemy composition (`Air | SPAA | Tank`) counts and/or 3-segment ratio bar.
+    EnemyClassRatioBar {
+        show_counts: bool,
+        show_bar: bool,
+        bar_width: f32,
+        bar_height: f32,
+    },
+    /// Atomic enemy nation flags list.
+    EnemyFlagsBar,
+    /// Atomic customizable enemy team forecast table (per-column toggles + row slice + filter).
+    EnemyRoster(EnemyRosterConfig),
+    /// Atomic predicted enemy opening sectors & air approach summary.
+    OpeningSectorsSummary { show_air_approach: bool },
+    /// Atomic scoreboard capture status prompt (`Hold Tab / F9 — scout enemy team`).
+    ScoutStatusHint,
+    /// Atomic squadron/squad header + alive/hangar badge.
+    SquadHeader { show_counts: bool },
+    /// Atomic customizable ally/squadmate status table (per-column toggles + row slice + filter).
+    AllyRoster(AllyRosterConfig),
+    /// Atomic resizable Tactical Map (strictly fair-play: never renders live enemy positions).
+    TacticalMap(TacticalMapWidgetConfig),
+    /// Atomic Commander Ping card with optional TTL drain bar.
+    CommanderPingCard { show_ttl_bar: bool },
+    /// Atomic Gate B/C/D tactical callouts & recommendations stack.
+    TacticalCalloutsFeed {
+        max_callouts: u8,
+        max_recommendations: u8,
+        show_ttl_bar: bool,
+    },
+    /// Atomic scrolling recent `/hudmsg` kill-feed & battle event log.
+    KillFeedLog { max_lines: u8 },
+    /// Atomic Hangar Gate A readiness checklist & air loadout roles.
+    HangarChecklist {
+        show_issues: bool,
+        show_air_roles: bool,
+    },
+    /// Atomic Hangar SRE queue density & online clanmates radar.
+    HangarQueueRadar { show_queue: bool, show_online: bool },
+    /// Atomic Pre-Battle Squadron Setup table (`ViewSetupHints`) + 1-click loadout/hold buttons.
+    PreBattleSetupTable {
+        show_win_metrics: bool,
+        show_reslot_hints: bool,
+        show_playbook: bool,
+    },
+    /// Atomic Post-Battle Micro-Debrief & 1-click Jump Replay card.
+    PostBattleDebrief { max_highlights: u8 },
+    /// Atomic War Thunder / Server / Update compact status badge.
+    ConnectionStatusBadge {
+        show_wt: bool,
+        show_server: bool,
+        show_update: bool,
+    },
+    /// Atomic freeform text with `{expr:fmt}` live formula interpolation.
+    CustomText { template: String },
+    /// Atomic horizontal or vertical decorative separator line.
+    DividerLine {
+        vertical: bool,
+        thickness: f32,
+        length: f32,
+        color: ColorSource,
+    },
+    /// Atomic decorative backdrop box / glass card / accent frame.
+    ShapeBox { width: f32, height: f32 },
+}
+
+impl WidgetKind {
+    pub const fn type_label(&self) -> &'static str {
+        match self {
+            Self::MetricReadout { .. } => "Metric Readout",
+            Self::ProgressBar { .. } => "Progress Bar",
+            Self::RadialGauge { .. } => "Radial Gauge",
+            Self::Sparkline { .. } => "Sparkline Graph",
+            Self::CompassTape { .. } => "Compass Tape",
+            Self::AttitudeIndicator { .. } => "Attitude Horizon",
+            Self::StatusBadge { .. } => "Status Badge",
+            Self::DamagedModules { .. } => "Damaged Modules",
+            Self::CrewPips { .. } => "Crew Pips",
+            Self::VehicleIdentity { .. } => "Vehicle Identity",
+            Self::GridSectorBadge { .. } => "Grid Sector",
+            Self::BattleClock { .. } => "Battle Clock",
+            Self::TacticalGateBadge { .. } => "Gate Badge",
+            Self::OpposingTicketBar { .. } => "Ticket Bar",
+            Self::ForceCounter { .. } => "Force Counter",
+            Self::CaptureZoneDiamond { .. } => "Capture Zones",
+            Self::EnemySquadronHeader { .. } => "Enemy Header",
+            Self::EnemyClassRatioBar { .. } => "Enemy Ratio Bar",
+            Self::EnemyFlagsBar => "Enemy Flags",
+            Self::EnemyRoster(_) => "Enemy Roster",
+            Self::OpeningSectorsSummary { .. } => "Opening Sectors",
+            Self::ScoutStatusHint => "Scout Prompt",
+            Self::SquadHeader { .. } => "Squad Header",
+            Self::AllyRoster(_) => "Ally Roster",
+            Self::TacticalMap(_) => "Tactical Map",
+            Self::CommanderPingCard { .. } => "Commander Ping",
+            Self::TacticalCalloutsFeed { .. } => "Tactical Callouts",
+            Self::KillFeedLog { .. } => "Kill Feed Log",
+            Self::HangarChecklist { .. } => "Hangar Checklist",
+            Self::HangarQueueRadar { .. } => "Queue & Online",
+            Self::PreBattleSetupTable { .. } => "Pre-Battle Setup",
+            Self::PostBattleDebrief { .. } => "Battle Debrief",
+            Self::ConnectionStatusBadge { .. } => "Status Indicator",
+            Self::CustomText { .. } => "Custom Formula Text",
+            Self::DividerLine { .. } => "Divider Line",
+            Self::ShapeBox { .. } => "Backdrop Box",
+        }
+    }
+
+    /// Returns the primary formula expression for widgets that expose a single numeric value
+    /// (allowing `self` and cross-widget `w("id")` references!).
+    pub fn primary_value_expr(&self) -> Option<&str> {
+        match self {
+            Self::MetricReadout { expr, .. } | Self::Sparkline { expr, .. } => Some(expr.as_str()),
+            Self::ProgressBar { value_expr, .. } | Self::RadialGauge { value_expr, .. } => {
+                Some(value_expr.as_str())
+            }
+            Self::StatusBadge {
+                badge: StatusBadgeKind::Custom,
+                custom_expr,
+                ..
+            } => Some(custom_expr.as_str()),
+            Self::BattleClock { .. } => Some("battle.time"),
+            Self::TacticalGateBadge { .. } => Some("battle.gate"),
+            Self::CrewPips { .. } => Some("crew"),
+            Self::CompassTape { .. } => Some("hdg"),
+            _ => None,
+        }
+    }
+}
+
+/// Payload of a `HudNode`: either a container `Group` or an atomic `Widget`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "node_type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum NodeContent {
+    Group(GroupConfig),
+    Widget(WidgetKind),
+}
+
+/// Single node in the HUD Scene Graph (either a `Group` container or an atomic `Widget`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HudNode {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    pub order: i32,
+    pub enabled: bool,
+    pub locked: bool,
+    pub anchor: Anchor9,
+    /// Offset `[x, y]` in logical pixels (anchor-relative for root nodes; parent-relative in `Free` groups).
+    pub offset: [f32; 2],
+    /// Optional explicit `[width, height]` override (`None` = auto-fit to content).
+    pub size: [Option<f32>; 2],
+    pub z_index: i32,
+    pub style: StyleSpec,
+    pub visibility: VisibilityRule,
+    pub content: NodeContent,
+}
+
+impl Default for HudNode {
+    fn default() -> Self {
+        Self {
+            id: "node".to_owned(),
+            name: "Element".to_owned(),
+            parent_id: None,
+            order: 0,
+            enabled: true,
+            locked: false,
+            anchor: Anchor9::TopLeft,
+            offset: [100.0, 100.0],
+            size: [None, None],
+            z_index: 0,
+            style: StyleSpec::default(),
+            visibility: VisibilityRule::default(),
+            content: NodeContent::Widget(WidgetKind::CustomText {
+                template: "Custom".to_owned(),
+            }),
+        }
+    }
+}
+
+impl HudNode {
+    pub const fn is_group(&self) -> bool {
+        matches!(self.content, NodeContent::Group(_))
+    }
+
+    pub fn sanitize(&mut self) {
+        for v in &mut self.offset {
+            if v.is_finite() {
+                *v = v.clamp(-16_384.0, 16_384.0);
+            } else {
+                *v = 0.0;
+            }
+        }
+        for dim in &mut self.size {
+            if let Some(d) = dim {
+                if d.is_finite() {
+                    *d = d.clamp(4.0, 4_096.0);
+                } else {
+                    *dim = None;
+                }
+            }
+        }
+        self.style.clamp();
+        if let NodeContent::Group(g) = &mut self.content {
+            match &mut g.layout {
+                GroupLayoutMode::Free => {}
+                GroupLayoutMode::Vertical { gap, .. } | GroupLayoutMode::Horizontal { gap, .. } => {
+                    *gap = if gap.is_finite() {
+                        gap.clamp(0.0, 64.0)
+                    } else {
+                        3.0
+                    };
+                }
+                GroupLayoutMode::Grid {
+                    columns,
+                    gap_x,
+                    gap_y,
+                    ..
+                } => {
+                    *columns = (*columns).clamp(1, 12);
+                    *gap_x = if gap_x.is_finite() {
+                        gap_x.clamp(0.0, 64.0)
+                    } else {
+                        6.0
+                    };
+                    *gap_y = if gap_y.is_finite() {
+                        gap_y.clamp(0.0, 64.0)
+                    } else {
+                        3.0
+                    };
+                }
+            }
+        }
+        if let NodeContent::Widget(WidgetKind::TacticalMap(m)) = &mut self.content {
+            m.size_px = if m.size_px.is_finite() {
+                m.size_px.clamp(120.0, 640.0)
+            } else {
+                300.0
+            };
+            m.texture_opacity = if m.texture_opacity.is_finite() {
+                m.texture_opacity.clamp(0.0, 1.0)
+            } else {
+                0.9
+            };
+        }
+    }
+}
+
+/// Magnetic snapping & grid preferences saved per profile.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SnapConfig {
+    /// Master magnetic snapping toggle (edges, centers, docking gaps, viewport centerlines).
+    pub magnetic_enabled: bool,
+    /// Maximum distance in logical px for magnetic attraction (`3..=24`, default `8`).
+    pub snap_threshold_px: f32,
+    /// Preferred docking spacing when snapping adjacent widgets edge-to-edge (`0..=24`, default `6`).
+    pub dock_gap_px: f32,
+    /// Snap to viewport centerlines, thirds, and safe outer margin.
+    pub snap_to_viewport: bool,
+    /// Optional pixel grid quantization when no object/viewport guide matches.
+    pub grid_enabled: bool,
+    /// Grid spacing in logical pixels (`4`, `8`, `16`).
+    pub grid_size_px: f32,
+    /// Show subtle guide lines & alignment distances while dragging in HUD Studio.
+    pub show_guides: bool,
+}
+
+impl Default for SnapConfig {
+    fn default() -> Self {
+        Self {
+            magnetic_enabled: true,
+            snap_threshold_px: 8.0,
+            dock_gap_px: 6.0,
+            snap_to_viewport: true,
+            grid_enabled: false,
+            grid_size_px: 8.0,
+            show_guides: true,
+        }
+    }
+}
+
+/// Complete named HUD layout profile composed exclusively of atomic widgets & groups.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HudProfile {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// Master opacity multiplier across all elements in this profile (`0.05..=1.0`).
+    pub master_opacity: f32,
+    pub snap: SnapConfig,
+    pub nodes: Vec<HudNode>,
+}
+
+impl Default for HudProfile {
+    fn default() -> Self {
+        Self {
+            id: "default".to_owned(),
+            name: "War Thunder Tactical".to_owned(),
+            description: "Default atomic tactical layout".to_owned(),
+            master_opacity: 1.0,
+            snap: SnapConfig::default(),
+            nodes: Vec::new(),
+        }
+    }
+}
+
+impl HudProfile {
+    /// Enforces unique IDs, strips missing parent references, breaks any parent cycles,
+    /// enforces depth/node limits, and clamps all numeric parameters.
+    pub fn sanitize(&mut self) {
+        self.master_opacity = if self.master_opacity.is_finite() {
+            self.master_opacity.clamp(0.05, 1.0)
+        } else {
+            1.0
+        };
+        self.snap.snap_threshold_px = if self.snap.snap_threshold_px.is_finite() {
+            self.snap.snap_threshold_px.clamp(2.0, 28.0)
+        } else {
+            8.0
+        };
+        self.snap.dock_gap_px = if self.snap.dock_gap_px.is_finite() {
+            self.snap.dock_gap_px.clamp(0.0, 32.0)
+        } else {
+            6.0
+        };
+        self.snap.grid_size_px = if self.snap.grid_size_px.is_finite() {
+            self.snap.grid_size_px.clamp(2.0, 64.0)
+        } else {
+            8.0
+        };
+
+        if self.nodes.len() > MAX_PROFILE_NODES {
+            self.nodes.truncate(MAX_PROFILE_NODES);
+        }
+
+        // Deduplicate IDs.
+        let mut seen = HashSet::new();
+        for (idx, node) in self.nodes.iter_mut().enumerate() {
+            if node.id.trim().is_empty() || !seen.insert(node.id.clone()) {
+                let mut candidate = format!("node_{idx}");
+                let mut suffix = 1_usize;
+                while !seen.insert(candidate.clone()) {
+                    candidate = format!("node_{idx}_{suffix}");
+                    suffix += 1;
+                }
+                node.id = candidate;
+            }
+            node.sanitize();
+        }
+
+        // Only existing Group nodes may be parents.
+        let group_ids: HashSet<String> = self
+            .nodes
+            .iter()
+            .filter(|n| n.is_group())
+            .map(|n| n.id.clone())
+            .collect();
+        for node in &mut self.nodes {
+            if let Some(pid) = &node.parent_id
+                && (pid == &node.id || !group_ids.contains(pid))
+            {
+                node.parent_id = None;
+            }
+        }
+
+        // Break parent cycles and enforce MAX_GROUP_DEPTH.
+        let parent_map: HashMap<String, Option<String>> = self
+            .nodes
+            .iter()
+            .map(|n| (n.id.clone(), n.parent_id.clone()))
+            .collect();
+        for node in &mut self.nodes {
+            let mut visited = HashSet::new();
+            visited.insert(node.id.clone());
+            let mut cur = node.parent_id.clone();
+            let mut depth = 0_usize;
+            while let Some(pid) = cur {
+                depth += 1;
+                if depth > MAX_GROUP_DEPTH || !visited.insert(pid.clone()) {
+                    node.parent_id = None;
+                    break;
+                }
+                cur = parent_map.get(&pid).cloned().flatten();
+            }
+        }
+    }
+
+    pub fn node(&self, id: &str) -> Option<&HudNode> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+
+    pub fn node_mut(&mut self, id: &str) -> Option<&mut HudNode> {
+        self.nodes.iter_mut().find(|n| n.id == id)
+    }
+
+    /// Generates a unique readable node ID derived from `prefix`.
+    pub fn next_unique_id(&self, prefix: &str) -> String {
+        let base: String = prefix
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let clean = base.trim_matches('_');
+        let stem = if clean.is_empty() { "item" } else { clean };
+        if self.node(stem).is_none() {
+            return stem.to_owned();
+        }
+        for i in 1..10_000 {
+            let cand = format!("{stem}_{i}");
+            if self.node(&cand).is_none() {
+                return cand;
+            }
+        }
+        format!("{stem}_x")
+    }
+
+    /// Returns true if `ancestor_id` is an ancestor of `node_id` (used to prevent cycle reparenting).
+    pub fn is_ancestor(&self, ancestor_id: &str, node_id: &str) -> bool {
+        if ancestor_id == node_id {
+            return true;
+        }
+        let mut cur = self.node(node_id).and_then(|n| n.parent_id.as_deref());
+        let mut guard = 0;
+        while let Some(pid) = cur {
+            if pid == ancestor_id {
+                return true;
+            }
+            guard += 1;
+            if guard > MAX_GROUP_DEPTH + 2 {
+                break;
+            }
+            cur = self.node(pid).and_then(|n| n.parent_id.as_deref());
+        }
+        false
+    }
+
+    /// Returns ordered root node indices (sorted by `z_index`, then `order`).
+    pub fn root_indices(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.parent_id.is_none())
+            .map(|(i, _)| i)
+            .collect();
+        out.sort_by_key(|&i| (self.nodes[i].z_index, self.nodes[i].order, i));
+        out
+    }
+
+    /// Returns ordered direct child indices of group `parent_id`.
+    pub fn child_indices(&self, parent_id: &str) -> Vec<usize> {
+        let mut out: Vec<usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.parent_id.as_deref() == Some(parent_id))
+            .map(|(i, _)| i)
+            .collect();
+        out.sort_by_key(|&i| (self.nodes[i].order, self.nodes[i].z_index, i));
+        out
+    }
+
+    /// Wraps `node_ids` into a new `Group` positioned at the bounding top-left of their resolved
+    /// screen rects (`rects_by_id`), preserving visual positions cleanly in `Free` layout (or
+    /// `Vertical` stack if requested). Returns the new Group's ID.
+    pub fn group_nodes(
+        &mut self,
+        node_ids: &[String],
+        rects_by_id: &HashMap<String, SnapRect>,
+        viewport: [f32; 2],
+        layout: GroupLayoutMode,
+    ) -> Option<String> {
+        // Filter out children whose parent is already in the selection.
+        let selected: HashSet<&str> = node_ids.iter().map(String::as_str).collect();
+        let top_ids: Vec<String> = node_ids
+            .iter()
+            .filter(|id| {
+                self.node(id).is_some()
+                    && self
+                        .node(id)
+                        .and_then(|n| n.parent_id.as_deref())
+                        .is_none_or(|p| !selected.contains(p))
+            })
+            .cloned()
+            .collect();
+        if top_ids.is_empty() {
+            return None;
+        }
+
+        let common_parent = self.node(&top_ids[0]).and_then(|n| n.parent_id.clone());
+        let share_parent = top_ids.iter().all(|id| {
+            self.node(id).and_then(|n| n.parent_id.as_deref()) == common_parent.as_deref()
+        });
+        let target_parent = if share_parent { common_parent } else { None };
+
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        for id in &top_ids {
+            if let Some(r) = rects_by_id.get(id) {
+                min_x = min_x.min(r.x);
+                min_y = min_y.min(r.y);
+            }
+        }
+        if !min_x.is_finite() || !min_y.is_finite() {
+            min_x = 120.0;
+            min_y = 120.0;
+        }
+
+        let group_id = self.next_unique_id("group");
+        let group_offset = if let Some(pid) = &target_parent
+            && let Some(pr) = rects_by_id.get(pid)
+        {
+            [min_x - pr.x, min_y - pr.y]
+        } else {
+            Anchor9::TopLeft.offset_from_top_left(viewport, [min_x, min_y], [0.0, 0.0])
+        };
+
+        let group_node = HudNode {
+            id: group_id.clone(),
+            name: "Group".to_owned(),
+            parent_id: target_parent,
+            order: i32::try_from(self.nodes.len()).unwrap_or(0),
+            enabled: true,
+            locked: false,
+            anchor: Anchor9::TopLeft,
+            offset: group_offset,
+            size: [None, None],
+            z_index: 0,
+            style: StyleSpec {
+                background: FillStyle::None,
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::always(),
+            content: NodeContent::Group(GroupConfig {
+                layout,
+                hide_when_empty: true,
+            }),
+        };
+        self.nodes.push(group_node);
+
+        for (ord, id) in top_ids.iter().enumerate() {
+            let child_rel = rects_by_id
+                .get(id)
+                .map_or([0.0, 0.0], |r| [r.x - min_x, r.y - min_y]);
+            if let Some(child) = self.node_mut(id) {
+                child.parent_id = Some(group_id.clone());
+                child.anchor = Anchor9::TopLeft;
+                child.offset = child_rel;
+                child.order = i32::try_from(ord).unwrap_or(0);
+            }
+        }
+        self.sanitize();
+        Some(group_id)
+    }
+
+    /// Dissolves a `Group`, promoting its children to its parent (preserving screen positions).
+    pub fn ungroup_node(
+        &mut self,
+        group_id: &str,
+        rects_by_id: &HashMap<String, SnapRect>,
+        viewport: [f32; 2],
+    ) -> Vec<String> {
+        let Some(group) = self.node(group_id).cloned() else {
+            return Vec::new();
+        };
+        if !group.is_group() {
+            return Vec::new();
+        }
+        let parent_id = group.parent_id.clone();
+        let parent_origin = parent_id
+            .as_deref()
+            .and_then(|pid| rects_by_id.get(pid))
+            .map(|r| [r.x, r.y]);
+
+        let mut promoted = Vec::new();
+        for node in &mut self.nodes {
+            if node.parent_id.as_deref() == Some(group_id) {
+                node.parent_id.clone_from(&parent_id);
+                if let Some(r) = rects_by_id.get(&node.id) {
+                    if let Some([px, py]) = parent_origin {
+                        node.anchor = Anchor9::TopLeft;
+                        node.offset = [r.x - px, r.y - py];
+                    } else {
+                        node.anchor = Anchor9::TopLeft;
+                        node.offset =
+                            Anchor9::TopLeft.offset_from_top_left(viewport, [r.x, r.y], [r.w, r.h]);
+                    }
+                }
+                promoted.push(node.id.clone());
+            }
+        }
+        self.nodes.retain(|n| n.id != group_id);
+        self.sanitize();
+        promoted
+    }
+
+    /// Deletes a node and all of its descendants (if it is a group).
+    pub fn delete_node_recursive(&mut self, root_id: &str) {
+        let mut to_remove = HashSet::new();
+        to_remove.insert(root_id.to_owned());
+        loop {
+            let before = to_remove.len();
+            for n in &self.nodes {
+                if let Some(pid) = &n.parent_id
+                    && to_remove.contains(pid)
+                {
+                    to_remove.insert(n.id.clone());
+                }
+            }
+            if to_remove.len() == before {
+                break;
+            }
+        }
+        self.nodes.retain(|n| !to_remove.contains(&n.id));
+    }
+
+    /// Duplicates a node (and recursively its subtree if it is a group), offsetting slightly.
+    pub fn duplicate_node_recursive(&mut self, root_id: &str, shift: [f32; 2]) -> Option<String> {
+        let source = self.node(root_id)?.clone();
+        let mut id_map: HashMap<String, String> = HashMap::new();
+        let mut queue = vec![source];
+        let mut clones = Vec::new();
+
+        while let Some(orig) = queue.pop() {
+            let children: Vec<HudNode> = self
+                .nodes
+                .iter()
+                .filter(|n| n.parent_id.as_deref() == Some(orig.id.as_str()))
+                .cloned()
+                .collect();
+            let new_id = self.next_unique_id(&orig.id);
+            id_map.insert(orig.id.clone(), new_id.clone());
+            // Reserve temporary node so next_unique_id doesn't collide within subtree.
+            let mut copy = orig;
+            copy.id = new_id;
+            clones.push(copy);
+            queue.extend(children);
+        }
+
+        let new_root_id = id_map.get(root_id)?.clone();
+        for clone in &mut clones {
+            if clone.id == new_root_id {
+                clone.name = format!("{} Copy", clone.name);
+                clone.offset[0] += shift[0];
+                clone.offset[1] += shift[1];
+                clone.order += 1;
+            } else if let Some(old_parent) = &clone.parent_id
+                && let Some(mapped) = id_map.get(old_parent)
+            {
+                clone.parent_id = Some(mapped.clone());
+            }
+        }
+        self.nodes.extend(clones);
+        self.sanitize();
+        Some(new_root_id)
+    }
+
+    /// Reparents `node_id` into `new_parent_id` (`None` = root), rejecting invalid cycles.
+    pub fn reparent_node(&mut self, node_id: &str, new_parent_id: Option<String>) -> bool {
+        if let Some(pid) = &new_parent_id {
+            if self.is_ancestor(node_id, pid) {
+                return false;
+            }
+            if !self.node(pid).is_some_and(HudNode::is_group) {
+                return false;
+            }
+        }
+        let next_order = self.nodes.len();
+        if let Some(node) = self.node_mut(node_id) {
+            node.parent_id = new_parent_id;
+            node.order = i32::try_from(next_order).unwrap_or(0);
+            self.sanitize();
+            return true;
+        }
+        false
+    }
+
+    /// Exports this profile as pretty JSON for clipboard sharing / backup.
+    pub fn to_share_json(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self).map_err(|e| format!("export failed: {e}"))
+    }
+
+    /// Imports and sanitizes a shared profile JSON string.
+    pub fn from_share_json(raw: &str) -> Result<Self, String> {
+        let mut profile: Self =
+            serde_json::from_str(raw.trim()).map_err(|e| format!("invalid profile JSON: {e}"))?;
+        profile.sanitize();
+        Ok(profile)
+    }
+}
+
+/// Optional per-vehicle / hangar automatic profile switching map.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VehicleProfileBindings {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub air_profile_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heli_profile_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ground_profile_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hangar_profile_id: Option<String>,
+}
+
+/// Top-level persisted HUD constructor workspace (`hud_layout.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HudWorkspace {
+    pub schema_version: u32,
+    pub active_profile_id: String,
+    pub bindings: VehicleProfileBindings,
+    pub profiles: Vec<HudProfile>,
+}
+
+impl Default for HudWorkspace {
+    fn default() -> Self {
+        default_workspace()
+    }
+}
+
+impl HudWorkspace {
+    pub fn sanitize(&mut self) {
+        self.schema_version = HUD_SCHEMA_VERSION;
+        if self.profiles.is_empty() {
+            *self = default_workspace();
+            return;
+        }
+        let mut seen = HashSet::new();
+        for (idx, p) in self.profiles.iter_mut().enumerate() {
+            if p.id.trim().is_empty() || !seen.insert(p.id.clone()) {
+                p.id = format!("profile_{idx}");
+                seen.insert(p.id.clone());
+            }
+            p.sanitize();
+        }
+        if !self.profiles.iter().any(|p| p.id == self.active_profile_id) {
+            self.active_profile_id = self.profiles[0].id.clone();
+        }
+    }
+
+    /// Resolves the active profile ID for current live context (or explicit `active_profile_id`).
+    pub fn resolve_profile(
+        &self,
+        in_battle: bool,
+        vehicle: Option<HudVehiclePreset>,
+    ) -> &HudProfile {
+        if self.bindings.enabled {
+            let target_id = if in_battle {
+                match vehicle {
+                    Some(HudVehiclePreset::Air) => self.bindings.air_profile_id.as_deref(),
+                    Some(HudVehiclePreset::Heli) => self.bindings.heli_profile_id.as_deref(),
+                    Some(HudVehiclePreset::Ground) => self.bindings.ground_profile_id.as_deref(),
+                    None => None,
+                }
+            } else {
+                self.bindings.hangar_profile_id.as_deref()
+            };
+            if let Some(id) = target_id
+                && let Some(found) = self.profiles.iter().find(|p| p.id == id)
+            {
+                return found;
+            }
+        }
+        self.active_profile()
+    }
+
+    pub fn active_profile(&self) -> &HudProfile {
+        self.profiles
+            .iter()
+            .find(|p| p.id == self.active_profile_id)
+            .unwrap_or(&self.profiles[0])
+    }
+
+    pub fn active_profile_mut(&mut self) -> &mut HudProfile {
+        let idx = self
+            .profiles
+            .iter()
+            .position(|p| p.id == self.active_profile_id)
+            .unwrap_or(0);
+        &mut self.profiles[idx]
+    }
+
+    /// Derives sibling `hud_layout.json` path from `config.toml` path.
+    pub fn path_for_config(config_path: &Path) -> PathBuf {
+        config_path.parent().map_or_else(
+            || PathBuf::from("hud_layout.json"),
+            |dir| dir.join("hud_layout.json"),
+        )
+    }
+
+    /// Loads `hud_layout.json` if present, otherwise returns the rich default workspace.
+    pub fn load_or_default(path: &Path) -> Result<Self, String> {
+        if !path.exists() {
+            let mut ws = Self::default();
+            ws.sanitize();
+            return Ok(ws);
+        }
+        let raw = fs::read_to_string(path)
+            .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+        let mut ws: Self = serde_json::from_str(&raw)
+            .map_err(|err| format!("invalid JSON in {}: {err}", path.display()))?;
+        ws.sanitize();
+        Ok(ws)
+    }
+
+    /// Atomically persists `hud_layout.json` with private permissions on Unix.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let encoded = serde_json::to_string_pretty(self)
+            .map_err(|err| format!("failed to serialize hud_layout.json: {err}"))?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+        }
+        let mut tmp_name = path
+            .file_name()
+            .map_or_else(|| "hud_layout.json".into(), std::ffi::OsStr::to_os_string);
+        tmp_name.push(format!(".tmp.{}", std::process::id()));
+        let tmp = path
+            .parent()
+            .map_or_else(|| PathBuf::from(&tmp_name), |p| p.join(&tmp_name));
+        fs::write(&tmp, encoded)
+            .map_err(|err| format!("failed to write {}: {err}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        if let Err(err) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "failed to rename {} -> {}: {err}",
+                tmp.display(),
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Lock-free shared holder for `HudWorkspace` matching `ConfigStore`.
+#[derive(Debug)]
+pub struct HudWorkspaceStore {
+    inner: ArcSwap<HudWorkspace>,
+    write_lock: Mutex<()>,
+}
+
+impl Default for HudWorkspaceStore {
+    fn default() -> Self {
+        Self::new(HudWorkspace::default())
+    }
+}
+
+impl HudWorkspaceStore {
+    pub fn new(mut initial: HudWorkspace) -> Self {
+        initial.sanitize();
+        Self {
+            inner: ArcSwap::from_pointee(initial),
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn load(&self) -> Arc<HudWorkspace> {
+        self.inner.load_full()
+    }
+
+    pub fn update(&self, mutate: impl FnOnce(&mut HudWorkspace)) -> Arc<HudWorkspace> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = self.inner.load_full();
+        let mut next = (*current).clone();
+        mutate(&mut next);
+        next.sanitize();
+        let arc = Arc::new(next);
+        self.inner.store(arc.clone());
+        arc
+    }
+
+    pub fn replace(&self, mut next: HudWorkspace) -> Arc<HudWorkspace> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        next.sanitize();
+        let arc = Arc::new(next);
+        self.inner.store(arc.clone());
+        arc
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure Magnetic Snapping Engine (Figma / OBS Studio style)
+// ---------------------------------------------------------------------------
+
+/// Axis-aligned rectangle in logical screen pixels used by snapping and layout helpers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SnapRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl SnapRect {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn right(self) -> f32 {
+        self.x + self.w
+    }
+
+    pub fn bottom(self) -> f32 {
+        self.y + self.h
+    }
+
+    pub fn cx(self) -> f32 {
+        self.x + self.w * 0.5
+    }
+
+    pub fn cy(self) -> f32 {
+        self.y + self.h * 0.5
+    }
+}
+
+/// Visual guide line emitted by `compute_magnetic_snap` for canvas rendering while dragging.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SnapGuide {
+    /// Vertical alignment line at `x` spanning `[y0, y1]`.
+    VerticalLine {
+        x: f32,
+        y0: f32,
+        y1: f32,
+        is_viewport: bool,
+    },
+    /// Horizontal alignment line at `y` spanning `[x0, x1]`.
+    HorizontalLine {
+        y: f32,
+        x0: f32,
+        x1: f32,
+        is_viewport: bool,
+    },
+    /// Horizontal gap badge between two docked elements (`x0..x1` at height `y`).
+    HorizontalGap {
+        x0: f32,
+        x1: f32,
+        y: f32,
+        gap_px: f32,
+    },
+    /// Vertical gap badge between two docked elements (`y0..y1` at horizontal `x`).
+    VerticalGap {
+        y0: f32,
+        y1: f32,
+        x: f32,
+        gap_px: f32,
+    },
+}
+
+/// Output of one magnetic snap evaluation for a dragged rectangle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnapOutcome {
+    pub snapped_x: f32,
+    pub snapped_y: f32,
+    pub guides: Vec<SnapGuide>,
+}
+
+/// Evaluates magnetic object-to-object, adjacent docking-gap, viewport centerline/margin,
+/// and optional pixel-grid snapping for `candidate` against sibling `targets`.
+#[allow(clippy::similar_names)]
+pub fn compute_magnetic_snap(
+    candidate: SnapRect,
+    targets: &[SnapRect],
+    viewport: [f32; 2],
+    cfg: &SnapConfig,
+    bypass_snap: bool,
+) -> SnapOutcome {
+    if bypass_snap || (!cfg.magnetic_enabled && !cfg.grid_enabled) {
+        return SnapOutcome {
+            snapped_x: candidate.x,
+            snapped_y: candidate.y,
+            guides: Vec::new(),
+        };
+    }
+
+    let threshold = cfg.snap_threshold_px.clamp(2.0, 28.0);
+    let dock_gap = cfg.dock_gap_px.clamp(0.0, 32.0);
+
+    let mut best_dx: Option<(f32, f32, SnapGuide)> = None; // (abs_dist, delta, guide)
+    let mut best_dy: Option<(f32, f32, SnapGuide)> = None;
+
+    let mut consider_x = |delta: f32, guide: SnapGuide| {
+        let dist = delta.abs();
+        if dist <= threshold && best_dx.as_ref().is_none_or(|(d, _, _)| dist < *d) {
+            best_dx = Some((dist, delta, guide));
+        }
+    };
+    let mut consider_y = |delta: f32, guide: SnapGuide| {
+        let dist = delta.abs();
+        if dist <= threshold && best_dy.as_ref().is_none_or(|(d, _, _)| dist < *d) {
+            best_dy = Some((dist, delta, guide));
+        }
+    };
+
+    if cfg.magnetic_enabled {
+        // 1. Object-to-object edge, center, and adjacent docking-gap snapping
+        for &t in targets {
+            let y_min = candidate.y.min(t.y);
+            let y_max = candidate.bottom().max(t.bottom());
+            let x_min = candidate.x.min(t.x);
+            let x_max = candidate.right().max(t.right());
+            let y_mid = f32::midpoint(
+                candidate.y.max(t.y).min(y_max),
+                candidate.bottom().min(t.bottom()).max(y_min),
+            );
+            let x_mid = f32::midpoint(
+                candidate.x.max(t.x).min(x_max),
+                candidate.right().min(t.right()).max(x_min),
+            );
+
+            // X alignments: L-L, R-R, CX-CX, L-R (flush), R-L (flush)
+            consider_x(
+                t.x - candidate.x,
+                SnapGuide::VerticalLine {
+                    x: t.x,
+                    y0: y_min,
+                    y1: y_max,
+                    is_viewport: false,
+                },
+            );
+            consider_x(
+                t.right() - candidate.right(),
+                SnapGuide::VerticalLine {
+                    x: t.right(),
+                    y0: y_min,
+                    y1: y_max,
+                    is_viewport: false,
+                },
+            );
+            consider_x(
+                t.cx() - candidate.cx(),
+                SnapGuide::VerticalLine {
+                    x: t.cx(),
+                    y0: y_min,
+                    y1: y_max,
+                    is_viewport: false,
+                },
+            );
+            consider_x(
+                t.right() - candidate.x,
+                SnapGuide::VerticalLine {
+                    x: t.right(),
+                    y0: y_min,
+                    y1: y_max,
+                    is_viewport: false,
+                },
+            );
+            consider_x(
+                t.x - candidate.right(),
+                SnapGuide::VerticalLine {
+                    x: t.x,
+                    y0: y_min,
+                    y1: y_max,
+                    is_viewport: false,
+                },
+            );
+            // Adjacent docking with preferred gap (`dock_gap > 0`)
+            if dock_gap > 0.5 {
+                consider_x(
+                    (t.right() + dock_gap) - candidate.x,
+                    SnapGuide::HorizontalGap {
+                        x0: t.right(),
+                        x1: t.right() + dock_gap,
+                        y: y_mid,
+                        gap_px: dock_gap,
+                    },
+                );
+                consider_x(
+                    (t.x - dock_gap) - candidate.right(),
+                    SnapGuide::HorizontalGap {
+                        x0: t.x - dock_gap,
+                        x1: t.x,
+                        y: y_mid,
+                        gap_px: dock_gap,
+                    },
+                );
+            }
+
+            // Y alignments: T-T, B-B, CY-CY, T-B (flush), B-T (flush)
+            consider_y(
+                t.y - candidate.y,
+                SnapGuide::HorizontalLine {
+                    y: t.y,
+                    x0: x_min,
+                    x1: x_max,
+                    is_viewport: false,
+                },
+            );
+            consider_y(
+                t.bottom() - candidate.bottom(),
+                SnapGuide::HorizontalLine {
+                    y: t.bottom(),
+                    x0: x_min,
+                    x1: x_max,
+                    is_viewport: false,
+                },
+            );
+            consider_y(
+                t.cy() - candidate.cy(),
+                SnapGuide::HorizontalLine {
+                    y: t.cy(),
+                    x0: x_min,
+                    x1: x_max,
+                    is_viewport: false,
+                },
+            );
+            consider_y(
+                t.bottom() - candidate.y,
+                SnapGuide::HorizontalLine {
+                    y: t.bottom(),
+                    x0: x_min,
+                    x1: x_max,
+                    is_viewport: false,
+                },
+            );
+            consider_y(
+                t.y - candidate.bottom(),
+                SnapGuide::HorizontalLine {
+                    y: t.y,
+                    x0: x_min,
+                    x1: x_max,
+                    is_viewport: false,
+                },
+            );
+            if dock_gap > 0.5 {
+                consider_y(
+                    (t.bottom() + dock_gap) - candidate.y,
+                    SnapGuide::VerticalGap {
+                        y0: t.bottom(),
+                        y1: t.bottom() + dock_gap,
+                        x: x_mid,
+                        gap_px: dock_gap,
+                    },
+                );
+                consider_y(
+                    (t.y - dock_gap) - candidate.bottom(),
+                    SnapGuide::VerticalGap {
+                        y0: t.y - dock_gap,
+                        y1: t.y,
+                        x: x_mid,
+                        gap_px: dock_gap,
+                    },
+                );
+            }
+        }
+
+        // 2. Viewport guides (edges + safe 16px margin + screen centerlines)
+        if cfg.snap_to_viewport {
+            let [vw, vh] = viewport;
+            let margin = 16.0_f32;
+            let vx_guides = [
+                (margin, margin - candidate.x),
+                (vw * 0.5, vw * 0.5 - candidate.cx()),
+                (vw - margin, (vw - margin) - candidate.right()),
+            ];
+            for (gx, dx) in vx_guides {
+                consider_x(
+                    dx,
+                    SnapGuide::VerticalLine {
+                        x: gx,
+                        y0: 0.0,
+                        y1: vh,
+                        is_viewport: true,
+                    },
+                );
+            }
+            let vy_guides = [
+                (margin, margin - candidate.y),
+                (vh * 0.5, vh * 0.5 - candidate.cy()),
+                (vh - margin, (vh - margin) - candidate.bottom()),
+            ];
+            for (gy, dy) in vy_guides {
+                consider_y(
+                    dy,
+                    SnapGuide::HorizontalLine {
+                        y: gy,
+                        x0: 0.0,
+                        x1: vw,
+                        is_viewport: true,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut guides = Vec::new();
+    let snapped_x = if let Some((_, dx, guide)) = best_dx {
+        guides.push(guide);
+        candidate.x + dx
+    } else if cfg.grid_enabled && cfg.grid_size_px >= 2.0 {
+        (candidate.x / cfg.grid_size_px).round() * cfg.grid_size_px
+    } else {
+        candidate.x
+    };
+
+    let snapped_y = if let Some((_, dy, guide)) = best_dy {
+        guides.push(guide);
+        candidate.y + dy
+    } else if cfg.grid_enabled && cfg.grid_size_px >= 2.0 {
+        (candidate.y / cfg.grid_size_px).round() * cfg.grid_size_px
+    } else {
+        candidate.y
+    };
+
+    SnapOutcome {
+        snapped_x,
+        snapped_y,
+        guides,
+    }
+}
+
+/// Default semantic palette helper for presets.
+pub const fn default_accent() -> ColorSource {
+    ColorSource::static_rgba(RgbaColor::ACCENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anchor9_resolves_and_inverts_cleanly_across_resolutions() {
+        let vp_1080 = [1920.0, 1080.0];
+        let vp_4k = [3840.0, 2160.0];
+        let sz = [300.0, 300.0];
+        for anchor in Anchor9::ALL {
+            let offset = [-18.0, 42.0];
+            let tl = anchor.resolve_top_left(vp_1080, offset, sz);
+            let inv = anchor.offset_from_top_left(vp_1080, tl, sz);
+            assert!((inv[0] - offset[0]).abs() < 1e-3);
+            assert!((inv[1] - offset[1]).abs() < 1e-3);
+        }
+        // BottomRight anchor stays 18px from bottom-right corner on both 1080p and 4K.
+        let br_1080 = Anchor9::BottomRight.resolve_top_left(vp_1080, [-18.0, -18.0], sz);
+        assert!((br_1080[0] - (1920.0 - 300.0 - 18.0)).abs() < 1e-3);
+        let br_4k = Anchor9::BottomRight.resolve_top_left(vp_4k, [-18.0, -18.0], sz);
+        assert!((br_4k[0] - (3840.0 - 300.0 - 18.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn magnetic_snap_sticks_to_sibling_edges_gaps_and_bypasses_when_alt_held() {
+        let cfg = SnapConfig::default();
+        let sibling = SnapRect::new(100.0, 200.0, 120.0, 40.0);
+        // Dragging right next to sibling's right edge + 6px dock gap (226px) from x=229px.
+        let cand = SnapRect::new(229.0, 203.0, 80.0, 40.0);
+        let out = compute_magnetic_snap(cand, &[sibling], [1920.0, 1080.0], &cfg, false);
+        assert!(
+            (out.snapped_x - 226.0).abs() < 1e-3,
+            "got {}",
+            out.snapped_x
+        );
+        assert!(
+            (out.snapped_y - 200.0).abs() < 1e-3,
+            "got {}",
+            out.snapped_y
+        );
+        assert_eq!(out.guides.len(), 2);
+
+        // Bypassing snap (Alt held) preserves exact free coordinates.
+        let free = compute_magnetic_snap(cand, &[sibling], [1920.0, 1080.0], &cfg, true);
+        assert!((free.snapped_x - 229.0).abs() < 1e-3);
+        assert!((free.snapped_y - 203.0).abs() < 1e-3);
+        assert_eq!(free.guides, Vec::new());
+    }
+
+    #[test]
+    fn profile_grouping_ungrouping_duplication_and_cycle_guard_work() {
+        let mut ws = HudWorkspace::default();
+        ws.sanitize();
+        let profile = ws.active_profile_mut();
+        let before_count = profile.nodes.len();
+        assert!(before_count >= 15);
+
+        let first_id = profile.nodes[0].id.clone();
+        let dup_id = profile
+            .duplicate_node_recursive(&first_id, [12.0, 12.0])
+            .expect("duplicate");
+        assert!(profile.node(&dup_id).is_some());
+
+        // Attempting to make a group a child of itself must be rejected.
+        let mut rects = HashMap::new();
+        rects.insert(dup_id.clone(), SnapRect::new(50.0, 50.0, 100.0, 24.0));
+        let gid = profile
+            .group_nodes(
+                std::slice::from_ref(&dup_id),
+                &rects,
+                [1920.0, 1080.0],
+                GroupLayoutMode::Free,
+            )
+            .expect("group created");
+        assert!(!profile.reparent_node(&gid, Some(gid.clone())));
+        assert_eq!(
+            profile.node(&dup_id).unwrap().parent_id.as_deref(),
+            Some(gid.as_str())
+        );
+
+        let promoted = profile.ungroup_node(&gid, &rects, [1920.0, 1080.0]);
+        assert_eq!(promoted, vec![dup_id.clone()]);
+        assert!(profile.node(&gid).is_none());
+        assert_eq!(profile.node(&dup_id).unwrap().parent_id, None);
+
+        // JSON export/import roundtrip
+        let json = profile.to_share_json().expect("export");
+        let imported = HudProfile::from_share_json(&json).expect("import");
+        assert_eq!(imported.nodes.len(), profile.nodes.len());
+    }
+}

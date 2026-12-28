@@ -353,6 +353,7 @@ pub(crate) fn render_hangar_panel_contents(
 }
 
 /// Renders the floating Hangar Panel in transparent overlay mode (only while in hangar or edit mode).
+#[allow(dead_code)]
 pub(crate) fn render_hangar_panel(
     ctx: &egui::Context,
     snap: &AppSnapshot,

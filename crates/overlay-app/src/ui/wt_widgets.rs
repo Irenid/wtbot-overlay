@@ -164,6 +164,7 @@ pub(crate) fn wt_hud_label(ui: &mut egui::Ui, text: &str, font: FontId, color: C
 }
 
 /// Allocates and paints a fixed-width truncated frameless HUD cell with crisp dark outline shadow.
+#[allow(dead_code)]
 pub(crate) fn wt_hud_cell(
     ui: &mut egui::Ui,
     width: f32,
@@ -207,6 +208,7 @@ pub(crate) fn soft_shadow_shape_rounded(
 }
 
 /// Builds a soft ambient outer drop-shadow shape matching floating cards (`0px` corners).
+#[allow(dead_code)]
 pub(crate) fn soft_shadow_shape(rect: Rect, strength_01: f32) -> egui::Shape {
     soft_shadow_shape_rounded(rect, strength_01, CornerRadius::ZERO)
 }

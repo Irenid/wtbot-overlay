@@ -103,6 +103,7 @@ fn prettify_vehicle_label(raw: &str) -> String {
 /// Returns `true` when a ground vehicle has combat-critical or non-redundant telemetry worth
 /// surfacing over the battlefield (`LWS`, fire, damaged modules/repair, crew loss, critical low
 /// first-stage ammo, cruise control, active IRCM, or offline local capture zones).
+#[allow(dead_code)]
 fn ground_has_actionable_telemetry(snap: &AppSnapshot, t: &LocalVehicleTelemetry) -> bool {
     t.burns
         || t.lws == Some(true)
@@ -179,6 +180,7 @@ fn paint_crew_pips(ui: &mut egui::Ui, cur: u8, tot: u8, color: Color32) {
     }
 }
 
+#[allow(dead_code)]
 fn render_frameless_ground_alerts(
     ui: &mut egui::Ui,
     snap: &AppSnapshot,
@@ -706,6 +708,7 @@ pub(crate) fn render_hud_contents(ui: &mut egui::Ui, snap: &AppSnapshot, config:
 /// Renders the native frameless battle telemetry HUD (zero box, zero header, zero borders in live
 /// battle; in ground vehicles with `ground_alerts_only`, stays completely invisible while healthy
 /// and surfaces only combat-critical LWS / Fire / Damage / Repair / Crew-loss / Low-ammo alerts).
+#[allow(dead_code)]
 pub(crate) fn render_hud(
     ctx: &egui::Context,
     snap: &AppSnapshot,

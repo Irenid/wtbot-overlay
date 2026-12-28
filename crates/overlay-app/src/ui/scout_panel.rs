@@ -94,6 +94,7 @@ fn paint_setup_ratio_bar(ui: &mut egui::Ui, air: f32, spaa: f32, tank: f32, widt
 }
 
 /// Renders the ultra-minimal frameless live-battle enemy forecast (zero header slab, zero border).
+#[allow(dead_code)]
 fn render_live_battle_scout_view(
     ui: &mut egui::Ui,
     snap: &AppSnapshot,
@@ -839,6 +840,7 @@ pub(crate) fn render_scout_panel_contents(
 
 /// Renders the minimal floating 8-row opponent intel list in transparent overlay mode:
 /// completely hidden while logged out in battle; zero header bar or border when active.
+#[allow(dead_code)]
 pub(crate) fn render_scout_panel(
     ctx: &egui::Context,
     snap: &AppSnapshot,

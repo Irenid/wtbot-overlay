@@ -49,13 +49,21 @@ use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface};
-use wayland_client::{Connection, EventQueue, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+};
+use wayland_protocols::wp::viewporter::client::{
+    wp_viewport::WpViewport, wp_viewporter::WpViewporter,
+};
 
 use crate::platform::wt_detect;
 use crate::ui::OverlayRenderer;
 use crate::ui::edit_mode::UiAction;
 
-// Layout-independent Linux evdev keycodes so Ctrl+C/V/X/A/Z and Alt+O/H work in RU/non-Latin layouts.
+// Layout-independent Linux evdev keycodes so Ctrl+C/V/X/A/Z and Alt+O/H/Shift+Q work in RU/non-Latin layouts.
+const RAW_KEY_Q: u32 = 16;
 const RAW_KEY_O: u32 = 24;
 const RAW_KEY_A: u32 = 30;
 const RAW_KEY_H: u32 = 35;
@@ -208,13 +216,74 @@ struct HeldKey {
     next_repeat: Instant,
 }
 
+/// Exact Wayland physical swapchain + surface scaling geometry computed from logical configure
+/// dimensions, integer output scale, optional `wp_fractional_scale_v1` (in 1/120ths), and
+/// optional `wp_viewport`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WaylandSurfaceGeometry {
+    phys_w: u32,
+    phys_h: u32,
+    buffer_scale: i32,
+    viewport_dest: Option<(i32, i32)>,
+    native_ppp: f32,
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn compute_wayland_surface_geometry(
+    logical_w: u32,
+    logical_h: u32,
+    int_scale: i32,
+    fractional_scale_120: Option<u32>,
+    has_viewport: bool,
+) -> WaylandSurfaceGeometry {
+    let lw = logical_w.max(1);
+    let lh = logical_h.max(1);
+    let iscale = int_scale.max(1);
+    let iscale_u32 = u32::try_from(iscale).unwrap_or(1);
+
+    if has_viewport {
+        let dest_w = i32::try_from(lw).unwrap_or(1920).max(1);
+        let dest_h = i32::try_from(lh).unwrap_or(1080).max(1);
+        if let Some(f120) = fractional_scale_120.filter(|&s| s >= 60) {
+            let phys_w = ((u64::from(lw) * u64::from(f120) + 60) / 120).max(1) as u32;
+            let phys_h = ((u64::from(lh) * u64::from(f120) + 60) / 120).max(1) as u32;
+            return WaylandSurfaceGeometry {
+                phys_w,
+                phys_h,
+                buffer_scale: 1,
+                viewport_dest: Some((dest_w, dest_h)),
+                native_ppp: f120 as f32 / 120.0,
+            };
+        }
+        return WaylandSurfaceGeometry {
+            phys_w: lw.saturating_mul(iscale_u32),
+            phys_h: lh.saturating_mul(iscale_u32),
+            buffer_scale: 1,
+            viewport_dest: Some((dest_w, dest_h)),
+            native_ppp: iscale as f32,
+        };
+    }
+
+    WaylandSurfaceGeometry {
+        phys_w: lw.saturating_mul(iscale_u32),
+        phys_h: lh.saturating_mul(iscale_u32),
+        buffer_scale: iscale,
+        viewport_dest: None,
+        native_ppp: iscale as f32,
+    }
+}
+
 struct WaylandOverlayState {
     registry_state: RegistryState,
     seat_state: SeatState,
     output_state: OutputState,
     compositor_state: CompositorState,
     shm_state: Shm,
+    viewporter: Option<WpViewporter>,
+    fractional_scale_mgr: Option<WpFractionalScaleManagerV1>,
     layer_surface: Option<LayerSurface>,
+    viewport: Option<WpViewport>,
+    fractional_scale: Option<WpFractionalScaleV1>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<WaylandPointer>,
     entered_outputs: Vec<wl_output::WlOutput>,
@@ -222,6 +291,9 @@ struct WaylandOverlayState {
     width: u32,
     height: u32,
     scale_factor: i32,
+    fractional_scale_120: Option<u32>,
+    applied_buffer_scale: Option<i32>,
+    applied_viewport_dest: Option<(i32, i32)>,
     ui_scale: f32,
     configured: bool,
     exit: bool,
@@ -235,6 +307,7 @@ struct WaylandOverlayState {
     close_edit_requested: bool,
     toggle_visibility_requested: bool,
     manual_capture_requested: bool,
+    quit_requested: bool,
     pointer_pos: egui::Pos2,
     pending_events: Vec<egui::Event>,
     modifiers: egui::Modifiers,
@@ -247,11 +320,46 @@ impl WaylandOverlayState {
         let clamped = new_factor.max(1);
         if self.scale_factor != clamped {
             self.scale_factor = clamped;
-            if let Some(ls) = &self.layer_surface {
-                ls.wl_surface().set_buffer_scale(clamped);
-            }
             self.needs_redraw = true;
         }
+    }
+
+    /// Computes exact physical buffer & Wayland surface scaling parameters and pushes
+    /// `wl_surface::set_buffer_scale` + `wp_viewport::set_destination` whenever changed.
+    fn sync_surface_geometry(&mut self) -> WaylandSurfaceGeometry {
+        let geom = compute_wayland_surface_geometry(
+            self.width,
+            self.height,
+            self.scale_factor,
+            self.fractional_scale_120,
+            self.viewport.is_some(),
+        );
+        if let Some(ls) = &self.layer_surface {
+            if self.applied_buffer_scale != Some(geom.buffer_scale) {
+                ls.wl_surface().set_buffer_scale(geom.buffer_scale);
+                self.applied_buffer_scale = Some(geom.buffer_scale);
+            }
+            if let (Some(vp), Some((dw, dh))) = (&self.viewport, geom.viewport_dest)
+                && self.applied_viewport_dest != Some((dw, dh))
+            {
+                vp.set_destination(dw, dh);
+                self.applied_viewport_dest = Some((dw, dh));
+            }
+        }
+        geom
+    }
+
+    fn destroy_surface_aux(&mut self) {
+        if let Some(fs) = self.fractional_scale.take() {
+            fs.destroy();
+        }
+        if let Some(vp) = self.viewport.take() {
+            vp.destroy();
+        }
+        self.fractional_scale_120 = None;
+        self.applied_buffer_scale = None;
+        self.applied_viewport_dest = None;
+        self.scale_factor = 1;
     }
 
     fn refresh_entered_output_scale(&mut self) {
@@ -633,6 +741,18 @@ impl KeyboardHandler for WaylandOverlayState {
         event: KeyEvent,
     ) {
         let interactive = self.applied_edit_mode == Some(true);
+        if interactive
+            && self.modifiers.alt
+            && self.modifiers.shift
+            && !self.modifiers.ctrl
+            && (matches!(event.keysym, Keysym::q | Keysym::Q) || event.raw_code == RAW_KEY_Q)
+        {
+            self.held_key = None;
+            self.quit_requested = true;
+            self.exit = true;
+            self.needs_redraw = true;
+            return;
+        }
         if interactive && event.keysym == Keysym::Escape {
             self.held_key = None;
             self.close_edit_requested = true;
@@ -870,6 +990,66 @@ impl ProvidesRegistryState for WaylandOverlayState {
     registry_handlers![OutputState, SeatState];
 }
 
+impl Dispatch<WpViewporter, ()> for WaylandOverlayState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpViewporter,
+        _event: <WpViewporter as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpViewport, ()> for WaylandOverlayState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpViewport,
+        _event: <WpViewport as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpFractionalScaleManagerV1, ()> for WaylandOverlayState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpFractionalScaleManagerV1,
+        _event: <WpFractionalScaleManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpFractionalScaleV1, ()> for WaylandOverlayState {
+    fn event(
+        state: &mut Self,
+        proxy: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if state
+            .fractional_scale
+            .as_ref()
+            .is_some_and(|fs| fs == proxy)
+            && let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
+        {
+            let clamped = scale.max(60);
+            if state.fractional_scale_120 != Some(clamped) {
+                state.fractional_scale_120 = Some(clamped);
+                state.needs_redraw = true;
+            }
+        }
+    }
+}
+
 delegate_compositor!(WaylandOverlayState);
 delegate_output!(WaylandOverlayState);
 delegate_seat!(WaylandOverlayState);
@@ -1051,17 +1231,29 @@ struct CompositorWtState {
     wt_monitor_name: Option<String>,
 }
 
+fn de_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HyprWorkspaceRef {
+    #[serde(default, deserialize_with = "de_null_default")]
     id: i32,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HyprMonitorInfo {
+    #[serde(default, deserialize_with = "de_null_default")]
     id: i64,
+    #[serde(default, deserialize_with = "de_null_default")]
     name: String,
+    #[serde(default)]
     active_workspace: Option<HyprWorkspaceRef>,
 }
 
@@ -1070,17 +1262,17 @@ struct HyprMonitorInfo {
 struct HyprClientInfo {
     #[serde(default)]
     mapped: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     hidden: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     size: [i32; 2],
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     monitor: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     class: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     initial_class: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     title: String,
     #[serde(default)]
     pid: Option<i64>,
@@ -1090,20 +1282,87 @@ struct HyprClientInfo {
     workspace: Option<HyprWorkspaceRef>,
 }
 
+/// Discovers the live Hyprland instance signature from `$HYPRLAND_INSTANCE_SIGNATURE` or by
+/// scanning `$XDG_RUNTIME_DIR/hypr/*/.socket2.sock` (handles early-boot `systemd --user` daemons).
+fn discover_hyprland_signature() -> Option<String> {
+    if let Ok(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
+        && !sig.trim().is_empty()
+    {
+        return Some(sig);
+    }
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok()?;
+    let hypr_dir = std::path::Path::new(&runtime_dir).join("hypr");
+    let entries = std::fs::read_dir(hypr_dir).ok()?;
+    let mut best: Option<(std::time::SystemTime, String)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let sock2 = path.join(".socket2.sock");
+        if sock2.exists()
+            && let Some(name) = entry.file_name().to_str()
+            && !name.is_empty()
+        {
+            let mtime = std::fs::metadata(&sock2)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+                best = Some((mtime, name.to_owned()));
+            }
+        }
+    }
+    best.map(|(_, sig)| sig)
+}
+
 /// Pure Hyprland JSON parser picking the highest-confidence real War Thunder window and its
 /// monitor name (`DP-1`, `HDMI-A-1`, etc.) while ignoring browsers, Discord, Steam, and launchers.
+///
+/// Resilient against `null` fields or future schema additions on Hyprland 0.57+, and parses
+/// `activewindow` independently so `wt_focused` still updates even if `clients` changes shape.
 fn parse_hyprland_wt_state(
     clients_json: &[u8],
     monitors_json: &[u8],
     active_json: Option<&[u8]>,
     pid_check: impl Fn(u32) -> Option<bool>,
 ) -> CompositorWtState {
-    let Ok(clients) = serde_json::from_slice::<Vec<HyprClientInfo>>(clients_json) else {
-        return CompositorWtState::default();
-    };
-    let Ok(monitors) = serde_json::from_slice::<Vec<HyprMonitorInfo>>(monitors_json) else {
-        return CompositorWtState::default();
-    };
+    let wt_focused = active_json.and_then(|bytes| {
+        let trimmed = std::str::from_utf8(bytes).ok()?.trim();
+        if trimmed.is_empty() || trimmed == "{}" || trimmed == "null" {
+            return Some(false);
+        }
+        let active = serde_json::from_str::<HyprClientInfo>(trimmed).ok()?;
+        let pid_u32 = active
+            .pid
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|&p| p > 0);
+        let verified = pid_u32.and_then(&pid_check);
+        Some(
+            wt_detect::war_thunder_window_score(
+                &active.class,
+                &active.initial_class,
+                &active.title,
+                verified,
+            ) > 0,
+        )
+    });
+
+    let monitors: Vec<HyprMonitorInfo> =
+        serde_json::from_slice::<Vec<serde_json::Value>>(monitors_json)
+            .ok()
+            .map(|vals| {
+                vals.into_iter()
+                    .filter_map(|v| serde_json::from_value::<HyprMonitorInfo>(v).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+    let clients: Vec<HyprClientInfo> =
+        serde_json::from_slice::<Vec<serde_json::Value>>(clients_json)
+            .ok()
+            .map(|vals| {
+                vals.into_iter()
+                    .filter_map(|v| serde_json::from_value::<HyprClientInfo>(v).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+
     let active_workspaces: HashSet<i32> = monitors
         .iter()
         .filter_map(|m| m.active_workspace.as_ref().map(|w| w.id))
@@ -1139,22 +1398,6 @@ fn parse_hyprland_wt_state(
             .find(|m| m.id == mon_id)
             .map(|m| m.name.clone())
     });
-
-    let wt_focused = active_json
-        .and_then(|bytes| serde_json::from_slice::<HyprClientInfo>(bytes).ok())
-        .map(|active| {
-            let pid_u32 = active
-                .pid
-                .and_then(|p| u32::try_from(p).ok())
-                .filter(|&p| p > 0);
-            let verified = pid_u32.and_then(&pid_check);
-            wt_detect::war_thunder_window_score(
-                &active.class,
-                &active.initial_class,
-                &active.title,
-                verified,
-            ) > 0
-        });
 
     CompositorWtState {
         wt_focused,
@@ -1322,25 +1565,33 @@ fn parse_niri_wt_state(
 }
 
 fn query_compositor_wt_state_sync() -> CompositorWtState {
-    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
-        && let (Ok(clients), Ok(monitors)) = (
-            Command::new("hyprctl").args(["clients", "-j"]).output(),
-            Command::new("hyprctl").args(["monitors", "-j"]).output(),
-        )
-        && clients.status.success()
-        && monitors.status.success()
-    {
+    if let Some(sig) = discover_hyprland_signature() {
         let active = Command::new("hyprctl")
+            .env("HYPRLAND_INSTANCE_SIGNATURE", &sig)
             .args(["activewindow", "-j"])
             .output()
             .ok()
             .filter(|o| o.status.success());
-        return parse_hyprland_wt_state(
-            &clients.stdout,
-            &monitors.stdout,
-            active.as_ref().map(|o| o.stdout.as_slice()),
-            wt_detect::check_linux_pid_is_war_thunder,
-        );
+        let clients = Command::new("hyprctl")
+            .env("HYPRLAND_INSTANCE_SIGNATURE", &sig)
+            .args(["clients", "-j"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success());
+        let monitors = Command::new("hyprctl")
+            .env("HYPRLAND_INSTANCE_SIGNATURE", &sig)
+            .args(["monitors", "-j"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success());
+        if active.is_some() || (clients.is_some() && monitors.is_some()) {
+            return parse_hyprland_wt_state(
+                clients.as_ref().map_or(&[][..], |o| o.stdout.as_slice()),
+                monitors.as_ref().map_or(&[][..], |o| o.stdout.as_slice()),
+                active.as_ref().map(|o| o.stdout.as_slice()),
+                wt_detect::check_linux_pid_is_war_thunder,
+            );
+        }
     }
 
     if std::env::var_os("SWAYSOCK").is_some()
@@ -1406,19 +1657,26 @@ pub(crate) async fn run_wayland_compositor_watcher(
     on_repaint: Arc<dyn Fn() + Send + Sync>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    if let Ok(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE") {
+    if discover_hyprland_signature().is_some() {
         let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_owned());
-        let socket_path = format!("{runtime_dir}/hypr/{sig}/.socket2.sock");
 
         loop {
             if *shutdown.borrow() {
                 return;
             }
-            let Ok(stream) = UnixStream::connect(&socket_path).await else {
-                if !store.load().wt_focused {
-                    store.update(|s| s.wt_focused = true);
-                    on_repaint();
+            let Some(sig) = discover_hyprland_signature() else {
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                    _ = shutdown.changed() => return,
                 }
+            };
+            let socket_path = format!("{runtime_dir}/hypr/{sig}/.socket2.sock");
+            let Ok(stream) = UnixStream::connect(&socket_path).await else {
+                apply_compositor_state(
+                    &store,
+                    &on_repaint,
+                    query_compositor_wt_state_async().await,
+                );
                 tokio::select! {
                     () = tokio::time::sleep(Duration::from_secs(2)) => continue,
                     _ = shutdown.changed() => return,
@@ -1471,10 +1729,6 @@ pub(crate) async fn run_wayland_compositor_watcher(
                 }
             }
 
-            if !store.load().wt_focused {
-                store.update(|s| s.wt_focused = true);
-                on_repaint();
-            }
             tokio::select! {
                 () = tokio::time::sleep(Duration::from_secs(2)) => {}
                 _ = shutdown.changed() => return,
@@ -1522,7 +1776,7 @@ pub(crate) async fn run_xdg_global_shortcuts(
         .ok()
         .and_then(|req| req.response().ok())
         .map_or(0, |list| list.shortcuts().len());
-    if existing_count == 0 {
+    if existing_count < 4 {
         let shortcuts = [
             NewShortcut::new("toggle_edit", "Toggle wtbot-overlay Settings (Alt+O)")
                 .preferred_trigger("ALT+o"),
@@ -1530,6 +1784,8 @@ pub(crate) async fn run_xdg_global_shortcuts(
                 .preferred_trigger("F9"),
             NewShortcut::new("toggle_visibility", "Hide/Show wtbot-overlay (Alt+H)")
                 .preferred_trigger("ALT+h"),
+            NewShortcut::new("quit_overlay", "Quit wtbot-overlay (Alt+Shift+Q)")
+                .preferred_trigger("ALT+SHIFT+q"),
         ];
         if let Ok(req) = portal.bind_shortcuts(&session, &shortcuts, None).await {
             let _ = req.response();
@@ -1570,6 +1826,9 @@ pub(crate) async fn run_xdg_global_shortcuts(
                             force_refresh: force,
                         });
                     }
+                    "quit_overlay" => {
+                        let _ = action_tx.try_send(UiAction::ExitOverlay);
+                    }
                     _ => {}
                 }
             }
@@ -1591,6 +1850,7 @@ fn build_layer_and_renderer(
     exit_flag: &AtomicBool,
     initial_ui_scale: f32,
 ) -> Result<Option<OverlayRenderer>, String> {
+    state.destroy_surface_aux();
     state.layer_surface = None;
     state.configured = false;
     state.entered_outputs.clear();
@@ -1603,6 +1863,15 @@ fn build_layer_and_renderer(
     let _ = conn.flush();
 
     let wl_surface = state.compositor_state.create_surface(qh);
+    state.viewport = state
+        .viewporter
+        .as_ref()
+        .map(|vp| vp.get_viewport(&wl_surface, qh, ()));
+    state.fractional_scale = state
+        .fractional_scale_mgr
+        .as_ref()
+        .map(|fsm| fsm.get_fractional_scale(&wl_surface, qh, ()));
+
     let layer_surface = layer_shell.create_layer_surface(
         qh,
         wl_surface,
@@ -1693,12 +1962,12 @@ fn build_layer_and_renderer(
             .map_err(|err| format!("wgpu Wayland surface creation failed: {err}"))?
     };
 
-    let scale_u32 = u32::try_from(state.scale_factor.max(1)).unwrap_or(1);
+    let geom = state.sync_surface_geometry();
     let renderer = OverlayRenderer::new(
         wgpu_instance,
         wgpu_surface,
-        state.width.saturating_mul(scale_u32),
-        state.height.saturating_mul(scale_u32),
+        geom.phys_w,
+        geom.phys_h,
         initial_ui_scale,
         false,
     )?;
@@ -1730,6 +1999,10 @@ pub(crate) fn run_wayland_overlay(
             "zwlr_layer_shell_v1 unavailable (GNOME Wayland? Use --no-overlay or Gamescope): {err}"
         )
     })?;
+    let viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, ()).ok();
+    let fractional_scale_mgr = globals
+        .bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, ())
+        .ok();
 
     let initial_cfg = config_store.load();
     let initial_scale = initial_cfg.overlay.ui_scale;
@@ -1754,7 +2027,11 @@ pub(crate) fn run_wayland_overlay(
         output_state,
         compositor_state,
         shm_state,
+        viewporter,
+        fractional_scale_mgr,
         layer_surface: None,
+        viewport: None,
+        fractional_scale: None,
         keyboard: None,
         pointer: None,
         entered_outputs: Vec::new(),
@@ -1762,6 +2039,9 @@ pub(crate) fn run_wayland_overlay(
         width: 1920,
         height: 1080,
         scale_factor: 1,
+        fractional_scale_120: None,
+        applied_buffer_scale: None,
+        applied_viewport_dest: None,
         ui_scale: initial_scale,
         configured: false,
         exit: false,
@@ -1775,6 +2055,7 @@ pub(crate) fn run_wayland_overlay(
         close_edit_requested: false,
         toggle_visibility_requested: false,
         manual_capture_requested: false,
+        quit_requested: false,
         pointer_pos: egui::Pos2::ZERO,
         pending_events: Vec::new(),
         modifiers: egui::Modifiers::NONE,
@@ -1914,6 +2195,12 @@ pub(crate) fn run_wayland_overlay(
             }
         }
 
+        if state.quit_requested {
+            state.quit_requested = false;
+            if action_tx.try_send(UiAction::ExitOverlay).is_err() {
+                break;
+            }
+        }
         if state.close_edit_requested {
             state.close_edit_requested = false;
             store.update(|s| s.edit_mode = false);
@@ -1956,11 +2243,8 @@ pub(crate) fn run_wayland_overlay(
             state.needs_redraw = false;
             state.sync_input_mode(&conn, effective_edit_mode);
 
-            let scale_u32 = u32::try_from(state.scale_factor.max(1)).unwrap_or(1);
-            renderer.resize(
-                state.width.saturating_mul(scale_u32),
-                state.height.saturating_mul(scale_u32),
-            );
+            let geom = state.sync_surface_geometry();
+            renderer.resize(geom.phys_w, geom.phys_h);
 
             if state.frame_pacer.should_request_callback() {
                 if let Some(ls) = &state.layer_surface {
@@ -1979,8 +2263,7 @@ pub(crate) fn run_wayland_overlay(
                 ..Default::default()
             };
 
-            #[allow(clippy::cast_precision_loss)]
-            match renderer.render(raw_input, scale_u32 as f32, &snap, config_store) {
+            match renderer.render(raw_input, geom.native_ppp, &snap, config_store) {
                 Ok(frame) => {
                     if !frame.presented {
                         state.frame_pacer.note_present_skipped();
@@ -2063,6 +2346,9 @@ pub(crate) fn run_wayland_overlay(
     }
 
     drop(renderer);
+    state.destroy_surface_aux();
+    state.layer_surface = None;
+    let _ = conn.flush();
     Ok(())
 }
 
@@ -2227,5 +2513,51 @@ mod tests {
             map_egui_cursor(egui::CursorIcon::Grabbing),
             CursorIcon::Grabbing
         );
+    }
+
+    #[test]
+    fn fractional_scale_and_viewport_keep_exact_logical_size_on_1_25x_hyprland() {
+        // 2560x1440 monitor at scale 1.25 -> logical 2048x1152, int_scale 2, preferred_scale 150/120
+        let g = compute_wayland_surface_geometry(2048, 1152, 2, Some(150), true);
+        assert_eq!(g.phys_w, 2560);
+        assert_eq!(g.phys_h, 1440);
+        assert_eq!(g.buffer_scale, 1);
+        assert_eq!(g.viewport_dest, Some((2048, 1152)));
+        assert!((g.native_ppp - 1.25).abs() < 1e-4);
+
+        // Viewport without fractional scale still clamps logical destination to 2048x1152
+        let g_vp = compute_wayland_surface_geometry(2048, 1152, 2, None, true);
+        assert_eq!(g_vp.viewport_dest, Some((2048, 1152)));
+        assert_eq!(g_vp.buffer_scale, 1);
+        assert_eq!(g_vp.phys_w, 4096);
+
+        // Compositor without viewport uses integer buffer_scale=2 cleanly
+        let g_fb = compute_wayland_surface_geometry(2048, 1152, 2, None, false);
+        assert_eq!(g_fb.viewport_dest, None);
+        assert_eq!(g_fb.buffer_scale, 2);
+        assert_eq!(g_fb.phys_w, 4096);
+        assert!((g_fb.native_ppp - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn hyprland_parser_handles_null_fields_empty_activewindow_and_discord_focus() {
+        let monitors = br#"[
+            {"id": 0, "name": "HDMI-A-1", "activeWorkspace": {"id": 1}},
+            {"id": 1, "name": "DP-2", "activeWorkspace": null}
+        ]"#;
+        let clients = br#"[
+            {"mapped": true, "hidden": null, "size": null, "monitor": null, "class": "discord", "initialClass": null, "title": "Discord", "pid": 55}
+        ]"#;
+        let discord_active =
+            br#"{"class": "discord", "initialClass": "discord", "title": "Discord", "pid": 55}"#;
+
+        let st = parse_hyprland_wt_state(clients, monitors, Some(discord_active), |_| Some(false));
+        assert_eq!(st.wt_focused, Some(false));
+        assert_eq!(st.wt_monitor_name, None);
+
+        let empty_active = br"{}";
+        let st_empty =
+            parse_hyprland_wt_state(clients, monitors, Some(empty_active), |_| Some(false));
+        assert_eq!(st_empty.wt_focused, Some(false));
     }
 }

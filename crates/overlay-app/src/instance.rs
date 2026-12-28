@@ -24,10 +24,19 @@ const GUI_INSTANCE_FILE_NAME: &str = ".instance";
 const WATCHER_INSTANCE_FILE_NAME: &str = ".watcher.instance";
 
 const CMD_OPEN_EDIT: &str = "OPEN_EDIT";
+const CMD_TOGGLE_VISIBILITY: &str = "TOGGLE_VISIBILITY";
 const CMD_PING: &str = "PING";
 const CMD_STOP: &str = "STOP";
 const CMD_SHUTDOWN_IF_IDLE: &str = "SHUTDOWN_IF_IDLE";
 const CMD_RELAUNCH_UPDATED: &str = "RELAUNCH_UPDATED";
+
+/// Whether a live GUI overlay instance is running, and if it was launched by `--watch-game`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuiRunningKind {
+    NotRunning,
+    Manual,
+    Managed,
+}
 
 /// Which singleton role a local `.instance` file represents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +114,22 @@ pub(crate) fn is_instance_running(config_path: &Path, kind: InstanceKind) -> boo
         .is_some_and(|reply| reply == "OK" || reply.starts_with("OK "))
 }
 
+/// Queries whether a live GUI instance is running and whether it was started with
+/// `--managed-by-watcher` (so a reloaded watcher can still close an orphaned managed GUI).
+pub(crate) fn query_gui_running_kind(config_path: &Path) -> GuiRunningKind {
+    match send_instance_command(config_path, InstanceKind::Gui, CMD_PING).as_deref() {
+        Some("OK gui managed") => GuiRunningKind::Managed,
+        Some(reply) if reply == "OK" || reply.starts_with("OK ") => GuiRunningKind::Manual,
+        _ => GuiRunningKind::NotRunning,
+    }
+}
+
+/// Signals a running GUI instance to toggle overlay visibility (`Alt+H` equivalent).
+pub(crate) fn request_toggle_visibility(config_path: &Path) -> bool {
+    send_instance_command(config_path, InstanceKind::Gui, CMD_TOGGLE_VISIBILITY)
+        .is_some_and(|reply| reply == "OK")
+}
+
 /// Signals a running instance (`Gui` or `Watcher`) to exit cleanly.
 pub(crate) fn request_stop_instance(config_path: &Path, kind: InstanceKind) -> bool {
     send_instance_command(config_path, kind, CMD_STOP).is_some_and(|reply| reply == "OK")
@@ -159,8 +184,10 @@ impl Drop for InstanceGuard {
 /// Starts the GUI loopback IPC listener so subsequent launches of `wtbot-overlay` pop open
 /// Settings (`edit_mode = true`, `overlay_visible = true`), and the watcher can query or
 /// gracefully close an idle auto-launched GUI when War Thunder exits.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_gui_instance_server(
     config_path: &Path,
+    managed: bool,
     store: Arc<StateStore>,
     on_repaint: Arc<dyn Fn() + Send + Sync>,
     exit_flag: Arc<AtomicBool>,
@@ -171,11 +198,12 @@ pub(crate) async fn start_gui_instance_server(
     let port = listener.local_addr().ok()?.port();
     let token = generate_token();
     let path = instance_file_path(config_path, InstanceKind::Gui);
+    let role = if managed { "managed" } else { "manual" };
 
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let payload = format!("{port} {token} gui\n");
+    let payload = format!("{port} {token} gui {role}\n");
     if fs::write(&path, payload).is_err() {
         return None;
     }
@@ -218,8 +246,18 @@ pub(crate) async fn start_gui_instance_server(
                                     repaint();
                                     let _ = writer.write_all(b"OK\n").await;
                                 }
+                                Some(CMD_TOGGLE_VISIBILITY) => {
+                                    st.update(|s| s.overlay_visible = !s.overlay_visible);
+                                    repaint();
+                                    let _ = writer.write_all(b"OK\n").await;
+                                }
                                 Some(CMD_PING) => {
-                                    let _ = writer.write_all(b"OK gui\n").await;
+                                    let reply = if managed {
+                                        b"OK gui managed\n".as_slice()
+                                    } else {
+                                        b"OK gui manual\n".as_slice()
+                                    };
+                                    let _ = writer.write_all(reply).await;
                                 }
                                 Some(CMD_STOP) => {
                                     exit.store(true, Ordering::Release);
@@ -365,6 +403,7 @@ mod tests {
 
         let guard = start_gui_instance_server(
             &cfg_path,
+            true,
             store.clone(),
             repaint,
             exit_flag.clone(),
@@ -375,11 +414,18 @@ mod tests {
         .expect("start gui instance server");
 
         assert!(is_instance_running(&cfg_path, InstanceKind::Gui));
+        assert_eq!(query_gui_running_kind(&cfg_path), GuiRunningKind::Managed);
         assert!(!is_instance_running(&cfg_path, InstanceKind::Watcher));
 
-        // OPEN_EDIT opens edit_mode cleanly.
+        // TOGGLE_VISIBILITY flips overlay_visible cleanly.
+        assert!(store.load().overlay_visible);
+        assert!(request_toggle_visibility(&cfg_path));
+        assert!(!store.load().overlay_visible);
+
+        // OPEN_EDIT opens edit_mode and makes overlay visible cleanly.
         assert!(try_activate_existing(&cfg_path));
         assert!(store.load().edit_mode);
+        assert!(store.load().overlay_visible);
 
         // SHUTDOWN_IF_IDLE while edit_mode is true defers instead of closing Settings.
         assert!(request_gui_shutdown_if_idle(&cfg_path));

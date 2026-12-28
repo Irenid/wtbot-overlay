@@ -43,16 +43,40 @@ pub struct LocalVehicleTelemetry {
     pub specific_excess_power_ms: Option<f32>,
     pub g_load: Option<f32>,
     pub aoa_deg: Option<f32>,
+    pub aos_deg: Option<f32>,
+    pub roll_rate_deg_s: Option<f32>,
+    pub pitch_deg: Option<f32>,
+    pub roll_deg: Option<f32>,
+    pub aileron_pct: Option<f32>,
+    pub elevator_pct: Option<f32>,
+    pub rudder_pct: Option<f32>,
+    pub flaps_pct: Option<f32>,
+    pub gear_pct: Option<f32>,
+    pub airbrake_pct: Option<f32>,
     pub throttle_pct: Option<f32>,
     pub rpm: Option<f32>,
+    pub power_hp: Option<f32>,
+    pub thrust_kgs: Option<f32>,
+    pub manifold_pressure_atm: Option<f32>,
+    pub prop_efficiency_pct: Option<f32>,
+    pub prop_pitch_deg: Option<f32>,
     pub gear: Option<i32>,
     pub water_temp_c: Option<f32>,
     pub oil_temp_c: Option<f32>,
     pub fuel_kg: Option<f32>,
     pub max_fuel_kg: Option<f32>,
     pub fuel_remaining_sec: Option<f32>,
+    pub fuel_burn_kg_per_sec: Option<f32>,
+    pub accel_ms2: Option<f32>,
+    pub turn_rate_deg_s: Option<f32>,
+    pub specific_energy_m: Option<f32>,
     pub crew_current: Option<u8>,
     pub crew_total: Option<u8>,
+    pub crew_heal_sec: Option<f32>,
+    pub gunner_down: bool,
+    pub gunner_time_sec: Option<f32>,
+    pub driver_down: bool,
+    pub driver_time_sec: Option<f32>,
     pub first_stage_ammo: Option<u16>,
     pub stabilizer: Option<bool>,
     pub lws: Option<bool>,
@@ -61,23 +85,50 @@ pub struct LocalVehicleTelemetry {
     pub is_repairing: bool,
     pub repair_time_sec: Option<f32>,
     pub damaged_modules: Vec<String>,
+    pub dmg_barrel: bool,
+    pub dmg_breech: bool,
+    pub dmg_engine: bool,
+    pub dmg_transmission: bool,
+    pub dmg_track: bool,
+    pub dmg_h_drive: bool,
+    pub dmg_v_drive: bool,
+    pub dmg_rocket_launcher: bool,
     pub cruise_control: Option<i8>,
     pub has_speed_warning: Option<bool>,
+    pub roll_indicator_angle: Option<f32>,
+    pub roll_indicator_critical: bool,
     pub compass_deg: Option<f32>,
     pub map_pos: Option<NormalizedMapPos>,
 }
 
 impl LocalVehicleTelemetry {
-    /// Remaining fuel percentage (`0..=100`) when both current and max fuel are present.
-    pub fn fuel_pct(&self) -> Option<u8> {
+    /// Exact floating-point remaining fuel percentage (`0.0..=100.0`).
+    pub fn fuel_pct_f32(&self) -> Option<f32> {
         let fuel = self.fuel_kg?;
         let max = self.max_fuel_kg?;
         if !fuel.is_finite() || !max.is_finite() || max <= 0.0 {
             return None;
         }
-        let ratio = (fuel / max).clamp(0.0, 1.0);
+        Some(((fuel / max).clamp(0.0, 1.0)) * 100.0)
+    }
+
+    /// Remaining fuel percentage (`0..=100`) when both current and max fuel are present.
+    pub fn fuel_pct(&self) -> Option<u8> {
+        let pct = self.fuel_pct_f32()?;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        Some((ratio * 100.0).round() as u8)
+        Some(pct.round() as u8)
+    }
+
+    /// Maximum of available engine temperatures (water & oil, °C).
+    pub fn max_engine_temp_c(&self) -> Option<f32> {
+        max_opt_f32(self.water_temp_c, self.oil_temp_c)
+    }
+
+    /// Estimated seconds until ground impact (`H / -Vy`) when descending (`Vy < -1 m/s`, `H > 0`).
+    pub fn time_to_ground_sec(&self) -> Option<f32> {
+        let alt = self.altitude_m.filter(|v| v.is_finite() && *v > 0.0)?;
+        let vy = self.climb_ms.filter(|v| v.is_finite() && *v < -1.0)?;
+        Some((alt / -vy).clamp(0.0, 999.0))
     }
 
     /// Best speed value for HUD display (IAS for aircraft, ground speed for tanks).
@@ -721,6 +772,26 @@ fn looks_like_helicopter(
     })
 }
 
+fn sum_multi_engine_f32(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<f32> {
+    let mut sum = 0.0_f32;
+    let mut any = false;
+    for key in keys {
+        if let Some(v) = as_f32(obj.get(*key)) {
+            sum += v;
+            any = true;
+        }
+    }
+    any.then_some(sum)
+}
+
+fn max_multi_engine_f32(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<f32> {
+    let mut best: Option<f32> = None;
+    for key in keys {
+        best = max_opt_f32(best, as_f32(obj.get(*key)));
+    }
+    best
+}
+
 /// Merges `/state` and `/indicators` JSON payloads into `LocalVehicleTelemetry`.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn parse_vehicle_telemetry_json(
@@ -748,27 +819,97 @@ pub fn parse_vehicle_telemetry_json(
         out.climb_ms = as_f32(obj.get("Vy, m/s"));
         out.g_load = as_f32(obj.get("Ny"));
         out.aoa_deg = as_f32(obj.get("AoA, deg"));
-        out.throttle_pct = as_f32(obj.get("throttle 1, %"))
-            .or_else(|| as_f32(obj.get("collective, %")))
-            .or_else(|| as_f32(obj.get("throttle, %")));
-        out.rpm = as_f32(obj.get("RPM 1")).or_else(|| as_f32(obj.get("rpm")));
-        // Real `/state` emits `"water temp 1, C"` / `"oil temp 1, C"` (plus engine 2 on twins).
-        let water_1 = as_f32(obj.get("water temp 1, C"))
-            .or_else(|| as_f32(obj.get("water temp, C")))
-            .or_else(|| as_f32(obj.get("water 1, C")))
-            .or_else(|| as_f32(obj.get("water, C")));
-        let water_2 = as_f32(obj.get("water temp 2, C")).or_else(|| as_f32(obj.get("water 2, C")));
-        out.water_temp_c = max_opt_f32(water_1, water_2);
-
-        let oil_1 = as_f32(obj.get("oil temp 1, C"))
-            .or_else(|| as_f32(obj.get("oil temp, C")))
-            .or_else(|| as_f32(obj.get("oil 1, C")))
-            .or_else(|| as_f32(obj.get("oil, C")));
-        let oil_2 = as_f32(obj.get("oil temp 2, C")).or_else(|| as_f32(obj.get("oil 2, C")));
-        out.oil_temp_c = max_opt_f32(oil_1, oil_2);
+        out.aos_deg = as_f32(obj.get("AoS, deg"));
+        out.roll_rate_deg_s = as_f32(obj.get("Wx, deg/s"));
+        out.aileron_pct = as_f32(obj.get("aileron, %"));
+        out.elevator_pct = as_f32(obj.get("elevator, %"));
+        out.rudder_pct = as_f32(obj.get("rudder, %"));
+        out.flaps_pct = as_f32(obj.get("flaps, %"));
+        out.gear_pct = as_f32(obj.get("gear, %"));
+        out.airbrake_pct = as_f32(obj.get("airbrake, %"));
+        out.throttle_pct = max_multi_engine_f32(
+            obj,
+            &[
+                "throttle 1, %",
+                "throttle 2, %",
+                "throttle 3, %",
+                "throttle 4, %",
+                "collective 1, %",
+                "collective, %",
+                "throttle, %",
+            ],
+        );
+        out.rpm = max_multi_engine_f32(obj, &["RPM 1", "RPM 2", "RPM 3", "RPM 4", "rpm"]);
+        out.power_hp = sum_multi_engine_f32(
+            obj,
+            &["power 1, hp", "power 2, hp", "power 3, hp", "power 4, hp"],
+        );
+        out.thrust_kgs = sum_multi_engine_f32(
+            obj,
+            &[
+                "thrust 1, kgs",
+                "thrust 2, kgs",
+                "thrust 3, kgs",
+                "thrust 4, kgs",
+            ],
+        );
+        out.manifold_pressure_atm = max_multi_engine_f32(
+            obj,
+            &[
+                "manifold pressure 1, atm",
+                "manifold pressure 2, atm",
+                "manifold pressure 3, atm",
+                "manifold pressure 4, atm",
+            ],
+        );
+        out.prop_efficiency_pct = max_multi_engine_f32(
+            obj,
+            &[
+                "efficiency 1, %",
+                "efficiency 2, %",
+                "efficiency 3, %",
+                "efficiency 4, %",
+            ],
+        );
+        out.prop_pitch_deg =
+            as_f32(obj.get("pitch 1, deg")).or_else(|| as_f32(obj.get("pitch, deg")));
+        // Real `/state` emits `"water temp 1, C"` / `"oil temp 1, C"` (plus engines 2..4).
+        out.water_temp_c = max_multi_engine_f32(
+            obj,
+            &[
+                "water temp 1, C",
+                "water temp 2, C",
+                "water temp 3, C",
+                "water temp 4, C",
+                "water temp, C",
+                "water 1, C",
+                "water 2, C",
+                "water, C",
+            ],
+        );
+        out.oil_temp_c = max_multi_engine_f32(
+            obj,
+            &[
+                "oil temp 1, C",
+                "oil temp 2, C",
+                "oil temp 3, C",
+                "oil temp 4, C",
+                "oil temp, C",
+                "oil 1, C",
+                "oil 2, C",
+                "oil, C",
+            ],
+        );
 
         out.fuel_kg = as_f32(obj.get("Mfuel, kg"));
         out.max_fuel_kg = as_f32(obj.get("Mfuel0, kg"));
+        if let (Some(alt), Some(spd_kmh)) = (out.altitude_m, out.tas_kmh.or(out.ias_kmh)) {
+            let v_ms = spd_kmh.max(0.0) / 3.6;
+            let e = alt + (v_ms * v_ms) / (2.0 * 9.806_65);
+            if e.is_finite() {
+                out.specific_energy_m = Some(e);
+            }
+        }
     }
 
     let ind_parsed = indicators_raw.and_then(|raw| serde_json::from_str::<Value>(raw.trim()).ok());
@@ -822,8 +963,20 @@ pub fn parse_vehicle_telemetry_json(
                 gear_neutral.map_or(raw, |neutral| raw - neutral)
             });
             out.compass_deg = as_f32(obj.get("compass"));
+            out.pitch_deg = as_f32(obj.get("aviahorizon_pitch"));
+            out.roll_deg = as_f32(obj.get("aviahorizon_roll"));
+            if out.prop_pitch_deg.is_none() {
+                out.prop_pitch_deg = as_f32(obj.get("prop_pitch"));
+            }
             out.crew_current = as_f64(obj.get("crew_current")).map(|v| v.clamp(0.0, 32.0) as u8);
             out.crew_total = as_f64(obj.get("crew_total")).map(|v| v.clamp(0.0, 32.0) as u8);
+            out.crew_heal_sec = as_f32(obj.get("crew_time_to_heal")).filter(|v| *v > 0.0);
+            out.gunner_down = as_f64(obj.get("gunner_state")).is_some_and(|v| v > 0.5);
+            out.gunner_time_sec = as_f32(obj.get("gunner_time_to_take_place"))
+                .or_else(|| as_f32(obj.get("gunner_time_to_available")))
+                .filter(|v| *v > 0.0);
+            out.driver_down = as_f64(obj.get("driver_state")).is_some_and(|v| v > 0.5);
+            out.driver_time_sec = as_f32(obj.get("driver_time_to_take_place")).filter(|v| *v > 0.0);
             out.first_stage_ammo =
                 as_f64(obj.get("first_stage_ammo")).map(|v| v.clamp(0.0, 9999.0).round() as u16);
             out.stabilizer = indicator_flag(obj, "stabilizer");
@@ -834,15 +987,29 @@ pub fn parse_vehicle_telemetry_json(
                 || as_f64(obj.get("is_repairing_auto")).is_some_and(|v| v > 0.5);
             out.repair_time_sec = as_f32(obj.get("repair_time")).filter(|v| *v > 0.0);
             for (key, label) in TANK_MODULE_DAMAGE_KEYS {
-                if as_f64(obj.get(key)).is_some_and(|v| v > 0.5)
-                    && !out.damaged_modules.iter().any(|m| m == label)
-                {
-                    out.damaged_modules.push(label.to_owned());
+                if as_f64(obj.get(key)).is_some_and(|v| v > 0.5) {
+                    match label {
+                        "BARREL" => out.dmg_barrel = true,
+                        "BREECH" => out.dmg_breech = true,
+                        "ENG" => out.dmg_engine = true,
+                        "TRANS" => out.dmg_transmission = true,
+                        "TRACK" => out.dmg_track = true,
+                        "H-DRV" => out.dmg_h_drive = true,
+                        "V-DRV" => out.dmg_v_drive = true,
+                        "RL" => out.dmg_rocket_launcher = true,
+                        _ => {}
+                    }
+                    if !out.damaged_modules.iter().any(|m| m == label) {
+                        out.damaged_modules.push(label.to_owned());
+                    }
                 }
             }
             out.cruise_control =
                 as_f64(obj.get("cruise_control")).map(|v| v.clamp(-16.0, 16.0).round() as i8);
             out.has_speed_warning = indicator_flag(obj, "has_speed_warning");
+            out.roll_indicator_angle = as_f32(obj.get("roll_indicators_angle"));
+            out.roll_indicator_critical =
+                as_f64(obj.get("roll_indicators_is_critical")).is_some_and(|v| v > 0.5);
         }
     } else if !out.valid && map_pos.is_none() {
         out.in_spawn_screen = true;

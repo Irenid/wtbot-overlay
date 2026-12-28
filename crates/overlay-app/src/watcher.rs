@@ -19,7 +19,7 @@ use overlay_net::updater::{
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
 
-use crate::instance::{self, InstanceKind, WatcherCommand};
+use crate::instance::{self, GuiRunningKind, InstanceKind, WatcherCommand};
 use crate::platform::wt_detect;
 
 /// Special exit code returned by a watcher-managed GUI child after it replaces the executable
@@ -29,6 +29,7 @@ pub(crate) const EXIT_CODE_RELAUNCH_UPDATED: u8 = 42;
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(1_500);
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const GAME_EXIT_DEBOUNCE: Duration = Duration::from_secs(6);
+const CLOSE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const CRASH_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 const MAX_CRASH_RESTARTS_PER_SESSION: u8 = 3;
 
@@ -40,6 +41,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 struct WatcherStateMachine {
     wt_seen_running: bool,
     wt_absent_since: Option<Instant>,
+    last_close_sent_at: Option<Instant>,
     user_closed_for_session: bool,
     crash_restarts: u8,
     last_crash_at: Option<Instant>,
@@ -73,13 +75,16 @@ impl WatcherStateMachine {
     fn tick(
         &mut self,
         wt_running: bool,
-        gui_running: bool,
+        gui_kind: GuiRunningKind,
         auto_close_with_game: bool,
         now: Instant,
     ) -> WatcherAction {
+        let gui_running = gui_kind != GuiRunningKind::NotRunning;
+        let gui_is_managed = gui_kind == GuiRunningKind::Managed;
         if wt_running {
             self.wt_seen_running = true;
             self.wt_absent_since = None;
+            self.last_close_sent_at = None;
 
             if !gui_running && !self.user_closed_for_session {
                 let crash_ok = self.crash_restarts <= MAX_CRASH_RESTARTS_PER_SESSION
@@ -91,21 +96,36 @@ impl WatcherStateMachine {
                 }
             }
             WatcherAction::None
-        } else if self.wt_seen_running {
-            let absent_since = *self.wt_absent_since.get_or_insert(now);
-            if now.saturating_duration_since(absent_since) >= GAME_EXIT_DEBOUNCE {
-                self.wt_seen_running = false;
-                self.wt_absent_since = None;
-                self.user_closed_for_session = false;
-                self.crash_restarts = 0;
-                self.last_crash_at = None;
-                if auto_close_with_game && gui_running {
-                    return WatcherAction::CloseIdleGui;
-                }
-            }
-            WatcherAction::None
         } else {
-            self.wt_absent_since = None;
+            if !gui_running {
+                self.last_close_sent_at = None;
+            }
+            // Track absence either after a live War Thunder session OR when an orphaned
+            // `--managed-by-watcher` GUI survived a watcher reload (`--after-update`).
+            let should_debounce =
+                self.wt_seen_running || (auto_close_with_game && gui_running && gui_is_managed);
+            if should_debounce {
+                let absent_since = *self.wt_absent_since.get_or_insert(now);
+                if now.saturating_duration_since(absent_since) >= GAME_EXIT_DEBOUNCE {
+                    self.wt_seen_running = false;
+                    self.user_closed_for_session = false;
+                    self.crash_restarts = 0;
+                    self.last_crash_at = None;
+                    if auto_close_with_game && gui_running {
+                        let due = self.last_close_sent_at.is_none_or(|t| {
+                            now.saturating_duration_since(t) >= CLOSE_RETRY_INTERVAL
+                        });
+                        if due {
+                            self.last_close_sent_at = Some(now);
+                            return WatcherAction::CloseIdleGui;
+                        }
+                    } else {
+                        self.wt_absent_since = None;
+                    }
+                }
+            } else {
+                self.wt_absent_since = None;
+            }
             WatcherAction::None
         }
     }
@@ -263,21 +283,23 @@ pub(crate) async fn run_game_watcher(
 
         let cfg = ClientConfig::load_or_default(&config_path).unwrap_or_default();
         let wt = wt_detect::detect_war_thunder_running(&cfg.war_thunder.local_api_url).await;
-        let external_gui_running = if child.is_some() {
-            true
-        } else {
+        let gui_kind = {
             let cfg_clone = config_path.clone();
-            tokio::task::spawn_blocking(move || {
-                instance::is_instance_running(&cfg_clone, InstanceKind::Gui)
-            })
-            .await
-            .unwrap_or(false)
+            tokio::task::spawn_blocking(move || instance::query_gui_running_kind(&cfg_clone))
+                .await
+                .unwrap_or(instance::GuiRunningKind::NotRunning)
         };
+        let effective_gui_kind = if child.is_some() {
+            GuiRunningKind::Managed
+        } else {
+            gui_kind
+        };
+        let external_gui_running = effective_gui_kind != GuiRunningKind::NotRunning;
 
         let now = Instant::now();
         match sm.tick(
             wt.running,
-            external_gui_running,
+            effective_gui_kind,
             cfg.startup.auto_close_with_game,
             now,
         ) {
@@ -298,13 +320,11 @@ pub(crate) async fn run_game_watcher(
                 }
             }
             WatcherAction::CloseIdleGui => {
-                if child.is_some() {
-                    let cfg_clone = config_path.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        instance::request_gui_shutdown_if_idle(&cfg_clone)
-                    })
-                    .await;
-                }
+                let cfg_clone = config_path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    instance::request_gui_shutdown_if_idle(&cfg_clone)
+                })
+                .await;
             }
             WatcherAction::None => {}
         }
@@ -369,39 +389,72 @@ mod tests {
         let t0 = Instant::now();
 
         // Idle with no game: nothing to do.
-        assert_eq!(sm.tick(false, false, true, t0), WatcherAction::None);
+        assert_eq!(
+            sm.tick(false, GuiRunningKind::NotRunning, true, t0),
+            WatcherAction::None
+        );
 
         // War Thunder starts: launch GUI immediately.
         assert_eq!(
-            sm.tick(true, false, true, t0 + Duration::from_secs(1)),
+            sm.tick(
+                true,
+                GuiRunningKind::NotRunning,
+                true,
+                t0 + Duration::from_secs(1)
+            ),
             WatcherAction::SpawnGui
         );
 
         // While GUI is running and WT is running: stay steady.
         assert_eq!(
-            sm.tick(true, true, true, t0 + Duration::from_secs(3)),
+            sm.tick(
+                true,
+                GuiRunningKind::Managed,
+                true,
+                t0 + Duration::from_secs(3)
+            ),
             WatcherAction::None
         );
 
         // Brief 2 s drop (e.g. launcher handoff): do NOT close GUI yet.
         assert_eq!(
-            sm.tick(false, true, true, t0 + Duration::from_secs(5)),
+            sm.tick(
+                false,
+                GuiRunningKind::Managed,
+                true,
+                t0 + Duration::from_secs(5)
+            ),
             WatcherAction::None
         );
         assert_eq!(
-            sm.tick(false, true, true, t0 + Duration::from_secs(8)),
+            sm.tick(
+                false,
+                GuiRunningKind::Managed,
+                true,
+                t0 + Duration::from_secs(8)
+            ),
             WatcherAction::None
         );
 
         // After full debounce (>= 6 s absent): close idle GUI cleanly.
         assert_eq!(
-            sm.tick(false, true, true, t0 + Duration::from_secs(12)),
+            sm.tick(
+                false,
+                GuiRunningKind::Managed,
+                true,
+                t0 + Duration::from_secs(12)
+            ),
             WatcherAction::CloseIdleGui
         );
 
         // Next War Thunder session launches GUI again.
         assert_eq!(
-            sm.tick(true, false, true, t0 + Duration::from_secs(20)),
+            sm.tick(
+                true,
+                GuiRunningKind::NotRunning,
+                true,
+                t0 + Duration::from_secs(20)
+            ),
             WatcherAction::SpawnGui
         );
     }
@@ -411,27 +464,132 @@ mod tests {
         let mut sm = WatcherStateMachine::default();
         let t0 = Instant::now();
 
-        assert_eq!(sm.tick(true, false, true, t0), WatcherAction::SpawnGui);
+        assert_eq!(
+            sm.tick(true, GuiRunningKind::NotRunning, true, t0),
+            WatcherAction::SpawnGui
+        );
         assert!(!sm.on_child_exited(Some(0), t0 + Duration::from_secs(5)));
 
         // Still same WT session -> do not annoyingly respawn after user closed GUI.
         assert_eq!(
-            sm.tick(true, false, true, t0 + Duration::from_secs(10)),
+            sm.tick(
+                true,
+                GuiRunningKind::NotRunning,
+                true,
+                t0 + Duration::from_secs(10)
+            ),
             WatcherAction::None
         );
 
         // WT exits for > 6 s, then starts a new session -> respawns automatically!
         assert_eq!(
-            sm.tick(false, false, true, t0 + Duration::from_secs(20)),
+            sm.tick(
+                false,
+                GuiRunningKind::NotRunning,
+                true,
+                t0 + Duration::from_secs(20)
+            ),
             WatcherAction::None
         );
         assert_eq!(
-            sm.tick(false, false, true, t0 + Duration::from_secs(27)),
+            sm.tick(
+                false,
+                GuiRunningKind::NotRunning,
+                true,
+                t0 + Duration::from_secs(27)
+            ),
             WatcherAction::None
         );
         assert_eq!(
-            sm.tick(true, false, true, t0 + Duration::from_secs(30)),
+            sm.tick(
+                true,
+                GuiRunningKind::NotRunning,
+                true,
+                t0 + Duration::from_secs(30)
+            ),
             WatcherAction::SpawnGui
+        );
+    }
+
+    #[test]
+    fn watcher_closes_orphaned_managed_gui_after_watcher_restart_and_retries() {
+        // Fresh WatcherStateMachine (simulates watcher relaunched with `--after-update`
+        // while an orphaned `--managed-by-watcher` GUI remained open after WT closed).
+        let mut sm = WatcherStateMachine::default();
+        let t0 = Instant::now();
+
+        assert_eq!(
+            sm.tick(false, GuiRunningKind::Managed, true, t0),
+            WatcherAction::None
+        );
+        assert_eq!(
+            sm.tick(
+                false,
+                GuiRunningKind::Managed,
+                true,
+                t0 + Duration::from_secs(5)
+            ),
+            WatcherAction::None
+        );
+        assert_eq!(
+            sm.tick(
+                false,
+                GuiRunningKind::Managed,
+                true,
+                t0 + Duration::from_secs(7)
+            ),
+            WatcherAction::CloseIdleGui
+        );
+
+        // If GUI was still open (e.g. deferred or IPC hiccup), wait 5 s then retry.
+        assert_eq!(
+            sm.tick(
+                false,
+                GuiRunningKind::Managed,
+                true,
+                t0 + Duration::from_secs(10)
+            ),
+            WatcherAction::None
+        );
+        assert_eq!(
+            sm.tick(
+                false,
+                GuiRunningKind::Managed,
+                true,
+                t0 + Duration::from_secs(13)
+            ),
+            WatcherAction::CloseIdleGui
+        );
+
+        // Once GUI exits, stop sending close commands.
+        assert_eq!(
+            sm.tick(
+                false,
+                GuiRunningKind::NotRunning,
+                true,
+                t0 + Duration::from_secs(15)
+            ),
+            WatcherAction::None
+        );
+    }
+
+    #[test]
+    fn watcher_does_not_close_manual_gui_when_game_never_ran() {
+        let mut sm = WatcherStateMachine::default();
+        let t0 = Instant::now();
+
+        assert_eq!(
+            sm.tick(false, GuiRunningKind::Manual, true, t0),
+            WatcherAction::None
+        );
+        assert_eq!(
+            sm.tick(
+                false,
+                GuiRunningKind::Manual,
+                true,
+                t0 + Duration::from_secs(30)
+            ),
+            WatcherAction::None
         );
     }
 

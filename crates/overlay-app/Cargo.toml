@@ -37,7 +37,9 @@ futures-util.workspace = true
 libc.workspace = true
 smithay-client-toolkit.workspace = true
 wayland-client.workspace = true
+wayland-protocols.workspace = true
 x11rb.workspace = true
+zbus.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows.workspace = true

@@ -9,6 +9,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
 use overlay_core::config::{ClientConfig, DEFAULT_SERVER_URL, DisplayMode, GameLocale};
+use overlay_core::hud_presets::builtin_templates;
+use overlay_core::hud_schema::HudWorkspace;
 use overlay_core::permissions::Capability;
 use overlay_core::protocol::{CommanderActionKind, ScoutState};
 use overlay_core::state::{AppSnapshot, ConnectionState};
@@ -16,10 +18,10 @@ use overlay_core::wt8111::HudVehiclePreset;
 use overlay_net::updater::current_target_key;
 
 use super::theme::{
-    BG_FOOTER, BG_LAYOUT_DOCK, BG_MODAL_CANVAS, BG_MODAL_HEADER, BG_SIDEBAR, BG_WELL,
-    BORDER_MODAL_RIM, BORDER_RULE, BORDER_WELL_SUBTLE, COLOR_DANGER, COLOR_DIM, COLOR_GOLD,
-    COLOR_LABEL, COLOR_MUTED, COLOR_OK, COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_WARN,
-    MODAL_BODY_ALPHA, font_ui, rgba_const, rt_accent, rt_mono, rt_ui, with_alpha,
+    BG_FOOTER, BG_MODAL_CANVAS, BG_MODAL_HEADER, BG_SIDEBAR, BG_WELL, BORDER_MODAL_RIM,
+    BORDER_RULE, BORDER_WELL_SUBTLE, COLOR_DANGER, COLOR_DIM, COLOR_GOLD, COLOR_LABEL, COLOR_MUTED,
+    COLOR_OK, COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_WARN, MODAL_BODY_ALPHA, font_ui, rt_accent,
+    rt_mono, rt_ui, with_alpha,
 };
 use super::wt_widgets::{
     WtButtonTone, soft_shadow_shape_rounded, wt_close_button, wt_dotted_row, wt_dropdown,
@@ -38,26 +40,12 @@ pub(crate) enum SettingsTab {
     Updates,
 }
 
-/// Persistent transient UI state for the Settings modal & HUD Layout Editor.
-#[derive(Debug)]
+/// Persistent transient UI state for the Settings modal.
+#[derive(Debug, Default)]
 pub(crate) struct EditModeState {
     pub(crate) modal_pos: Option<Pos2>,
-    pub(crate) dock_pos: Option<Pos2>,
     pub(crate) draft_ui_scale: Option<f32>,
     pub(crate) last_saved_at: Option<Instant>,
-    pub(crate) snap_to_grid: bool,
-}
-
-impl Default for EditModeState {
-    fn default() -> Self {
-        Self {
-            modal_pos: None,
-            dock_pos: None,
-            draft_ui_scale: None,
-            last_saved_at: None,
-            snap_to_grid: true,
-        }
-    }
 }
 
 /// Interactive rectangles emitted by the Options modal or Layout Editor dock (including open popups).
@@ -92,7 +80,9 @@ pub(crate) enum UiAction {
         subrole: String,
         reason: String,
     },
+    #[allow(dead_code)]
     SelectEditLayoutPreset(Option<HudVehiclePreset>),
+    #[allow(dead_code)]
     ClearVehicleLayoutPreset(HudVehiclePreset),
     ToggleAudioMute,
     ToggleOverlayVisibility,
@@ -102,12 +92,17 @@ pub(crate) enum UiAction {
     ResetRoom,
     SaveConfig,
     SaveConfigQuiet,
+    SaveHudWorkspace,
+    SaveHudWorkspaceQuiet,
+    #[allow(dead_code)]
     ResetLayout,
     CheckForUpdates,
     ApplyUpdate,
     OpenReleasesPage,
     CloseEditMode,
     ExitOverlay,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    ExitOverlayAndWatcher,
 }
 
 fn format_elapsed_since(ms: Option<u64>) -> String {
@@ -165,13 +160,15 @@ fn paint_sidebar_status_row(ui: &mut egui::Ui, dot_color: Color32, text: &str) {
     );
 }
 
-/// Renders either the compact `640 × 448` Settings modal (`layout_editor == false`) or the
-/// bottom HUD Layout Editor bar (`layout_editor == true && allow_layout_editor`).
+/// Renders the compact `640 × 516` Settings modal (`layout_editor == false`).
+/// When `layout_editor == true && allow_layout_editor`, the full interactive `hud_studio`
+/// takes over the screen instead.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_edit_mode(
     ctx: &egui::Context,
     snap: &AppSnapshot,
     config: &mut ClientConfig,
+    workspace: &mut HudWorkspace,
     active_tab: &mut SettingsTab,
     layout_editor: &mut bool,
     allow_layout_editor: bool,
@@ -184,15 +181,6 @@ pub(crate) fn render_edit_mode(
     }
 
     if *layout_editor && allow_layout_editor {
-        render_layout_editor_dock(
-            ctx,
-            snap,
-            config,
-            layout_editor,
-            state,
-            actions,
-            &mut output,
-        );
         return output;
     }
 
@@ -289,11 +277,11 @@ pub(crate) fn render_edit_mode(
                                         if allow_layout_editor
                                             && wt_small_button(
                                                 ui,
-                                                "HUD Layout",
-                                                WtButtonTone::Standard,
+                                                "HUD Studio",
+                                                WtButtonTone::PrimaryBlue,
                                             )
                                             .on_hover_text(
-                                                "Reposition HUD panels directly on screen",
+                                                "Open atomic HUD Constructor, magnetic snap & formula gradient editor",
                                             )
                                             .clicked()
                                         {
@@ -383,7 +371,7 @@ pub(crate) fn render_edit_mode(
                                                 "Quit Overlay",
                                                 WtButtonTone::GhostDanger,
                                             )
-                                            .on_hover_text("Save config and exit")
+                                            .on_hover_text("Save config and exit (Alt+Shift+Q)")
                                             .clicked()
                                             {
                                                 actions.push(UiAction::ExitOverlay);
@@ -484,12 +472,13 @@ pub(crate) fn render_edit_mode(
                                                     SettingsTab::HudLayout => {
                                                         render_hud_layout_tab(
                                                             ui,
-                                                            snap,
                                                             config,
+                                                            workspace,
                                                             layout_editor,
                                                             allow_layout_editor,
                                                             state,
                                                             actions,
+                                                            &mut output.interactive_rects,
                                                         );
                                                     }
                                                     SettingsTab::BattleAudio => {
@@ -674,184 +663,6 @@ pub(crate) fn render_edit_mode(
     output
 }
 
-/// Compact floating bottom-center HUD Layout Editor bar (`2px` carbon strip).
-fn render_layout_editor_dock(
-    ctx: &egui::Context,
-    snap: &AppSnapshot,
-    config: &mut ClientConfig,
-    layout_editor: &mut bool,
-    state: &mut EditModeState,
-    actions: &mut Vec<UiAction>,
-    output: &mut EditModeOutput,
-) {
-    let screen = ctx.screen_rect();
-
-    if state.snap_to_grid {
-        let guide_layer = ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Background,
-            egui::Id::new("hud_snap_guides"),
-        ));
-        let guide_st = Stroke::new(1.0_f32, rgba_const(255, 255, 255, 24));
-        let cx = screen.center().x.round();
-        let cy = screen.center().y.round();
-        guide_layer.line_segment(
-            [Pos2::new(cx, screen.min.y), Pos2::new(cx, screen.max.y)],
-            guide_st,
-        );
-        guide_layer.line_segment(
-            [Pos2::new(screen.min.x, cy), Pos2::new(screen.max.x, cy)],
-            guide_st,
-        );
-    }
-
-    let approx_w = 680.0_f32.min((screen.width() - 32.0).max(440.0));
-    let default_pos = Pos2::new(
-        screen.min.x + ((screen.width() - approx_w) * 0.5).max(16.0),
-        (screen.max.y - 62.0).max(screen.min.y + 16.0),
-    );
-    let pos = clamp_floating_pos(
-        state.dock_pos.unwrap_or(default_pos),
-        Vec2::new(approx_w, 38.0),
-        screen,
-    );
-
-    let area = egui::Area::new(egui::Id::new("hud_layout_editor_dock"))
-        .current_pos(pos)
-        .movable(false)
-        .constrain(true)
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            let shadow_slot = ui.painter().add(egui::Shape::Noop);
-            let bg_slot = ui.painter().add(egui::Shape::Noop);
-
-            let resp = egui::Frame::new()
-                .fill(Color32::TRANSPARENT)
-                .inner_margin(egui::Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0;
-
-                        let (grip_r, grip_resp) =
-                            ui.allocate_exact_size(Vec2::new(10.0, 22.0), Sense::click_and_drag());
-                        if grip_resp.double_clicked() {
-                            state.dock_pos = None;
-                        } else if grip_resp.dragged() {
-                            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-                            state.dock_pos = Some(clamp_floating_pos(
-                                pos + grip_resp.drag_delta(),
-                                Vec2::new(approx_w, 38.0),
-                                screen,
-                            ));
-                        } else if grip_resp.hovered() {
-                            ctx.set_cursor_icon(egui::CursorIcon::Grab);
-                        }
-                        if ui.is_rect_visible(grip_r) {
-                            let dot_col = if grip_resp.hovered() || grip_resp.dragged() {
-                                COLOR_TEXT_BRIGHT
-                            } else {
-                                COLOR_DIM
-                            };
-                            for col_i in 0..2 {
-                                for row_i in 0..3 {
-                                    #[allow(clippy::cast_precision_loss)]
-                                    let c = Pos2::new(
-                                        grip_r.min.x + 2.5 + col_i as f32 * 4.5,
-                                        grip_r.center().y - 4.5 + row_i as f32 * 4.5,
-                                    );
-                                    ui.painter().rect_filled(
-                                        Rect::from_center_size(c, Vec2::splat(2.0)),
-                                        CornerRadius::ZERO,
-                                        dot_col,
-                                    );
-                                }
-                            }
-                        }
-
-                        ui.label(rt_accent("LAYOUT", 11.0, COLOR_MUTED));
-
-                        let mut active_preset = snap.edit_layout_preset;
-                        let preset_opts = [
-                            (None, "Default", false),
-                            (
-                                Some(HudVehiclePreset::Air),
-                                "Air",
-                                config.overlay.air_preset.is_some(),
-                            ),
-                            (
-                                Some(HudVehiclePreset::Heli),
-                                "Heli",
-                                config.overlay.heli_preset.is_some(),
-                            ),
-                            (
-                                Some(HudVehiclePreset::Ground),
-                                "Ground",
-                                config.overlay.ground_preset.is_some(),
-                            ),
-                        ];
-                        if wt_segmented_control(ui, &mut active_preset, &preset_opts) {
-                            actions.push(UiAction::SelectEditLayoutPreset(active_preset));
-                        }
-
-                        if let Some(preset) = snap.edit_layout_preset {
-                            let has_custom = match preset {
-                                HudVehiclePreset::Air => config.overlay.air_preset.is_some(),
-                                HudVehiclePreset::Heli => config.overlay.heli_preset.is_some(),
-                                HudVehiclePreset::Ground => config.overlay.ground_preset.is_some(),
-                            };
-                            if has_custom
-                                && wt_small_button(ui, "Revert", WtButtonTone::Standard).clicked()
-                            {
-                                actions.push(UiAction::ClearVehicleLayoutPreset(preset));
-                            }
-                        }
-
-                        let lbl = format!("{:.0}%", config.overlay.opacity * 100.0);
-                        wt_slider_f32(
-                            ui,
-                            &mut config.overlay.opacity,
-                            0.0..=0.95,
-                            Some(0.01),
-                            &lbl,
-                            124.0,
-                        );
-
-                        wt_toggle_chip(ui, &mut state.snap_to_grid, "Snap");
-
-                        if wt_small_button(ui, "Reset", WtButtonTone::Standard)
-                            .on_hover_text("Reset panel positions for the active preset")
-                            .clicked()
-                        {
-                            actions.push(UiAction::ResetLayout);
-                        }
-                        if wt_small_button(ui, "Settings", WtButtonTone::Standard).clicked() {
-                            *layout_editor = false;
-                        }
-                        if wt_small_button(ui, "Done", WtButtonTone::PrimaryBlue).clicked() {
-                            *layout_editor = false;
-                            actions.push(UiAction::CloseEditMode);
-                        }
-                    });
-                });
-
-            let r = resp.response.rect;
-            let dock_r = CornerRadius::same(2);
-            ui.painter()
-                .set(shadow_slot, soft_shadow_shape_rounded(r, 0.92, dock_r));
-            ui.painter().set(
-                bg_slot,
-                egui::Shape::rect_filled(r, dock_r, with_alpha(BG_LAYOUT_DOCK, 0.96)),
-            );
-            ui.painter().rect_stroke(
-                r,
-                dock_r,
-                Stroke::new(1.0_f32, BORDER_MODAL_RIM),
-                egui::StrokeKind::Inside,
-            );
-        });
-
-    output.interactive_rects.push(area.response.rect);
-}
-
 fn render_general_tab(
     ui: &mut egui::Ui,
     snap: &AppSnapshot,
@@ -1028,109 +839,112 @@ fn render_general_tab(
                 COLOR_TEXT_BRIGHT,
                 false,
             );
+            wt_dotted_row(
+                ui,
+                "Quit overlay cleanly",
+                "Alt+Shift+Q",
+                COLOR_LABEL,
+                COLOR_TEXT_BRIGHT,
+                false,
+            );
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_hud_layout_tab(
     ui: &mut egui::Ui,
-    snap: &AppSnapshot,
     config: &mut ClientConfig,
+    workspace: &mut HudWorkspace,
     layout_editor: &mut bool,
     allow_layout_editor: bool,
     state: &mut EditModeState,
     actions: &mut Vec<UiAction>,
+    interactive_rects: &mut Vec<Rect>,
 ) {
-    wt_group_header(ui, "Layout & Appearance", 0.0);
+    wt_group_header(ui, "Atomic HUD Constructor", 0.0);
 
     if allow_layout_editor {
         wt_flat_row(
             ui,
-            "Panel positions",
-            Some("Collapse settings into a bottom bar to drag HUD panels freely on screen"),
-            200.0,
+            "HUD Studio",
+            Some(
+                "Assemble custom HUDs from 50+ atomic widgets, group/ungroup, snap magnetically, and configure formula-driven color gradients",
+            ),
+            220.0,
             |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if wt_small_button(ui, "Reset", WtButtonTone::Standard)
-                    .on_hover_text("Reset positions for active layout preset")
+                if wt_small_button(ui, "Reset Active", WtButtonTone::Standard)
+                    .on_hover_text("Reset active HUD profile back to default War Thunder Tactical")
                     .clicked()
                 {
-                    actions.push(UiAction::ResetLayout);
+                    let cur_id = workspace.active_profile().id.clone();
+                    let mut def = overlay_core::hud_presets::preset_default_tactical();
+                    def.id = cur_id;
+                    *workspace.active_profile_mut() = def;
+                    actions.push(UiAction::SaveHudWorkspaceQuiet);
                 }
-                if wt_small_button(ui, "Edit HUD Layout", WtButtonTone::PrimaryBlue).clicked() {
+                if wt_small_button(ui, "Open HUD Studio", WtButtonTone::PrimaryBlue).clicked() {
                     *layout_editor = true;
                 }
             },
         );
     }
 
-    let mut active_preset = snap.edit_layout_preset;
-    let has_custom = active_preset.is_some_and(|p| match p {
-        HudVehiclePreset::Air => config.overlay.air_preset.is_some(),
-        HudVehiclePreset::Heli => config.overlay.heli_preset.is_some(),
-        HudVehiclePreset::Ground => config.overlay.ground_preset.is_some(),
-    });
-    let preset_opts = [
-        (None, "Default", false),
-        (
-            Some(HudVehiclePreset::Air),
-            "Air",
-            config.overlay.air_preset.is_some(),
-        ),
-        (
-            Some(HudVehiclePreset::Heli),
-            "Heli",
-            config.overlay.heli_preset.is_some(),
-        ),
-        (
-            Some(HudVehiclePreset::Ground),
-            "Ground",
-            config.overlay.ground_preset.is_some(),
-        ),
-    ];
+    // Active HUD Profile Selector
+    let profile_options: Vec<(String, String)> = workspace
+        .profiles
+        .iter()
+        .map(|p| {
+            (
+                p.id.clone(),
+                format!("{} ({} items)", p.name, p.nodes.len()),
+            )
+        })
+        .collect();
+    let active_label = workspace.active_profile().name.clone();
     wt_flat_row(
         ui,
-        "Vehicle preset",
-        Some("Amber square indicates a preset with custom saved positions"),
-        254.0,
+        "Active HUD profile",
+        Some("Switch between your custom atomic HUD layouts (saved in hud_layout.json)"),
+        220.0,
         |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if wt_segmented_control(ui, &mut active_preset, &preset_opts) {
-                actions.push(UiAction::SelectEditLayoutPreset(active_preset));
+            let (changed, popup_r) = wt_dropdown(
+                ui,
+                "active_hud_profile_dropdown",
+                &active_label,
+                220.0,
+                &mut workspace.active_profile_id,
+                &profile_options,
+            );
+            if let Some(pr) = popup_r {
+                interactive_rects.push(pr);
             }
-            if has_custom
-                && let Some(p) = active_preset
-                && wt_small_button(ui, "Revert", WtButtonTone::Standard).clicked()
-            {
-                actions.push(UiAction::ClearVehicleLayoutPreset(p));
+            if changed {
+                actions.push(UiAction::SaveHudWorkspaceQuiet);
             }
         },
     );
 
     wt_flat_row(
         ui,
-        "Auto-switch by vehicle",
-        Some("Switch between Air, Heli, and Ground HUD layouts automatically when spawning"),
-        50.0,
-        |ui| {
-            wt_toggle_switch(ui, &mut config.overlay.per_vehicle_presets);
-        },
-    );
-
-    wt_flat_row(
-        ui,
-        "Panel opacity",
-        Some("0% renders pure dark-outlined text; higher values add translucent backdrop"),
+        "Master HUD opacity",
+        Some("Global multiplier over individual widget & group opacities"),
         210.0,
         |ui| {
-            let lbl = format!("{:.0}%", config.overlay.opacity * 100.0);
-            wt_slider_f32(
+            let prof = workspace.active_profile_mut();
+            let lbl = format!("{:.0}%", prof.master_opacity * 100.0);
+            if wt_slider_f32(
                 ui,
-                &mut config.overlay.opacity,
-                0.0..=0.95,
+                &mut prof.master_opacity,
+                0.10..=1.0,
                 Some(0.01),
                 &lbl,
                 210.0,
-            );
+            )
+            .changed()
+            {
+                actions.push(UiAction::SaveHudWorkspaceQuiet);
+            }
         },
     );
 
@@ -1152,170 +966,133 @@ fn render_hud_layout_tab(
         },
     );
 
-    if config.squadron.show_minimap {
-        wt_flat_row(
-            ui,
-            "Tactical map size",
-            Some("Square size of the floating battle tactical map overlay (px)"),
-            210.0,
-            |ui| {
-                let lbl = format!("{:.0} px", config.overlay.minimap_size);
-                wt_slider_f32(
-                    ui,
-                    &mut config.overlay.minimap_size,
-                    180.0..=440.0,
-                    Some(10.0),
-                    &lbl,
-                    210.0,
-                );
-            },
-        );
-    }
-
-    wt_group_header(ui, "Visible Panels", 9.0);
-    ui.columns(2, |cols| {
-        cols[0].spacing_mut().item_spacing.y = 0.0;
-        cols[1].spacing_mut().item_spacing.y = 0.0;
-
-        render_panel_toggle_cell(
-            &mut cols[0],
-            "Telemetry HUD",
-            &mut config.hud.enabled,
-            false,
-        );
-        render_panel_toggle_cell(
-            &mut cols[0],
-            "Enemy Intel",
-            &mut config.squadron.show_scout_panel,
-            false,
-        );
-        if config.squadron.show_scout_panel {
-            render_panel_toggle_cell(
-                &mut cols[0],
-                "Opening sectors",
-                &mut config.squadron.show_positions,
-                true,
-            );
+    wt_group_header(ui, "Auto-Switch Profiles by Vehicle", 10.0);
+    wt_flat_row(
+        ui,
+        "Enable auto-switch",
+        Some(
+            "Automatically load different atomic HUD profiles when flying Air, Heli, driving Ground, or in Hangar",
+        ),
+        50.0,
+        |ui| {
+            if wt_toggle_switch(ui, &mut workspace.bindings.enabled).changed() {
+                actions.push(UiAction::SaveHudWorkspaceQuiet);
+            }
+        },
+    );
+    if workspace.bindings.enabled {
+        let mut bind_opts: Vec<(Option<String>, String)> =
+            Vec::with_capacity(workspace.profiles.len() + 1);
+        bind_opts.push((None, "Use Active Profile".to_owned()));
+        for p in &workspace.profiles {
+            bind_opts.push((Some(p.id.clone()), p.name.clone()));
         }
-        render_panel_toggle_cell(
-            &mut cols[0],
-            "Callout Toasts",
-            &mut config.squadron.show_tactical_toasts,
-            false,
-        );
-        render_panel_toggle_cell(
-            &mut cols[0],
-            "Hangar Card",
-            &mut config.squadron.show_hangar_panel,
-            false,
-        );
+        let resolve_name =
+            |opt: &Option<String>, profiles: &[overlay_core::hud_schema::HudProfile]| -> String {
+                match opt {
+                    None => "Use Active Profile".to_owned(),
+                    Some(id) => profiles
+                        .iter()
+                        .find(|p| &p.id == id)
+                        .map_or_else(|| id.clone(), |p| p.name.clone()),
+                }
+            };
+        let air_lbl = resolve_name(&workspace.bindings.air_profile_id, &workspace.profiles);
+        let heli_lbl = resolve_name(&workspace.bindings.heli_profile_id, &workspace.profiles);
+        let gnd_lbl = resolve_name(&workspace.bindings.ground_profile_id, &workspace.profiles);
+        let hng_lbl = resolve_name(&workspace.bindings.hangar_profile_id, &workspace.profiles);
 
-        render_panel_toggle_cell(
-            &mut cols[1],
-            "Force Bar",
-            &mut config.squadron.show_force_bar,
-            false,
-        );
-        render_panel_toggle_cell(
-            &mut cols[1],
-            "Squadron Roster",
-            &mut config.squadron.show_ally_bar,
-            false,
-        );
-        render_panel_toggle_cell(
-            &mut cols[1],
-            "Tactical Map",
-            &mut config.squadron.show_minimap,
-            false,
-        );
-        if config.squadron.show_minimap {
-            render_panel_toggle_cell(
-                &mut cols[1],
-                "Ally trails",
-                &mut config.squadron.show_ally_trails,
-                true,
-            );
-            render_panel_toggle_cell(
-                &mut cols[1],
-                "Spawn detect",
-                &mut config.squadron.show_detection_zones,
-                true,
-            );
-            render_panel_toggle_cell(
-                &mut cols[1],
-                "SPAA rings",
-                &mut config.squadron.show_spaa_rings,
-                true,
-            );
-        }
-    });
-
-    if config.hud.enabled {
-        wt_group_header(ui, "Telemetry", 8.0);
-        wt_flat_row(
-            ui,
-            "Ground: combat alerts only",
-            Some(
-                "Hide speed/RPM/gear already shown by War Thunder; show LWS, fire, repair & low ammo",
+        for (id_salt, row_lbl, slot, cur_lbl) in [
+            (
+                "bind_air",
+                "Aircraft profile",
+                &mut workspace.bindings.air_profile_id,
+                air_lbl,
             ),
-            50.0,
-            |ui| {
-                wt_toggle_switch(ui, &mut config.hud.ground_alerts_only);
-            },
-        );
-        wt_flat_row(ui, "Instruments", None, 310.0, |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            wt_toggle_chip(ui, &mut config.hud.show_fuel, "Fuel");
-            wt_toggle_chip(ui, &mut config.hud.show_engine_temps, "Temps");
-            wt_toggle_chip(ui, &mut config.hud.show_g_load, "G");
-            wt_toggle_chip(ui, &mut config.hud.show_altitude, "Alt");
-            wt_toggle_chip(ui, &mut config.hud.show_speed, "Speed");
-        });
+            (
+                "bind_heli",
+                "Helicopter profile",
+                &mut workspace.bindings.heli_profile_id,
+                heli_lbl,
+            ),
+            (
+                "bind_ground",
+                "Ground tank profile",
+                &mut workspace.bindings.ground_profile_id,
+                gnd_lbl,
+            ),
+            (
+                "bind_hangar",
+                "Hangar profile",
+                &mut workspace.bindings.hangar_profile_id,
+                hng_lbl,
+            ),
+        ] {
+            wt_flat_row(ui, row_lbl, None, 210.0, |ui| {
+                let (ch, pr) = wt_dropdown(ui, id_salt, &cur_lbl, 210.0, slot, &bind_opts);
+                if let Some(r) = pr {
+                    interactive_rects.push(r);
+                }
+                if ch {
+                    actions.push(UiAction::SaveHudWorkspaceQuiet);
+                }
+            });
+        }
     }
-}
 
-fn render_panel_toggle_cell(ui: &mut egui::Ui, label: &str, value: &mut bool, indented: bool) {
-    let left_pad = if indented { 14 } else { 4 };
+    wt_group_header(ui, "Quick Factory Templates", 10.0);
     egui::Frame::new()
         .fill(Color32::TRANSPARENT)
-        .inner_margin(egui::Margin {
-            left: left_pad,
-            right: 8,
-            top: 3,
-            bottom: 3,
-        })
+        .inner_margin(egui::Margin::symmetric(4, 4))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                if indented {
-                    let (br, _) = ui.allocate_exact_size(Vec2::new(7.0, 14.0), Sense::hover());
-                    if ui.is_rect_visible(br) {
-                        let st = Stroke::new(1.0_f32, COLOR_DIM);
-                        let p = ui.painter();
-                        p.line_segment(
-                            [
-                                Pos2::new(br.min.x + 1.0, br.min.y + 1.0),
-                                Pos2::new(br.min.x + 1.0, br.center().y + 1.0),
-                            ],
-                            st,
-                        );
-                        p.line_segment(
-                            [
-                                Pos2::new(br.min.x + 1.0, br.center().y + 1.0),
-                                Pos2::new(br.max.x, br.center().y + 1.0),
-                            ],
-                            st,
-                        );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                for tmpl in builtin_templates() {
+                    if wt_small_button(ui, &tmpl.name, WtButtonTone::Standard)
+                        .on_hover_text(tmpl.description.as_str())
+                        .clicked()
+                    {
+                        if let Some(existing) = workspace.profiles.iter().find(|p| p.id == tmpl.id)
+                        {
+                            workspace.active_profile_id.clone_from(&existing.id);
+                        } else {
+                            let id = tmpl.id.clone();
+                            workspace.profiles.push(tmpl);
+                            workspace.active_profile_id = id;
+                        }
+                        actions.push(UiAction::SaveHudWorkspaceQuiet);
                     }
                 }
-                let col = if *value { COLOR_TEXT } else { COLOR_MUTED };
-                ui.label(rt_ui(label, 12.0, col));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    wt_toggle_switch(ui, value);
-                });
             });
         });
+
+    wt_group_header(ui, "Windowed Companion Defaults", 10.0);
+    wt_flat_row(
+        ui,
+        "Legacy / Windowed opacity",
+        Some("Backdrop translucency used inside the 2nd-monitor --windowed workspace"),
+        210.0,
+        |ui| {
+            let lbl = format!("{:.0}%", config.overlay.opacity * 100.0);
+            wt_slider_f32(
+                ui,
+                &mut config.overlay.opacity,
+                0.0..=0.95,
+                Some(0.01),
+                &lbl,
+                210.0,
+            );
+        },
+    );
+    wt_flat_row(
+        ui,
+        "Ground: combat alerts only",
+        Some("Used by the --windowed Telemetry & Feed tab"),
+        50.0,
+        |ui| {
+            wt_toggle_switch(ui, &mut config.hud.ground_alerts_only);
+        },
+    );
 }
 
 fn render_battle_audio_tab(

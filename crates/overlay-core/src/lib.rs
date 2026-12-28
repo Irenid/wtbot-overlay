@@ -7,7 +7,11 @@
 //! local scoreboard frame verification.
 
 pub mod capture_verify;
+pub mod color_engine;
 pub mod config;
+pub mod formula;
+pub mod hud_presets;
+pub mod hud_schema;
 pub mod permissions;
 pub mod protocol;
 pub mod state;

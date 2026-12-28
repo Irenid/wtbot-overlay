@@ -1,0 +1,4911 @@
+//! Atomic HUD Scene Graph Renderer.
+//!
+//! Renders any `HudProfile` tree (arbitrary nested `Group` containers with `Free`, `Vertical`,
+//! `Horizontal`, and `Grid` auto-layouts + all 36 atomic `WidgetKind`s) with:
+//! - cascading group -> child style inheritance & multiplicative opacity;
+//! - formula-driven per-channel colors, multi-stop Oklab/RGB/HSV/Step gradients, and opacities;
+//! - 2D rotated multi-stop linear background & bar gradients (`Mesh`) with strict premultiplied sRGB;
+//! - customizable text outlines (`None | 4-Way | 8-Way | Shadow | Outline+Shadow`) and shadows;
+//! - per-side borders, corner rounding, padding, and soft ambient drop shadows;
+//! - resolution-adaptive 9-point screen anchors (`Anchor9`);
+//! - exact per-node `FrameHitMap` rects consumed by HUD Studio for selection, snapping & resize.
+
+use std::collections::HashMap;
+use std::f32::consts::TAU;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use egui::epaint::{Mesh, Vertex};
+use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, UiBuilder, Vec2};
+use overlay_core::color_engine::{
+    BorderSides, BorderStyle, FillStyle, FontChoice, GradientSpace, OutlineMode, RgbaColor,
+    SpatialGradientStop, StyleSpec, TextAlign, interpolate_rgba,
+};
+use overlay_core::config::ClientConfig;
+use overlay_core::formula::{FormulaVars, format_hud_number, format_template};
+use overlay_core::hud_schema::{
+    AllyRosterConfig, AllyRosterFilter, BarOrientation, EnemyRosterConfig, EnemyRosterFilter,
+    ForceCounterKind, GroupConfig, GroupLayoutMode, HudNode, HudProfile, MetricLayout, NodeContent,
+    StackAlign, StatusBadgeKind, WidgetKind,
+};
+use overlay_core::permissions::Capability;
+use overlay_core::protocol::{
+    AllyStatus, EnemyLiveStatus, EnemySquadronInfo, NormalizedMapPos, OverlayEnemyLiveView,
+    OverlayScoutView, ScoutState, TacticalGate, VehicleClass, ZoneOwner,
+};
+use overlay_core::state::{AppSnapshot, ConnectionState};
+use overlay_core::tactical_map::MapViewZoom;
+use overlay_core::wt8111::{CaptureZoneSide, HudVehiclePreset};
+
+use super::edit_mode::UiAction;
+use super::minimap_panel::{MiniMapState, active_projection};
+use super::telemetry_ctx::{
+    FormulaCache, HudEvalContext, ResolvedStyle, SparklineStore, StudioSimulator, eval_visibility,
+    font_for_choice, rgba_to_color32,
+};
+use super::theme::{
+    COLOR_ACCENT, COLOR_DANGER, COLOR_DIM, COLOR_ENEMY, COLOR_ENEMY_DIM, COLOR_FRIENDLY,
+    COLOR_GOLD, COLOR_LABEL, COLOR_MUTED, COLOR_OK, COLOR_OPENING_MARKER, COLOR_PARACHUTE,
+    COLOR_SQUAD, COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_WARN, ally_palette_color, class_color,
+    format_duration_mmss, rgba_const, severity_color, with_alpha,
+};
+use super::wt_widgets::{
+    WtButtonTone, WtStatusIcon, paint_class_icon, paint_color_swatch, paint_right_chevron,
+    paint_status_icon, soft_shadow_shape_rounded, wt_small_button,
+};
+
+const OVERLAY_PING_TTL_MS: u64 = 30_000;
+const FALLBACK_TTL_WINDOW_MS: u64 = 20_000;
+
+/// Persistent cross-frame runtime caches for the atomic HUD renderer.
+pub(crate) struct AtomicHudRuntime {
+    pub(crate) formula_cache: FormulaCache,
+    pub(crate) sparklines: SparklineStore,
+    pub(crate) last_measured_sizes: HashMap<String, [f32; 2]>,
+    pub(crate) start_instant: Instant,
+}
+
+impl Default for AtomicHudRuntime {
+    fn default() -> Self {
+        Self {
+            formula_cache: FormulaCache::default(),
+            sparklines: SparklineStore::default(),
+            last_measured_sizes: HashMap::new(),
+            start_instant: Instant::now(),
+        }
+    }
+}
+
+/// Exact screen-space bounding boxes of every rendered node this frame (consumed by HUD Studio).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct FrameHitMap {
+    pub(crate) rects: HashMap<String, Rect>,
+    /// Paint order (back-to-front) so hit-testing picks topmost element first.
+    pub(crate) order: Vec<String>,
+    /// True if any node's measured size shifted materially vs estimate -> request immediate repaint.
+    pub(crate) needs_layout_settle: bool,
+    /// True if any evaluated formula uses `time` / `pulse()` / `blink()` / `saw()`.
+    pub(crate) any_animated: bool,
+    /// Minimum next TTL expiry in milliseconds for callouts/pings.
+    pub(crate) next_ttl_repaint_ms: Option<u64>,
+}
+
+/// Options controlling one atomic HUD render pass.
+pub(crate) struct AtomicRenderOptions<'a> {
+    pub(crate) studio_mode: bool,
+    pub(crate) studio_show_hidden: bool,
+    pub(crate) interactive_widgets: bool,
+    pub(crate) simulator: Option<&'a StudioSimulator>,
+}
+
+/// Renders an entire `HudProfile` onto the transparent overlay canvas and returns hit rects
+/// plus animation/repaint hints.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_atomic_profile(
+    ctx: &egui::Context,
+    profile: &HudProfile,
+    snap: &AppSnapshot,
+    config: &ClientConfig,
+    minimap: &mut MiniMapState,
+    runtime: &mut AtomicHudRuntime,
+    opts: &AtomicRenderOptions<'_>,
+    actions: &mut Vec<UiAction>,
+) -> FrameHitMap {
+    let mut hit_map = FrameHitMap::default();
+    let screen = ctx.screen_rect();
+    let viewport = [screen.width().max(1.0), screen.height().max(1.0)];
+    let egui_time = ctx.input(|i| i.time);
+    let time_sec = if egui_time > 0.0 {
+        egui_time
+    } else {
+        runtime.start_instant.elapsed().as_secs_f64()
+    };
+
+    let mut eval_ctx = HudEvalContext::new(snap, time_sec, opts.simulator);
+    eval_ctx.populate_widget_values(profile, &mut runtime.formula_cache);
+
+    // Record live sparkline samples for enabled Sparkline nodes.
+    for node in &profile.nodes {
+        if !node.enabled {
+            continue;
+        }
+        if let NodeContent::Widget(WidgetKind::Sparkline {
+            expr, window_sec, ..
+        }) = &node.content
+            && let Some(val) = runtime.formula_cache.eval_strict(expr, &eval_ctx)
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            runtime
+                .sparklines
+                .push(&node.id, time_sec, val as f32, *window_sec);
+        }
+    }
+
+    let root_style = ResolvedStyle {
+        master_alpha: profile.master_opacity.clamp(0.05, 1.0),
+        ..ResolvedStyle::default()
+    };
+
+    let root_indices = profile.root_indices();
+    for &idx in &root_indices {
+        let node = &profile.nodes[idx];
+        if !node.enabled {
+            continue;
+        }
+        let self_val = eval_ctx.get_widget_val(&node.id);
+        let vis_ok = eval_visibility(
+            &node.visibility,
+            snap,
+            opts.studio_mode && opts.studio_show_hidden,
+            &mut eval_ctx,
+            self_val,
+            &mut runtime.formula_cache,
+        );
+        if !vis_ok {
+            continue;
+        }
+        if !node_has_visible_content(profile, node, snap, &mut eval_ctx, runtime, opts) {
+            continue;
+        }
+
+        let est_size = estimated_node_size(node, runtime);
+        let top_left = node
+            .anchor
+            .resolve_top_left(viewport, node.offset, est_size);
+        let clamped_pos = Pos2::new(
+            top_left[0].clamp(-viewport[0] * 0.5, viewport[0] * 1.25),
+            top_left[1].clamp(-viewport[1] * 0.5, viewport[1] * 1.25),
+        );
+
+        let area = egui::Area::new(egui::Id::new(("atomic_root", node.id.as_str())))
+            .current_pos(clamped_pos)
+            .movable(false)
+            .interactable(opts.interactive_widgets && !opts.studio_mode)
+            .constrain(false)
+            .order(egui::Order::Background)
+            .show(ctx, |ui| {
+                render_node_in_ui(
+                    ui,
+                    profile,
+                    node,
+                    &root_style,
+                    snap,
+                    config,
+                    minimap,
+                    &mut eval_ctx,
+                    runtime,
+                    opts,
+                    actions,
+                    &mut hit_map,
+                )
+            });
+
+        if let Some(actual_rect) = area.inner {
+            let new_sz = [actual_rect.width(), actual_rect.height()];
+            if let Some(prev) = runtime.last_measured_sizes.get(&node.id)
+                && ((prev[0] - new_sz[0]).abs() > 1.5 || (prev[1] - new_sz[1]).abs() > 1.5)
+            {
+                hit_map.needs_layout_settle = true;
+            } else if !runtime.last_measured_sizes.contains_key(&node.id) {
+                hit_map.needs_layout_settle = true;
+            }
+            runtime.last_measured_sizes.insert(node.id.clone(), new_sz);
+        }
+    }
+
+    hit_map.any_animated = eval_ctx.any_animated;
+    hit_map
+}
+
+fn estimated_node_size(node: &HudNode, runtime: &AtomicHudRuntime) -> [f32; 2] {
+    if let Some(&sz) = runtime.last_measured_sizes.get(&node.id) {
+        return sz;
+    }
+    let w = node.size[0].unwrap_or(match &node.content {
+        NodeContent::Widget(WidgetKind::TacticalMap(m)) => m.size_px,
+        NodeContent::Widget(WidgetKind::ShapeBox { width, .. }) => *width,
+        NodeContent::Widget(WidgetKind::CompassTape { .. }) => 240.0,
+        NodeContent::Widget(WidgetKind::Sparkline { .. }) => 160.0,
+        NodeContent::Widget(WidgetKind::ProgressBar { .. }) => 140.0,
+        _ => 120.0,
+    });
+    let h = node.size[1].unwrap_or(match &node.content {
+        NodeContent::Widget(WidgetKind::TacticalMap(m)) => m.size_px,
+        NodeContent::Widget(WidgetKind::ShapeBox { height, .. }) => *height,
+        NodeContent::Widget(WidgetKind::Sparkline { .. }) => 48.0,
+        NodeContent::Widget(WidgetKind::CompassTape { .. }) => 28.0,
+        _ => 24.0,
+    });
+    [w, h]
+}
+
+fn node_has_visible_content(
+    profile: &HudProfile,
+    node: &HudNode,
+    snap: &AppSnapshot,
+    eval_ctx: &mut HudEvalContext<'_>,
+    runtime: &mut AtomicHudRuntime,
+    opts: &AtomicRenderOptions<'_>,
+) -> bool {
+    if !node.enabled {
+        return false;
+    }
+    let self_val = eval_ctx.get_widget_val(&node.id);
+    if !eval_visibility(
+        &node.visibility,
+        snap,
+        opts.studio_mode && opts.studio_show_hidden,
+        eval_ctx,
+        self_val,
+        &mut runtime.formula_cache,
+    ) {
+        return false;
+    }
+    match &node.content {
+        NodeContent::Group(gcfg) => {
+            if !gcfg.hide_when_empty || opts.studio_mode {
+                return true;
+            }
+            let children = profile.child_indices(&node.id);
+            children.into_iter().any(|ci| {
+                node_has_visible_content(profile, &profile.nodes[ci], snap, eval_ctx, runtime, opts)
+            })
+        }
+        NodeContent::Widget(kind) => {
+            if opts.studio_mode {
+                return true;
+            }
+            if !node.visibility.hide_when_unavailable {
+                return true;
+            }
+            widget_has_live_data(kind, snap, eval_ctx, &mut runtime.formula_cache)
+        }
+    }
+}
+
+fn widget_has_live_data(
+    kind: &WidgetKind,
+    snap: &AppSnapshot,
+    eval_ctx: &HudEvalContext<'_>,
+    cache: &mut FormulaCache,
+) -> bool {
+    let t = &snap.telemetry;
+    let perms = snap.permissions();
+    match kind {
+        WidgetKind::MetricReadout { expr, .. }
+        | WidgetKind::ProgressBar {
+            value_expr: expr, ..
+        }
+        | WidgetKind::RadialGauge {
+            value_expr: expr, ..
+        }
+        | WidgetKind::Sparkline { expr, .. } => cache.eval_strict(expr, eval_ctx).is_some(),
+        WidgetKind::CompassTape { .. } => {
+            t.compass_deg.is_some() || eval_ctx.get_var("hdg").is_some()
+        }
+        WidgetKind::AttitudeIndicator { .. } => {
+            t.pitch_deg.is_some() || t.roll_deg.is_some() || t.aoa_deg.is_some()
+        }
+        WidgetKind::StatusBadge {
+            badge, custom_expr, ..
+        } => eval_status_badge_active(*badge, custom_expr, snap, eval_ctx, cache).is_some(),
+        WidgetKind::DamagedModules { filter_module, .. } => {
+            if let Some(filter) = filter_module {
+                t.damaged_modules
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(filter))
+            } else {
+                !t.damaged_modules.is_empty()
+            }
+        }
+        WidgetKind::CrewPips { .. } => t.crew_current.is_some() && t.crew_total.is_some(),
+        WidgetKind::VehicleIdentity { .. } => t.valid && t.display_vehicle_name().is_some(),
+        WidgetKind::GridSectorBadge { .. } => {
+            own_grid_sector(snap).is_some() || t.compass_deg.is_some()
+        }
+        WidgetKind::BattleClock { .. } | WidgetKind::OpposingTicketBar { .. } => {
+            snap.battle_state.is_some()
+        }
+        WidgetKind::TacticalGateBadge { .. } => snap.tactical_advice.is_some(),
+        WidgetKind::ForceCounter { counter, .. } => force_counter_text(*counter, snap).is_some(),
+        WidgetKind::CaptureZoneDiamond { zone_index, .. } => {
+            let zones = collect_capture_zones(snap);
+            match zone_index {
+                Some(i) => zones.get(usize::from(*i)).is_some(),
+                None => !zones.is_empty(),
+            }
+        }
+        WidgetKind::EnemySquadronHeader { .. } | WidgetKind::EnemyRoster(_) => {
+            perms.contains(Capability::ViewScout) && snap.scout_view.is_some()
+        }
+        WidgetKind::EnemyClassRatioBar { .. } => {
+            perms.contains(Capability::ViewScout)
+                && perms.contains(Capability::ViewSetupHints)
+                && snap
+                    .scout_view
+                    .as_ref()
+                    .and_then(|s| s.setup_summary.as_ref())
+                    .is_some()
+        }
+        WidgetKind::EnemyFlagsBar => {
+            perms.contains(Capability::ViewScout)
+                && snap
+                    .scout_view
+                    .as_ref()
+                    .is_some_and(|s| !s.enemy_flags.is_empty())
+        }
+        WidgetKind::OpeningSectorsSummary { .. } => {
+            perms.contains(Capability::ViewScout)
+                && perms.contains(Capability::ViewPositions)
+                && snap
+                    .scout_view
+                    .as_ref()
+                    .is_some_and(|s| !s.positions_summary.is_empty())
+        }
+        WidgetKind::ScoutStatusHint => {
+            snap.in_battle
+                && snap.member.is_some()
+                && perms.contains(Capability::ViewScout)
+                && snap.scout_view.is_none()
+        }
+        WidgetKind::SquadHeader { .. } | WidgetKind::AllyRoster(_) => {
+            perms.contains(Capability::ViewAllies) && !snap.allies.is_empty()
+        }
+        WidgetKind::TacticalMap(_) => snap.in_battle,
+        WidgetKind::CommanderPingCard { .. } => snap
+            .last_commander_ping
+            .as_ref()
+            .is_some_and(|p| ping_visible_now(p.at_ms, now_unix_ms())),
+        WidgetKind::TacticalCalloutsFeed { .. } => {
+            let now = now_unix_ms();
+            perms.contains(Capability::ViewSetupHints)
+                && snap.tactical_advice.as_ref().is_some_and(|a| {
+                    a.callouts
+                        .iter()
+                        .any(|c| is_active_ttl(c.expires_at_ms, now))
+                        || a.recommendations
+                            .iter()
+                            .any(|r| is_active_ttl(r.expires_at_ms, now))
+                })
+        }
+        WidgetKind::KillFeedLog { .. } => !snap.recent_hud_lines.is_empty(),
+        WidgetKind::HangarChecklist { .. } => snap.hangar_checklist.is_some(),
+        WidgetKind::HangarQueueRadar { .. } => snap.hangar_checklist.as_ref().is_some_and(|h| {
+            h.queue_density
+                .as_ref()
+                .and_then(|q| q.sre_queued)
+                .is_some()
+                || !h.clanmates_online.is_empty()
+        }),
+        WidgetKind::PreBattleSetupTable { .. } => {
+            perms.contains(Capability::ViewSetupHints) && snap.setup_hints.is_some()
+        }
+        WidgetKind::PostBattleDebrief { .. } => snap.post_battle_debrief.is_some(),
+        WidgetKind::ConnectionStatusBadge {
+            show_wt,
+            show_server,
+            show_update,
+        } => *show_wt || *show_server || (*show_update && snap.available_update_version.is_some()),
+        WidgetKind::CustomText { .. }
+        | WidgetKind::DividerLine { .. }
+        | WidgetKind::ShapeBox { .. } => true,
+    }
+}
+
+/// Recursively renders one `HudNode` (Group or atomic Widget) inside `ui`, applying its
+/// cascading `StyleSpec`, backdrop/border/shadow, and recording its exact screen `Rect`.
+#[allow(clippy::too_many_arguments)]
+fn render_node_in_ui(
+    ui: &mut egui::Ui,
+    profile: &HudProfile,
+    node: &HudNode,
+    parent_style: &ResolvedStyle,
+    snap: &AppSnapshot,
+    config: &ClientConfig,
+    minimap: &mut MiniMapState,
+    eval_ctx: &mut HudEvalContext<'_>,
+    runtime: &mut AtomicHudRuntime,
+    opts: &AtomicRenderOptions<'_>,
+    actions: &mut Vec<UiAction>,
+    hit_map: &mut FrameHitMap,
+) -> Option<Rect> {
+    if !node_has_visible_content(profile, node, snap, eval_ctx, runtime, opts) {
+        return None;
+    }
+
+    let self_val = eval_ctx.get_widget_val(&node.id);
+    let style = parent_style.cascade(&node.style, eval_ctx, self_val, &mut runtime.formula_cache);
+
+    let shadow_slot = ui.painter().add(egui::Shape::Noop);
+    let bg_slot = ui.painter().add(egui::Shape::Noop);
+
+    let pad = node.style.border.padding;
+    #[allow(clippy::cast_possible_truncation)]
+    let margin = egui::Margin {
+        top: pad[0].round() as i8,
+        right: pad[1].round() as i8,
+        bottom: pad[2].round() as i8,
+        left: pad[3].round() as i8,
+    };
+
+    let frame_resp = egui::Frame::new()
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE)
+        .inner_margin(margin)
+        .show(ui, |ui| {
+            if let Some(w) = node.size[0] {
+                let inner_w = (w - pad[1] - pad[3]).max(8.0);
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+            }
+            if let Some(h) = node.size[1] {
+                let inner_h = (h - pad[0] - pad[2]).max(8.0);
+                ui.set_min_height(inner_h);
+            }
+
+            match &node.content {
+                NodeContent::Group(gcfg) => {
+                    render_group_children(
+                        ui, profile, node, gcfg, &style, snap, config, minimap, eval_ctx, runtime,
+                        opts, actions, hit_map,
+                    );
+                }
+                NodeContent::Widget(kind) => {
+                    // Always reset internal widget layout to top-down left-aligned so a parent
+                    // `StackAlign::End` vertical group aligns the widget block to the right edge
+                    // without flipping internal `ui.horizontal` calls into right-to-left order.
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        render_atomic_widget(
+                            ui, node, kind, &style, self_val, snap, config, minimap, eval_ctx,
+                            runtime, opts, actions, hit_map,
+                        );
+                    });
+                }
+            }
+        });
+
+    let rect = frame_resp.response.rect;
+    paint_node_backdrop(
+        ui.painter(),
+        shadow_slot,
+        bg_slot,
+        rect,
+        &node.style,
+        &style,
+        eval_ctx,
+        self_val,
+        &mut runtime.formula_cache,
+    );
+
+    hit_map.rects.insert(node.id.clone(), rect);
+    hit_map.order.push(node.id.clone());
+    Some(rect)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_group_children(
+    ui: &mut egui::Ui,
+    profile: &HudProfile,
+    group_node: &HudNode,
+    gcfg: &GroupConfig,
+    group_style: &ResolvedStyle,
+    snap: &AppSnapshot,
+    config: &ClientConfig,
+    minimap: &mut MiniMapState,
+    eval_ctx: &mut HudEvalContext<'_>,
+    runtime: &mut AtomicHudRuntime,
+    opts: &AtomicRenderOptions<'_>,
+    actions: &mut Vec<UiAction>,
+    hit_map: &mut FrameHitMap,
+) {
+    let child_indices = profile.child_indices(&group_node.id);
+    if child_indices.is_empty() {
+        if opts.studio_mode {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(110.0, 26.0), Sense::hover());
+            paint_styled_text(
+                ui.painter(),
+                r.center(),
+                Align2::CENTER_CENTER,
+                &format!("{} (empty)", group_node.name),
+                font_for_choice(FontChoice::Micro, 10.5),
+                with_alpha(COLOR_MUTED, 0.85),
+                group_style,
+            );
+        }
+        return;
+    }
+
+    match &gcfg.layout {
+        GroupLayoutMode::Free => {
+            let origin = ui.cursor().min;
+            let mut max_right = origin.x + 24.0;
+            let mut max_bottom = origin.y + 18.0;
+            for ci in child_indices {
+                let child = &profile.nodes[ci];
+                if !node_has_visible_content(profile, child, snap, eval_ctx, runtime, opts) {
+                    continue;
+                }
+                let child_pos = Pos2::new(origin.x + child.offset[0], origin.y + child.offset[1]);
+                let child_rect_avail = Rect::from_min_size(child_pos, Vec2::new(1200.0, 900.0));
+                let mut child_ui = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(child_rect_avail)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                if let Some(r) = render_node_in_ui(
+                    &mut child_ui,
+                    profile,
+                    child,
+                    group_style,
+                    snap,
+                    config,
+                    minimap,
+                    eval_ctx,
+                    runtime,
+                    opts,
+                    actions,
+                    hit_map,
+                ) {
+                    max_right = max_right.max(r.max.x);
+                    max_bottom = max_bottom.max(r.max.y);
+                }
+            }
+            let total = Vec2::new(
+                (max_right - origin.x).max(24.0),
+                (max_bottom - origin.y).max(18.0),
+            );
+            ui.allocate_exact_size(total, Sense::hover());
+        }
+        GroupLayoutMode::Vertical {
+            gap,
+            align,
+            collapse_hidden,
+        } => {
+            let egui_align = match align {
+                StackAlign::Start | StackAlign::Stretch => egui::Align::Min,
+                StackAlign::Center => egui::Align::Center,
+                StackAlign::End => egui::Align::Max,
+            };
+            ui.with_layout(egui::Layout::top_down(egui_align), |ui| {
+                ui.spacing_mut().item_spacing.y = *gap;
+                for ci in child_indices {
+                    let child = &profile.nodes[ci];
+                    if !node_has_visible_content(profile, child, snap, eval_ctx, runtime, opts) {
+                        if !collapse_hidden {
+                            let sz = estimated_node_size(child, runtime);
+                            ui.allocate_exact_size(Vec2::new(sz[0], sz[1]), Sense::hover());
+                        }
+                        continue;
+                    }
+                    render_node_in_ui(
+                        ui,
+                        profile,
+                        child,
+                        group_style,
+                        snap,
+                        config,
+                        minimap,
+                        eval_ctx,
+                        runtime,
+                        opts,
+                        actions,
+                        hit_map,
+                    );
+                }
+            });
+        }
+        GroupLayoutMode::Horizontal {
+            gap,
+            align: _,
+            wrap,
+            collapse_hidden,
+        } => {
+            let draw_children = |ui: &mut egui::Ui| {
+                ui.spacing_mut().item_spacing.x = *gap;
+                ui.spacing_mut().item_spacing.y = *gap;
+                for ci in child_indices {
+                    let child = &profile.nodes[ci];
+                    if !node_has_visible_content(profile, child, snap, eval_ctx, runtime, opts) {
+                        if !collapse_hidden {
+                            let sz = estimated_node_size(child, runtime);
+                            ui.allocate_exact_size(Vec2::new(sz[0], sz[1]), Sense::hover());
+                        }
+                        continue;
+                    }
+                    render_node_in_ui(
+                        ui,
+                        profile,
+                        child,
+                        group_style,
+                        snap,
+                        config,
+                        minimap,
+                        eval_ctx,
+                        runtime,
+                        opts,
+                        actions,
+                        hit_map,
+                    );
+                }
+            };
+            if *wrap {
+                ui.horizontal_wrapped(draw_children);
+            } else {
+                ui.horizontal(draw_children);
+            }
+        }
+        GroupLayoutMode::Grid {
+            columns,
+            gap_x,
+            gap_y,
+            collapse_hidden,
+        } => {
+            let cols = usize::from((*columns).clamp(1, 12));
+            egui::Grid::new(("atomic_grid", group_node.id.as_str()))
+                .num_columns(cols)
+                .spacing([*gap_x, *gap_y])
+                .show(ui, |ui| {
+                    let mut placed = 0_usize;
+                    for ci in child_indices {
+                        let child = &profile.nodes[ci];
+                        if !node_has_visible_content(profile, child, snap, eval_ctx, runtime, opts)
+                        {
+                            if !collapse_hidden {
+                                let sz = estimated_node_size(child, runtime);
+                                ui.allocate_exact_size(Vec2::new(sz[0], sz[1]), Sense::hover());
+                                placed += 1;
+                                if placed.is_multiple_of(cols) {
+                                    ui.end_row();
+                                }
+                            }
+                            continue;
+                        }
+                        render_node_in_ui(
+                            ui,
+                            profile,
+                            child,
+                            group_style,
+                            snap,
+                            config,
+                            minimap,
+                            eval_ctx,
+                            runtime,
+                            opts,
+                            actions,
+                            hit_map,
+                        );
+                        placed += 1;
+                        if placed.is_multiple_of(cols) {
+                            ui.end_row();
+                        }
+                    }
+                });
+        }
+    }
+}
+
+// ===========================================================================
+// Backdrop, 2D Linear Gradient, Per-Side Border & Styled Text Painting
+// ===========================================================================
+
+/// Paints styled text honoring `OutlineMode` (`None | Outline4Way | Outline8Way | ShadowOnly | OutlineAndShadow`),
+/// custom outline width/color, custom drop shadow offset/color, and cascading alpha.
+pub(crate) fn paint_styled_text(
+    painter: &egui::Painter,
+    pos: Pos2,
+    align: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    style: &ResolvedStyle,
+) -> Rect {
+    let w = style.outline_width.clamp(0.5, 4.0);
+    let outline_col = rgba_to_color32(style.outline_rgba, style.master_alpha);
+    let shadow_col = rgba_to_color32(style.shadow_rgba, style.master_alpha);
+    let sh = Vec2::new(style.shadow_offset[0], style.shadow_offset[1]);
+
+    match style.outline_mode {
+        OutlineMode::None => {}
+        OutlineMode::ShadowOnly => {
+            painter.text(pos + sh, align, text, font.clone(), shadow_col);
+        }
+        OutlineMode::Outline4Way => {
+            for off in [
+                Vec2::new(-w, 0.0),
+                Vec2::new(w, 0.0),
+                Vec2::new(0.0, -w),
+                Vec2::new(0.0, w),
+            ] {
+                painter.text(pos + off, align, text, font.clone(), outline_col);
+            }
+        }
+        OutlineMode::Outline8Way => {
+            let d = w * 0.72;
+            for off in [
+                Vec2::new(-w, 0.0),
+                Vec2::new(w, 0.0),
+                Vec2::new(0.0, -w),
+                Vec2::new(0.0, w),
+                Vec2::new(-d, -d),
+                Vec2::new(d, -d),
+                Vec2::new(-d, d),
+                Vec2::new(d, d),
+            ] {
+                painter.text(pos + off, align, text, font.clone(), outline_col);
+            }
+        }
+        OutlineMode::Inherit | OutlineMode::OutlineAndShadow => {
+            for off in [
+                Vec2::new(-w, 0.0),
+                Vec2::new(w, 0.0),
+                Vec2::new(0.0, -w),
+                Vec2::new(0.0, w),
+            ] {
+                painter.text(pos + off, align, text, font.clone(), outline_col);
+            }
+            painter.text(pos + sh, align, text, font.clone(), shadow_col);
+        }
+    }
+    painter.text(pos, align, text, font, color)
+}
+
+/// Allocates and paints an inline styled text element inside `ui`.
+fn styled_label(
+    ui: &mut egui::Ui,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    style: &ResolvedStyle,
+) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), color);
+    let h = galley.size().y.max(13.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x + 2.0, h), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        paint_styled_text(
+            ui.painter(),
+            Pos2::new(rect.min.x + 1.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            text,
+            font,
+            color,
+            style,
+        );
+    }
+}
+
+/// Allocates and paints a fixed-width clipped styled cell.
+fn styled_cell(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    style: &ResolvedStyle,
+) {
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(width.max(8.0), height.max(13.0)), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let clip = ui.painter().with_clip_rect(rect);
+        let (x, align) = match style.text_align {
+            TextAlign::Left => (rect.min.x + 1.0, Align2::LEFT_CENTER),
+            TextAlign::Center => (rect.center().x, Align2::CENTER_CENTER),
+            TextAlign::Right => (rect.max.x - 1.0, Align2::RIGHT_CENTER),
+        };
+        paint_styled_text(
+            &clip,
+            Pos2::new(x, rect.center().y),
+            align,
+            text,
+            font,
+            color,
+            style,
+        );
+    }
+}
+
+/// Builds a 2D linear gradient `egui::Shape::Mesh` over `rect` at arbitrary `angle_deg`
+/// (strictly premultiplied sRGB vertex colors).
+pub(crate) fn build_linear_gradient_shape(
+    rect: Rect,
+    angle_deg: f32,
+    stops: &[(f32, RgbaColor)],
+    alpha_mul: f32,
+) -> egui::Shape {
+    if stops.is_empty() || rect.width() <= 0.1 || rect.height() <= 0.1 {
+        return egui::Shape::Noop;
+    }
+    if stops.len() == 1 {
+        return egui::Shape::rect_filled(
+            rect,
+            CornerRadius::ZERO,
+            rgba_to_color32(stops[0].1, alpha_mul),
+        );
+    }
+
+    let mut sorted = stops.to_vec();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let sample = |t: f32| -> Color32 {
+        let clamped = t.clamp(0.0, 1.0);
+        if clamped <= sorted[0].0 {
+            return rgba_to_color32(sorted[0].1, alpha_mul);
+        }
+        let last = sorted[sorted.len() - 1];
+        if clamped >= last.0 {
+            return rgba_to_color32(last.1, alpha_mul);
+        }
+        for pair in sorted.windows(2) {
+            if clamped >= pair[0].0 && clamped <= pair[1].0 {
+                let span = (pair[1].0 - pair[0].0).max(1e-5);
+                let frac = ((clamped - pair[0].0) / span).clamp(0.0, 1.0);
+                let mixed = interpolate_rgba(pair[0].1, pair[1].1, frac, GradientSpace::Oklab);
+                return rgba_to_color32(mixed, alpha_mul);
+            }
+        }
+        rgba_to_color32(last.1, alpha_mul)
+    };
+
+    let rad = angle_deg.to_radians();
+    let dx = rad.cos();
+    let dy = rad.sin();
+    let cols = 12_usize;
+    let rows = 4_usize;
+    let half_proj = f32::midpoint(dx.abs() * rect.width(), dy.abs() * rect.height());
+    let center = rect.center();
+    let uv = egui::epaint::WHITE_UV;
+
+    let mut mesh = Mesh::default();
+    for r in 0..=rows {
+        #[allow(clippy::cast_precision_loss)]
+        let ry = r as f32 / rows as f32;
+        let y = rect.min.y + ry * rect.height();
+        for c in 0..=cols {
+            #[allow(clippy::cast_precision_loss)]
+            let rx = c as f32 / cols as f32;
+            let x = rect.min.x + rx * rect.width();
+            let proj = (x - center.x) * dx + (y - center.y) * dy;
+            let t = if half_proj > 1e-4 {
+                0.5 + proj / (2.0 * half_proj)
+            } else {
+                0.5
+            };
+            mesh.vertices.push(Vertex {
+                pos: Pos2::new(x, y),
+                uv,
+                color: sample(t),
+            });
+        }
+    }
+    let stride = cols + 1;
+    for r in 0..rows {
+        for c in 0..cols {
+            #[allow(clippy::cast_possible_truncation)]
+            let i0 = (r * stride + c) as u32;
+            #[allow(clippy::cast_possible_truncation)]
+            let i1 = i0 + 1;
+            #[allow(clippy::cast_possible_truncation)]
+            let i2 = i0 + stride as u32;
+            let i3 = i2 + 1;
+            mesh.indices.extend_from_slice(&[i0, i1, i3, i0, i3, i2]);
+        }
+    }
+    egui::Shape::mesh(mesh)
+}
+
+fn eval_spatial_stops(
+    stops: &[SpatialGradientStop],
+    fallback: RgbaColor,
+    eval_ctx: &mut HudEvalContext<'_>,
+    self_val: Option<f64>,
+    cache: &mut FormulaCache,
+) -> Vec<(f32, RgbaColor)> {
+    stops
+        .iter()
+        .map(|s| {
+            let col = ResolvedStyle::eval_color_rgba(&s.color, fallback, eval_ctx, self_val, cache);
+            (s.pos.clamp(0.0, 1.0), col)
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_node_backdrop(
+    painter: &egui::Painter,
+    shadow_slot: egui::layers::ShapeIdx,
+    bg_slot: egui::layers::ShapeIdx,
+    rect: Rect,
+    spec: &StyleSpec,
+    resolved: &ResolvedStyle,
+    eval_ctx: &mut HudEvalContext<'_>,
+    self_val: Option<f64>,
+    cache: &mut FormulaCache,
+) {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let cr = CornerRadius::same(spec.border.corner_radius.clamp(0.0, 24.0).round() as u8);
+    let bg_alpha = (resolved.master_alpha * resolved.bg_opacity).clamp(0.0, 1.0);
+
+    if spec.border.drop_shadow > 0.02 && bg_alpha > 0.02 {
+        painter.set(
+            shadow_slot,
+            soft_shadow_shape_rounded(rect, spec.border.drop_shadow * bg_alpha, cr),
+        );
+    }
+
+    match &spec.background {
+        FillStyle::Inherit | FillStyle::None => {}
+        FillStyle::Solid { color } => {
+            if bg_alpha > 0.005 {
+                let rgba = ResolvedStyle::eval_color_rgba(
+                    color,
+                    RgbaColor::GLASS_BG,
+                    eval_ctx,
+                    self_val,
+                    cache,
+                );
+                let c32 = rgba_to_color32(rgba, bg_alpha);
+                if c32.a() > 0 {
+                    painter.set(bg_slot, egui::Shape::rect_filled(rect, cr, c32));
+                }
+            }
+        }
+        FillStyle::LinearGradient { angle_deg, stops } => {
+            if bg_alpha > 0.005 && !stops.is_empty() {
+                let evaluated =
+                    eval_spatial_stops(stops, RgbaColor::GLASS_BG, eval_ctx, self_val, cache);
+                painter.set(
+                    bg_slot,
+                    build_linear_gradient_shape(rect, *angle_deg, &evaluated, bg_alpha),
+                );
+            }
+        }
+    }
+
+    paint_border_sides(
+        painter,
+        rect,
+        &spec.border,
+        resolved,
+        cr,
+        eval_ctx,
+        self_val,
+        cache,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_border_sides(
+    painter: &egui::Painter,
+    rect: Rect,
+    border: &BorderStyle,
+    resolved: &ResolvedStyle,
+    cr: CornerRadius,
+    eval_ctx: &mut HudEvalContext<'_>,
+    self_val: Option<f64>,
+    cache: &mut FormulaCache,
+) {
+    if border.width <= 0.05 || resolved.master_alpha <= 0.005 {
+        return;
+    }
+    let rgba =
+        ResolvedStyle::eval_color_rgba(&border.color, RgbaColor::BORDER, eval_ctx, self_val, cache);
+    let col = rgba_to_color32(rgba, resolved.master_alpha);
+    if col.a() == 0 {
+        return;
+    }
+    let st = Stroke::new(border.width, col);
+    let s: BorderSides = border.sides;
+    if s.top && s.right && s.bottom && s.left {
+        painter.rect_stroke(rect, cr, st, egui::StrokeKind::Inside);
+    } else {
+        let half = border.width * 0.5;
+        if s.top {
+            painter.line_segment(
+                [
+                    Pos2::new(rect.min.x, rect.min.y + half),
+                    Pos2::new(rect.max.x, rect.min.y + half),
+                ],
+                st,
+            );
+        }
+        if s.bottom {
+            painter.line_segment(
+                [
+                    Pos2::new(rect.min.x, rect.max.y - half),
+                    Pos2::new(rect.max.x, rect.max.y - half),
+                ],
+                st,
+            );
+        }
+        if s.left {
+            painter.line_segment(
+                [
+                    Pos2::new(rect.min.x + half, rect.min.y),
+                    Pos2::new(rect.min.x + half, rect.max.y),
+                ],
+                st,
+            );
+        }
+        if s.right {
+            painter.line_segment(
+                [
+                    Pos2::new(rect.max.x - half, rect.min.y),
+                    Pos2::new(rect.max.x - half, rect.max.y),
+                ],
+                st,
+            );
+        }
+    }
+}
+
+// ===========================================================================
+// All 36 Atomic Widget Renderers
+// ===========================================================================
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn render_atomic_widget(
+    ui: &mut egui::Ui,
+    node: &HudNode,
+    kind: &WidgetKind,
+    style: &ResolvedStyle,
+    self_val: Option<f64>,
+    snap: &AppSnapshot,
+    config: &ClientConfig,
+    minimap: &mut MiniMapState,
+    eval_ctx: &mut HudEvalContext<'_>,
+    runtime: &mut AtomicHudRuntime,
+    opts: &AtomicRenderOptions<'_>,
+    actions: &mut Vec<UiAction>,
+    hit_map: &mut FrameHitMap,
+) {
+    let val_col = style.text_color32();
+    let lbl_col = style.label_color32();
+    let unit_col = style.unit_color32();
+    let accent_col = style.accent_color32();
+    let val_font = style.font();
+    let lbl_font = style.label_font();
+
+    match kind {
+        WidgetKind::MetricReadout {
+            label,
+            expr,
+            unit,
+            format,
+            layout,
+            label_width,
+        } => {
+            if runtime.formula_cache.is_animated(expr) {
+                eval_ctx.any_animated = true;
+            }
+            let raw = runtime.formula_cache.eval_strict(expr, eval_ctx);
+            let formatted = raw.map_or_else(|| "—".to_owned(), |v| format_hud_number(v, format));
+            match layout {
+                MetricLayout::ValueOnly => {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        styled_label(ui, &formatted, val_font, val_col, style);
+                        if !unit.is_empty() {
+                            styled_label(ui, unit, lbl_font, unit_col, style);
+                        }
+                    });
+                }
+                MetricLayout::Stacked => {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        if !label.is_empty() {
+                            styled_label(ui, label, lbl_font.clone(), lbl_col, style);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            styled_label(ui, &formatted, val_font, val_col, style);
+                            if !unit.is_empty() {
+                                styled_label(ui, unit, lbl_font, unit_col, style);
+                            }
+                        });
+                    });
+                }
+                MetricLayout::DottedLeader => {
+                    let w = node.size[0].unwrap_or(176.0).max(90.0);
+                    let h = (style.font_size + 4.0).max(16.0);
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+                    if ui.is_rect_visible(rect) {
+                        let full_val = if unit.is_empty() {
+                            formatted
+                        } else {
+                            format!("{formatted} {unit}")
+                        };
+                        let k_r = paint_styled_text(
+                            ui.painter(),
+                            Pos2::new(rect.min.x, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            label,
+                            lbl_font,
+                            lbl_col,
+                            style,
+                        );
+                        let v_r = paint_styled_text(
+                            ui.painter(),
+                            Pos2::new(rect.max.x, rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            &full_val,
+                            val_font,
+                            val_col,
+                            style,
+                        );
+                        let dot_start = (k_r.max.x + 6.0).ceil();
+                        let dot_end = (v_r.min.x - 6.0).floor();
+                        if dot_end > dot_start + 4.0 {
+                            let dot_col = with_alpha(lbl_col, 0.35);
+                            let mut x = dot_start;
+                            let dy = (rect.center().y + 3.0).round();
+                            while x < dot_end {
+                                ui.painter().rect_filled(
+                                    Rect::from_min_size(Pos2::new(x, dy), Vec2::splat(1.0)),
+                                    CornerRadius::ZERO,
+                                    dot_col,
+                                );
+                                x += 5.0;
+                            }
+                        }
+                    }
+                }
+                MetricLayout::Inline => {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if !label.is_empty() {
+                            if *label_width > 4.0 {
+                                styled_cell(
+                                    ui,
+                                    *label_width,
+                                    (style.font_size + 2.0).max(14.0),
+                                    label,
+                                    lbl_font.clone(),
+                                    lbl_col,
+                                    style,
+                                );
+                            } else {
+                                styled_label(ui, label, lbl_font.clone(), lbl_col, style);
+                            }
+                        }
+                        styled_label(ui, &formatted, val_font, val_col, style);
+                        if !unit.is_empty() {
+                            styled_label(ui, unit, lbl_font, unit_col, style);
+                        }
+                    });
+                }
+            }
+        }
+
+        WidgetKind::ProgressBar {
+            label,
+            value_expr,
+            min_expr,
+            max_expr,
+            orientation,
+            segments,
+            fill,
+            track_color,
+            show_value,
+            format,
+        } => {
+            if runtime.formula_cache.is_animated(value_expr) {
+                eval_ctx.any_animated = true;
+            }
+            let val = runtime.formula_cache.eval_lenient(value_expr, eval_ctx);
+            let lo = runtime.formula_cache.eval_lenient(min_expr, eval_ctx);
+            let hi = runtime.formula_cache.eval_lenient(max_expr, eval_ctx);
+            let span = (hi - lo).abs().max(1e-6);
+            #[allow(clippy::cast_possible_truncation)]
+            let frac = ((val - lo) / span).clamp(0.0, 1.0) as f32;
+            #[allow(clippy::cast_possible_truncation)]
+            let signed_frac = if matches!(orientation, BarOrientation::CenterBidirectional) {
+                let half = (hi - lo) * 0.5;
+                let mid = f64::midpoint(hi, lo);
+                if half.abs() > 1e-6 {
+                    ((val - mid) / half).clamp(-1.0, 1.0) as f32
+                } else {
+                    0.0
+                }
+            } else {
+                frac
+            };
+
+            let vertical = matches!(
+                orientation,
+                BarOrientation::BottomToTop | BarOrientation::TopToBottom
+            );
+            let default_w = if vertical { 18.0 } else { 140.0 };
+            let default_h = if vertical { 110.0 } else { 14.0 };
+            let bar_w = node.size[0].unwrap_or(default_w).max(10.0);
+            let bar_h = node.size[1].unwrap_or(default_h).max(6.0);
+
+            let track_rgba = ResolvedStyle::eval_color_rgba(
+                track_color,
+                RgbaColor::rgba(14, 19, 25, 190),
+                eval_ctx,
+                self_val,
+                &mut runtime.formula_cache,
+            );
+            let track_c32 = rgba_to_color32(track_rgba, style.master_alpha);
+
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, bar_h), Sense::hover());
+            if ui.is_rect_visible(rect) {
+                let painter = ui.painter();
+                painter.rect_filled(rect, CornerRadius::same(1), track_c32);
+
+                let fill_rect = match orientation {
+                    BarOrientation::LeftToRight => {
+                        Rect::from_min_size(rect.min, Vec2::new(rect.width() * frac, rect.height()))
+                    }
+                    BarOrientation::RightToLeft => {
+                        let w = rect.width() * frac;
+                        Rect::from_min_size(
+                            Pos2::new(rect.max.x - w, rect.min.y),
+                            Vec2::new(w, rect.height()),
+                        )
+                    }
+                    BarOrientation::BottomToTop => {
+                        let h = rect.height() * frac;
+                        Rect::from_min_size(
+                            Pos2::new(rect.min.x, rect.max.y - h),
+                            Vec2::new(rect.width(), h),
+                        )
+                    }
+                    BarOrientation::TopToBottom => {
+                        Rect::from_min_size(rect.min, Vec2::new(rect.width(), rect.height() * frac))
+                    }
+                    BarOrientation::CenterBidirectional => {
+                        let cx = rect.center().x;
+                        let half_w = rect.width() * 0.5 * signed_frac.abs();
+                        if signed_frac >= 0.0 {
+                            Rect::from_min_size(
+                                Pos2::new(cx, rect.min.y),
+                                Vec2::new(half_w, rect.height()),
+                            )
+                        } else {
+                            Rect::from_min_size(
+                                Pos2::new(cx - half_w, rect.min.y),
+                                Vec2::new(half_w, rect.height()),
+                            )
+                        }
+                    }
+                };
+
+                if fill_rect.width() > 0.5 && fill_rect.height() > 0.5 {
+                    let mut paint_fill_rect = |target: Rect| match fill {
+                        FillStyle::None => {}
+                        FillStyle::Inherit => {
+                            painter.rect_filled(target, CornerRadius::same(1), accent_col);
+                        }
+                        FillStyle::Solid { color } => {
+                            let rgba = ResolvedStyle::eval_color_rgba(
+                                color,
+                                style.accent_rgba,
+                                eval_ctx,
+                                self_val,
+                                &mut runtime.formula_cache,
+                            );
+                            painter.rect_filled(
+                                target,
+                                CornerRadius::same(1),
+                                rgba_to_color32(rgba, style.master_alpha),
+                            );
+                        }
+                        FillStyle::LinearGradient { angle_deg, stops } => {
+                            let evaluated = eval_spatial_stops(
+                                stops,
+                                style.accent_rgba,
+                                eval_ctx,
+                                self_val,
+                                &mut runtime.formula_cache,
+                            );
+                            painter.add(build_linear_gradient_shape(
+                                target,
+                                *angle_deg,
+                                &evaluated,
+                                style.master_alpha,
+                            ));
+                        }
+                    };
+
+                    if *segments > 1 && !vertical {
+                        let segs = usize::from((*segments).clamp(2, 32));
+                        let gap = 1.5_f32;
+                        #[allow(clippy::cast_precision_loss)]
+                        let seg_w =
+                            ((rect.width() - gap * (segs as f32 - 1.0)) / segs as f32).max(2.0);
+                        for i in 0..segs {
+                            #[allow(clippy::cast_precision_loss)]
+                            let sx = rect.min.x + i as f32 * (seg_w + gap);
+                            let seg_r = Rect::from_min_size(
+                                Pos2::new(sx, rect.min.y),
+                                Vec2::new(seg_w, rect.height()),
+                            );
+                            let clipped = seg_r.intersect(fill_rect);
+                            if clipped.width() > 0.5 {
+                                paint_fill_rect(clipped);
+                            }
+                        }
+                    } else {
+                        paint_fill_rect(fill_rect);
+                    }
+                }
+
+                if matches!(orientation, BarOrientation::CenterBidirectional) {
+                    let cx = rect.center().x;
+                    painter.line_segment(
+                        [Pos2::new(cx, rect.min.y), Pos2::new(cx, rect.max.y)],
+                        Stroke::new(1.0_f32, with_alpha(COLOR_TEXT_BRIGHT, 0.7)),
+                    );
+                }
+
+                if !vertical && bar_h >= 11.0 {
+                    let txt_font =
+                        font_for_choice(style.font_family, (bar_h - 3.0).clamp(9.0, 14.0));
+                    if !label.is_empty() {
+                        paint_styled_text(
+                            painter,
+                            Pos2::new(rect.min.x + 4.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            label,
+                            txt_font.clone(),
+                            lbl_col,
+                            style,
+                        );
+                    }
+                    if *show_value {
+                        let vtxt = format_hud_number(val, format);
+                        paint_styled_text(
+                            painter,
+                            Pos2::new(rect.max.x - 4.0, rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            &vtxt,
+                            txt_font,
+                            val_col,
+                            style,
+                        );
+                    }
+                }
+            }
+        }
+
+        WidgetKind::RadialGauge {
+            label,
+            value_expr,
+            min_expr,
+            max_expr,
+            start_angle_deg,
+            sweep_angle_deg,
+            thickness,
+            fill_color,
+            track_color,
+            show_value,
+            format,
+        } => {
+            if runtime.formula_cache.is_animated(value_expr) {
+                eval_ctx.any_animated = true;
+            }
+            let val = runtime.formula_cache.eval_lenient(value_expr, eval_ctx);
+            let lo = runtime.formula_cache.eval_lenient(min_expr, eval_ctx);
+            let hi = runtime.formula_cache.eval_lenient(max_expr, eval_ctx);
+            let span = (hi - lo).abs().max(1e-6);
+            #[allow(clippy::cast_possible_truncation)]
+            let frac = ((val - lo) / span).clamp(0.0, 1.0) as f32;
+
+            let side = node.size[0]
+                .or(node.size[1])
+                .unwrap_or(84.0)
+                .clamp(36.0, 280.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+            if ui.is_rect_visible(rect) {
+                let painter = ui.painter();
+                let center = rect.center();
+                let thick = thickness.clamp(2.0, side * 0.25);
+                let radius = (side * 0.5 - thick * 0.5 - 2.0).max(8.0);
+                let track_rgba = ResolvedStyle::eval_color_rgba(
+                    track_color,
+                    RgbaColor::rgba(255, 255, 255, 36),
+                    eval_ctx,
+                    self_val,
+                    &mut runtime.formula_cache,
+                );
+                let fill_rgba = ResolvedStyle::eval_color_rgba(
+                    fill_color,
+                    style.accent_rgba,
+                    eval_ctx,
+                    self_val,
+                    &mut runtime.formula_cache,
+                );
+                paint_arc_polyline(
+                    painter,
+                    center,
+                    radius,
+                    *start_angle_deg,
+                    *sweep_angle_deg,
+                    Stroke::new(thick, rgba_to_color32(track_rgba, style.master_alpha)),
+                );
+                if frac > 0.005 {
+                    paint_arc_polyline(
+                        painter,
+                        center,
+                        radius,
+                        *start_angle_deg,
+                        *sweep_angle_deg * frac,
+                        Stroke::new(thick, rgba_to_color32(fill_rgba, style.master_alpha)),
+                    );
+                }
+                if *show_value {
+                    let vtxt = format_hud_number(val, format);
+                    let cy = if label.is_empty() {
+                        center.y
+                    } else {
+                        center.y - style.font_size * 0.35
+                    };
+                    paint_styled_text(
+                        painter,
+                        Pos2::new(center.x, cy),
+                        Align2::CENTER_CENTER,
+                        &vtxt,
+                        val_font,
+                        val_col,
+                        style,
+                    );
+                }
+                if !label.is_empty() {
+                    let ly = if *show_value {
+                        center.y + style.label_font_size * 0.72
+                    } else {
+                        center.y
+                    };
+                    paint_styled_text(
+                        painter,
+                        Pos2::new(center.x, ly),
+                        Align2::CENTER_CENTER,
+                        label,
+                        lbl_font,
+                        lbl_col,
+                        style,
+                    );
+                }
+            }
+        }
+
+        WidgetKind::Sparkline {
+            label,
+            expr,
+            min_val,
+            max_val,
+            line_width,
+            line_color,
+            fill_area,
+            show_zero_line,
+            show_current,
+            format,
+            ..
+        } => {
+            let w = node.size[0].unwrap_or(160.0).clamp(50.0, 600.0);
+            let h = node.size[1].unwrap_or(48.0).clamp(24.0, 260.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+            if ui.is_rect_visible(rect) {
+                let painter = ui.painter();
+                let line_rgba = ResolvedStyle::eval_color_rgba(
+                    line_color,
+                    style.accent_rgba,
+                    eval_ctx,
+                    self_val,
+                    &mut runtime.formula_cache,
+                );
+                let line_c32 = rgba_to_color32(line_rgba, style.master_alpha);
+
+                let header_h = if !label.is_empty() || *show_current {
+                    14.0
+                } else {
+                    0.0
+                };
+                if !label.is_empty() {
+                    paint_styled_text(
+                        painter,
+                        Pos2::new(rect.min.x + 3.0, rect.min.y + 7.0),
+                        Align2::LEFT_CENTER,
+                        label,
+                        lbl_font.clone(),
+                        lbl_col,
+                        style,
+                    );
+                }
+                if *show_current {
+                    let cur = runtime.formula_cache.eval_strict(expr, eval_ctx);
+                    let cur_txt =
+                        cur.map_or_else(|| "—".to_owned(), |v| format_hud_number(v, format));
+                    paint_styled_text(
+                        painter,
+                        Pos2::new(rect.max.x - 3.0, rect.min.y + 7.0),
+                        Align2::RIGHT_CENTER,
+                        &cur_txt,
+                        val_font,
+                        val_col,
+                        style,
+                    );
+                }
+
+                let plot = Rect::from_min_max(
+                    Pos2::new(rect.min.x + 2.0, rect.min.y + header_h + 2.0),
+                    Pos2::new(rect.max.x - 2.0, rect.max.y - 2.0),
+                );
+                if plot.height() > 6.0 && plot.width() > 10.0 {
+                    let mut values: Vec<f32> = runtime
+                        .sparklines
+                        .samples(&node.id)
+                        .map(|buf| buf.iter().map(|&(_, v)| v).collect())
+                        .unwrap_or_default();
+                    if values.len() == 1 {
+                        values.push(values[0]);
+                    } else if values.len() < 2 && opts.studio_mode {
+                        // Gentle illustrative curve when previewing empty history in Studio
+                        values = (0..24)
+                            .map(|i| {
+                                #[allow(clippy::cast_precision_loss)]
+                                let x = i as f32 / 23.0;
+                                (x * 4.5).sin() * 18.0 + 14.0 * x
+                            })
+                            .collect();
+                    }
+                    if values.len() >= 2 {
+                        let data_min = values.iter().copied().fold(f32::INFINITY, f32::min);
+                        let data_max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let lo = min_val.unwrap_or(data_min);
+                        let hi = max_val.unwrap_or(data_max);
+                        let span = (hi - lo).max(1.0);
+
+                        if *show_zero_line && lo <= 0.0 && hi >= 0.0 {
+                            let zy =
+                                plot.max.y - ((0.0 - lo) / span).clamp(0.0, 1.0) * plot.height();
+                            painter.line_segment(
+                                [Pos2::new(plot.min.x, zy), Pos2::new(plot.max.x, zy)],
+                                Stroke::new(
+                                    1.0_f32,
+                                    with_alpha(COLOR_MUTED, 0.40 * style.master_alpha),
+                                ),
+                            );
+                        }
+
+                        let n = values.len();
+                        let pts: Vec<Pos2> = values
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &v)| {
+                                #[allow(clippy::cast_precision_loss)]
+                                let tx = i as f32 / (n - 1) as f32;
+                                let ty = ((v - lo) / span).clamp(0.0, 1.0);
+                                Pos2::new(
+                                    plot.min.x + tx * plot.width(),
+                                    plot.max.y - ty * plot.height(),
+                                )
+                            })
+                            .collect();
+
+                        if *fill_area {
+                            let fill_col =
+                                rgba_to_color32(line_rgba.with_alpha_mul(0.22), style.master_alpha);
+                            let mut mesh = Mesh::default();
+                            let uv = egui::epaint::WHITE_UV;
+                            for p in &pts {
+                                mesh.vertices.push(Vertex {
+                                    pos: *p,
+                                    uv,
+                                    color: fill_col,
+                                });
+                                mesh.vertices.push(Vertex {
+                                    pos: Pos2::new(p.x, plot.max.y),
+                                    uv,
+                                    color: Color32::TRANSPARENT,
+                                });
+                            }
+                            for i in 0..(pts.len() - 1) {
+                                #[allow(clippy::cast_possible_truncation)]
+                                let b = (i * 2) as u32;
+                                mesh.indices.extend_from_slice(&[
+                                    b,
+                                    b + 2,
+                                    b + 1,
+                                    b + 1,
+                                    b + 2,
+                                    b + 3,
+                                ]);
+                            }
+                            painter.add(egui::Shape::mesh(mesh));
+                        }
+
+                        painter.add(egui::Shape::line(
+                            pts,
+                            Stroke::new(line_width.clamp(0.8, 4.0), line_c32),
+                        ));
+                    }
+                }
+            }
+        }
+
+        WidgetKind::CompassTape {
+            span_deg,
+            show_heading_readout,
+            tick_color,
+        } => {
+            let hdg = eval_ctx.get_var("hdg").map_or(0.0_f32, |v| {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    (v as f32).rem_euclid(360.0)
+                }
+            });
+            let w = node.size[0].unwrap_or(240.0).clamp(100.0, 640.0);
+            let h = node.size[1].unwrap_or(28.0).clamp(20.0, 64.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+            if ui.is_rect_visible(rect) {
+                let painter = ui.painter().with_clip_rect(rect);
+                let tick_rgba = ResolvedStyle::eval_color_rgba(
+                    tick_color,
+                    style.label_rgba,
+                    eval_ctx,
+                    self_val,
+                    &mut runtime.formula_cache,
+                );
+                let tick_c32 = rgba_to_color32(tick_rgba, style.master_alpha);
+                let span = span_deg.clamp(40.0, 240.0);
+                let px_per_deg = rect.width() / span;
+                let center_x = rect.center().x;
+
+                #[allow(clippy::cast_possible_truncation)]
+                let start_deg = ((hdg - span * 0.5) / 5.0).floor() as i32 * 5;
+                #[allow(clippy::cast_possible_truncation)]
+                let end_deg = ((hdg + span * 0.5) / 5.0).ceil() as i32 * 5;
+
+                let base_y = rect.max.y - 3.0;
+                for deg in (start_deg..=end_deg).step_by(5) {
+                    #[allow(clippy::cast_precision_loss)]
+                    let x = center_x + (deg as f32 - hdg) * px_per_deg;
+                    if x < rect.min.x || x > rect.max.x {
+                        continue;
+                    }
+                    let norm = deg.rem_euclid(360);
+                    let major = norm % 45 == 0;
+                    let med = norm % 15 == 0;
+                    let th = if major {
+                        7.0
+                    } else if med {
+                        4.5
+                    } else {
+                        2.5
+                    };
+                    painter.line_segment(
+                        [Pos2::new(x, base_y - th), Pos2::new(x, base_y)],
+                        Stroke::new(if major { 1.3_f32 } else { 0.9_f32 }, tick_c32),
+                    );
+                    if major {
+                        let card = match norm {
+                            0 => "N",
+                            45 => "NE",
+                            90 => "E",
+                            135 => "SE",
+                            180 => "S",
+                            225 => "SW",
+                            270 => "W",
+                            315 => "NW",
+                            _ => "",
+                        };
+                        paint_styled_text(
+                            &painter,
+                            Pos2::new(x, rect.min.y + 8.5),
+                            Align2::CENTER_CENTER,
+                            card,
+                            font_for_choice(FontChoice::Accent, 10.5),
+                            if norm == 0 { accent_col } else { val_col },
+                            style,
+                        );
+                    } else if med {
+                        paint_styled_text(
+                            &painter,
+                            Pos2::new(x, rect.min.y + 8.5),
+                            Align2::CENTER_CENTER,
+                            &format!("{norm:03}"),
+                            font_for_choice(FontChoice::Micro, 9.0),
+                            lbl_col,
+                            style,
+                        );
+                    }
+                }
+
+                // Center chevron pointer
+                let tri = vec![
+                    Pos2::new(center_x, base_y - 9.0),
+                    Pos2::new(center_x - 3.5, base_y - 13.0),
+                    Pos2::new(center_x + 3.5, base_y - 13.0),
+                ];
+                painter.add(egui::Shape::convex_polygon(tri, accent_col, Stroke::NONE));
+
+                if *show_heading_readout {
+                    let htxt = format!("{hdg:03.0}°");
+                    let box_r = Rect::from_center_size(
+                        Pos2::new(center_x, rect.min.y + 9.0),
+                        Vec2::new(34.0, 14.0),
+                    );
+                    painter.rect_filled(
+                        box_r,
+                        CornerRadius::same(1),
+                        rgba_to_color32(RgbaColor::rgba(14, 18, 22, 210), style.master_alpha),
+                    );
+                    paint_styled_text(
+                        &painter,
+                        box_r.center(),
+                        Align2::CENTER_CENTER,
+                        &htxt,
+                        font_for_choice(FontChoice::Mono, 10.5),
+                        val_col,
+                        style,
+                    );
+                }
+            }
+        }
+
+        WidgetKind::AttitudeIndicator {
+            show_pitch_ladder,
+            show_aoa,
+            horizon_color,
+        } => {
+            #[allow(clippy::cast_possible_truncation)]
+            let pitch = eval_ctx.get_var("pitch").unwrap_or(0.0) as f32;
+            #[allow(clippy::cast_possible_truncation)]
+            let roll = eval_ctx.get_var("roll").unwrap_or(0.0) as f32;
+            #[allow(clippy::cast_possible_truncation)]
+            let aoa = eval_ctx.get_var("aoa").map(|v| v as f32);
+
+            let side = node.size[0]
+                .or(node.size[1])
+                .unwrap_or(112.0)
+                .clamp(60.0, 260.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+            if ui.is_rect_visible(rect) {
+                let painter = ui.painter().with_clip_rect(rect);
+                let h_rgba = ResolvedStyle::eval_color_rgba(
+                    horizon_color,
+                    RgbaColor::OK,
+                    eval_ctx,
+                    self_val,
+                    &mut runtime.formula_cache,
+                );
+                let h_col = rgba_to_color32(h_rgba, style.master_alpha);
+                let c = rect.center();
+                let rad = (-roll).to_radians();
+                let cos_r = rad.cos();
+                let sin_r = rad.sin();
+                let px_per_deg = side / 55.0;
+
+                let rot = |lx: f32, ly: f32| -> Pos2 {
+                    Pos2::new(c.x + lx * cos_r - ly * sin_r, c.y + lx * sin_r + ly * cos_r)
+                };
+
+                // Artificial horizon line shifted by pitch
+                let hy = pitch * px_per_deg;
+                let half_w = side * 0.42;
+                painter.line_segment(
+                    [rot(-half_w, hy), rot(-8.0, hy)],
+                    Stroke::new(1.5_f32, h_col),
+                );
+                painter.line_segment([rot(8.0, hy), rot(half_w, hy)], Stroke::new(1.5_f32, h_col));
+
+                if *show_pitch_ladder {
+                    let rung_st = Stroke::new(1.0_f32, with_alpha(h_col, 0.72));
+                    for deg in [-20_i32, -10, 10, 20] {
+                        #[allow(clippy::cast_precision_loss)]
+                        let ly = (pitch - deg as f32) * px_per_deg;
+                        let rw = side * 0.22;
+                        painter.line_segment([rot(-rw, ly), rot(-6.0, ly)], rung_st);
+                        painter.line_segment([rot(6.0, ly), rot(rw, ly)], rung_st);
+                    }
+                }
+
+                // Fixed aircraft waterline reference
+                let ref_st = Stroke::new(1.6_f32, val_col);
+                painter.line_segment(
+                    [Pos2::new(c.x - 14.0, c.y), Pos2::new(c.x - 4.0, c.y)],
+                    ref_st,
+                );
+                painter.line_segment(
+                    [Pos2::new(c.x + 4.0, c.y), Pos2::new(c.x + 14.0, c.y)],
+                    ref_st,
+                );
+                painter.circle_filled(c, 1.8, val_col);
+
+                if *show_aoa && let Some(a) = aoa {
+                    paint_styled_text(
+                        &painter,
+                        Pos2::new(rect.min.x + 4.0, rect.max.y - 8.0),
+                        Align2::LEFT_CENTER,
+                        &format!("AoA {a:+.1}°"),
+                        font_for_choice(FontChoice::Mono, 9.5),
+                        val_col,
+                        style,
+                    );
+                }
+            }
+        }
+
+        WidgetKind::StatusBadge {
+            badge,
+            custom_label,
+            custom_expr,
+            show_icon,
+            pulse_when_active,
+        } => {
+            let active = eval_status_badge_active(
+                *badge,
+                custom_expr,
+                snap,
+                eval_ctx,
+                &mut runtime.formula_cache,
+            );
+            let is_active = active.is_some();
+            let label_txt = match active {
+                Some(txt) => txt,
+                None if opts.studio_mode => {
+                    if custom_label.is_empty() {
+                        badge.label().to_owned()
+                    } else {
+                        custom_label.clone()
+                    }
+                }
+                None => return,
+            };
+            let pulse_mul = if *pulse_when_active && is_active {
+                eval_ctx.any_animated = true;
+                #[allow(clippy::cast_possible_truncation)]
+                let p = 0.55
+                    + 0.45
+                        * ((eval_ctx.time_sec * 4.0 * std::f64::consts::TAU).sin() as f32 * 0.5
+                            + 0.5);
+                p
+            } else {
+                1.0
+            };
+            let badge_col = if is_active {
+                with_alpha(val_col, pulse_mul)
+            } else {
+                with_alpha(lbl_col, 0.55)
+            };
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if *show_icon {
+                    match badge {
+                        StatusBadgeKind::Fire => {
+                            paint_status_icon(
+                                ui,
+                                WtStatusIcon::FireFlame,
+                                badge_col,
+                                style.font_size,
+                            );
+                        }
+                        StatusBadgeKind::Repair => {
+                            paint_status_icon(
+                                ui,
+                                WtStatusIcon::RepairWrench,
+                                badge_col,
+                                style.font_size,
+                            );
+                        }
+                        StatusBadgeKind::ReserveSpawn => {
+                            paint_status_icon(
+                                ui,
+                                WtStatusIcon::ReserveParachute,
+                                badge_col,
+                                style.font_size,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                let final_txt = if !custom_label.is_empty()
+                    && !matches!(
+                        badge,
+                        StatusBadgeKind::Repair | StatusBadgeKind::CruiseControl
+                    ) {
+                    custom_label.as_str()
+                } else {
+                    label_txt.as_str()
+                };
+                styled_label(ui, final_txt, val_font, badge_col, style);
+            });
+        }
+
+        WidgetKind::DamagedModules {
+            filter_module,
+            separator,
+            show_icon,
+        } => {
+            let mods: Vec<&str> = if let Some(f) = filter_module {
+                snap.telemetry
+                    .damaged_modules
+                    .iter()
+                    .filter(|m| m.eq_ignore_ascii_case(f))
+                    .map(String::as_str)
+                    .collect()
+            } else {
+                snap.telemetry
+                    .damaged_modules
+                    .iter()
+                    .map(String::as_str)
+                    .collect()
+            };
+            let text = if !mods.is_empty() {
+                mods.join(separator)
+            } else if opts.studio_mode {
+                filter_module
+                    .clone()
+                    .unwrap_or_else(|| "BREECH · TRACK".to_owned())
+            } else {
+                return;
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if *show_icon {
+                    paint_status_icon(ui, WtStatusIcon::RepairWrench, val_col, style.font_size);
+                }
+                styled_label(ui, &text, val_font, val_col, style);
+            });
+        }
+
+        WidgetKind::CrewPips {
+            show_count,
+            pip_width,
+            pip_height,
+            pip_gap,
+            alive_color,
+            dead_color,
+        } => {
+            let (cur, tot) = snap
+                .telemetry
+                .crew_current
+                .zip(snap.telemetry.crew_total)
+                .unwrap_or(if opts.studio_mode { (2, 3) } else { return });
+            let alive_rgba = ResolvedStyle::eval_color_rgba(
+                alive_color,
+                if cur < tot {
+                    RgbaColor::WARN
+                } else {
+                    RgbaColor::OK
+                },
+                eval_ctx,
+                self_val,
+                &mut runtime.formula_cache,
+            );
+            let dead_rgba = ResolvedStyle::eval_color_rgba(
+                dead_color,
+                RgbaColor::DANGER,
+                eval_ctx,
+                self_val,
+                &mut runtime.formula_cache,
+            );
+            let alive_c = rgba_to_color32(alive_rgba, style.master_alpha);
+            let dead_c = rgba_to_color32(dead_rgba, style.master_alpha);
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if *show_count {
+                    styled_label(ui, &format!("{cur}/{tot}"), val_font, alive_c, style);
+                }
+                let count = tot.clamp(1, 8);
+                let pw = pip_width.clamp(3.0, 20.0);
+                let ph = pip_height.clamp(4.0, 20.0);
+                let pg = pip_gap.clamp(1.0, 8.0);
+                let total_w = f32::from(count) * (pw + pg) - pg;
+                let (rect, _) =
+                    ui.allocate_exact_size(Vec2::new(total_w, ph + 2.0), Sense::hover());
+                if ui.is_rect_visible(rect) {
+                    let p = ui.painter();
+                    for i in 0..count {
+                        let x = rect.min.x + f32::from(i) * (pw + pg);
+                        let r = Rect::from_min_size(
+                            Pos2::new(x, rect.center().y - ph * 0.5),
+                            Vec2::new(pw, ph),
+                        );
+                        if i < cur {
+                            p.rect_filled(r, CornerRadius::ZERO, alive_c);
+                        } else {
+                            p.rect_filled(r, CornerRadius::ZERO, rgba_const(11, 12, 14, 190));
+                            p.rect_stroke(
+                                r,
+                                CornerRadius::ZERO,
+                                Stroke::new(0.9_f32, dead_c),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                    }
+                }
+            });
+        }
+
+        WidgetKind::VehicleIdentity {
+            show_icon,
+            show_name,
+            prettify_name,
+        } => {
+            let raw_name = snap.telemetry.display_vehicle_name().unwrap_or_else(|| {
+                if opts.studio_mode {
+                    "Su-30SM".to_owned()
+                } else {
+                    String::new()
+                }
+            });
+            if raw_name.is_empty() {
+                return;
+            }
+            let display = if *prettify_name {
+                prettify_vehicle_label(&raw_name)
+            } else {
+                raw_name
+            };
+            let cls = match snap.telemetry.hud_preset() {
+                HudVehiclePreset::Air => VehicleClass::Fighter,
+                HudVehiclePreset::Heli => VehicleClass::Helicopter,
+                HudVehiclePreset::Ground => VehicleClass::Tank,
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if *show_icon {
+                    paint_class_icon(
+                        ui,
+                        cls,
+                        with_alpha(class_color(cls), style.master_alpha),
+                        style.font_size,
+                    );
+                }
+                if *show_name {
+                    styled_label(ui, &display, val_font, val_col, style);
+                }
+            });
+        }
+
+        WidgetKind::GridSectorBadge {
+            show_label,
+            show_heading,
+        } => {
+            let sector =
+                own_grid_sector(snap).or_else(|| opts.studio_mode.then(|| "D5".to_owned()));
+            let hdg = snap.telemetry.compass_deg.or_else(|| {
+                eval_ctx.get_var("hdg").map(|v| {
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        v as f32
+                    }
+                })
+            });
+            if sector.is_none() && hdg.is_none() {
+                return;
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if *show_label {
+                    styled_label(ui, "GRID", lbl_font, lbl_col, style);
+                }
+                if let Some(sec) = &sector {
+                    styled_label(ui, sec, val_font.clone(), val_col, style);
+                }
+                if *show_heading && let Some(h) = hdg {
+                    styled_label(ui, &format_compass(h), val_font, unit_col, style);
+                }
+            });
+        }
+
+        WidgetKind::BattleClock { show_prefix } => {
+            let sec = snap
+                .battle_state
+                .as_ref()
+                .map(|b| b.battle_elapsed_sec)
+                .or_else(|| opts.studio_mode.then_some(258));
+            let Some(s) = sec else { return };
+            let txt = if *show_prefix {
+                format!("TIME {}", format_duration_mmss(s))
+            } else {
+                format_duration_mmss(s)
+            };
+            styled_label(ui, &txt, val_font, val_col, style);
+        }
+
+        WidgetKind::TacticalGateBadge { show_prefix } => {
+            let gate = snap
+                .tactical_advice
+                .as_ref()
+                .map(|a| a.gate)
+                .or_else(|| opts.studio_mode.then_some(TacticalGate::C));
+            let Some(g) = gate else { return };
+            let (letter, def_col) = match g {
+                TacticalGate::A => ("A", COLOR_MUTED),
+                TacticalGate::B => ("B", COLOR_ACCENT),
+                TacticalGate::C => ("C", COLOR_GOLD),
+                TacticalGate::D => ("D", COLOR_OK),
+            };
+            let txt = if *show_prefix {
+                format!("Gate {letter}")
+            } else {
+                letter.to_owned()
+            };
+            let col = if node.style.text_color.is_inherit() {
+                with_alpha(def_col, style.master_alpha)
+            } else {
+                val_col
+            };
+            styled_label(ui, &txt, val_font, col, style);
+        }
+
+        WidgetKind::OpposingTicketBar {
+            bar_width,
+            bar_height,
+            ally_color,
+            enemy_color,
+            track_color,
+        } => {
+            #[allow(clippy::cast_possible_truncation)]
+            let af = eval_ctx
+                .get_var("ally_ratio")
+                .map_or(if opts.studio_mode { 0.85 } else { 1.0 }, |v| v as f32)
+                .clamp(0.0, 1.0);
+            #[allow(clippy::cast_possible_truncation)]
+            let ef = eval_ctx
+                .get_var("enemy_ratio")
+                .map_or(if opts.studio_mode { 0.72 } else { 1.0 }, |v| v as f32)
+                .clamp(0.0, 1.0);
+
+            let ac = rgba_to_color32(
+                ResolvedStyle::eval_color_rgba(
+                    ally_color,
+                    RgbaColor::FRIENDLY,
+                    eval_ctx,
+                    self_val,
+                    &mut runtime.formula_cache,
+                ),
+                style.master_alpha,
+            );
+            let ec = rgba_to_color32(
+                ResolvedStyle::eval_color_rgba(
+                    enemy_color,
+                    RgbaColor::ENEMY,
+                    eval_ctx,
+                    self_val,
+                    &mut runtime.formula_cache,
+                ),
+                style.master_alpha,
+            );
+            let tc = rgba_to_color32(
+                ResolvedStyle::eval_color_rgba(
+                    track_color,
+                    RgbaColor::rgba(14, 19, 25, 200),
+                    eval_ctx,
+                    self_val,
+                    &mut runtime.formula_cache,
+                ),
+                style.master_alpha,
+            );
+
+            let w = node.size[0].unwrap_or(*bar_width).clamp(40.0, 420.0);
+            let h = node.size[1].unwrap_or(*bar_height).clamp(3.0, 24.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h + 4.0), Sense::hover());
+            if ui.is_rect_visible(rect) {
+                let p = ui.painter();
+                let bar_r = Rect::from_center_size(rect.center(), Vec2::new(w, h));
+                let mid_x = bar_r.center().x;
+                let gap = 2.0;
+                let half_w = ((bar_r.width() - gap) * 0.5).max(4.0);
+                let l_track =
+                    Rect::from_min_max(bar_r.min, Pos2::new(mid_x - gap * 0.5, bar_r.max.y));
+                let r_track =
+                    Rect::from_min_max(Pos2::new(mid_x + gap * 0.5, bar_r.min.y), bar_r.max);
+                p.rect_filled(l_track, CornerRadius::ZERO, tc);
+                p.rect_filled(r_track, CornerRadius::ZERO, tc);
+                if af > 0.01 {
+                    let fw = half_w * af;
+                    p.rect_filled(
+                        Rect::from_min_max(
+                            Pos2::new(l_track.max.x - fw, l_track.min.y),
+                            l_track.max,
+                        ),
+                        CornerRadius::ZERO,
+                        ac,
+                    );
+                }
+                if ef > 0.01 {
+                    let fw = half_w * ef;
+                    p.rect_filled(
+                        Rect::from_min_max(
+                            r_track.min,
+                            Pos2::new(r_track.min.x + fw, r_track.max.y),
+                        ),
+                        CornerRadius::ZERO,
+                        ec,
+                    );
+                }
+                p.line_segment(
+                    [
+                        Pos2::new(mid_x, bar_r.min.y - 1.0),
+                        Pos2::new(mid_x, bar_r.max.y + 1.0),
+                    ],
+                    Stroke::new(1.2_f32, with_alpha(COLOR_TEXT_BRIGHT, style.master_alpha)),
+                );
+            }
+        }
+
+        WidgetKind::ForceCounter { counter, show_icon } => {
+            render_force_counter(
+                ui,
+                *counter,
+                *show_icon,
+                node,
+                style,
+                snap,
+                opts.studio_mode,
+            );
+        }
+
+        WidgetKind::CaptureZoneDiamond {
+            zone_index,
+            diamond_radius,
+            show_timer,
+            spacing,
+            friendly_color,
+            enemy_color,
+            neutral_color,
+            contested_color,
+        } => {
+            let mut zones = collect_capture_zones(snap);
+            if zones.is_empty() && opts.studio_mode {
+                zones = vec![
+                    (
+                        "A".to_owned(),
+                        ZoneOwner::Friendly,
+                        1.0,
+                        false,
+                        Some("1:34".to_owned()),
+                    ),
+                    (
+                        "B".to_owned(),
+                        ZoneOwner::Enemy,
+                        0.62,
+                        true,
+                        Some("0:14".to_owned()),
+                    ),
+                    ("C".to_owned(), ZoneOwner::Neutral, 0.0, false, None),
+                ];
+            }
+            let selected: Vec<_> = match zone_index {
+                Some(idx) => zones
+                    .into_iter()
+                    .nth(usize::from(*idx))
+                    .into_iter()
+                    .collect(),
+                None => zones,
+            };
+            if selected.is_empty() {
+                return;
+            }
+            let fc = rgba_to_color32(
+                ResolvedStyle::eval_color_rgba(
+                    friendly_color,
+                    RgbaColor::FRIENDLY,
+                    eval_ctx,
+                    self_val,
+                    &mut runtime.formula_cache,
+                ),
+                style.master_alpha,
+            );
+            let ec = rgba_to_color32(
+                ResolvedStyle::eval_color_rgba(
+                    enemy_color,
+                    RgbaColor::ENEMY,
+                    eval_ctx,
+                    self_val,
+                    &mut runtime.formula_cache,
+                ),
+                style.master_alpha,
+            );
+            let nc = rgba_to_color32(
+                ResolvedStyle::eval_color_rgba(
+                    neutral_color,
+                    RgbaColor::rgb(196, 206, 214),
+                    eval_ctx,
+                    self_val,
+                    &mut runtime.formula_cache,
+                ),
+                style.master_alpha,
+            );
+            let cc = rgba_to_color32(
+                ResolvedStyle::eval_color_rgba(
+                    contested_color,
+                    RgbaColor::WARN,
+                    eval_ctx,
+                    self_val,
+                    &mut runtime.formula_cache,
+                ),
+                style.master_alpha,
+            );
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = spacing.clamp(2.0, 32.0);
+                for (lbl, owner, progress, contested, timer) in selected {
+                    let side_col = match owner {
+                        ZoneOwner::Friendly => fc,
+                        ZoneOwner::Enemy => ec,
+                        ZoneOwner::Neutral => nc,
+                    };
+                    paint_custom_capture_diamond(
+                        ui,
+                        &lbl,
+                        side_col,
+                        cc,
+                        owner,
+                        progress,
+                        contested,
+                        if *show_timer { timer.as_deref() } else { None },
+                        diamond_radius.clamp(6.0, 24.0),
+                        style,
+                    );
+                }
+            });
+        }
+
+        WidgetKind::EnemySquadronHeader {
+            show_br,
+            show_alive_count,
+            show_map_name,
+            show_tab_hint,
+        } => {
+            let view = snap.scout_view.as_ref();
+            let perms = snap.permissions();
+            let sq_title = view.and_then(|v| v.enemy_squadron.as_ref()).map_or_else(
+                || {
+                    if opts.studio_mode {
+                        "[NASHI] #7".to_owned()
+                    } else {
+                        "Enemy".to_owned()
+                    }
+                },
+                |sq| format_enemy_squadron_title(sq, snap.wt_fonts_loaded),
+            );
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                styled_label(ui, &sq_title, val_font.clone(), val_col, style);
+                if *show_br
+                    && let Some(br) = view
+                        .and_then(|v| v.br_cap)
+                        .or_else(|| opts.studio_mode.then_some(12.7))
+                {
+                    styled_label(
+                        ui,
+                        &format!("{br:.1}"),
+                        lbl_font.clone(),
+                        with_alpha(COLOR_GOLD, style.master_alpha),
+                        style,
+                    );
+                }
+                if *show_alive_count && let Some(bs) = &snap.battle_state {
+                    let alive = bs
+                        .enemies
+                        .iter()
+                        .filter(|e| {
+                            !matches!(
+                                e.status,
+                                EnemyLiveStatus::Dead | EnemyLiveStatus::Disconnected
+                            )
+                        })
+                        .count();
+                    let total =
+                        view.map_or(bs.enemies.len(), |v| v.players.len().max(bs.enemies.len()));
+                    styled_label(
+                        ui,
+                        &format!("{alive}/{total}"),
+                        lbl_font.clone(),
+                        lbl_col,
+                        style,
+                    );
+                }
+                if *show_map_name && let Some(map) = view.and_then(|v| v.map_level.as_deref()) {
+                    styled_label(ui, map, lbl_font.clone(), unit_col, style);
+                }
+                if *show_tab_hint
+                    && (snap.wants_flags_refresh || view.is_some_and(|v| v.wants_flags_refresh))
+                    && perms.contains(Capability::SubmitScoutImage)
+                {
+                    styled_label(
+                        ui,
+                        "TAB",
+                        lbl_font,
+                        with_alpha(COLOR_GOLD, style.master_alpha),
+                        style,
+                    );
+                }
+            });
+        }
+
+        WidgetKind::EnemyClassRatioBar {
+            show_counts,
+            show_bar,
+            bar_width,
+            bar_height,
+        } => {
+            let setup = snap
+                .scout_view
+                .as_ref()
+                .and_then(|v| v.setup_summary.as_ref());
+            let (air, spaa, tank) = setup.map_or(
+                if opts.studio_mode {
+                    (3.1, 1.2, 3.7)
+                } else {
+                    return;
+                },
+                |s| (s.air, s.spaa, s.tank),
+            );
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if *show_counts {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        paint_class_icon(
+                            ui,
+                            VehicleClass::Fighter,
+                            with_alpha(class_color(VehicleClass::Fighter), style.master_alpha),
+                            10.5,
+                        );
+                        styled_label(ui, &format!("{air:.1}"), val_font.clone(), val_col, style);
+                        paint_class_icon(
+                            ui,
+                            VehicleClass::Spaa,
+                            with_alpha(class_color(VehicleClass::Spaa), style.master_alpha),
+                            10.5,
+                        );
+                        styled_label(ui, &format!("{spaa:.1}"), val_font.clone(), val_col, style);
+                        paint_class_icon(
+                            ui,
+                            VehicleClass::Tank,
+                            with_alpha(class_color(VehicleClass::Tank), style.master_alpha),
+                            10.5,
+                        );
+                        styled_label(ui, &format!("{tank:.1}"), val_font, val_col, style);
+                    });
+                }
+                if *show_bar {
+                    let w = node.size[0].unwrap_or(*bar_width).clamp(80.0, 420.0);
+                    let h = bar_height.clamp(2.0, 14.0);
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+                    if ui.is_rect_visible(rect) {
+                        let p = ui.painter();
+                        p.rect_filled(rect, CornerRadius::ZERO, rgba_const(11, 12, 14, 180));
+                        let tot = (air + spaa + tank).max(0.01);
+                        let wa = rect.width() * (air / tot).clamp(0.0, 1.0);
+                        let ws = rect.width() * (spaa / tot).clamp(0.0, 1.0);
+                        let wt = (rect.width() - wa - ws).max(0.0);
+                        let mut x = rect.min.x;
+                        for (sw, col) in [
+                            (wa, class_color(VehicleClass::Fighter)),
+                            (ws, class_color(VehicleClass::Spaa)),
+                            (wt, class_color(VehicleClass::Tank)),
+                        ] {
+                            if sw > 0.5 {
+                                p.rect_filled(
+                                    Rect::from_min_size(Pos2::new(x, rect.min.y), Vec2::new(sw, h)),
+                                    CornerRadius::ZERO,
+                                    with_alpha(col, style.master_alpha),
+                                );
+                                x += sw;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        WidgetKind::EnemyFlagsBar => {
+            let flags = snap
+                .scout_view
+                .as_ref()
+                .map_or(&[][..], |v| v.enemy_flags.as_slice());
+            let txt = if !flags.is_empty() {
+                flags.join(" · ")
+            } else if opts.studio_mode {
+                "USA · GER · USSR".to_owned()
+            } else {
+                return;
+            };
+            styled_label(ui, &txt, lbl_font, lbl_col, style);
+        }
+
+        WidgetKind::EnemyRoster(rcfg) => {
+            render_atomic_enemy_roster(ui, rcfg, style, snap, opts.studio_mode);
+        }
+
+        WidgetKind::OpeningSectorsSummary { show_air_approach } => {
+            let pos_list = snap
+                .scout_view
+                .as_ref()
+                .map_or(&[][..], |v| v.positions_summary.as_slice());
+            if pos_list.is_empty() && !opts.studio_mode {
+                return;
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.5;
+                if pos_list.is_empty() {
+                    styled_label(
+                        ui,
+                        "NORTH  D5 · E4 · C3  |  Air: NW high",
+                        lbl_font,
+                        lbl_col,
+                        style,
+                    );
+                } else {
+                    for pos in pos_list {
+                        let sectors = pos.sectors.join(" · ");
+                        let air = if *show_air_approach {
+                            pos.air_approach
+                                .as_deref()
+                                .map_or_else(String::new, |a| format!("  |  Air: {a}"))
+                        } else {
+                            String::new()
+                        };
+                        styled_label(
+                            ui,
+                            &format!("{}  {sectors}{air}", pos.side),
+                            lbl_font.clone(),
+                            lbl_col,
+                            style,
+                        );
+                    }
+                }
+            });
+        }
+
+        WidgetKind::ScoutStatusHint => {
+            let txt = match snap.scout_state {
+                ScoutState::Needed => {
+                    if snap.permissions().contains(Capability::SubmitScoutImage) {
+                        "Hold Tab (or F9) — scout enemy team"
+                    } else {
+                        "Waiting for teammate Tab capture..."
+                    }
+                }
+                ScoutState::Processing => "Analyzing enemy scoreboard...",
+                ScoutState::Ready => {
+                    if opts.studio_mode {
+                        "Hold Tab (or F9) — scout enemy team"
+                    } else {
+                        return;
+                    }
+                }
+            };
+            styled_label(ui, txt, val_font, val_col, style);
+        }
+
+        WidgetKind::SquadHeader { show_counts } => {
+            let title = snap
+                .member
+                .as_ref()
+                .map_or_else(|| "Squadron".to_owned(), |m| format!("[{}]", m.clan_tag));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                styled_label(ui, &title, val_font, val_col, style);
+                if *show_counts && !snap.allies.is_empty() {
+                    let alive = snap
+                        .allies
+                        .iter()
+                        .filter(|a| a.in_battle && a.alive)
+                        .count();
+                    let total = snap.allies.len();
+                    styled_label(ui, &format!("{alive}/{total}"), lbl_font, lbl_col, style);
+                }
+            });
+        }
+
+        WidgetKind::AllyRoster(acfg) => {
+            render_atomic_ally_roster(ui, acfg, style, snap, minimap, opts.studio_mode);
+        }
+
+        WidgetKind::TacticalMap(mcfg) => {
+            let side = node.size[0]
+                .or(node.size[1])
+                .unwrap_or(mcfg.size_px)
+                .clamp(120.0, 640.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+            minimap.paint_atomic_widget(ui, rect, snap, config, mcfg, opts.studio_mode);
+        }
+
+        WidgetKind::CommanderPingCard { show_ttl_bar } => {
+            let now_ms = now_unix_ms();
+            let ping = snap
+                .last_commander_ping
+                .as_ref()
+                .filter(|p| opts.studio_mode || ping_visible_now(p.at_ms, now_ms));
+            if let Some(p) = ping {
+                let exp_ms = if p.at_ms > 0 {
+                    p.at_ms.saturating_add(OVERLAY_PING_TTL_MS)
+                } else {
+                    0
+                };
+                if now_ms > 0 && exp_ms > now_ms {
+                    let rem = exp_ms - now_ms;
+                    hit_map.next_ttl_repaint_ms =
+                        Some(hit_map.next_ttl_repaint_ms.map_or(rem, |c| c.min(rem)));
+                }
+                let ttl = if *show_ttl_bar {
+                    ttl_fraction(p.at_ms, exp_ms, now_ms)
+                } else {
+                    None
+                };
+                let ping_note = p
+                    .note
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map_or_else(|| format!("{:?}", p.action), str::to_owned);
+                paint_atomic_toast_strip(
+                    ui,
+                    with_alpha(COLOR_GOLD, style.master_alpha),
+                    ttl,
+                    style,
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            styled_label(
+                                ui,
+                                &p.actor_display_name,
+                                val_font.clone(),
+                                with_alpha(COLOR_GOLD, style.master_alpha),
+                                style,
+                            );
+                            if let Some(sec) = &p.sector {
+                                styled_label(ui, sec, val_font.clone(), val_col, style);
+                            }
+                        });
+                        styled_label(ui, &ping_note, lbl_font, lbl_col, style);
+                    },
+                );
+            } else if opts.studio_mode {
+                paint_atomic_toast_strip(
+                    ui,
+                    with_alpha(COLOR_GOLD, style.master_alpha),
+                    Some(0.75),
+                    style,
+                    |ui| {
+                        styled_label(
+                            ui,
+                            "Commander · D5",
+                            val_font,
+                            with_alpha(COLOR_GOLD, style.master_alpha),
+                            style,
+                        );
+                        styled_label(
+                            ui,
+                            "Focus Pantsir then collapse B",
+                            lbl_font,
+                            lbl_col,
+                            style,
+                        );
+                    },
+                );
+            }
+        }
+
+        WidgetKind::TacticalCalloutsFeed {
+            max_callouts,
+            max_recommendations,
+            show_ttl_bar,
+        } => {
+            let now_ms = now_unix_ms();
+            let perms = snap.permissions();
+            let mut rendered_any = false;
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                if perms.contains(Capability::ViewSetupHints)
+                    && let Some(adv) = &snap.tactical_advice
+                {
+                    for c in adv
+                        .callouts
+                        .iter()
+                        .filter(|c| opts.studio_mode || is_active_ttl(c.expires_at_ms, now_ms))
+                        .take(usize::from(*max_callouts))
+                    {
+                        rendered_any = true;
+                        if now_ms > 0 && c.expires_at_ms > now_ms {
+                            let rem = c.expires_at_ms - now_ms;
+                            hit_map.next_ttl_repaint_ms =
+                                Some(hit_map.next_ttl_repaint_ms.map_or(rem, |x| x.min(rem)));
+                        }
+                        let col = with_alpha(severity_color(c.severity), style.master_alpha);
+                        let ttl = if *show_ttl_bar {
+                            ttl_fraction(c.created_at_ms, c.expires_at_ms, now_ms)
+                        } else {
+                            None
+                        };
+                        paint_atomic_toast_strip(ui, col, ttl, style, |ui| {
+                            styled_label(ui, &c.title, val_font.clone(), val_col, style);
+                            if !c.detail.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&c.detail)
+                                            .font(lbl_font.clone())
+                                            .color(lbl_col),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
+                    }
+                    for r in adv
+                        .recommendations
+                        .iter()
+                        .filter(|r| opts.studio_mode || is_active_ttl(r.expires_at_ms, now_ms))
+                        .take(usize::from(*max_recommendations))
+                    {
+                        rendered_any = true;
+                        if now_ms > 0 && r.expires_at_ms > now_ms {
+                            let rem = r.expires_at_ms - now_ms;
+                            hit_map.next_ttl_repaint_ms =
+                                Some(hit_map.next_ttl_repaint_ms.map_or(rem, |x| x.min(rem)));
+                        }
+                        let col = with_alpha(severity_color(r.severity), style.master_alpha);
+                        let ttl = if *show_ttl_bar {
+                            ttl_fraction(0, r.expires_at_ms, now_ms)
+                        } else {
+                            None
+                        };
+                        paint_atomic_toast_strip(ui, col, ttl, style, |ui| {
+                            styled_label(
+                                ui,
+                                &format!("Gate {:?} · {}", r.gate, r.title),
+                                val_font.clone(),
+                                val_col,
+                                style,
+                            );
+                            if !r.detail.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&r.detail)
+                                            .font(lbl_font.clone())
+                                            .color(lbl_col),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
+                    }
+                }
+                if !rendered_any && opts.studio_mode {
+                    paint_atomic_toast_strip(
+                        ui,
+                        with_alpha(COLOR_GOLD, style.master_alpha),
+                        Some(0.65),
+                        style,
+                        |ui| {
+                            styled_label(
+                                ui,
+                                "Gate C · Release SPAA reserve",
+                                val_font,
+                                val_col,
+                                style,
+                            );
+                            styled_label(
+                                ui,
+                                "Enemy F-15E AGM confirmed — NW",
+                                lbl_font,
+                                lbl_col,
+                                style,
+                            );
+                        },
+                    );
+                }
+            });
+        }
+
+        WidgetKind::KillFeedLog { max_lines } => {
+            let max_n = usize::from((*max_lines).clamp(1, 20));
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.5;
+                if snap.recent_hud_lines.is_empty() {
+                    if opts.studio_mode {
+                        styled_label(
+                            ui,
+                            "Eternal man (Su-30SM) shot down Valkyrie_Ace (F-15E)",
+                            lbl_font.clone(),
+                            val_col,
+                            style,
+                        );
+                        styled_label(
+                            ui,
+                            "Horvate (T-90M) destroyed SturmPanzer (Leopard 2A7V)",
+                            lbl_font,
+                            lbl_col,
+                            style,
+                        );
+                    }
+                } else {
+                    let start = snap.recent_hud_lines.len().saturating_sub(max_n);
+                    for line in &snap.recent_hud_lines[start..] {
+                        styled_label(ui, &truncate(line, 58), lbl_font.clone(), val_col, style);
+                    }
+                }
+            });
+        }
+
+        WidgetKind::HangarChecklist {
+            show_issues,
+            show_air_roles,
+        } => {
+            render_atomic_hangar_checklist(
+                ui,
+                *show_issues,
+                *show_air_roles,
+                style,
+                snap,
+                opts.studio_mode,
+            );
+        }
+
+        WidgetKind::HangarQueueRadar {
+            show_queue,
+            show_online,
+        } => {
+            render_atomic_hangar_queue(
+                ui,
+                *show_queue,
+                *show_online,
+                style,
+                snap,
+                opts.studio_mode,
+            );
+        }
+
+        WidgetKind::PreBattleSetupTable {
+            show_win_metrics,
+            show_reslot_hints,
+            show_playbook,
+        } => {
+            render_atomic_setup_table(
+                ui,
+                *show_win_metrics,
+                *show_reslot_hints,
+                *show_playbook,
+                style,
+                snap,
+                opts.interactive_widgets && !opts.studio_mode,
+                opts.studio_mode,
+                actions,
+            );
+        }
+
+        WidgetKind::PostBattleDebrief { max_highlights } => {
+            render_atomic_debrief(
+                ui,
+                *max_highlights,
+                style,
+                snap,
+                opts.interactive_widgets && !opts.studio_mode,
+                opts.studio_mode,
+                actions,
+            );
+        }
+
+        WidgetKind::ConnectionStatusBadge {
+            show_wt,
+            show_server,
+            show_update,
+        } => {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                if *show_wt {
+                    let (lbl, col) = if snap.in_battle {
+                        ("WT Battle", COLOR_OK)
+                    } else if snap.wt_connected {
+                        ("WT Hangar", COLOR_OK)
+                    } else {
+                        ("WT Idle", COLOR_WARN)
+                    };
+                    styled_label(
+                        ui,
+                        lbl,
+                        lbl_font.clone(),
+                        with_alpha(col, style.master_alpha),
+                        style,
+                    );
+                }
+                if *show_server {
+                    let (lbl, col) = match &snap.connection {
+                        ConnectionState::Connected => (
+                            snap.member.as_ref().map_or_else(
+                                || "Online".to_owned(),
+                                |m| format!("[{}]", m.clan_tag),
+                            ),
+                            COLOR_SQUAD,
+                        ),
+                        ConnectionState::Connecting => ("Syncing".to_owned(), COLOR_WARN),
+                        ConnectionState::Revoked { .. } => ("Revoked".to_owned(), COLOR_DANGER),
+                        ConnectionState::Disconnected => ("Local".to_owned(), COLOR_MUTED),
+                    };
+                    styled_label(
+                        ui,
+                        &lbl,
+                        lbl_font.clone(),
+                        with_alpha(col, style.master_alpha),
+                        style,
+                    );
+                }
+                if *show_update && let Some(ver) = &snap.available_update_version {
+                    let col = if snap.update_required {
+                        COLOR_DANGER
+                    } else {
+                        COLOR_GOLD
+                    };
+                    styled_label(
+                        ui,
+                        &format!("Update v{ver} (Alt+O)"),
+                        val_font,
+                        with_alpha(col, style.master_alpha),
+                        style,
+                    );
+                }
+            });
+        }
+
+        WidgetKind::CustomText { template } => {
+            if template.contains("pulse(")
+                || template.contains("blink(")
+                || template.contains("saw(")
+                || template.contains("time")
+            {
+                eval_ctx.any_animated = true;
+            }
+            let rendered = format_template(template, eval_ctx);
+            if let Some(w) = node.size[0] {
+                styled_cell(
+                    ui,
+                    w,
+                    style.font_size + 4.0,
+                    &rendered,
+                    val_font,
+                    val_col,
+                    style,
+                );
+            } else {
+                styled_label(ui, &rendered, val_font, val_col, style);
+            }
+        }
+
+        WidgetKind::DividerLine {
+            vertical,
+            thickness,
+            length,
+            color,
+        } => {
+            let rgba = ResolvedStyle::eval_color_rgba(
+                color,
+                RgbaColor::rgba(255, 255, 255, 70),
+                eval_ctx,
+                self_val,
+                &mut runtime.formula_cache,
+            );
+            let col = rgba_to_color32(rgba, style.master_alpha);
+            let thick = thickness.clamp(0.5, 12.0);
+            let len = length.clamp(8.0, 1200.0);
+            let desired = if *vertical {
+                Vec2::new(thick.max(4.0), len)
+            } else {
+                Vec2::new(len, thick.max(4.0))
+            };
+            let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+            if ui.is_rect_visible(rect) {
+                if *vertical {
+                    let x = rect.center().x;
+                    ui.painter().line_segment(
+                        [Pos2::new(x, rect.min.y), Pos2::new(x, rect.max.y)],
+                        Stroke::new(thick, col),
+                    );
+                } else {
+                    let y = rect.center().y;
+                    ui.painter().line_segment(
+                        [Pos2::new(rect.min.x, y), Pos2::new(rect.max.x, y)],
+                        Stroke::new(thick, col),
+                    );
+                }
+            }
+        }
+
+        WidgetKind::ShapeBox { width, height } => {
+            let w = node.size[0].unwrap_or(*width).clamp(8.0, 1920.0);
+            let h = node.size[1].unwrap_or(*height).clamp(8.0, 1080.0);
+            ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+        }
+    }
+}
+
+// ===========================================================================
+// Helper Renderers for Complex Atomic Widgets
+// ===========================================================================
+
+fn paint_arc_polyline(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    start_deg: f32,
+    sweep_deg: f32,
+    stroke: Stroke,
+) {
+    if sweep_deg.abs() < 0.5 || radius <= 1.0 {
+        return;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let steps = ((sweep_deg.abs() / 5.0).ceil() as usize).clamp(6, 96);
+    let mut pts = Vec::with_capacity(steps + 1);
+    let start_rad = start_deg.to_radians();
+    let sweep_rad = sweep_deg.to_radians();
+    for i in 0..=steps {
+        #[allow(clippy::cast_precision_loss)]
+        let t = i as f32 / steps as f32;
+        let a = start_rad + sweep_rad * t;
+        pts.push(Pos2::new(
+            center.x + radius * a.cos(),
+            center.y + radius * a.sin(),
+        ));
+    }
+    let _ = TAU;
+    painter.add(egui::Shape::line(pts, stroke));
+}
+
+fn eval_status_badge_active(
+    badge: StatusBadgeKind,
+    custom_expr: &str,
+    snap: &AppSnapshot,
+    eval_ctx: &HudEvalContext<'_>,
+    cache: &mut FormulaCache,
+) -> Option<String> {
+    let t = &snap.telemetry;
+    match badge {
+        StatusBadgeKind::Lws => {
+            (eval_ctx.get_var("lws").unwrap_or(0.0) > 0.5).then(|| "LWS · LASER LOCK".to_owned())
+        }
+        StatusBadgeKind::Fire => {
+            (eval_ctx.get_var("burns").unwrap_or(0.0) > 0.5).then(|| "FIRE".to_owned())
+        }
+        StatusBadgeKind::Repair => {
+            if eval_ctx.get_var("repairing").unwrap_or(0.0) > 0.5 {
+                let sec = eval_ctx.get_var("repair_sec").filter(|&v| v > 0.5);
+                Some(sec.map_or_else(|| "REPAIR".to_owned(), |s| format!("REP {s:.0}s")))
+            } else {
+                None
+            }
+        }
+        StatusBadgeKind::Ircm => {
+            (eval_ctx.get_var("ircm").unwrap_or(0.0) > 0.5).then(|| "IRCM".to_owned())
+        }
+        StatusBadgeKind::Stabilizer => {
+            (eval_ctx.get_var("stab").unwrap_or(0.0) > 0.5).then(|| "STAB".to_owned())
+        }
+        StatusBadgeKind::Overspeed => {
+            (eval_ctx.get_var("speed_warn").unwrap_or(0.0) > 0.5).then(|| "OVERSPEED".to_owned())
+        }
+        StatusBadgeKind::Wep => {
+            (eval_ctx.get_var("thr").unwrap_or(0.0) > 100.5).then(|| "WEP".to_owned())
+        }
+        StatusBadgeKind::CruiseControl => eval_ctx
+            .get_var("cc")
+            .filter(|&c| c.abs() > 0.5)
+            .map(|c| format!("CC {c:+.0}")),
+        StatusBadgeKind::ReserveSpawn => t.in_spawn_screen.then(|| "RESERVE".to_owned()),
+        StatusBadgeKind::RollCritical => t.roll_indicator_critical.then(|| "ROLL CRIT".to_owned()),
+        StatusBadgeKind::GunnerReplacing => t.gunner_down.then(|| {
+            t.gunner_time_sec
+                .map_or_else(|| "GUNNER".to_owned(), |s| format!("GUNNER {s:.0}s"))
+        }),
+        StatusBadgeKind::DriverReplacing => t.driver_down.then(|| {
+            t.driver_time_sec
+                .map_or_else(|| "DRIVER".to_owned(), |s| format!("DRIVER {s:.0}s"))
+        }),
+        StatusBadgeKind::HudDegraded => {
+            (snap.in_battle && snap.webui_hud_degraded).then(|| "8111 HUD DEGRADED".to_owned())
+        }
+        StatusBadgeKind::AudioMuted => snap.audio_muted.then(|| "MUTED".to_owned()),
+        StatusBadgeKind::TabRefreshHint => (snap.wants_flags_refresh
+            || snap
+                .battle_state
+                .as_ref()
+                .is_some_and(|b| b.wants_flags_refresh))
+        .then(|| "TAB".to_owned()),
+        StatusBadgeKind::Custom => {
+            if custom_expr.trim().is_empty() {
+                None
+            } else {
+                cache
+                    .eval_bool(custom_expr, eval_ctx)
+                    .then(|| "ACTIVE".to_owned())
+            }
+        }
+    }
+}
+
+fn force_counter_text(counter: ForceCounterKind, snap: &AppSnapshot) -> Option<String> {
+    let bs = snap.battle_state.as_ref()?;
+    let a = &bs.ally_summary;
+    let e_alive = bs
+        .enemies
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.status,
+                EnemyLiveStatus::Alive | EnemyLiveStatus::Crit | EnemyLiveStatus::Unspawned
+            )
+        })
+        .count();
+    let e_dead = bs
+        .enemies
+        .iter()
+        .filter(|e| matches!(e.status, EnemyLiveStatus::Dead))
+        .count();
+    let e_crit = bs
+        .enemies
+        .iter()
+        .filter(|e| matches!(e.status, EnemyLiveStatus::Crit))
+        .count();
+
+    match counter {
+        ForceCounterKind::AlliesAlive => Some(format!("{}A", a.alive_count)),
+        ForceCounterKind::AlliesReserve => {
+            (a.unspawned_count > 0).then(|| format!("+{}R", a.unspawned_count))
+        }
+        ForceCounterKind::AlliesAir => {
+            (a.alive_air_count > 0).then(|| format!("{}", a.alive_air_count))
+        }
+        ForceCounterKind::AlliesSpaa => {
+            (a.alive_spaa_count > 0).then(|| format!("{}", a.alive_spaa_count))
+        }
+        ForceCounterKind::EnemiesAlive => (!bs.enemies.is_empty()).then(|| format!("{e_alive}E")),
+        ForceCounterKind::EnemiesKia => (e_dead > 0).then(|| format!("{e_dead} KIA")),
+        ForceCounterKind::EnemiesCrit => (e_crit > 0).then(|| format!("{e_crit} CRIT")),
+        ForceCounterKind::AlliesCluster => {
+            (a.connected_count > 0).then(|| format!("{}A", a.alive_count))
+        }
+        ForceCounterKind::EnemiesCluster => (!bs.enemies.is_empty()).then(|| format!("{e_alive}E")),
+    }
+}
+
+fn render_force_counter(
+    ui: &mut egui::Ui,
+    counter: ForceCounterKind,
+    show_icon: bool,
+    node: &HudNode,
+    style: &ResolvedStyle,
+    snap: &AppSnapshot,
+    studio_mode: bool,
+) {
+    let font = style.font();
+    let lbl_font = style.label_font();
+    let use_custom = !node.style.text_color.is_inherit();
+
+    match counter {
+        ForceCounterKind::AlliesCluster => {
+            let (alive, res, air, spaa) = snap.battle_state.as_ref().map_or(
+                if studio_mode {
+                    (6, 1, 2, 1)
+                } else {
+                    (0, 0, 0, 0)
+                },
+                |bs| {
+                    let a = &bs.ally_summary;
+                    (
+                        a.alive_count,
+                        a.unspawned_count,
+                        a.alive_air_count,
+                        a.alive_spaa_count,
+                    )
+                },
+            );
+            if alive == 0 && res == 0 && !studio_mode {
+                return;
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let col = if use_custom {
+                    style.text_color32()
+                } else {
+                    with_alpha(COLOR_FRIENDLY, style.master_alpha)
+                };
+                styled_label(ui, &format!("{alive}A"), font.clone(), col, style);
+                if res > 0 {
+                    styled_label(
+                        ui,
+                        &format!("+{res}R"),
+                        lbl_font.clone(),
+                        with_alpha(COLOR_ACCENT, style.master_alpha),
+                        style,
+                    );
+                }
+                if air > 0 {
+                    if show_icon {
+                        paint_class_icon(
+                            ui,
+                            VehicleClass::Fighter,
+                            with_alpha(class_color(VehicleClass::Fighter), style.master_alpha),
+                            10.5,
+                        );
+                    }
+                    styled_label(
+                        ui,
+                        &format!("{air}"),
+                        font.clone(),
+                        style.text_color32(),
+                        style,
+                    );
+                }
+                if spaa > 0 {
+                    if show_icon {
+                        paint_class_icon(
+                            ui,
+                            VehicleClass::Spaa,
+                            with_alpha(class_color(VehicleClass::Spaa), style.master_alpha),
+                            10.5,
+                        );
+                    }
+                    styled_label(ui, &format!("{spaa}"), font, style.text_color32(), style);
+                }
+            });
+        }
+        ForceCounterKind::EnemiesCluster => {
+            let (alive, dead, crit) = snap.battle_state.as_ref().map_or(
+                if studio_mode { (5, 2, 1) } else { (0, 0, 0) },
+                |bs| {
+                    let a = bs
+                        .enemies
+                        .iter()
+                        .filter(|e| {
+                            matches!(
+                                e.status,
+                                EnemyLiveStatus::Alive
+                                    | EnemyLiveStatus::Crit
+                                    | EnemyLiveStatus::Unspawned
+                            )
+                        })
+                        .count();
+                    let d = bs
+                        .enemies
+                        .iter()
+                        .filter(|e| matches!(e.status, EnemyLiveStatus::Dead))
+                        .count();
+                    let c = bs
+                        .enemies
+                        .iter()
+                        .filter(|e| matches!(e.status, EnemyLiveStatus::Crit))
+                        .count();
+                    (a, d, c)
+                },
+            );
+            if alive == 0 && dead == 0 && !studio_mode {
+                return;
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let col = if use_custom {
+                    style.text_color32()
+                } else {
+                    with_alpha(COLOR_ENEMY, style.master_alpha)
+                };
+                styled_label(ui, &format!("{alive}E"), font.clone(), col, style);
+                if dead > 0 {
+                    styled_label(
+                        ui,
+                        &format!("{dead} KIA"),
+                        lbl_font.clone(),
+                        style.unit_color32(),
+                        style,
+                    );
+                }
+                if crit > 0 {
+                    styled_label(
+                        ui,
+                        &format!("{crit} CRIT"),
+                        font,
+                        with_alpha(COLOR_DANGER, style.master_alpha),
+                        style,
+                    );
+                }
+            });
+        }
+        other => {
+            let text = force_counter_text(other, snap).unwrap_or_else(|| {
+                if !studio_mode {
+                    return String::new();
+                }
+                match other {
+                    ForceCounterKind::AlliesAlive => "6A".to_owned(),
+                    ForceCounterKind::AlliesReserve => "+1R".to_owned(),
+                    ForceCounterKind::AlliesAir => "2".to_owned(),
+                    ForceCounterKind::AlliesSpaa => "1".to_owned(),
+                    ForceCounterKind::EnemiesAlive => "5E".to_owned(),
+                    ForceCounterKind::EnemiesKia => "2 KIA".to_owned(),
+                    ForceCounterKind::EnemiesCrit => "1 CRIT".to_owned(),
+                    _ => String::new(),
+                }
+            });
+            if text.is_empty() {
+                return;
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if show_icon {
+                    match other {
+                        ForceCounterKind::AlliesAir => paint_class_icon(
+                            ui,
+                            VehicleClass::Fighter,
+                            with_alpha(class_color(VehicleClass::Fighter), style.master_alpha),
+                            10.5,
+                        ),
+                        ForceCounterKind::AlliesSpaa => paint_class_icon(
+                            ui,
+                            VehicleClass::Spaa,
+                            with_alpha(class_color(VehicleClass::Spaa), style.master_alpha),
+                            10.5,
+                        ),
+                        _ => {}
+                    }
+                }
+                styled_label(ui, &text, font, style.text_color32(), style);
+            });
+        }
+    }
+}
+
+fn collect_capture_zones(
+    snap: &AppSnapshot,
+) -> Vec<(String, ZoneOwner, f32, bool, Option<String>)> {
+    if let Some(bs) = &snap.battle_state
+        && !bs.zones.is_empty()
+    {
+        return bs
+            .zones
+            .iter()
+            .map(|z| {
+                let lbl = z.label.clone().unwrap_or_else(|| z.zone_key.clone());
+                let timer = if z.contested {
+                    z.contested_elapsed_sec.map(format_duration_mmss)
+                } else {
+                    z.owned_elapsed_sec.map(format_duration_mmss)
+                };
+                (lbl, z.owner, z.capture_progress, z.contested, timer)
+            })
+            .collect();
+    }
+    snap.capture_zones
+        .iter()
+        .enumerate()
+        .take(4)
+        .map(|(idx, z)| {
+            let lbl = z
+                .label
+                .clone()
+                .unwrap_or_else(|| format!("{}", (b'A' + u8::try_from(idx).unwrap_or(0)) as char));
+            let owner = match z.capturing_side {
+                CaptureZoneSide::Friendly => ZoneOwner::Friendly,
+                CaptureZoneSide::Enemy => ZoneOwner::Enemy,
+                CaptureZoneSide::Unknown => ZoneOwner::Neutral,
+            };
+            (lbl, owner, z.capture_progress, z.blink != 0, None)
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_custom_capture_diamond(
+    ui: &mut egui::Ui,
+    label: &str,
+    side_col: Color32,
+    contested_col: Color32,
+    owner: ZoneOwner,
+    progress: f32,
+    contested: bool,
+    timer_text: Option<&str>,
+    radius: f32,
+    style: &ResolvedStyle,
+) {
+    let diamond_box = radius * 2.0 + 4.0;
+    let timer_font = style.label_font();
+    let timer_galley = timer_text.map(|t| {
+        ui.painter()
+            .layout_no_wrap(t.to_owned(), timer_font.clone(), style.unit_color32())
+    });
+    let total_w = diamond_box + timer_galley.as_ref().map_or(0.0, |g| g.size().x + 3.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, diamond_box), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+
+    let painter = ui.painter();
+    let center = Pos2::new(rect.min.x + radius + 2.0, rect.center().y);
+    let diamond = |r: f32| {
+        vec![
+            Pos2::new(center.x, center.y - r),
+            Pos2::new(center.x + r, center.y),
+            Pos2::new(center.x, center.y + r),
+            Pos2::new(center.x - r, center.y),
+        ]
+    };
+
+    if contested {
+        painter.add(egui::Shape::closed_line(
+            diamond(radius + 2.0),
+            Stroke::new(1.5_f32, with_alpha(contested_col, 0.80)),
+        ));
+    }
+
+    let fill_alpha = if matches!(owner, ZoneOwner::Neutral) && progress < 0.05 {
+        0.22
+    } else {
+        (0.28 + progress.clamp(0.0, 1.0) * 0.64).clamp(0.28, 0.92)
+    };
+    painter.add(egui::Shape::convex_polygon(
+        diamond(radius),
+        with_alpha(Color32::from_rgb(16, 22, 28), 0.84 * style.master_alpha),
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        diamond(radius - 0.8),
+        with_alpha(side_col, fill_alpha),
+        Stroke::new(1.1_f32, if contested { contested_col } else { side_col }),
+    ));
+    let short_lbl: String = label.chars().take(2).collect();
+    paint_styled_text(
+        painter,
+        center + Vec2::new(0.0, 0.5),
+        Align2::CENTER_CENTER,
+        &short_lbl,
+        font_for_choice(FontChoice::Accent, (radius * 1.1).clamp(9.0, 18.0)),
+        style.text_color32(),
+        style,
+    );
+    if let Some(t) = timer_text {
+        let tcol = if contested {
+            contested_col
+        } else {
+            style.unit_color32()
+        };
+        paint_styled_text(
+            painter,
+            Pos2::new(rect.min.x + diamond_box + 2.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            t,
+            timer_font,
+            tcol,
+            style,
+        );
+    }
+}
+
+fn render_atomic_enemy_roster(
+    ui: &mut egui::Ui,
+    rcfg: &EnemyRosterConfig,
+    style: &ResolvedStyle,
+    snap: &AppSnapshot,
+    studio_mode: bool,
+) {
+    let perms = snap.permissions();
+    let Some(view) = snap.scout_view.as_ref() else {
+        if studio_mode {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = rcfg.row_spacing;
+                for (cls, nick, veh, pct, role) in [
+                    (
+                        VehicleClass::Fighter,
+                        "Valkyrie_Ace",
+                        "F-15E",
+                        "100%",
+                        "CAS",
+                    ),
+                    (VehicleClass::Spaa, "IronWolf_99", "Pantsir-S1", "78%", ""),
+                    (
+                        VehicleClass::Tank,
+                        "SturmPanzer",
+                        "Leopard 2A7V",
+                        "100%",
+                        "",
+                    ),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if rcfg.show_class_icon {
+                            paint_class_icon(
+                                ui,
+                                cls,
+                                with_alpha(class_color(cls), style.master_alpha),
+                                11.0,
+                            );
+                        }
+                        if rcfg.show_nick {
+                            styled_cell(
+                                ui,
+                                rcfg.nick_width,
+                                15.0,
+                                nick,
+                                style.label_font(),
+                                with_alpha(COLOR_ENEMY, style.master_alpha),
+                                style,
+                            );
+                        }
+                        if rcfg.show_vehicle {
+                            styled_label(ui, veh, style.font(), style.text_color32(), style);
+                        }
+                        if rcfg.show_probability {
+                            styled_label(ui, pct, style.label_font(), style.label_color32(), style);
+                        }
+                        if rcfg.show_air_role && !role.is_empty() {
+                            styled_label(
+                                ui,
+                                role,
+                                style.label_font(),
+                                style.accent_color32(),
+                                style,
+                            );
+                        }
+                    });
+                }
+            });
+        }
+        return;
+    };
+
+    let live_by_uid: HashMap<&str, &OverlayEnemyLiveView> = snap
+        .battle_state
+        .as_ref()
+        .map(|bs| bs.enemies.iter().map(|e| (e.user_id.as_str(), e)).collect())
+        .unwrap_or_default();
+
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = rcfg.row_spacing.clamp(0.0, 12.0);
+        let mut shown = 0_u8;
+        for (idx, player) in view.players.iter().enumerate() {
+            if idx < usize::from(rcfg.row_start) {
+                continue;
+            }
+            if shown >= rcfg.max_rows.max(1) {
+                break;
+            }
+            let live = live_by_uid.get(player.user_id.as_str()).copied();
+            let is_dead = live.is_some_and(|e| matches!(e.status, EnemyLiveStatus::Dead));
+            let is_dc = live.is_some_and(|e| matches!(e.status, EnemyLiveStatus::Disconnected));
+            let is_crit = live.is_some_and(|e| matches!(e.status, EnemyLiveStatus::Crit));
+            let is_wait = live.is_some_and(|e| matches!(e.status, EnemyLiveStatus::Unspawned));
+            let dimmed = is_dead || is_dc;
+
+            let row_cls = player
+                .confirmed_vehicle
+                .as_ref()
+                .map(|c| c.cls)
+                .or_else(|| player.top_vehicles.first().map(|v| v.cls))
+                .unwrap_or(VehicleClass::Unknown);
+
+            match rcfg.filter {
+                EnemyRosterFilter::AliveOnly if dimmed => continue,
+                EnemyRosterFilter::AirOnly
+                    if !matches!(row_cls, VehicleClass::Fighter | VehicleClass::Helicopter) =>
+                {
+                    continue;
+                }
+                EnemyRosterFilter::GroundOnly
+                    if !matches!(row_cls, VehicleClass::Tank | VehicleClass::Spaa) =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
+            shown += 1;
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if rcfg.show_class_icon {
+                    if is_dead {
+                        paint_status_icon(
+                            ui,
+                            WtStatusIcon::KiaCross,
+                            with_alpha(COLOR_ENEMY_DIM, style.master_alpha),
+                            11.0,
+                        );
+                    } else if is_wait {
+                        paint_status_icon(
+                            ui,
+                            WtStatusIcon::ReserveParachute,
+                            with_alpha(COLOR_PARACHUTE, style.master_alpha),
+                            11.0,
+                        );
+                    } else if is_crit {
+                        paint_status_icon(
+                            ui,
+                            WtStatusIcon::FireFlame,
+                            with_alpha(COLOR_DANGER, style.master_alpha),
+                            11.0,
+                        );
+                    } else {
+                        let ic = if player.confirmed_vehicle.is_some() {
+                            style.text_color32()
+                        } else {
+                            with_alpha(class_color(row_cls), style.master_alpha)
+                        };
+                        paint_class_icon(ui, row_cls, ic, 11.5);
+                    }
+                }
+                if rcfg.show_opening_index
+                    && perms.contains(Capability::ViewPositions)
+                    && let Some(num) = enemy_opening_marker_index(view, player.row, &player.nick)
+                {
+                    let c = if dimmed {
+                        COLOR_DIM
+                    } else {
+                        COLOR_OPENING_MARKER
+                    };
+                    styled_label(
+                        ui,
+                        &format!("#{num}"),
+                        font_for_choice(FontChoice::Accent, 10.5),
+                        with_alpha(c, style.master_alpha),
+                        style,
+                    );
+                }
+                if rcfg.show_nick {
+                    let nick_str = player.probable_fake_name.as_ref().map_or_else(
+                        || player.nick.clone(),
+                        |fake| format!("~{} ({fake})", player.nick),
+                    );
+                    let nc = if dimmed {
+                        COLOR_ENEMY_DIM
+                    } else if is_crit {
+                        COLOR_DANGER
+                    } else if player.probable_fake_name.is_some() {
+                        COLOR_GOLD
+                    } else {
+                        COLOR_ENEMY
+                    };
+                    styled_cell(
+                        ui,
+                        rcfg.nick_width.clamp(48.0, 260.0),
+                        (style.font_size + 2.5).max(15.0),
+                        &truncate(&nick_str, 18),
+                        style.label_font(),
+                        with_alpha(nc, style.master_alpha),
+                        style,
+                    );
+                }
+                if rcfg.show_vehicle {
+                    if let Some(conf) = &player.confirmed_vehicle {
+                        if !dimmed {
+                            paint_status_icon(
+                                ui,
+                                WtStatusIcon::ConfirmedCheck,
+                                with_alpha(COLOR_OK, style.master_alpha),
+                                10.0,
+                            );
+                        }
+                        let vc = if dimmed {
+                            with_alpha(COLOR_ENEMY_DIM, style.master_alpha)
+                        } else {
+                            with_alpha(COLOR_OK, style.master_alpha)
+                        };
+                        styled_label(ui, &conf.name, style.font(), vc, style);
+                    } else if let Some(top) = player.top_vehicles.first() {
+                        let vc = if dimmed {
+                            with_alpha(COLOR_ENEMY_DIM, style.master_alpha)
+                        } else {
+                            style.text_color32()
+                        };
+                        styled_label(ui, &top.name, style.font(), vc, style);
+                        if rcfg.show_probability {
+                            styled_label(
+                                ui,
+                                &format!("{:.0}%", top.chance * 100.0),
+                                style.label_font(),
+                                if dimmed {
+                                    with_alpha(COLOR_DIM, style.master_alpha)
+                                } else {
+                                    style.label_color32()
+                                },
+                                style,
+                            );
+                        }
+                        if rcfg.show_second_vehicle
+                            && let Some(sec) =
+                                player.top_vehicles.get(1).filter(|v| v.chance >= 0.16)
+                        {
+                            styled_label(
+                                ui,
+                                &format!("/ {} {:.0}%", sec.name, sec.chance * 100.0),
+                                font_for_choice(
+                                    FontChoice::Body,
+                                    (style.label_font_size - 0.5).max(9.0),
+                                ),
+                                style.unit_color32(),
+                                style,
+                            );
+                        }
+                    } else {
+                        styled_label(
+                            ui,
+                            "—",
+                            style.label_font(),
+                            with_alpha(COLOR_DIM, style.master_alpha),
+                            style,
+                        );
+                    }
+                }
+                if let Some(l) = live {
+                    if rcfg.show_crit_badge && matches!(l.status, EnemyLiveStatus::Crit) {
+                        let lbl = l.crit_elapsed_sec.map_or_else(
+                            || "CRIT".to_owned(),
+                            |s| format!("CRIT {}", format_duration_mmss(s)),
+                        );
+                        styled_label(
+                            ui,
+                            &lbl,
+                            font_for_choice(FontChoice::Accent, 11.0),
+                            with_alpha(COLOR_DANGER, style.master_alpha),
+                            style,
+                        );
+                    }
+                    if rcfg.show_ground_only_tag
+                        && l.ground_only
+                        && player.confirmed_vehicle.is_none()
+                        && !dimmed
+                    {
+                        styled_label(
+                            ui,
+                            "GND",
+                            font_for_choice(FontChoice::Accent, 10.5),
+                            style.accent_color32(),
+                            style,
+                        );
+                    }
+                    if rcfg.show_kd {
+                        let kills = u16::from(l.air_kills) + u16::from(l.ground_kills);
+                        if kills > 0 || l.deaths > 0 {
+                            let kc = if dimmed {
+                                COLOR_DIM
+                            } else if kills >= 2 {
+                                COLOR_GOLD
+                            } else {
+                                COLOR_LABEL
+                            };
+                            styled_label(
+                                ui,
+                                &format!("{kills}/{}", l.deaths),
+                                style.label_font(),
+                                with_alpha(kc, style.master_alpha),
+                                style,
+                            );
+                        }
+                    }
+                    if rcfg.show_captures && l.captures > 0 && !dimmed {
+                        styled_label(
+                            ui,
+                            &format!("C{}", l.captures),
+                            font_for_choice(FontChoice::Accent, 10.5),
+                            with_alpha(COLOR_GOLD, style.master_alpha),
+                            style,
+                        );
+                    }
+                }
+                if rcfg.show_air_role
+                    && let Some(role) = &player.top_air_role
+                {
+                    styled_label(
+                        ui,
+                        role,
+                        font_for_choice(FontChoice::Accent, 11.0),
+                        if dimmed {
+                            with_alpha(COLOR_DIM, style.master_alpha)
+                        } else {
+                            style.accent_color32()
+                        },
+                        style,
+                    );
+                }
+                if rcfg.show_ordnance
+                    && let Some(ord) = &player.top_ordnance_summary
+                {
+                    styled_label(
+                        ui,
+                        ord,
+                        font_for_choice(FontChoice::Accent, 11.0),
+                        with_alpha(
+                            if dimmed { COLOR_DIM } else { COLOR_WARN },
+                            style.master_alpha,
+                        ),
+                        style,
+                    );
+                }
+                if rcfg.show_opening_sector
+                    && perms.contains(Capability::ViewPositions)
+                    && let Some(sec) = &player.predicted_opening_sector
+                {
+                    let sc = with_alpha(
+                        if dimmed { COLOR_DIM } else { COLOR_GOLD },
+                        style.master_alpha,
+                    );
+                    paint_right_chevron(ui, sc);
+                    styled_label(
+                        ui,
+                        sec,
+                        font_for_choice(FontChoice::Accent, 11.5),
+                        sc,
+                        style,
+                    );
+                }
+            });
+        }
+    });
+}
+
+fn render_atomic_ally_roster(
+    ui: &mut egui::Ui,
+    acfg: &AllyRosterConfig,
+    style: &ResolvedStyle,
+    snap: &AppSnapshot,
+    minimap: &MiniMapState,
+    studio_mode: bool,
+) {
+    if snap.allies.is_empty() {
+        if studio_mode {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = acfg.row_spacing;
+                for (idx, (cls, name, veh, sec, info, ncol)) in [
+                    (
+                        VehicleClass::Fighter,
+                        "Eternal man",
+                        "Su-30SM",
+                        "C4",
+                        "3420m",
+                        COLOR_GOLD,
+                    ),
+                    (
+                        VehicleClass::Tank,
+                        "Horvate",
+                        "T-90M",
+                        "E5",
+                        "REP 2/3",
+                        COLOR_SQUAD,
+                    ),
+                    (
+                        VehicleClass::Spaa,
+                        "Venukbr",
+                        "Pantsir-S1",
+                        "F3",
+                        "3/3",
+                        COLOR_SQUAD,
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if acfg.show_color_swatch {
+                            paint_color_swatch(
+                                ui,
+                                with_alpha(ally_palette_color(idx, 3), style.master_alpha),
+                                13.0,
+                            );
+                        }
+                        if acfg.show_status_icon {
+                            paint_class_icon(
+                                ui,
+                                cls,
+                                with_alpha(class_color(cls), style.master_alpha),
+                                11.0,
+                            );
+                        }
+                        if acfg.show_nick {
+                            styled_cell(
+                                ui,
+                                acfg.nick_width,
+                                15.0,
+                                name,
+                                style.label_font(),
+                                with_alpha(ncol, style.master_alpha),
+                                style,
+                            );
+                        }
+                        if acfg.show_vehicle {
+                            styled_cell(
+                                ui,
+                                acfg.vehicle_width,
+                                15.0,
+                                veh,
+                                style.font(),
+                                style.text_color32(),
+                                style,
+                            );
+                        }
+                        if acfg.show_sector {
+                            styled_label(ui, sec, style.label_font(), style.label_color32(), style);
+                        }
+                        styled_label(ui, info, style.label_font(), style.unit_color32(), style);
+                    });
+                }
+            });
+        }
+        return;
+    }
+
+    let total_allies = snap.allies.len().max(1);
+    let mut ordered: Vec<usize> = (0..snap.allies.len()).collect();
+    ordered.sort_by_key(|&idx| {
+        let a = &snap.allies[idx];
+        (!a.is_squadmate, !a.in_battle, idx)
+    });
+
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = acfg.row_spacing.clamp(0.0, 12.0);
+        let mut shown = 0_u8;
+        for (pos_i, idx) in ordered.into_iter().enumerate() {
+            if pos_i < usize::from(acfg.row_start) {
+                continue;
+            }
+            if shown >= acfg.max_rows.max(1) {
+                break;
+            }
+            let ally = &snap.allies[idx];
+            match acfg.filter {
+                AllyRosterFilter::SquadmatesOnly if !ally.is_squadmate => continue,
+                AllyRosterFilter::InBattleOnly if !ally.in_battle => continue,
+                AllyRosterFilter::AliveOnly if !(ally.in_battle && ally.alive) => continue,
+                _ => {}
+            }
+            shown += 1;
+
+            let is_self = is_ally_self(snap, ally);
+            let is_hangar = !ally.in_battle;
+            let is_kia = ally.in_battle && !ally.alive && ally.spawned == Some(true);
+            let is_reserve = ally.in_battle && ally.in_spawn_screen && !is_kia;
+            let cls = infer_ally_class(&ally.vehicle_type);
+            let route_col = if ally.is_squadmate && is_hangar {
+                COLOR_SQUAD
+            } else {
+                ally_palette_color(idx, total_allies)
+            };
+            let swatch_col = with_alpha(
+                route_col,
+                if is_kia || is_hangar { 0.45 } else { 1.0 } * style.master_alpha,
+            );
+            let sector = if ally.in_battle && !is_kia && !is_reserve {
+                ally_grid_sector(snap, ally.map_pos)
+            } else {
+                None
+            };
+            let kia_time = if is_kia {
+                minimap.death_time_for(&ally.display_name)
+            } else {
+                None
+            };
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if acfg.show_color_swatch {
+                    paint_color_swatch(ui, swatch_col, 13.0);
+                }
+                if acfg.show_status_icon {
+                    if is_hangar {
+                        styled_label(
+                            ui,
+                            if ally.is_squadmate { "SQ" } else { "H" },
+                            font_for_choice(FontChoice::Accent, 10.0),
+                            with_alpha(COLOR_SQUAD, style.master_alpha),
+                            style,
+                        );
+                    } else if is_kia {
+                        paint_status_icon(
+                            ui,
+                            WtStatusIcon::KiaCross,
+                            with_alpha(route_col, style.master_alpha),
+                            11.5,
+                        );
+                    } else if ally.burns {
+                        paint_status_icon(
+                            ui,
+                            WtStatusIcon::FireFlame,
+                            with_alpha(COLOR_DANGER, style.master_alpha),
+                            11.0,
+                        );
+                    } else if is_reserve {
+                        paint_status_icon(
+                            ui,
+                            WtStatusIcon::ReserveParachute,
+                            with_alpha(COLOR_PARACHUTE, style.master_alpha),
+                            11.0,
+                        );
+                    } else if ally.is_repairing {
+                        paint_status_icon(
+                            ui,
+                            WtStatusIcon::RepairWrench,
+                            with_alpha(COLOR_WARN, style.master_alpha),
+                            11.0,
+                        );
+                    } else {
+                        paint_class_icon(
+                            ui,
+                            cls,
+                            with_alpha(class_color(cls), style.master_alpha),
+                            11.0,
+                        );
+                    }
+                }
+                if acfg.show_nick {
+                    let nc = if is_kia {
+                        COLOR_DIM
+                    } else if is_self {
+                        COLOR_GOLD
+                    } else if ally.is_squadmate {
+                        COLOR_SQUAD
+                    } else {
+                        COLOR_TEXT
+                    };
+                    styled_cell(
+                        ui,
+                        acfg.nick_width.clamp(48.0, 220.0),
+                        15.0,
+                        &ally.display_name,
+                        style.label_font(),
+                        with_alpha(nc, style.master_alpha),
+                        style,
+                    );
+                }
+                if acfg.show_vehicle {
+                    let veh_owned;
+                    let veh = if is_hangar {
+                        "Hangar"
+                    } else if is_kia {
+                        if let Some(sec) = kia_time {
+                            veh_owned = format!("KIA {}", format_duration_mmss(sec));
+                            veh_owned.as_str()
+                        } else {
+                            "KIA"
+                        }
+                    } else if is_reserve {
+                        "Reserve"
+                    } else {
+                        ally.vehicle_name
+                            .as_deref()
+                            .unwrap_or(ally.vehicle_type.as_str())
+                    };
+                    let vc = if is_hangar {
+                        COLOR_MUTED
+                    } else if is_kia {
+                        COLOR_DIM
+                    } else if is_reserve {
+                        COLOR_ACCENT
+                    } else if is_self {
+                        COLOR_GOLD
+                    } else {
+                        COLOR_TEXT
+                    };
+                    styled_cell(
+                        ui,
+                        acfg.vehicle_width.clamp(48.0, 220.0),
+                        15.0,
+                        veh,
+                        style.font(),
+                        with_alpha(vc, style.master_alpha),
+                        style,
+                    );
+                }
+                if !is_hangar {
+                    if acfg.show_sector
+                        && let Some(sec) = &sector
+                    {
+                        styled_label(
+                            ui,
+                            sec,
+                            font_for_choice(FontChoice::Accent, 11.0),
+                            style.label_color32(),
+                            style,
+                        );
+                    }
+                    if acfg.show_alerts {
+                        if ally.lws {
+                            styled_label(
+                                ui,
+                                "LWS",
+                                font_for_choice(FontChoice::Accent, 11.0),
+                                with_alpha(COLOR_DANGER, style.master_alpha),
+                                style,
+                            );
+                        }
+                        if ally.burns {
+                            styled_label(
+                                ui,
+                                "FIRE",
+                                font_for_choice(FontChoice::Accent, 11.0),
+                                with_alpha(COLOR_DANGER, style.master_alpha),
+                                style,
+                            );
+                        } else if ally.is_repairing {
+                            let lbl = ally
+                                .repair_time_sec
+                                .filter(|&s| s > 0)
+                                .map_or_else(|| "REP".to_owned(), |s| format!("REP {s}s"));
+                            styled_label(
+                                ui,
+                                &lbl,
+                                font_for_choice(FontChoice::Accent, 11.0),
+                                with_alpha(COLOR_WARN, style.master_alpha),
+                                style,
+                            );
+                        }
+                        if ally.ircm {
+                            styled_label(
+                                ui,
+                                "IRCM",
+                                font_for_choice(FontChoice::Accent, 10.5),
+                                style.accent_color32(),
+                                style,
+                            );
+                        }
+                    }
+                    if acfg.show_damaged_modules {
+                        for dmg in ally.damaged_modules.iter().take(2) {
+                            styled_label(
+                                ui,
+                                dmg,
+                                font_for_choice(FontChoice::Accent, 10.5),
+                                with_alpha(COLOR_WARN, style.master_alpha),
+                                style,
+                            );
+                        }
+                    }
+                    if acfg.show_crew
+                        && let (Some(c), Some(t)) = (ally.crew_current, ally.crew_total)
+                        && c < t
+                    {
+                        let col = if c <= 1 { COLOR_DANGER } else { COLOR_WARN };
+                        styled_label(
+                            ui,
+                            &format!("{c}/{t}"),
+                            font_for_choice(FontChoice::Accent, 11.5),
+                            with_alpha(col, style.master_alpha),
+                            style,
+                        );
+                    }
+                    if acfg.show_ammo
+                        && let Some(ammo) = ally.first_stage_ammo
+                        && ammo <= 3
+                        && ally.alive
+                    {
+                        let col = if ammo == 0 { COLOR_DANGER } else { COLOR_WARN };
+                        styled_label(
+                            ui,
+                            &format!("R{ammo}"),
+                            font_for_choice(FontChoice::Accent, 10.5),
+                            with_alpha(col, style.master_alpha),
+                            style,
+                        );
+                    }
+                    if acfg.show_altitude
+                        && let Some(alt) = ally.altitude_m
+                    {
+                        styled_label(
+                            ui,
+                            &format!("{alt:.0}m"),
+                            style.label_font(),
+                            style.text_color32(),
+                            style,
+                        );
+                    }
+                    if acfg.show_speed {
+                        if matches!(cls, VehicleClass::Fighter | VehicleClass::Helicopter)
+                            && let Some(ias) = ally.ias_kmh
+                            && ias >= 10.0
+                        {
+                            styled_label(
+                                ui,
+                                &format!("{ias:.0}k"),
+                                style.label_font(),
+                                style.unit_color32(),
+                                style,
+                            );
+                        } else if let Some(spd) = ally.ground_speed_kmh
+                            && spd >= 8.0
+                        {
+                            styled_label(
+                                ui,
+                                &format!("{spd:.0}k"),
+                                style.label_font(),
+                                style.unit_color32(),
+                                style,
+                            );
+                        }
+                    }
+                    if acfg.show_fuel
+                        && let Some(fuel) = ally.fuel_pct
+                    {
+                        let col = if fuel <= 15 { COLOR_WARN } else { COLOR_MUTED };
+                        styled_label(
+                            ui,
+                            &format!("{fuel}%"),
+                            style.label_font(),
+                            with_alpha(col, style.master_alpha),
+                            style,
+                        );
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn paint_atomic_toast_strip(
+    ui: &mut egui::Ui,
+    accent: Color32,
+    ttl_frac: Option<f32>,
+    style: &ResolvedStyle,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    let resp = egui::Frame::new()
+        .fill(with_alpha(
+            Color32::from_rgb(16, 22, 29),
+            0.42 * style.master_alpha * style.bg_opacity,
+        ))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width().max(210.0));
+            body(ui);
+        });
+    let r = resp.response.rect;
+    let p = ui.painter();
+    p.rect_filled(
+        Rect::from_min_max(r.min, Pos2::new(r.max.x, r.min.y + 1.5)),
+        CornerRadius::ZERO,
+        accent,
+    );
+    if let Some(frac) = ttl_frac {
+        let w = r.width() * frac.clamp(0.0, 1.0);
+        if w > 1.0 {
+            p.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(r.min.x, r.max.y - 1.5),
+                    Pos2::new(r.min.x + w, r.max.y),
+                ),
+                CornerRadius::ZERO,
+                with_alpha(accent, 0.78),
+            );
+        }
+    }
+}
+
+fn render_atomic_hangar_checklist(
+    ui: &mut egui::Ui,
+    show_issues: bool,
+    show_air_roles: bool,
+    style: &ResolvedStyle,
+    snap: &AppSnapshot,
+    studio_mode: bool,
+) {
+    let val_font = style.font();
+    let lbl_font = style.label_font();
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        if let Some(cl) = &snap.hangar_checklist {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                styled_label(
+                    ui,
+                    "Hangar Readiness",
+                    val_font.clone(),
+                    style.text_color32(),
+                    style,
+                );
+                let (b, c) = if cl.ready {
+                    ("Ready", COLOR_OK)
+                } else {
+                    ("Check Lineup", COLOR_DANGER)
+                };
+                styled_label(
+                    ui,
+                    b,
+                    val_font.clone(),
+                    with_alpha(c, style.master_alpha),
+                    style,
+                );
+                if let Some(br) = cl.max_br {
+                    styled_label(
+                        ui,
+                        &format!("BR {br:.1}"),
+                        lbl_font.clone(),
+                        with_alpha(COLOR_GOLD, style.master_alpha),
+                        style,
+                    );
+                }
+            });
+            if show_issues {
+                if cl.issues.is_empty() {
+                    styled_label(
+                        ui,
+                        "All slotted vehicles pass Gate A checks.",
+                        lbl_font.clone(),
+                        with_alpha(COLOR_OK, style.master_alpha),
+                        style,
+                    );
+                } else {
+                    for issue in cl.issues.iter().take(4) {
+                        styled_label(
+                            ui,
+                            &format!("• {}", issue.message),
+                            lbl_font.clone(),
+                            with_alpha(severity_color(issue.severity), style.master_alpha),
+                            style,
+                        );
+                    }
+                }
+            }
+            if show_air_roles && !cl.air_loadout_roles.is_empty() {
+                let air_str = cl
+                    .air_loadout_roles
+                    .iter()
+                    .take(4)
+                    .map(|r| format!("{} ({})", r.vehicle_id, r.badge))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                styled_label(
+                    ui,
+                    &format!("Air: {air_str}"),
+                    lbl_font,
+                    style.accent_color32(),
+                    style,
+                );
+            }
+        } else if studio_mode {
+            styled_label(
+                ui,
+                "Hangar Readiness · Ready · BR 12.7",
+                val_font,
+                with_alpha(COLOR_OK, style.master_alpha),
+                style,
+            );
+            styled_label(
+                ui,
+                "Air: Su-30SM (CAS), F-15E (CAP)",
+                lbl_font,
+                style.accent_color32(),
+                style,
+            );
+        }
+    });
+}
+
+fn render_atomic_hangar_queue(
+    ui: &mut egui::Ui,
+    show_queue: bool,
+    show_online: bool,
+    style: &ResolvedStyle,
+    snap: &AppSnapshot,
+    studio_mode: bool,
+) {
+    let lbl_font = style.label_font();
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        if let Some(cl) = &snap.hangar_checklist {
+            if show_queue
+                && let Some(qd) = &cl.queue_density
+                && let Some(n) = qd.sre_queued
+            {
+                let cluster = qd
+                    .cluster
+                    .as_deref()
+                    .map_or_else(String::new, |c| format!(" ({c})"));
+                styled_label(
+                    ui,
+                    &format!("SRE Queue: {n} queued{cluster}"),
+                    lbl_font.clone(),
+                    style.text_color32(),
+                    style,
+                );
+            }
+            if show_online && !cl.clanmates_online.is_empty() {
+                let names: Vec<&str> = cl
+                    .clanmates_online
+                    .iter()
+                    .take(6)
+                    .map(|m| m.nick.as_str())
+                    .collect();
+                styled_label(
+                    ui,
+                    &format!(
+                        "Online ({}): {}",
+                        cl.clanmates_online.len(),
+                        names.join(", ")
+                    ),
+                    lbl_font,
+                    style.label_color32(),
+                    style,
+                );
+            }
+        } else if studio_mode {
+            styled_label(
+                ui,
+                "SRE Queue: 14 queued (EU/CIS)",
+                lbl_font.clone(),
+                style.text_color32(),
+                style,
+            );
+            styled_label(
+                ui,
+                "Online (4): Eternal man, Horvate, Venukbr",
+                lbl_font,
+                style.label_color32(),
+                style,
+            );
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+fn render_atomic_setup_table(
+    ui: &mut egui::Ui,
+    show_win_metrics: bool,
+    show_reslot_hints: bool,
+    show_playbook: bool,
+    style: &ResolvedStyle,
+    snap: &AppSnapshot,
+    interactive: bool,
+    studio_mode: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    let val_font = style.font();
+    let lbl_font = style.label_font();
+    let Some(hints) = &snap.setup_hints else {
+        if studio_mode {
+            ui.vertical(|ui| {
+                styled_label(
+                    ui,
+                    "Pre-Battle Setup · PSR MAX · WR 68.4% (+14.2 PSR)",
+                    val_font,
+                    with_alpha(COLOR_GOLD, style.master_alpha),
+                    style,
+                );
+                styled_label(
+                    ui,
+                    "CAP  Eternal man — Su-30SM",
+                    lbl_font.clone(),
+                    style.text_color32(),
+                    style,
+                );
+                styled_label(
+                    ui,
+                    "MBT  Horvate — T-90M",
+                    lbl_font,
+                    style.label_color32(),
+                    style,
+                );
+            });
+        }
+        return;
+    };
+
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.5;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            styled_label(
+                ui,
+                &format!("Setup · {}", hints.mode),
+                val_font.clone(),
+                style.text_color32(),
+                style,
+            );
+            if show_win_metrics {
+                if let Some(wr) = hints.expected_win_prob {
+                    styled_label(
+                        ui,
+                        &format!("{:.1}%", wr * 100.0),
+                        val_font.clone(),
+                        with_alpha(COLOR_OK, style.master_alpha),
+                        style,
+                    );
+                }
+                if let Some(dp) = hints.expected_clan_psr_delta {
+                    styled_label(
+                        ui,
+                        &format!("{dp:+.1} PSR"),
+                        lbl_font.clone(),
+                        with_alpha(COLOR_GOLD, style.master_alpha),
+                        style,
+                    );
+                }
+            }
+        });
+        let own_uid = snap.effective_wt_user_id();
+        let mut own_seat = None;
+        for seat in hints.seats.iter().take(8) {
+            let is_self = own_uid.is_some() && seat.wt_user_id.as_deref() == own_uid;
+            if is_self {
+                own_seat = Some(seat);
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let rcol = if seat.is_reserve {
+                    COLOR_WARN
+                } else {
+                    COLOR_ACCENT
+                };
+                styled_cell(
+                    ui,
+                    40.0,
+                    15.0,
+                    &seat.role.to_ascii_uppercase(),
+                    font_for_choice(FontChoice::Accent, 11.0),
+                    with_alpha(rcol, style.master_alpha),
+                    style,
+                );
+                let ncol = if is_self { COLOR_GOLD } else { COLOR_TEXT };
+                styled_cell(
+                    ui,
+                    108.0,
+                    15.0,
+                    &seat.nick,
+                    lbl_font.clone(),
+                    with_alpha(ncol, style.master_alpha),
+                    style,
+                );
+                styled_label(
+                    ui,
+                    &seat.vehicle_name,
+                    val_font.clone(),
+                    if is_self {
+                        with_alpha(COLOR_GOLD, style.master_alpha)
+                    } else {
+                        style.text_color32()
+                    },
+                    style,
+                );
+            });
+        }
+        if show_reslot_hints {
+            for h in hints.reslot_hints.iter().take(2) {
+                styled_label(
+                    ui,
+                    &format!("0-SL {}: {} ({})", h.nick, h.backup_vehicle, h.reason),
+                    lbl_font.clone(),
+                    with_alpha(COLOR_WARN, style.master_alpha),
+                    style,
+                );
+            }
+        }
+        if show_playbook {
+            if let Some(gb) = &hints.playbook_gate_b {
+                styled_label(
+                    ui,
+                    &format!("Gate B: {gb}"),
+                    lbl_font.clone(),
+                    style.unit_color32(),
+                    style,
+                );
+            }
+            if let Some(gc) = &hints.playbook_gate_c {
+                styled_label(
+                    ui,
+                    &format!("Gate C: {gc}"),
+                    lbl_font,
+                    style.unit_color32(),
+                    style,
+                );
+            }
+        }
+        if interactive
+            && let Some(dec_id) = &hints.decision_id
+            && let Some(me) = own_seat
+            && let Some(vid) = &me.vehicle_id
+        {
+            ui.horizontal(|ui| {
+                if wt_small_button(ui, "Confirm Loadout", WtButtonTone::PrimaryBlue).clicked() {
+                    actions.push(UiAction::ConfirmOwnLoadout {
+                        decision_id: dec_id.clone(),
+                        vehicle_id: vid.clone(),
+                        ground_rb_br: hints.max_br,
+                    });
+                }
+                if me.is_reserve
+                    && wt_small_button(ui, "Log Reserve Hold", WtButtonTone::Standard).clicked()
+                {
+                    actions.push(UiAction::LogOwnReserveHold {
+                        decision_id: dec_id.clone(),
+                        subrole: me.role.to_ascii_uppercase(),
+                        reason: "counter_wait".to_owned(),
+                    });
+                }
+            });
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_atomic_debrief(
+    ui: &mut egui::Ui,
+    max_highlights: u8,
+    style: &ResolvedStyle,
+    snap: &AppSnapshot,
+    interactive: bool,
+    studio_mode: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    let val_font = style.font();
+    let lbl_font = style.label_font();
+    let Some(deb) = &snap.post_battle_debrief else {
+        if studio_mode {
+            ui.vertical(|ui| {
+                styled_label(
+                    ui,
+                    "WIN vs [NASHI] · Seversk-13 (+18 PSR)",
+                    val_font,
+                    with_alpha(COLOR_GOLD, style.master_alpha),
+                    style,
+                );
+                styled_label(
+                    ui,
+                    "— Air superiority secured at 01:45",
+                    lbl_font,
+                    style.label_color32(),
+                    style,
+                );
+            });
+        }
+        return;
+    };
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        styled_label(
+            ui,
+            &deb.battle_summary,
+            val_font,
+            with_alpha(COLOR_GOLD, style.master_alpha),
+            style,
+        );
+        for line in deb
+            .highlights
+            .iter()
+            .take(usize::from(max_highlights.max(1)))
+        {
+            styled_label(
+                ui,
+                &format!("— {line}"),
+                lbl_font.clone(),
+                style.label_color32(),
+                style,
+            );
+        }
+        if interactive {
+            let lbl = deb.replay_timestamp_sec.map_or_else(
+                || "Open Replay".to_owned(),
+                |s| format!("Jump Replay ({})", format_duration_mmss(s)),
+            );
+            if wt_small_button(ui, &lbl, WtButtonTone::PrimaryBlue).clicked() {
+                actions.push(UiAction::JumpReplay {
+                    session_id: deb.session_id.clone(),
+                    timestamp_sec: deb.replay_timestamp_sec,
+                });
+            }
+        }
+    });
+}
+
+// ===========================================================================
+// Small Pure Formatting & Projection Helpers
+// ===========================================================================
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn is_active_ttl(expires_at_ms: u64, now_ms: u64) -> bool {
+    expires_at_ms == 0 || now_ms == 0 || expires_at_ms > now_ms
+}
+
+fn ping_visible_now(at_ms: u64, now_ms: u64) -> bool {
+    if at_ms == 0 || now_ms == 0 {
+        return true;
+    }
+    now_ms.saturating_sub(at_ms) < OVERLAY_PING_TTL_MS
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn ttl_fraction(created_ms: u64, expires_ms: u64, now_ms: u64) -> Option<f32> {
+    if now_ms == 0 || expires_ms == 0 || expires_ms <= now_ms {
+        return None;
+    }
+    let rem = expires_ms.saturating_sub(now_ms) as f32;
+    let total = if created_ms > 0 && expires_ms > created_ms {
+        (expires_ms - created_ms) as f32
+    } else {
+        FALLBACK_TTL_WINDOW_MS as f32
+    };
+    Some((rem / total.max(1.0)).clamp(0.0, 1.0))
+}
+
+fn own_grid_sector(snap: &AppSnapshot) -> Option<String> {
+    let pos = snap.telemetry.map_pos?;
+    let proj = active_projection(snap, MapViewZoom::BattleArea)?;
+    proj.grid_cell_for_map_pos(pos)
+}
+
+fn ally_grid_sector(snap: &AppSnapshot, map_pos: Option<NormalizedMapPos>) -> Option<String> {
+    let pos = map_pos?;
+    let proj = active_projection(snap, MapViewZoom::BattleArea)?;
+    proj.grid_cell_for_map_pos(pos)
+}
+
+fn format_compass(deg: f32) -> String {
+    let norm = deg.rem_euclid(360.0);
+    let cardinal = match norm {
+        d if !(22.5..337.5).contains(&d) => "N",
+        d if d < 67.5 => "NE",
+        d if d < 112.5 => "E",
+        d if d < 157.5 => "SE",
+        d if d < 202.5 => "S",
+        d if d < 247.5 => "SW",
+        d if d < 292.5 => "W",
+        _ => "NW",
+    };
+    format!("{norm:03.0}° {cardinal}")
+}
+
+fn prettify_vehicle_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.contains('_') {
+        return trimmed.to_owned();
+    }
+    let without_nation = [
+        "ussr_", "germ_", "usa_", "us_", "uk_", "jp_", "cn_", "it_", "fr_", "sw_", "il_",
+    ]
+    .iter()
+    .find_map(|p| trimmed.strip_prefix(p))
+    .unwrap_or(trimmed);
+    let tokens: Vec<&str> = without_nation
+        .split('_')
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return trimmed.to_owned();
+    }
+    let mut out = String::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        let prev = idx.checked_sub(1).and_then(|p| tokens.get(p)).copied();
+        let has_digit = tok.chars().any(|c| c.is_ascii_digit());
+        if idx > 0 {
+            let hyphen = (tok.len() == 1 && tok.chars().all(|c| c.is_ascii_alphabetic()))
+                || prev.is_some_and(|p| {
+                    p.len() <= 2 && p.chars().all(|c| c.is_ascii_alphabetic()) && has_digit
+                });
+            out.push(if hyphen { '-' } else { ' ' });
+        }
+        if has_digit || tok.len() <= 4 {
+            out.push_str(&tok.to_ascii_uppercase());
+        } else {
+            let mut ch = tok.chars();
+            if let Some(first) = ch.next() {
+                out.push(first.to_ascii_uppercase());
+                out.push_str(ch.as_str());
+            }
+        }
+    }
+    out
+}
+
+fn format_enemy_squadron_title(sq: &EnemySquadronInfo, wt_fonts_loaded: bool) -> String {
+    let place = sq.place.map_or_else(String::new, |p| format!(" #{p}"));
+    if wt_fonts_loaded
+        && let Some(raw) = sq.raw_tag.as_deref().map(str::trim)
+        && !raw.is_empty()
+    {
+        return format!("{raw}{place}");
+    }
+    format!("[{}]{place}", sq.tag)
+}
+
+fn enemy_opening_marker_index(view: &OverlayScoutView, row: u8, nick: &str) -> Option<u8> {
+    for pos in &view.positions_summary {
+        for m in &pos.player_markers {
+            if m.row == row || (!nick.is_empty() && m.nick.eq_ignore_ascii_case(nick)) {
+                return Some(m.row.saturating_add(1));
+            }
+        }
+    }
+    None
+}
+
+fn infer_ally_class(vehicle_type: &str) -> VehicleClass {
+    match vehicle_type.trim().to_ascii_lowercase().as_str() {
+        "air" | "fighter" | "bomber" | "attacker" => VehicleClass::Fighter,
+        "heli" | "helicopter" => VehicleClass::Helicopter,
+        "spaa" | "aa" | "sam" => VehicleClass::Spaa,
+        "drone" | "uav" => VehicleClass::Drone,
+        "tank" | "ground" => VehicleClass::Tank,
+        _ => VehicleClass::Unknown,
+    }
+}
+
+fn is_ally_self(snap: &AppSnapshot, ally: &AllyStatus) -> bool {
+    if let Some(own_uid) = snap.effective_wt_user_id()
+        && ally.wt_user_id.as_deref() == Some(own_uid)
+    {
+        return true;
+    }
+    let own_display = snap.member.as_ref().map(|m| m.display_name.as_str());
+    let own_wt_nick = snap
+        .member
+        .as_ref()
+        .and_then(|m| m.wt_account.as_ref())
+        .map(|a| a.nick.as_str())
+        .or_else(|| {
+            snap.local_wt_identity
+                .as_ref()
+                .and_then(|id| id.nick.as_deref())
+        });
+    own_display.is_some_and(|n| n.eq_ignore_ascii_case(&ally.display_name))
+        || own_wt_nick.is_some_and(|n| n.eq_ignore_ascii_case(&ally.display_name))
+}
+
+fn truncate(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_owned()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotated_2d_linear_gradient_mesh_preserves_premultiplied_srgb_invariant() {
+        let rect = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(200.0, 60.0));
+        let stops = vec![
+            (0.0, RgbaColor::rgba(255, 220, 120, 180)),
+            (0.5, RgbaColor::rgba(40, 160, 255, 90)),
+            (1.0, RgbaColor::rgba(236, 92, 84, 240)),
+        ];
+        for angle in [0.0_f32, 35.0, 90.0, 135.0, 225.0] {
+            for alpha in [0.0_f32, 0.25, 0.6, 1.0] {
+                let shape = build_linear_gradient_shape(rect, angle, &stops, alpha);
+                if let egui::Shape::Mesh(mesh) = shape {
+                    assert_ne!(mesh.vertices.len(), 0);
+                    assert_ne!(mesh.indices.len(), 0);
+                    for v in &mesh.vertices {
+                        let [r, g, b, a] = v.color.to_array();
+                        assert!(
+                            r <= a && g <= a && b <= a,
+                            "mesh vertex violated premul sRGB at angle={angle}, alpha={alpha}: ({r},{g},{b},{a})"
+                        );
+                    }
+                } else {
+                    panic!("expected Mesh shape for multi-stop linear gradient");
+                }
+            }
+        }
+    }
+}

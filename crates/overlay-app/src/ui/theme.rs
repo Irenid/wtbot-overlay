@@ -52,6 +52,7 @@ pub(crate) const BG_CHIP_ACTIVE: Color32 = Color32::from_rgb(36, 39, 44); // #24
 /// Subtle danger hover wash (Quit / Logout).
 pub(crate) const BG_DANGER_HOVER_SOFT: Color32 = rgba_const(207, 76, 66, 36);
 /// Floating HUD Layout Editor bottom toolbar surface.
+#[allow(dead_code)]
 pub(crate) const BG_LAYOUT_DOCK: Color32 = Color32::from_rgb(17, 19, 21); // #111315
 
 /// Primary floating card surface (`HSTV-L` Stat Card glass base).
@@ -234,6 +235,7 @@ pub(crate) fn panel_fill(opacity: f32) -> Color32 {
 /// Whisper-subtle translucent glass wash behind live battle tables (`Enemy Intel` / `Squadron`):
 /// scales linearly from `0%` (pure floating text) to `36%` max so panels blend seamlessly into
 /// the battlefield without heavy dark rectangles.
+#[allow(dead_code)]
 pub(crate) fn battle_scrim_fill(opacity: f32) -> Color32 {
     let o = opacity.clamp(0.0, 0.95);
     if o <= 0.04 {

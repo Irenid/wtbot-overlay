@@ -216,6 +216,7 @@ pub(crate) fn render_tactical_toast_contents(
 }
 
 /// Renders the floating tactical toast stack in transparent overlay mode.
+#[allow(dead_code)]
 pub(crate) fn render_tactical_toasts(
     ctx: &egui::Context,
     snap: &AppSnapshot,

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 
+use crate::hud_schema::{HudWorkspace, HudWorkspaceStore};
 use crate::wt8111::HudVehiclePreset;
 
 /// Default War Thunder official local HTTP telemetry endpoint.
@@ -621,23 +622,35 @@ impl ClientConfig {
 
 /// Shared live configuration holder so UI, coordinator, `8111` poller, and sync
 /// loop stay synchronized without overwriting session tokens across copies.
+/// Also holds the shared `HudWorkspaceStore` (`hud_layout.json`) so all OS renderer hosts
+/// access the atomic HUD workspace without signature churn.
 #[derive(Debug)]
 pub struct ConfigStore {
     inner: ArcSwap<ClientConfig>,
+    hud_workspace: Arc<HudWorkspaceStore>,
     write_lock: Mutex<()>,
 }
 
 impl ConfigStore {
-    pub fn new(mut initial: ClientConfig) -> Self {
+    pub fn new(initial: ClientConfig) -> Self {
+        Self::new_with_hud_workspace(initial, HudWorkspace::default())
+    }
+
+    pub fn new_with_hud_workspace(mut initial: ClientConfig, workspace: HudWorkspace) -> Self {
         initial.clamp();
         Self {
             inner: ArcSwap::from_pointee(initial),
+            hud_workspace: Arc::new(HudWorkspaceStore::new(workspace)),
             write_lock: Mutex::new(()),
         }
     }
 
     pub fn load(&self) -> Arc<ClientConfig> {
         self.inner.load_full()
+    }
+
+    pub const fn hud_workspace(&self) -> &Arc<HudWorkspaceStore> {
+        &self.hud_workspace
     }
 
     pub fn update(&self, mutate: impl FnOnce(&mut ClientConfig)) -> Arc<ClientConfig> {

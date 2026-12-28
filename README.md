@@ -18,20 +18,34 @@ RAM, <1% CPU):
 
 ## Key Features
 
+- **Atomic HUD Studio Constructor (`Alt+O -> HUD Studio`):** splits the entire
+  gameplay HUD into 36 atomic widgets and hierarchical `Group` containers
+  (`Free` / `Vertical` / `Horizontal` / `Grid`) with magnetic edge/center/gap
+  snapping, 9-point screen anchoring, per-element & cascading per-group
+  styling (text color, 4/8-way outline, drop shadow, solid or 2D rotated
+  linear-gradient background, per-element/group opacity), and a compiled
+  formula + cross-field/cross-widget (`@id`) multi-stop color gradient engine
+  (`Oklab` / `LinearRgb` / `Hsv` / `Step`), saved in `hud_layout.json` with
+  per-vehicle profile auto-switching.
 - **Tabbed Control Center (`Alt+O`):** organized into 5 clean tabs
-  (`Overview`, `HUD & Layout`, `Battle & Audio`, `Display & Startup`,
-  `Updates`), plus a 3-tab `--windowed` 2nd-monitor workspace (`Battle`,
-  `Hangar & Setup`, `Telemetry & Feed`).
-- **Automatic War Thunder monitor anchoring:** strictly identifies real War
-  Thunder windows (rejecting browsers, Discord, Steam, and launchers) and
-  dynamically anchors the overlay onto War Thunder's active monitor/viewport
-  across Windows, Linux X11, and Linux Wayland (Hyprland, Sway, Niri, KDE),
-  plus a live display picker in Settings.
-- **Auto-launch with War Thunder (`--watch-game`):** optional zero-GPU
-  background watcher (Windows `HKCU\...\Run`, Linux `systemd --user` + XDG
-  autostart) that detects **all** War Thunder clients (Steam, Gaijin Launcher,
-  Proton, Gamescope, Wine/Lutris, Flatpak, direct `aces`/`aces.exe`) and
-  launches the overlay automatically when the game starts.
+  (`General`, `HUD & Layout`, `Battle & Audio`, `Display`, `Updates`), plus a
+  3-tab `--windowed` 2nd-monitor workspace (`Battle`, `Hangar & Setup`,
+  `Telemetry & Feed`).
+- **Automatic War Thunder monitor anchoring & Wayland fractional scaling:**
+  strictly identifies real War Thunder windows (rejecting browsers, Discord,
+  Steam, and launchers), supports `wp_fractional_scale_v1` + `wp_viewporter`
+  for crisp 1:1 native rendering on fractional-scaled monitors (e.g. `1.25x`
+  Hyprland/KDE), and dynamically anchors the overlay onto War Thunder's active
+  monitor/viewport across Windows, Linux X11, and Linux Wayland (Hyprland,
+  Sway, Niri, KDE), plus a live display picker in Settings.
+- **Auto-launch with War Thunder (`--watch-game`), System Tray & CLI controls:**
+  optional zero-GPU background watcher (Windows `HKCU\...\Run`, Linux
+  `systemd --user` + XDG autostart) that detects **all** War Thunder clients
+  (Steam, Gaijin Launcher, Proton, Gamescope, Wine/Lutris, Flatpak, direct
+  `aces`/`aces.exe`), launches and auto-closes cleanly with the game, exposes
+  a zero-GTK Linux system tray (`StatusNotifierItem`), supports global
+  `Alt+Shift+Q` quit, and offers `--settings`, `--toggle`, `--quit`, and
+  `--quit-all` CLI flags.
 - **Signed automatic updates:** checks GitHub Releases on startup and
   periodically (default every 15 minutes), verifies Ed25519 + SHA-256,
   never restarts mid-battle, and automatically relaunches into the new version.

@@ -27,7 +27,8 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_F9, VK_H, VK_LWIN, VK_MENU, VK_O, VK_RWIN, VK_TAB,
+    GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_F9, VK_H, VK_LWIN, VK_MENU, VK_O, VK_Q, VK_RWIN,
+    VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetClassNameW, GetClientRect, GetForegroundWindow, GetWindowLongPtrW,
@@ -422,6 +423,7 @@ pub(crate) fn spawn_win32_input_watcher(
     std::thread::spawn(move || {
         let mut prev_alt_o = false;
         let mut prev_alt_h = false;
+        let mut prev_alt_shift_q = false;
         let mut prev_f9 = false;
         let mut prev_esc = false;
         let mut held_since: Option<Instant> = None;
@@ -429,6 +431,7 @@ pub(crate) fn spawn_win32_input_watcher(
 
         while !exit_flag.load(Ordering::Acquire) {
             let alt = is_vk_down(VK_MENU.0);
+            let shift = is_vk_down(VK_SHIFT.0);
             let ctrl = is_vk_down(VK_CONTROL.0);
             let win_key = is_vk_down(VK_LWIN.0) || is_vk_down(VK_RWIN.0);
 
@@ -455,6 +458,12 @@ pub(crate) fn spawn_win32_input_watcher(
                     on_repaint();
                 }
                 prev_alt_h = alt_h;
+
+                let alt_shift_q = alt && shift && !ctrl && is_vk_down(VK_Q.0);
+                if alt_shift_q && !prev_alt_shift_q {
+                    let _ = action_tx.try_send(UiAction::ExitOverlay);
+                }
+                prev_alt_shift_q = alt_shift_q;
 
                 let esc = is_vk_down(VK_ESCAPE.0);
                 if esc && !prev_esc && store.load().edit_mode {

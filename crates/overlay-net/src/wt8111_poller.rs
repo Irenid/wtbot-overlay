@@ -338,6 +338,10 @@ struct KinematicsTracker {
     prev_speed_kmh: Option<f32>,
     prev_speed_at: Option<Instant>,
     ema_es_ms: Option<f32>,
+    ema_accel_ms2: Option<f32>,
+    prev_compass_deg: Option<f32>,
+    prev_compass_at: Option<Instant>,
+    ema_turn_rate_deg_s: Option<f32>,
     prev_fuel_kg: Option<f32>,
     prev_fuel_at: Option<Instant>,
     ema_burn_kg_per_sec: Option<f32>,
@@ -354,11 +358,19 @@ impl KinematicsTracker {
             self.vehicle_name.clone_from(&t.vehicle_name);
         }
 
-        let speed = t.tas_kmh.or(t.ias_kmh);
+        let speed = t.tas_kmh.or(t.ias_kmh).or(t.ground_speed_kmh);
         match (self.prev_speed_kmh, self.prev_speed_at, speed) {
             (Some(prev_spd), Some(prev_at), Some(curr_spd)) => {
                 let dt = now.duration_since(prev_at).as_secs_f32();
                 if dt >= ES_SAMPLE_WINDOW_SEC {
+                    let raw_accel = ((curr_spd - prev_spd) / 3.6) / dt;
+                    if raw_accel.is_finite() {
+                        let clamped = raw_accel.clamp(-250.0, 250.0);
+                        self.ema_accel_ms2 = Some(match self.ema_accel_ms2 {
+                            Some(ema) => ema * (1.0 - ES_EMA_ALPHA) + clamped * ES_EMA_ALPHA,
+                            None => clamped,
+                        });
+                    }
                     if let Some(raw_es) = compute_specific_excess_power_ms(
                         t.climb_ms,
                         Some(prev_spd),
@@ -374,18 +386,50 @@ impl KinematicsTracker {
                     self.prev_speed_at = Some(now);
                 }
                 t.specific_excess_power_ms = self.ema_es_ms.or(t.climb_ms);
+                t.accel_ms2 = self.ema_accel_ms2;
             }
             (_, _, Some(curr_spd)) => {
                 self.prev_speed_kmh = Some(curr_spd);
                 self.prev_speed_at = Some(now);
                 t.specific_excess_power_ms = self.ema_es_ms.or(t.climb_ms);
+                t.accel_ms2 = self.ema_accel_ms2;
             }
             _ => {
                 self.prev_speed_kmh = None;
                 self.prev_speed_at = None;
                 self.ema_es_ms = None;
+                self.ema_accel_ms2 = None;
                 t.specific_excess_power_ms = t.climb_ms;
+                t.accel_ms2 = None;
             }
+        }
+
+        if let Some(hdg) = t.compass_deg.filter(|v| v.is_finite()) {
+            if let (Some(prev_hdg), Some(prev_at)) = (self.prev_compass_deg, self.prev_compass_at) {
+                let dt = now.duration_since(prev_at).as_secs_f32();
+                if dt >= ES_SAMPLE_WINDOW_SEC {
+                    let mut delta = (hdg - prev_hdg).rem_euclid(360.0);
+                    if delta > 180.0 {
+                        delta -= 360.0;
+                    }
+                    let rate = (delta / dt).clamp(-180.0, 180.0);
+                    self.ema_turn_rate_deg_s = Some(match self.ema_turn_rate_deg_s {
+                        Some(ema) => ema * (1.0 - ES_EMA_ALPHA) + rate * ES_EMA_ALPHA,
+                        None => rate,
+                    });
+                    self.prev_compass_deg = Some(hdg);
+                    self.prev_compass_at = Some(now);
+                }
+            } else {
+                self.prev_compass_deg = Some(hdg);
+                self.prev_compass_at = Some(now);
+            }
+            t.turn_rate_deg_s = self.ema_turn_rate_deg_s;
+        } else {
+            self.prev_compass_deg = None;
+            self.prev_compass_at = None;
+            self.ema_turn_rate_deg_s = None;
+            t.turn_rate_deg_s = None;
         }
 
         if let Some(fuel) = t.fuel_kg.filter(|v| v.is_finite() && *v > 0.0) {
@@ -413,12 +457,14 @@ impl KinematicsTracker {
                 self.prev_fuel_at = Some(now);
             }
             if let Some(rate) = self.ema_burn_kg_per_sec.filter(|r| *r > 0.0005) {
+                t.fuel_burn_kg_per_sec = Some(rate);
                 t.fuel_remaining_sec = Some((fuel / rate).clamp(0.0, 36_000.0));
             }
         } else {
             self.prev_fuel_kg = None;
             self.prev_fuel_at = None;
             self.ema_burn_kg_per_sec = None;
+            t.fuel_burn_kg_per_sec = None;
         }
     }
 }
@@ -929,6 +975,45 @@ fn stabilize_telemetry(
                 }
                 if parsed.aoa_deg.is_none() {
                     parsed.aoa_deg = prev.aoa_deg;
+                }
+                if parsed.aos_deg.is_none() {
+                    parsed.aos_deg = prev.aos_deg;
+                }
+                if parsed.roll_rate_deg_s.is_none() {
+                    parsed.roll_rate_deg_s = prev.roll_rate_deg_s;
+                }
+                if parsed.flaps_pct.is_none() {
+                    parsed.flaps_pct = prev.flaps_pct;
+                }
+                if parsed.gear_pct.is_none() {
+                    parsed.gear_pct = prev.gear_pct;
+                }
+                if parsed.airbrake_pct.is_none() {
+                    parsed.airbrake_pct = prev.airbrake_pct;
+                }
+                if parsed.power_hp.is_none() {
+                    parsed.power_hp = prev.power_hp;
+                }
+                if parsed.thrust_kgs.is_none() {
+                    parsed.thrust_kgs = prev.thrust_kgs;
+                }
+                if parsed.manifold_pressure_atm.is_none() {
+                    parsed.manifold_pressure_atm = prev.manifold_pressure_atm;
+                }
+                if parsed.prop_efficiency_pct.is_none() {
+                    parsed.prop_efficiency_pct = prev.prop_efficiency_pct;
+                }
+                if parsed.prop_pitch_deg.is_none() {
+                    parsed.prop_pitch_deg = prev.prop_pitch_deg;
+                }
+                if parsed.specific_energy_m.is_none() {
+                    parsed.specific_energy_m = prev.specific_energy_m;
+                }
+                if parsed.accel_ms2.is_none() {
+                    parsed.accel_ms2 = prev.accel_ms2;
+                }
+                if parsed.fuel_burn_kg_per_sec.is_none() {
+                    parsed.fuel_burn_kg_per_sec = prev.fuel_burn_kg_per_sec;
                 }
                 if parsed.throttle_pct.is_none() {
                     parsed.throttle_pct = prev.throttle_pct;
