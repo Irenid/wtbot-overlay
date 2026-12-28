@@ -1,18 +1,19 @@
 //! Non-intrusive Gate B/C/D tactical callouts, recommendations, and commander pings styled
-//! after War Thunder 2.55–2.63 battle notifications (3px left severity rail + 2px bottom TTL bar).
+//! after War Thunder 2.63 battle alerts: whisper-light translucent strip (no outer frame box),
+//! `1.5px` top severity accent rule, and `1.5px` bottom TTL drain bar.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use egui::{Color32, CornerRadius, Pos2, Rect, Stroke};
+use egui::{Color32, CornerRadius, Pos2, Rect};
 use overlay_core::config::ClientConfig;
 use overlay_core::permissions::Capability;
 use overlay_core::state::AppSnapshot;
 
 use super::theme::{
-    BORDER_PANEL, COLOR_GOLD, COLOR_MUTED, COLOR_TEXT, panel_fill, panel_frame, rt_accent, rt_body,
-    rt_micro, severity_color, with_alpha,
+    COLOR_GOLD, COLOR_TEXT, COLOR_TEXT_BRIGHT, battle_toast_fill, font_accent, hud_frame,
+    rt_accent, rt_body, severity_color, with_alpha,
 };
-use super::wt_widgets::{paint_panel_chrome, wt_micro_tag};
+use super::wt_widgets::{paint_panel_chrome, wt_hud_label};
 
 /// How long a commander ping stays on the transparent HUD overlay before auto-hiding.
 const OVERLAY_PING_TTL_MS: u64 = 30_000;
@@ -54,52 +55,41 @@ fn ttl_fraction(created_ms: u64, expires_ms: u64, now_ms: u64) -> Option<f32> {
 fn render_wt_toast_card(
     ui: &mut egui::Ui,
     opacity: f32,
-    stripe_color: Color32,
+    accent_color: Color32,
     ttl_frac: Option<f32>,
     body: impl FnOnce(&mut egui::Ui),
 ) {
     let resp = egui::Frame::new()
-        .fill(panel_fill(opacity.max(0.74)))
-        .stroke(Stroke::new(1.0_f32, with_alpha(BORDER_PANEL, 0.85)))
-        .corner_radius(CornerRadius::same(1))
+        .fill(battle_toast_fill(opacity))
+        .corner_radius(CornerRadius::ZERO)
         .inner_margin(egui::Margin {
-            left: 10,
+            left: 8,
             right: 8,
-            top: 5,
-            bottom: 6,
+            top: 4,
+            bottom: 4,
         })
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width().min(280.0));
+            ui.set_min_width(ui.available_width());
             body(ui);
         });
 
     let rect = resp.response.rect;
     let painter = ui.painter();
-    // 3px high-contrast left severity stripe
     painter.rect_filled(
-        Rect::from_min_max(rect.min, Pos2::new(rect.min.x + 3.0, rect.max.y)),
-        0.0,
-        stripe_color,
+        Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.min.y + 1.5)),
+        CornerRadius::ZERO,
+        accent_color,
     );
-    // Crisp 1px top highlight wash
-    painter.line_segment(
-        [
-            Pos2::new(rect.min.x + 3.0, rect.min.y + 0.5),
-            Pos2::new(rect.max.x - 1.0, rect.min.y + 0.5),
-        ],
-        Stroke::new(1.0_f32, with_alpha(stripe_color, 0.35)),
-    );
-    // Live 2px bottom TTL countdown bar
     if let Some(frac) = ttl_frac {
-        let bar_w = (rect.width() - 3.0) * frac;
+        let bar_w = rect.width() * frac;
         if bar_w > 1.0 {
             painter.rect_filled(
                 Rect::from_min_max(
-                    Pos2::new(rect.min.x + 3.0, rect.max.y - 2.0),
-                    Pos2::new(rect.min.x + 3.0 + bar_w, rect.max.y),
+                    Pos2::new(rect.min.x, rect.max.y - 1.5),
+                    Pos2::new(rect.min.x + bar_w, rect.max.y),
                 ),
-                0.0,
-                with_alpha(stripe_color, 0.85),
+                CornerRadius::ZERO,
+                with_alpha(accent_color, 0.78),
             );
         }
     }
@@ -139,10 +129,9 @@ pub(crate) fn render_tactical_toast_contents(
         render_wt_toast_card(ui, opacity, COLOR_GOLD, ttl, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
-                wt_micro_tag(ui, "CMD", COLOR_GOLD);
-                ui.label(rt_accent(&ping.actor_display_name, 11.5, COLOR_GOLD));
+                wt_hud_label(ui, &ping.actor_display_name, font_accent(12.5), COLOR_GOLD);
                 if let Some(sec) = &ping.sector {
-                    wt_micro_tag(ui, sec, COLOR_TEXT);
+                    wt_hud_label(ui, sec, font_accent(12.5), COLOR_TEXT_BRIGHT);
                 }
             });
             let note = ping
@@ -150,7 +139,7 @@ pub(crate) fn render_tactical_toast_contents(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .map_or_else(|| format!("{:?}", ping.action), str::to_owned);
-            ui.add(egui::Label::new(rt_body(note, 11.0, COLOR_TEXT)).wrap());
+            ui.add(egui::Label::new(rt_body(note, 12.0, COLOR_TEXT)).wrap());
         });
     }
 
@@ -168,9 +157,9 @@ pub(crate) fn render_tactical_toast_contents(
             let col = severity_color(callout.severity);
             let ttl = ttl_fraction(callout.created_at_ms, callout.expires_at_ms, now_ms);
             render_wt_toast_card(ui, opacity, col, ttl, |ui| {
-                ui.label(rt_accent(&callout.title, 11.5, col));
+                ui.label(rt_accent(&callout.title, 12.5, COLOR_TEXT_BRIGHT));
                 if !callout.detail.is_empty() {
-                    ui.add(egui::Label::new(rt_micro(&callout.detail, 10.5, COLOR_MUTED)).wrap());
+                    ui.add(egui::Label::new(rt_body(&callout.detail, 11.5, COLOR_TEXT)).wrap());
                 }
             });
         }
@@ -186,40 +175,40 @@ pub(crate) fn render_tactical_toast_contents(
             let col = severity_color(rec.severity);
             let ttl = ttl_fraction(0, rec.expires_at_ms, now_ms);
             render_wt_toast_card(ui, opacity, col, ttl, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    wt_micro_tag(ui, &format!("G{:?}", rec.gate), col);
-                    ui.label(rt_accent(&rec.title, 11.5, col));
-                });
+                ui.label(rt_accent(
+                    format!("Gate {:?} · {}", rec.gate, rec.title),
+                    12.5,
+                    COLOR_TEXT_BRIGHT,
+                ));
                 if !rec.detail.is_empty() {
-                    ui.add(egui::Label::new(rt_micro(&rec.detail, 10.5, COLOR_MUTED)).wrap());
+                    ui.add(egui::Label::new(rt_body(&rec.detail, 11.5, COLOR_TEXT)).wrap());
                 }
             });
         }
     }
 
     if let Some(rem_ms) = next_expiry_ms {
-        // Repaint smoothly while TTL bars drain (bounded at 250ms cadence to keep CPU/GPU negligible)
         let wait = rem_ms.clamp(100, 250);
         ui.ctx().request_repaint_after(Duration::from_millis(wait));
     }
 
     if !rendered_any && snap.edit_mode {
-        let resp = panel_frame(opacity).show(ui, |ui| {
-            ui.label(rt_accent("TACTICAL CALLOUTS", 11.5, COLOR_GOLD));
-            ui.label(rt_micro(
-                "Gate B/C/D alerts & commander sector pings appear here",
-                10.5,
-                COLOR_MUTED,
-            ));
+        let resp = hud_frame(opacity).show(ui, |ui| {
+            ui.set_min_width(252.0);
+            render_wt_toast_card(ui, opacity.max(0.55), COLOR_GOLD, Some(0.68), |ui| {
+                ui.label(rt_accent(
+                    "Gate C · Release SPAA reserve",
+                    12.0,
+                    COLOR_TEXT_BRIGHT,
+                ));
+                ui.label(rt_body(
+                    "Enemy F-15E AGM confirmed — sector NW",
+                    11.5,
+                    COLOR_TEXT,
+                ));
+            });
         });
-        paint_panel_chrome(
-            ui.painter(),
-            resp.response.rect,
-            Some(COLOR_GOLD),
-            true,
-            Some("CALLOUTS"),
-        );
+        paint_panel_chrome(ui.painter(), resp.response.rect, true, Some("Callouts"));
         return true;
     }
 
@@ -266,7 +255,7 @@ pub(crate) fn render_tactical_toasts(
 
     let has_active_cards = has_ping || has_advice;
     let area = area_builder.show(ctx, |ui| {
-        ui.set_max_width(340.0);
+        ui.set_max_width(330.0);
         let stack_resp = ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             render_tactical_toast_contents(ui, snap, config.overlay.opacity, false);
@@ -275,9 +264,8 @@ pub(crate) fn render_tactical_toasts(
             paint_panel_chrome(
                 ui.painter(),
                 stack_resp.response.rect.expand(2.0),
-                None,
                 true,
-                Some("CALLOUTS"),
+                Some("Callouts"),
             );
         }
     });

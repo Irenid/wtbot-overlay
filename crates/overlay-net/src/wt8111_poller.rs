@@ -10,11 +10,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use overlay_core::config::{ConfigStore, DisplayMode, OverlayBackend};
 use overlay_core::state::StateStore;
 use overlay_core::wt8111::{
-    LocalCaptureZone, LocalHudMessage, LocalMapInfo, LocalVehicleTelemetry, MatchDetector,
-    MatchTransition, ScoutLocalMapEvidence, build_local_map_evidence,
-    compute_specific_excess_power_ms, extract_capture_zones, extract_player_map_pos,
-    parse_hudmsg_json, parse_map_info_json, parse_map_objects_json, parse_mission_json,
-    parse_vehicle_telemetry_json,
+    LocalAirfield, LocalCaptureZone, LocalHudMessage, LocalMapInfo, LocalVehicleTelemetry,
+    MatchDetector, MatchTransition, ScoutLocalMapEvidence, build_local_map_evidence,
+    compute_specific_excess_power_ms, extract_airfields, extract_capture_zones,
+    extract_player_map_pos, parse_hudmsg_json, parse_map_info_json, parse_map_objects_json,
+    parse_mission_json, parse_vehicle_telemetry_json,
 };
 use reqwest::{Client, Url};
 use tokio::sync::mpsc;
@@ -459,7 +459,9 @@ pub async fn run_wt8111_poller(
     let mut slow_tick: u64 = 0;
     let mut cached_map_pos = None;
     let mut cached_objective: Option<String> = None;
+    let mut cached_map_info: Option<LocalMapInfo> = None;
     let mut cached_capture_zones: Vec<LocalCaptureZone> = Vec::new();
+    let mut cached_airfields: Vec<LocalAirfield> = Vec::new();
     let mut cached_local_map: Option<ScoutLocalMapEvidence> = None;
     let mut recent_hud_lines: Vec<String> = Vec::new();
     let mut invalid_telemetry_streak: u8 = 0;
@@ -510,8 +512,10 @@ pub async fn run_wt8111_poller(
                         sent_map_gen = None;
                         fetched_map_img_gen = None;
                         cached_objective = None;
+                        cached_map_info = None;
                         cached_local_map = None;
                         cached_capture_zones.clear();
+                        cached_airfields.clear();
                         recent_hud_lines.clear();
                         invalid_telemetry_streak = 0;
                         partial_telemetry_streak = 0;
@@ -529,8 +533,10 @@ pub async fn run_wt8111_poller(
                         sent_map_gen = None;
                         fetched_map_img_gen = None;
                         cached_objective = None;
+                        cached_map_info = None;
                         cached_local_map = None;
                         cached_capture_zones.clear();
+                        cached_airfields.clear();
                         recent_hud_lines.clear();
                         invalid_telemetry_streak = 0;
                         partial_telemetry_streak = 0;
@@ -549,8 +555,10 @@ pub async fn run_wt8111_poller(
                         fetched_map_img_gen = None;
                         cached_map_pos = None;
                         cached_objective = None;
+                        cached_map_info = None;
                         cached_local_map = None;
                         cached_capture_zones.clear();
+                        cached_airfields.clear();
                         recent_hud_lines.clear();
                         invalid_telemetry_streak = 0;
                         partial_telemetry_streak = 0;
@@ -563,6 +571,7 @@ pub async fn run_wt8111_poller(
                 }
 
                 if let Some(info) = map_info {
+                    cached_map_info = Some(info.clone());
                     if let Some(obj_raw) =
                         fetch_text(&http, &format!("{active_base}/map_obj.json")).await
                     {
@@ -572,6 +581,7 @@ pub async fn run_wt8111_poller(
                             degraded_hud_streak = 0;
                         }
                         cached_capture_zones = extract_capture_zones(&objects);
+                        cached_airfields = extract_airfields(&objects);
                         cached_map_pos = extract_player_map_pos(&objects);
                         if sent_map_gen != Some(info.map_generation)
                             && !objects.is_empty()
@@ -591,11 +601,12 @@ pub async fn run_wt8111_poller(
                         cached_objective =
                             parse_mission_json(&m_raw).and_then(|m| m.primary_objective);
                     }
-                    // Fetch local `/map.img` once per generation when windowed TacticalMiniMap is active.
+                    // Fetch local `/map.img` once per generation whenever TacticalMiniMap is active
+                    // (in either Windowed workspace or floating Overlay mode).
                     let cfg_now = config_store.load();
-                    let wants_map_img =
-                        matches!(cfg_now.overlay.display_mode, DisplayMode::Windowed)
-                            || matches!(cfg_now.overlay.backend, OverlayBackend::Windowed);
+                    let wants_map_img = cfg_now.squadron.show_minimap
+                        || matches!(cfg_now.overlay.display_mode, DisplayMode::Windowed)
+                        || matches!(cfg_now.overlay.backend, OverlayBackend::Windowed);
                     if wants_map_img && fetched_map_img_gen != Some(info.map_generation) {
                         fetched_map_img_gen = Some(info.map_generation);
                         let img_url = format!("{active_base}/map.img?gen={}", info.map_generation);
@@ -621,8 +632,10 @@ pub async fn run_wt8111_poller(
                     fetched_map_img_gen = None;
                     cached_map_pos = None;
                     cached_objective = None;
+                    cached_map_info = None;
                     cached_local_map = None;
                     cached_capture_zones.clear();
+                    cached_airfields.clear();
                     recent_hud_lines.clear();
                     invalid_telemetry_streak = 0;
                     partial_telemetry_streak = 0;
@@ -704,7 +717,9 @@ pub async fn run_wt8111_poller(
                 || prev.webui_hud_degraded != webui_hud_degraded
                 || !prev.in_battle
                 || prev.map_generation != detector.active_generation()
+                || prev.map_info != cached_map_info
                 || prev.local_map != cached_local_map
+                || prev.airfields != cached_airfields
                 || prev.capture_zones != cached_capture_zones
                 || prev.recent_hud_lines != recent_hud_lines
                 || prev.telemetry != telemetry
@@ -717,7 +732,9 @@ pub async fn run_wt8111_poller(
                     s.in_battle = true;
                     s.map_generation = detector.active_generation();
                     s.mission_objective.clone_from(&cached_objective);
+                    s.map_info.clone_from(&cached_map_info);
                     s.local_map.clone_from(&cached_local_map);
+                    s.airfields.clone_from(&cached_airfields);
                     s.capture_zones.clone_from(&cached_capture_zones);
                     s.recent_hud_lines.clone_from(&recent_hud_lines);
                     s.telemetry = telemetry;
@@ -732,7 +749,9 @@ pub async fn run_wt8111_poller(
                 || prev.webui_hud_degraded
                 || prev.in_battle
                 || !prev.capture_zones.is_empty()
+                || !prev.airfields.is_empty()
                 || !prev.recent_hud_lines.is_empty()
+                || prev.map_info.is_some()
                 || prev.local_map.is_some()
                 || prev.map_image_bytes.is_some()
                 || prev.telemetry.valid
@@ -744,7 +763,9 @@ pub async fn run_wt8111_poller(
                     s.in_battle = false;
                     s.map_generation = None;
                     s.mission_objective = None;
+                    s.map_info = None;
                     s.local_map = None;
+                    s.airfields.clear();
                     s.map_image_generation = None;
                     s.map_image_bytes = None;
                     s.capture_zones.clear();

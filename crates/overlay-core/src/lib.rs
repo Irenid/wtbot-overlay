@@ -11,4 +11,5 @@ pub mod config;
 pub mod permissions;
 pub mod protocol;
 pub mod state;
+pub mod tactical_map;
 pub mod wt8111;

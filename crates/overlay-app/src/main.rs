@@ -1757,6 +1757,15 @@ async fn run_coordinator(
                         }
                         on_repaint();
                     }
+                    UiAction::SaveConfigQuiet => {
+                        let current_cfg = config_store.load();
+                        if let Err(err) = current_cfg.save(&config_path) {
+                            store.update(|s| {
+                                s.status_banner = Some(format!("Save failed: {err}"));
+                            });
+                            on_repaint();
+                        }
+                    }
                     UiAction::CheckForUpdates => {
                         store.update(|s| {
                             s.status_banner = Some("Checking for updates...".to_owned());

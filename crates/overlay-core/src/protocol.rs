@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::GameLocale;
 use crate::permissions::Permissions;
+use crate::tactical_map::WorldRect;
 use crate::wt8111::{CaptureZoneSide, ScoutLocalMapEvidence};
 
 /// Major wire protocol version negotiated with `GET /api/overlay/v1/me`.
@@ -175,6 +176,9 @@ pub struct MeResponse {
 #[serde(rename_all = "camelCase")]
 pub struct EnemySquadronInfo {
     pub tag: String,
+    /// Optional raw War Thunder tag preserving `symbols_skyquake.ttf` clan decorators.
+    #[serde(default)]
+    pub raw_tag: Option<String>,
     pub rating: Option<u32>,
     pub place: Option<u32>,
 }
@@ -236,6 +240,39 @@ pub struct OpeningCircle {
     pub label: String,
 }
 
+/// Per-player predicted 90 s opening ground marker linked 1:1 with `Enemy Intel` rows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerOpeningMarker {
+    pub row: u8,
+    pub nick: String,
+    pub x: f32,
+    pub y: f32,
+    pub chance: f32,
+    pub label: String,
+}
+
+/// Historical air approach direction summary (e.g. `F`, `H`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AirApproachSummary {
+    pub cls: String,
+    pub expected_players: f32,
+    pub sector: String,
+    pub chance: f32,
+}
+
+/// Multi-horizon (60 s / 90 s / 120 s) historical opening forecast snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpeningHorizonSummary {
+    pub seconds: u32,
+    #[serde(default)]
+    pub circles: Vec<OpeningCircle>,
+    #[serde(default)]
+    pub air_approaches: Vec<AirApproachSummary>,
+}
+
 /// Opening position forecast summary (only sent with `view_positions`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -248,6 +285,90 @@ pub struct OpeningPositionSummary {
     pub circles: Vec<OpeningCircle>,
     #[serde(default)]
     pub map_size_meters: Option<u32>,
+    /// Explicit server `viewRect` used to normalize `circles` and `player_markers`.
+    #[serde(default)]
+    pub view: Option<WorldRect>,
+    /// Multi-horizon opening forecasts (`60s` / `90s` / `120s`).
+    #[serde(default)]
+    pub horizons: Vec<OpeningHorizonSummary>,
+    /// Per-player opening ground position markers (`#1..#8`).
+    #[serde(default)]
+    pub player_markers: Vec<PlayerOpeningMarker>,
+    /// Structured air approach forecasts (`F`/`H`).
+    #[serde(default)]
+    pub air_approaches: Vec<AirApproachSummary>,
+}
+
+/// Normalized tactical map shape (`circle` or `polygon`) in `[0..1]` battle-area `view` coords.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum TacticalMapShape {
+    Circle { x: f32, y: f32, r: f32 },
+    Polygon { points: Vec<[f32; 2]> },
+}
+
+/// Team-owned static tactical map shape (e.g. spawn detection zone from mission files).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TacticalDetectionZone {
+    pub side: String,
+    pub shape: TacticalMapShape,
+}
+
+/// Static mission capture zone geometry (normalized to `view`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TacticalZoneGeometry {
+    pub letter: String,
+    pub x: f32,
+    pub y: f32,
+    pub radius_norm: f32,
+}
+
+/// Static mission respawn base marker (normalized to `view`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TacticalSpawnGeometry {
+    pub side: String,
+    pub kind: String,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Static mission grid metadata matching War Thunder's tactical map builder.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TacticalGridMeta {
+    pub zero_x: f64,
+    pub zero_z: f64,
+    pub step: f64,
+    #[serde(default)]
+    pub show_cell_size: bool,
+}
+
+/// Server-supplied static mission tactical map geometry (spawn detection zones, battle area
+/// boundaries, capture radii, merged spawns, exact grid/view) — strictly static mission data.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayTacticalMapView {
+    pub mission: String,
+    pub level: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub own_team: Option<String>,
+    pub view: WorldRect,
+    pub grid: TacticalGridMeta,
+    #[serde(default)]
+    pub zones: Vec<TacticalZoneGeometry>,
+    #[serde(default)]
+    pub spawns: Vec<TacticalSpawnGeometry>,
+    #[serde(default)]
+    pub detection_zones: Vec<TacticalDetectionZone>,
+    #[serde(default)]
+    pub allowed_areas: Vec<TacticalMapShape>,
+    #[serde(default)]
+    pub kill_areas: Vec<TacticalMapShape>,
 }
 
 /// Squadron team class summary (respects the 4-aircraft cap).
@@ -284,6 +405,9 @@ pub struct OverlayScoutView {
     pub feed_matches: u32,
     #[serde(default)]
     pub wants_flags_refresh: bool,
+    /// Optional static mission tactical-map geometry (spawn detection rings, battle areas, exact grid).
+    #[serde(default)]
+    pub tactical_map: Option<OverlayTacticalMapView>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -1082,5 +1206,69 @@ mod tests {
         let adv = parsed.tactical_advice.expect("tactical_advice");
         assert_eq!(adv.gate, TacticalGate::C);
         assert_eq!(adv.callouts[0].severity, TacticalSeverity::Critical);
+    }
+
+    #[test]
+    fn deserializes_tactical_map_and_opening_markers_fields() {
+        let raw = r#"{
+            "revision": 3,
+            "brCap": 12.7,
+            "mapLevel": "Vietnam",
+            "enemySquadron": {"tag": "6WTF9", "rawTag": "=6WTF9=", "rating": 2100, "place": 4},
+            "players": [],
+            "unreadCount": 0,
+            "positionsSummary": [{
+                "side": "A",
+                "sectors": ["D5 (55%)"],
+                "circles": [],
+                "view": {"x0": -1000, "z0": -1000, "x1": 1000, "z1": 1000},
+                "horizons": [{
+                    "seconds": 60,
+                    "circles": [{"x": 0.5, "y": 0.4, "radiusNorm": 0.05, "probability": 0.62, "atLeastTwo": 0.25, "label": "E4"}],
+                    "airApproaches": [{"cls": "F", "expectedPlayers": 2.4, "sector": "NW", "chance": 0.70}]
+                }],
+                "playerMarkers": [{
+                    "row": 1,
+                    "nick": "Ace",
+                    "x": 0.52,
+                    "y": 0.44,
+                    "chance": 0.68,
+                    "label": "E4"
+                }],
+                "airApproaches": [{"cls": "F", "expectedPlayers": 2.4, "sector": "NW", "chance": 0.70}]
+            }],
+            "tacticalMap": {
+                "mission": "vietnam_hills_Dom",
+                "level": "avg_vietnam_hills",
+                "title": "Vietnam",
+                "ownTeam": "B",
+                "view": {"x0": -1000, "z0": -1000, "x1": 1000, "z1": 1000},
+                "grid": {"zeroX": -1000, "zeroZ": 1000, "step": 250, "showCellSize": true},
+                "zones": [{"letter": "A", "x": 0.4, "y": 0.3, "radiusNorm": 0.035}],
+                "spawns": [{"side": "friendly", "kind": "tank", "x": 0.85, "y": 0.52}],
+                "detectionZones": [
+                    {"side": "enemy", "shape": {"kind": "circle", "x": 0.15, "y": 0.52, "r": 0.10}},
+                    {"side": "friendly", "shape": {"kind": "polygon", "points": [[0.80, 0.46], [0.90, 0.46], [0.90, 0.58], [0.80, 0.58]]}}
+                ],
+                "allowedAreas": [],
+                "killAreas": []
+            }
+        }"#;
+        let view: OverlayScoutView = serde_json::from_str(raw).expect("parse v1.1 tacticalMap");
+        assert_eq!(
+            view.enemy_squadron
+                .as_ref()
+                .and_then(|s| s.raw_tag.as_deref()),
+            Some("=6WTF9=")
+        );
+        let pos = &view.positions_summary[0];
+        assert_eq!(pos.horizons.len(), 1);
+        assert_eq!(pos.horizons[0].seconds, 60);
+        assert_eq!(pos.player_markers.len(), 1);
+        assert_eq!(pos.player_markers[0].row, 1);
+        let tm = view.tactical_map.expect("tacticalMap");
+        assert_eq!(tm.mission, "vietnam_hills_Dom");
+        assert_eq!(tm.detection_zones.len(), 2);
+        assert!((tm.zones[0].radius_norm - 0.035).abs() < 1e-6);
     }
 }

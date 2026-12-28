@@ -1,4 +1,4 @@
-//! Always-clickable War Thunder flat Commander action bar for `windowed` mode & Edit Mode
+//! Always-clickable War Thunder 2.63 flat Commander action bar for `windowed` mode
 //! (`POST /commander/action`).
 
 use overlay_core::permissions::Capability;
@@ -7,7 +7,7 @@ use overlay_core::state::AppSnapshot;
 
 use super::edit_mode::UiAction;
 use super::theme::{COLOR_GOLD, COLOR_MUTED, rt_accent, rt_micro};
-use super::wt_widgets::{WtButtonTone, paint_status_diamond, wt_small_button};
+use super::wt_widgets::{WtButtonTone, wt_small_button, wt_text_input};
 
 /// Persistent input state for quick commander sector pings.
 #[derive(Default)]
@@ -32,10 +32,9 @@ impl CommanderBarState {
 
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            paint_status_diamond(ui, COLOR_GOLD);
-            ui.label(rt_accent("COMMANDER", 11.5, COLOR_GOLD));
-            if wt_small_button(ui, "Accept Plan", WtButtonTone::PrimaryGold).clicked() {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(rt_accent("Commander", 12.5, COLOR_GOLD));
+            if wt_small_button(ui, "Accept Plan", WtButtonTone::PrimaryBlue).clicked() {
                 actions.push(UiAction::CommanderAction {
                     action: CommanderActionKind::AcceptPlan,
                     sector: None,
@@ -56,17 +55,9 @@ impl CommanderBarState {
                     note: None,
                 });
             }
-            ui.add(
-                egui::TextEdit::singleline(&mut self.sector)
-                    .hint_text("Sector (D5)")
-                    .desired_width(78.0),
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.note)
-                    .hint_text("Callout note")
-                    .desired_width(142.0),
-            );
-            if wt_small_button(ui, "Ping", WtButtonTone::PrimaryGold).clicked() {
+            wt_text_input(ui, &mut self.sector, "Sector (D5)", 92.0);
+            wt_text_input(ui, &mut self.note, "Callout note", 156.0);
+            if wt_small_button(ui, "Ping", WtButtonTone::PrimaryBlue).clicked() {
                 let sector = self.sector.trim().to_owned();
                 let note = self.note.trim().to_owned();
                 actions.push(UiAction::CommanderAction {
@@ -89,7 +80,7 @@ impl CommanderBarState {
         if snap.member.is_none() {
             ui.label(rt_micro(
                 "Sign in via Options to dispatch commander actions.",
-                10.0,
+                11.0,
                 COLOR_MUTED,
             ));
         }

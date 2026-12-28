@@ -828,6 +828,7 @@ mod tests {
                 stat_shark_pending: false,
                 feed_matches: 0,
                 wants_flags_refresh: false,
+                tactical_map: None,
             });
         });
 

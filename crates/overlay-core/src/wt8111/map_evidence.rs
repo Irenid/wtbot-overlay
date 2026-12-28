@@ -58,6 +58,48 @@ pub struct MapSpawnPoint {
     pub z: f64,
 }
 
+/// Directional airfield runway strip extracted from `/map_obj.json` (`sx, sy -> ex, ey` in `[0..1]`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LocalAirfield {
+    pub sx: f32,
+    pub sy: f32,
+    pub ex: f32,
+    pub ey: f32,
+    pub side: MapSpawnSide,
+}
+
+/// Extracts directional airfield runway strips from `/map_obj.json` (`type == "airfield"`).
+#[allow(clippy::cast_possible_truncation)]
+pub fn extract_airfields(objects: &[LocalMapObject]) -> Vec<LocalAirfield> {
+    let mut out = Vec::new();
+    for obj in objects {
+        if obj.kind != "airfield" {
+            continue;
+        }
+        let (Some(sx), Some(sy), Some(ex), Some(ey)) = (obj.sx, obj.sy, obj.ex, obj.ey) else {
+            continue;
+        };
+        if !(0.0..=1.0).contains(&sx)
+            || !(0.0..=1.0).contains(&sy)
+            || !(0.0..=1.0).contains(&ex)
+            || !(0.0..=1.0).contains(&ey)
+        {
+            continue;
+        }
+        out.push(LocalAirfield {
+            sx: sx as f32,
+            sy: sy as f32,
+            ex: ex as f32,
+            ey: ey as f32,
+            side: side_from_object(obj),
+        });
+        if out.len() >= 16 {
+            break;
+        }
+    }
+    out
+}
+
 /// Wire-compatible representation of `ScoutLocalMapEvidence` for `/heartbeat`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

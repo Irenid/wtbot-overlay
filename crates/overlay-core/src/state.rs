@@ -11,7 +11,8 @@ use crate::protocol::{
     OverlaySetupHintsView, ScoutState, TacticalAdviceView,
 };
 use crate::wt8111::{
-    HudVehiclePreset, LocalCaptureZone, LocalVehicleTelemetry, ScoutLocalMapEvidence,
+    HudVehiclePreset, LocalAirfield, LocalCaptureZone, LocalMapInfo, LocalVehicleTelemetry,
+    ScoutLocalMapEvidence,
 };
 
 /// Display/output discovered by the active platform host for the Settings monitor picker.
@@ -44,7 +45,9 @@ pub struct AppSnapshot {
     pub in_battle: bool,
     pub map_generation: Option<u64>,
     pub mission_objective: Option<String>,
+    pub map_info: Option<LocalMapInfo>,
     pub local_map: Option<ScoutLocalMapEvidence>,
+    pub airfields: Vec<LocalAirfield>,
     pub map_image_generation: Option<u64>,
     pub map_image_bytes: Option<Arc<Vec<u8>>>,
     pub capture_zones: Vec<LocalCaptureZone>,
@@ -103,7 +106,9 @@ impl Default for AppSnapshot {
             in_battle: false,
             map_generation: None,
             mission_objective: None,
+            map_info: None,
             local_map: None,
+            airfields: Vec::new(),
             map_image_generation: None,
             map_image_bytes: None,
             capture_zones: Vec::new(),

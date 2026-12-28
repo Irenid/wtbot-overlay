@@ -150,6 +150,7 @@ pub struct HudLayoutPreset {
     pub scout_pos: [f32; 2],
     pub squad_pos: [f32; 2],
     pub toast_pos: [f32; 2],
+    pub minimap_pos: [f32; 2],
 }
 
 impl Default for HudLayoutPreset {
@@ -157,9 +158,10 @@ impl Default for HudLayoutPreset {
         Self {
             hud_pos: [18.0, 56.0],
             force_bar_pos: [700.0, 62.0],
-            scout_pos: [18.0, 352.0],
-            squad_pos: [18.0, 668.0],
+            scout_pos: [18.0, 310.0],
+            squad_pos: [18.0, 560.0],
             toast_pos: [1530.0, 56.0],
+            minimap_pos: [1596.0, 748.0],
         }
     }
 }
@@ -172,6 +174,7 @@ impl HudLayoutPreset {
         sanitize_pos(&mut self.scout_pos, d.scout_pos);
         sanitize_pos(&mut self.squad_pos, d.squad_pos);
         sanitize_pos(&mut self.toast_pos, d.toast_pos);
+        sanitize_pos(&mut self.minimap_pos, d.minimap_pos);
     }
 }
 
@@ -189,6 +192,9 @@ pub struct OverlaySection {
     pub scout_pos: [f32; 2],
     pub squad_pos: [f32; 2],
     pub toast_pos: [f32; 2],
+    pub minimap_pos: [f32; 2],
+    /// Side length (logical pixels) of the floating Tactical Map widget in overlay mode.
+    pub minimap_size: f32,
     pub hangar_pos: [f32; 2],
     pub per_vehicle_presets: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -207,13 +213,15 @@ impl Default for OverlaySection {
             monitor: String::new(),
             hide_when_unfocused: true,
             ui_scale: 1.0,
-            opacity: 0.78,
+            opacity: 0.55,
             hud_pos: [18.0, 56.0],
             force_bar_pos: [700.0, 62.0],
-            scout_pos: [18.0, 352.0],
-            squad_pos: [18.0, 668.0],
+            scout_pos: [18.0, 310.0],
+            squad_pos: [18.0, 560.0],
             toast_pos: [1530.0, 56.0],
-            hangar_pos: [390.0, 200.0],
+            minimap_pos: [1596.0, 748.0],
+            minimap_size: 300.0,
+            hangar_pos: [1460.0, 220.0],
             per_vehicle_presets: false,
             air_preset: None,
             heli_preset: None,
@@ -231,6 +239,7 @@ impl OverlaySection {
             scout_pos: self.scout_pos,
             squad_pos: self.squad_pos,
             toast_pos: self.toast_pos,
+            minimap_pos: self.minimap_pos,
         }
     }
 
@@ -258,6 +267,7 @@ impl OverlaySection {
                 self.scout_pos = layout.scout_pos;
                 self.squad_pos = layout.squad_pos;
                 self.toast_pos = layout.toast_pos;
+                self.minimap_pos = layout.minimap_pos;
             }
         }
     }
@@ -276,6 +286,10 @@ impl OverlaySection {
 #[serde(default)]
 pub struct HudSection {
     pub enabled: bool,
+    /// In ground vehicles, hide speed/RPM/gear/stabilizer already shown on War Thunder's
+    /// native bottom-left HUD and surface only combat-critical alerts (LWS, fire, repairs,
+    /// damaged modules, crew loss, low first-stage ammo, cruise control).
+    pub ground_alerts_only: bool,
     pub show_speed: bool,
     pub show_altitude: bool,
     pub show_g_load: bool,
@@ -287,6 +301,7 @@ impl Default for HudSection {
     fn default() -> Self {
         Self {
             enabled: true,
+            ground_alerts_only: true,
             show_speed: true,
             show_altitude: true,
             show_g_load: true,
@@ -305,6 +320,15 @@ pub struct SquadronSection {
     pub show_ally_bar: bool,
     pub show_tactical_toasts: bool,
     pub show_hangar_panel: bool,
+    /// Show the enhanced Tactical Map widget (exact grid, scale bar, ally trails, detection zones,
+    /// and opening position forecasts) in transparent overlay mode while in battle.
+    pub show_minimap: bool,
+    /// Render live ally movement breadcrumb trails, minute marks, stop rings, and KIA skulls on Tactical Map.
+    pub show_ally_trails: bool,
+    /// Render static spawn detection zone rings and battle area borders when supplied by mission geometry.
+    pub show_detection_zones: bool,
+    /// Render metric SPAA / radar range rings around own position on Tactical Map.
+    pub show_spaa_rings: bool,
     pub share_self_telemetry: bool,
 }
 
@@ -317,6 +341,10 @@ impl Default for SquadronSection {
             show_ally_bar: true,
             show_tactical_toasts: true,
             show_hangar_panel: true,
+            show_minimap: true,
+            show_ally_trails: true,
+            show_detection_zones: true,
+            show_spaa_rings: true,
             share_self_telemetry: true,
         }
     }
@@ -488,7 +516,7 @@ impl ClientConfig {
             defaults.ui_scale
         };
         self.overlay.opacity = if self.overlay.opacity.is_finite() {
-            self.overlay.opacity.clamp(0.15, 0.95)
+            self.overlay.opacity.clamp(0.0, 0.95)
         } else {
             defaults.opacity
         };
@@ -497,6 +525,12 @@ impl ClientConfig {
         sanitize_pos(&mut self.overlay.scout_pos, defaults.scout_pos);
         sanitize_pos(&mut self.overlay.squad_pos, defaults.squad_pos);
         sanitize_pos(&mut self.overlay.toast_pos, defaults.toast_pos);
+        sanitize_pos(&mut self.overlay.minimap_pos, defaults.minimap_pos);
+        self.overlay.minimap_size = if self.overlay.minimap_size.is_finite() {
+            self.overlay.minimap_size.clamp(180.0, 440.0)
+        } else {
+            defaults.minimap_size
+        };
         sanitize_pos(&mut self.overlay.hangar_pos, defaults.hangar_pos);
         if let Some(p) = &mut self.overlay.air_preset {
             p.clamp();
@@ -700,7 +734,7 @@ mod tests {
         cfg.updater.check_interval_minutes = 99_999;
         cfg.clamp();
         assert!((cfg.overlay.ui_scale - 1.0).abs() < f32::EPSILON);
-        assert!((cfg.overlay.opacity - 0.78).abs() < f32::EPSILON);
+        assert!((cfg.overlay.opacity - 0.55).abs() < f32::EPSILON);
         assert!((cfg.overlay.hud_pos[0] - 18.0).abs() < f32::EPSILON);
         assert!((cfg.overlay.hud_pos[1] - 0.0).abs() < f32::EPSILON);
         assert!((cfg.audio.volume - 0.55).abs() < f32::EPSILON);
@@ -726,6 +760,7 @@ mod tests {
                 scout_pos: [40.0, 320.0],
                 squad_pos: [40.0, 700.0],
                 toast_pos: [1400.0, 40.0],
+                minimap_pos: [1500.0, 700.0],
             },
         );
         cfg.clamp();

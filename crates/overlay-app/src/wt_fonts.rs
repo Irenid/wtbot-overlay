@@ -37,12 +37,51 @@ const FONT_KEY_MONO: &str = "wt_mono";
 /// (`Fira Sans Condensed Regular` for headers, tabs, buttons, vehicle titles).
 pub(crate) const FONT_FAMILY_ACCENT: &str = "wt_accent";
 
+/// Named `egui::FontFamily` for comfortable Settings / Modal prose (`PT Sans Regular` ->
+/// `Fira Sans Condensed Regular` -> system Regular sans-serif fallback).
+pub(crate) const FONT_FAMILY_UI: &str = "wt_ui";
+
 /// Named `egui::FontFamily` matching War Thunder 2.55–2.63 `tiny_text` / `very_tiny_text`
 /// (`PT Sans Regular ReducedHeight` for dense micro badges and metadata).
 pub(crate) const FONT_FAMILY_MICRO: &str = "wt_micro";
 
-/// Default `egui::FontDefinitions` with `wt_accent` and `wt_micro` pre-registered so widgets
-/// never fail to resolve named War Thunder font families before server font sync completes.
+const FONT_KEY_SYSTEM_UI: &str = "system_ui_regular";
+
+/// Discovers a crisp system Regular sans-serif TTF once for offline / pre-sync Settings UI
+/// legibility so text never degrades into thin `Ubuntu-Light`.
+fn system_ui_regular_bytes() -> Option<&'static [u8]> {
+    static CACHED: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            #[cfg(target_os = "windows")]
+            const CANDIDATES: &[&str] = &[
+                r"C:\Windows\Fonts\segoeui.ttf",
+                r"C:\Windows\Fonts\arial.ttf",
+            ];
+            #[cfg(not(target_os = "windows"))]
+            const CANDIDATES: &[&str] = &[
+                "/usr/share/fonts/inter/Inter-Regular.ttf",
+                "/usr/share/fonts/TTF/Inter-Regular.ttf",
+                "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/TTF/NotoSans-Regular.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            ];
+            for path in CANDIDATES {
+                if let Some(bytes) = read_valid_font_file(Path::new(path)) {
+                    return Some(bytes);
+                }
+            }
+            None
+        })
+        .as_deref()
+}
+
+/// Default `egui::FontDefinitions` with `wt_accent`, `wt_ui`, and `wt_micro` pre-registered
+/// so widgets render crisp Regular typography even before server War Thunder font sync completes.
 pub(crate) fn default_egui_font_definitions() -> FontDefinitions {
     let mut defs = FontDefinitions::default();
     let prop_fallback = defs
@@ -50,10 +89,23 @@ pub(crate) fn default_egui_font_definitions() -> FontDefinitions {
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
+
+    let mut ui_chain = Vec::with_capacity(prop_fallback.len() + 1);
+    if let Some(sys_bytes) = system_ui_regular_bytes() {
+        defs.font_data.insert(
+            FONT_KEY_SYSTEM_UI.to_owned(),
+            Arc::new(FontData::from_owned(sys_bytes.to_vec())),
+        );
+        ui_chain.push(FONT_KEY_SYSTEM_UI.to_owned());
+    }
+    ui_chain.extend(prop_fallback.iter().cloned());
+
     defs.families.insert(
         FontFamily::Name(FONT_FAMILY_ACCENT.into()),
-        prop_fallback.clone(),
+        ui_chain.clone(),
     );
+    defs.families
+        .insert(FontFamily::Name(FONT_FAMILY_UI.into()), ui_chain);
     defs.families
         .insert(FontFamily::Name(FONT_FAMILY_MICRO.into()), prop_fallback);
     defs
@@ -191,9 +243,29 @@ impl LoadedWtFonts {
         if self.condensed_light.is_some() {
             micro_chain.push(FONT_KEY_CONDENSED_LIGHT.to_owned());
         }
-        micro_chain.extend(base_prop);
+        micro_chain.extend(base_prop.iter().cloned());
         defs.families
             .insert(FontFamily::Name(FONT_FAMILY_MICRO.into()), micro_chain);
+
+        // Settings & Modal UI (`wt_ui`): crisp normal-width Regular (`PT Sans` -> system Regular
+        // -> `Fira Sans Condensed Regular`) so dialogs never feel thin or overly condensed.
+        let mut ui_chain = vec![FONT_KEY_SYMBOLS.to_owned()];
+        if self.sans.is_some() {
+            ui_chain.push(FONT_KEY_SANS.to_owned());
+        }
+        if let Some(sys_bytes) = system_ui_regular_bytes() {
+            defs.font_data.insert(
+                FONT_KEY_SYSTEM_UI.to_owned(),
+                Arc::new(FontData::from_owned(sys_bytes.to_vec())),
+            );
+            ui_chain.push(FONT_KEY_SYSTEM_UI.to_owned());
+        }
+        if self.condensed_regular.is_some() {
+            ui_chain.push(FONT_KEY_CONDENSED_REGULAR.to_owned());
+        }
+        ui_chain.extend(base_prop);
+        defs.families
+            .insert(FontFamily::Name(FONT_FAMILY_UI.into()), ui_chain);
 
         // Tabular telemetry counters (`Monospace`): symbols -> JetBrains Mono NL -> Hack -> PT Sans.
         if let Some(mono) = defs.families.get_mut(&FontFamily::Monospace) {
@@ -616,6 +688,13 @@ mod tests {
             .expect("micro family");
         assert_eq!(micro.first().map(String::as_str), Some(FONT_KEY_SYMBOLS));
         assert_eq!(micro.get(1).map(String::as_str), Some(FONT_KEY_SANS));
+
+        let ui_fam = defs
+            .families
+            .get(&FontFamily::Name(FONT_FAMILY_UI.into()))
+            .expect("ui family");
+        assert_eq!(ui_fam.first().map(String::as_str), Some(FONT_KEY_SYMBOLS));
+        assert_eq!(ui_fam.get(1).map(String::as_str), Some(FONT_KEY_SANS));
 
         let mono = defs
             .families

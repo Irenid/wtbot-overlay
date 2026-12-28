@@ -1,24 +1,24 @@
-//! Live battle Force & Capture Bar modeled directly after War Thunder 2.61's tapered
-//! top-center ticket bar: opposing Allied Blue vs. Enemy Crimson live force ratio strip,
-//! 45°-rotated diamond capture badges (`A`/`B`/`C`), `JetBrains Mono` battle clock, and Gate chip.
+//! Live battle Force & Capture Bar modeled directly after War Thunder 2.63's frameless
+//! top-center HUD compass & ticket cluster: opposing Allied Blue vs. Enemy Crimson bar,
+//! 45°-rotated diamond capture badges (`A`/`B`/`C`), dark-outlined condensed battle clock,
+//! and Gate phase tag with ZERO background box or border in live battle.
 
-use egui::{Color32, Pos2, Rect, Vec2};
+use egui::{Color32, Rect, Vec2};
 use overlay_core::config::ClientConfig;
 use overlay_core::permissions::Capability;
-use overlay_core::protocol::{EnemyLiveStatus, TacticalGate, VehicleClass};
+use overlay_core::protocol::{EnemyLiveStatus, TacticalGate, VehicleClass, ZoneOwner};
 use overlay_core::state::AppSnapshot;
 
 use super::theme::{
-    BG_OBSIDIAN, BORDER_PANEL, BORDER_TOP_SHEEN, COLOR_ACCENT, COLOR_DANGER, COLOR_ENEMY,
-    COLOR_FRIENDLY, COLOR_GOLD, COLOR_MUTED, COLOR_OK, COLOR_TEXT_BRIGHT, format_duration_mmss,
-    rt_accent, rt_micro, rt_mono, with_alpha,
+    COLOR_ACCENT, COLOR_DANGER, COLOR_ENEMY, COLOR_FRIENDLY, COLOR_GOLD, COLOR_MUTED, COLOR_OK,
+    COLOR_TEXT_BRIGHT, class_color, font_accent, font_body, format_duration_mmss, hud_frame,
 };
 use super::wt_widgets::{
     paint_capture_diamond, paint_class_icon, paint_opposing_ticket_bar, paint_panel_chrome,
-    tapered_bar_shape, wt_gate_chip, wt_micro_tag,
+    wt_hud_label,
 };
 
-/// Renders the live force-bar contents inside any container (tapered overlay strip or windowed bar).
+/// Renders the live force-bar contents inside any container (frameless overlay strip or windowed bar).
 pub(crate) fn render_force_bar_contents(ui: &mut egui::Ui, snap: &AppSnapshot) {
     let perms = snap.permissions();
     let bs = snap.battle_state.as_ref();
@@ -27,18 +27,18 @@ pub(crate) fn render_force_bar_contents(ui: &mut egui::Ui, snap: &AppSnapshot) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
 
-        // ── Row 1: Gate chip · Allies · Opposing Ticket/Strength Bar + Clock · Enemies ──
+        // ── Row 1: Gate · Allies · Opposing Ticket Bar + Clock · Enemies ────
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 7.0;
 
             if let Some(adv) = advice {
                 let (gate_lbl, gate_col) = match adv.gate {
-                    TacticalGate::A => ("GATE A", COLOR_MUTED),
-                    TacticalGate::B => ("GATE B · SPAWN", COLOR_ACCENT),
-                    TacticalGate::C => ("GATE C · RESERVE", COLOR_GOLD),
-                    TacticalGate::D => ("GATE D · LIVE", COLOR_OK),
+                    TacticalGate::A => ("Gate A", COLOR_MUTED),
+                    TacticalGate::B => ("Gate B", COLOR_ACCENT),
+                    TacticalGate::C => ("Gate C", COLOR_GOLD),
+                    TacticalGate::D => ("Gate D", COLOR_OK),
                 };
-                wt_gate_chip(ui, gate_lbl, gate_col);
+                wt_hud_label(ui, gate_lbl, font_accent(12.0), gate_col);
             }
 
             if let Some(bs) = bs {
@@ -50,44 +50,51 @@ pub(crate) fn render_force_bar_contents(ui: &mut egui::Ui, snap: &AppSnapshot) {
                     let a = &bs.ally_summary;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.label(rt_mono(format!("{}A", a.alive_count), 11.5, COLOR_FRIENDLY));
+                        wt_hud_label(
+                            ui,
+                            &format!("{}A", a.alive_count),
+                            font_accent(13.0),
+                            COLOR_FRIENDLY,
+                        );
                         if a.unspawned_count > 0 {
-                            ui.label(rt_micro(
-                                format!("+{}R", a.unspawned_count),
-                                10.0,
+                            wt_hud_label(
+                                ui,
+                                &format!("+{}R", a.unspawned_count),
+                                font_body(12.0),
                                 COLOR_ACCENT,
-                            ));
+                            );
                         }
                         if a.alive_air_count > 0 {
                             paint_class_icon(
                                 ui,
                                 VehicleClass::Fighter,
-                                super::theme::class_color(VehicleClass::Fighter),
-                                10.0,
-                            );
-                            ui.label(rt_mono(
-                                format!("{}", a.alive_air_count),
+                                class_color(VehicleClass::Fighter),
                                 10.5,
+                            );
+                            wt_hud_label(
+                                ui,
+                                &format!("{}", a.alive_air_count),
+                                font_accent(12.0),
                                 COLOR_TEXT_BRIGHT,
-                            ));
+                            );
                         }
                         if a.alive_spaa_count > 0 {
                             paint_class_icon(
                                 ui,
                                 VehicleClass::Spaa,
-                                super::theme::class_color(VehicleClass::Spaa),
-                                10.0,
-                            );
-                            ui.label(rt_mono(
-                                format!("{}", a.alive_spaa_count),
+                                class_color(VehicleClass::Spaa),
                                 10.5,
+                            );
+                            wt_hud_label(
+                                ui,
+                                &format!("{}", a.alive_spaa_count),
+                                font_accent(12.0),
                                 COLOR_TEXT_BRIGHT,
-                            ));
+                            );
                         }
                     });
                 }
 
-                // Live opposing Allied Blue vs. Enemy Crimson force ratio bar
                 if show_allies || show_enemies {
                     let ally_total = f32::from(
                         bs.ally_summary
@@ -120,15 +127,15 @@ pub(crate) fn render_force_bar_contents(ui: &mut egui::Ui, snap: &AppSnapshot) {
                     } else {
                         1.0
                     };
-                    paint_opposing_ticket_bar(ui, 108.0, 6.0, ally_frac, enemy_frac);
+                    paint_opposing_ticket_bar(ui, 108.0, 4.5, ally_frac, enemy_frac);
                 }
 
-                // Crisp JetBrains Mono battle clock
-                ui.label(rt_mono(
-                    format_duration_mmss(bs.battle_elapsed_sec),
-                    12.0,
+                wt_hud_label(
+                    ui,
+                    &format_duration_mmss(bs.battle_elapsed_sec),
+                    font_accent(13.5),
                     COLOR_TEXT_BRIGHT,
-                ));
+                );
 
                 if show_enemies {
                     let alive = bs
@@ -155,34 +162,40 @@ pub(crate) fn render_force_bar_contents(ui: &mut egui::Ui, snap: &AppSnapshot) {
                         .count();
 
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.label(rt_mono(format!("{alive}UP"), 11.5, COLOR_ENEMY));
-                        ui.label(rt_micro(format!("{dead}KIA"), 10.0, COLOR_MUTED));
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        wt_hud_label(ui, &format!("{alive}E"), font_accent(13.0), COLOR_ENEMY);
+                        if dead > 0 {
+                            wt_hud_label(ui, &format!("{dead} KIA"), font_body(12.0), COLOR_MUTED);
+                        }
                         if crit > 0 {
-                            wt_micro_tag(ui, &format!("{crit}CRIT"), COLOR_DANGER);
+                            wt_hud_label(
+                                ui,
+                                &format!("{crit} CRIT"),
+                                font_accent(12.0),
+                                COLOR_DANGER,
+                            );
                         }
                     });
                 }
 
                 if bs.wants_flags_refresh && perms.contains(Capability::SubmitScoutImage) {
-                    wt_micro_tag(ui, "TAB REFRESH", COLOR_GOLD);
+                    wt_hud_label(ui, "TAB", font_accent(11.5), COLOR_GOLD);
                 }
             } else if snap.edit_mode {
-                ui.label(rt_accent("FORCE BAR", 11.5, COLOR_GOLD));
-                paint_opposing_ticket_bar(ui, 88.0, 6.0, 0.85, 0.75);
-                ui.label(rt_micro(
-                    "clock · gate · ally/enemy ratio · capture diamonds",
-                    10.0,
-                    COLOR_MUTED,
-                ));
+                wt_hud_label(ui, "Gate B", font_accent(12.0), COLOR_ACCENT);
+                wt_hud_label(ui, "7A", font_accent(13.0), COLOR_FRIENDLY);
+                wt_hud_label(ui, "+1R", font_body(12.0), COLOR_ACCENT);
+                paint_opposing_ticket_bar(ui, 108.0, 4.5, 0.85, 0.72);
+                wt_hud_label(ui, "4:18", font_accent(13.5), COLOR_TEXT_BRIGHT);
+                wt_hud_label(ui, "6E", font_accent(13.0), COLOR_ENEMY);
             }
 
             if snap.audio_muted {
-                wt_micro_tag(ui, "MUTED", COLOR_DANGER);
+                wt_hud_label(ui, "MUTED", font_accent(11.5), COLOR_DANGER);
             }
         });
 
-        // ── Row 2: Authentic War Thunder 45° Diamond Capture Points (`A`, `B`, `C`) ──
+        // ── Row 2: War Thunder 45° Diamond Capture Points (`A`, `B`, `C`) ───
         if let Some(bs) = bs
             && !bs.zones.is_empty()
         {
@@ -205,12 +218,19 @@ pub(crate) fn render_force_bar_contents(ui: &mut egui::Ui, snap: &AppSnapshot) {
                     );
                 }
             });
+        } else if bs.is_none() && snap.edit_mode {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                paint_capture_diamond(ui, "A", ZoneOwner::Friendly, 1.0, false, Some("1:34"));
+                paint_capture_diamond(ui, "B", ZoneOwner::Enemy, 0.62, true, Some("0:14"));
+                paint_capture_diamond(ui, "C", ZoneOwner::Neutral, 0.0, false, None);
+            });
         }
     });
 }
 
-/// Renders the compact floating top Force Bar in transparent overlay mode using
-/// War Thunder's signature tapered top-center trapezoidal battle strip.
+/// Renders the frameless top Force Bar directly beneath War Thunder's compass (no dark box or
+/// border in live battle; clean draggable guide only while `Alt+O` Edit Mode is open).
 pub(crate) fn render_force_bar(
     ctx: &egui::Context,
     snap: &AppSnapshot,
@@ -234,46 +254,30 @@ pub(crate) fn render_force_bar(
     }
 
     let area = area_builder.show(ctx, |ui| {
-        let bg_layer = ui.painter().add(egui::Shape::Noop);
-        let content_resp = egui::Frame::new()
-            .fill(Color32::TRANSPARENT)
-            .inner_margin(egui::Margin {
-                left: 16,
-                right: 16,
-                top: 6,
-                bottom: 6,
-            })
-            .show(ui, |ui| {
-                ui.set_min_width(320.0);
-                render_force_bar_contents(ui, snap);
-            });
-        let rect = content_resp.response.rect;
-        let fill = with_alpha(
-            BG_OBSIDIAN,
-            (config.overlay.opacity * 0.92).clamp(0.22, 0.92),
-        );
-        let border = with_alpha(
-            BORDER_PANEL,
-            (config.overlay.opacity * 0.85).clamp(0.32, 0.90),
-        );
-        ui.painter()
-            .set(bg_layer, tapered_bar_shape(rect, fill, border));
-        // Subtle 1px top structural sheen across the tapered bar
-        ui.painter().line_segment(
-            [
-                Pos2::new(rect.min.x + 1.0, rect.min.y + 1.0),
-                Pos2::new(rect.max.x - 1.0, rect.min.y + 1.0),
-            ],
-            egui::Stroke::new(1.0_f32, BORDER_TOP_SHEEN),
-        );
         if snap.edit_mode {
+            let resp = hud_frame(config.overlay.opacity).show(ui, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        render_force_bar_contents(ui, snap);
+                    });
+            });
+            let rect = resp.response.rect;
             paint_panel_chrome(
                 ui.painter(),
                 Rect::from_min_max(rect.min, rect.max + Vec2::ZERO),
-                None,
                 true,
-                Some("FORCE BAR"),
+                Some("Force Bar"),
             );
+        } else {
+            // Live battle: 100% frameless, borderless outlined HUD cluster
+            egui::Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .inner_margin(egui::Margin::symmetric(4, 2))
+                .show(ui, |ui| {
+                    render_force_bar_contents(ui, snap);
+                });
         }
     });
 

@@ -1,29 +1,94 @@
-//! Windowed-mode `TacticalMiniMap` styled after War Thunder 2.55–2.63's in-game Tactical Map:
-//! renders local `127.0.0.1:8111/map.img`, alphanumeric `A..H` / `1..8` grid coordinates,
-//! 45°-rotated diamond capture zones, directional golden player heading arrow, squad-green ally
-//! markers, server-supplied historical 100 m opening-forecast circles, and SPAA range rings.
+//! Tactical Map renderer inspired by War Thunder's native tactical map & battle-route layers:
+//! - Exact War Thunder `viewRect` UV cropping of local `127.0.0.1:8111/map.img`, real dynamic
+//!   alphanumeric grid lattice (`grid_zero` / `grid_size` / `grid_steps`), and bottom-right
+//!   metric scale bar (`225 m`, `250 m`, …);
+//! - Static mission geometry when supplied by server (`tactical_map`): dashed spawn detection
+//!   zones (`t1_killarea` / `t2_killarea`), out-of-bounds battle areas, exact capture radii,
+//!   and merged spawns, plus local `/map_obj.json` directional airfield runways & spawns;
+//! - Live squadron ally breadcrumb trails with directional arrowheads, battle-minute badges,
+//!   stop/dwell rings (`m:ss`), fire/repair pulsing halos, and route-colored KIA skulls;
+//! - Historical enemy opening-position circles (`60s` / `90s` / `120s`, `atLeastOne` + `≥2`)
+//!   and numbered per-player opening markers (`#1..#8`) properly projected onto `active_view`;
+//! - Accurate metric SPAA / radar range rings (`2 km` / `4 km` / `10 km`) around own position.
 //!
 //! **Fair-play invariant:** NEVER renders live enemy positions from `/map_obj.json`.
 
-use egui::{Align2, Color32, Pos2, Rect, Stroke, TextureHandle, TextureOptions, Vec2};
+use std::collections::HashMap;
+
+use egui::{
+    Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
+};
 use overlay_core::config::ClientConfig;
 use overlay_core::permissions::Capability;
+use overlay_core::protocol::{OverlayTacticalMapView, TacticalMapShape, VehicleClass, ZoneOwner};
 use overlay_core::state::AppSnapshot;
-use overlay_core::wt8111::CaptureZoneSide;
+use overlay_core::tactical_map::{
+    AllyTrailTracker, GridSpec, MapViewZoom, TacticalMapProjection, WorldRect, stop_ring_radius_px,
+};
+use overlay_core::wt8111::{CaptureZoneSide, MapSpawnKind, MapSpawnSide};
 
 use super::theme::{
-    BG_OBSIDIAN, BORDER_PANEL, COLOR_ACCENT, COLOR_ENEMY, COLOR_FRIENDLY, COLOR_GOLD, COLOR_MUTED,
-    COLOR_NEUTRAL, COLOR_SQUAD, COLOR_TEXT_BRIGHT, COLOR_WARN, font_accent, font_mono, rt_accent,
-    rt_body, with_alpha,
+    BG_OBSIDIAN, BORDER_PANEL, COLOR_ACCENT, COLOR_DANGER, COLOR_ENEMY, COLOR_FRIENDLY, COLOR_GOLD,
+    COLOR_LABEL, COLOR_MAP_ENEMY, COLOR_MAP_OWN, COLOR_MUTED, COLOR_NEUTRAL, COLOR_OPENING_MARKER,
+    COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_WARN, ally_palette_color, battle_scrim_fill, font_accent,
+    font_body, font_micro, font_mono, format_duration_mmss, hud_frame, rgba_const, rt_micro,
+    with_alpha,
 };
-use super::wt_widgets::{paint_shadow_text, wt_divider};
+use super::wt_widgets::{
+    paint_class_icon_at, paint_hud_text, paint_panel_chrome, paint_shadow_text,
+    paint_skull_icon_at, wt_panel_header, wt_segmented_control, wt_toggle_chip,
+};
 
-/// Cached GPU texture for the active battle's local `127.0.0.1:8111/map.img`.
-#[derive(Default)]
+/// Resolves the best available `TacticalMapProjection` from `127.0.0.1:8111` `/map_info.json`,
+/// `ScoutLocalMapEvidence`, or server `OverlayTacticalMapView`.
+pub(crate) fn active_projection(
+    snap: &AppSnapshot,
+    zoom: MapViewZoom,
+) -> Option<TacticalMapProjection> {
+    if let Some(info) = &snap.map_info
+        && let Some(proj) = TacticalMapProjection::from_map_info(info, zoom)
+    {
+        return Some(proj);
+    }
+    if let Some(ev) = &snap.local_map {
+        let bounds = WorldRect::from(&ev.bounds);
+        let grid = GridSpec::from_map_grid(&ev.grid);
+        if let Some(proj) = TacticalMapProjection::from_bounds_and_grid(bounds, grid, zoom) {
+            return Some(proj);
+        }
+    }
+    if let Some(tm) = snap
+        .scout_view
+        .as_ref()
+        .and_then(|v| v.tactical_map.as_ref())
+        && tm.view.is_valid()
+    {
+        let grid = GridSpec {
+            zero_x: tm.grid.zero_x,
+            zero_z: tm.grid.zero_z,
+            size_x: tm.view.width(),
+            size_z: tm.view.height(),
+            step_x: tm.grid.step,
+            step_z: tm.grid.step,
+        };
+        return TacticalMapProjection::from_bounds_and_grid(tm.view, grid, zoom);
+    }
+    None
+}
+
+/// Persistent GPU texture & live squadron trail tracker shared between overlay & windowed maps.
 pub(crate) struct MiniMapState {
     cached_generation: Option<u64>,
     texture: Option<TextureHandle>,
-    show_spaa_rings: bool,
+    zoom: MapViewZoom,
+    selected_horizon_sec: u32,
+    trails: AllyTrailTracker,
+}
+
+impl Default for MiniMapState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MiniMapState {
@@ -31,8 +96,43 @@ impl MiniMapState {
         Self {
             cached_generation: None,
             texture: None,
-            show_spaa_rings: true,
+            zoom: MapViewZoom::BattleArea,
+            selected_horizon_sec: 90,
+            trails: AllyTrailTracker::new(),
         }
+    }
+
+    /// Synchronizes local `map.img` texture and live ally trail / KIA history once per frame.
+    pub(crate) fn sync_battle_state(&mut self, ctx: &egui::Context, snap: &AppSnapshot) {
+        let elapsed = snap
+            .battle_state
+            .as_ref()
+            .map_or(0, |bs| bs.battle_elapsed_sec);
+        let self_name = snap
+            .member
+            .as_ref()
+            .and_then(|m| {
+                m.wt_account
+                    .as_ref()
+                    .map(|a| a.nick.as_str())
+                    .or(Some(m.display_name.as_str()))
+            })
+            .or(Some("__self__"));
+        self.trails.update(
+            snap.in_battle,
+            snap.map_generation,
+            elapsed,
+            &snap.allies,
+            self_name,
+            snap.telemetry.map_pos,
+            snap.telemetry.is_alive(),
+        );
+        self.sync_texture(ctx, snap);
+    }
+
+    /// Recorded battle timestamp (`sec`) when `display_name` was destroyed, if observed live.
+    pub(crate) fn death_time_for(&self, display_name: &str) -> Option<u32> {
+        self.trails.death_time_for(display_name)
     }
 
     fn sync_texture(&mut self, ctx: &egui::Context, snap: &AppSnapshot) {
@@ -68,61 +168,916 @@ impl MiniMapState {
         }
     }
 
-    /// Renders the interactive tactical minimap inside the `windowed` companion layout.
-    pub(crate) fn render(&mut self, ui: &mut egui::Ui, snap: &AppSnapshot, config: &ClientConfig) {
-        self.sync_texture(ui.ctx(), snap);
-        let perms = snap.permissions();
+    /// Renders the full interactive Tactical Map inside the `--windowed` companion layout.
+    pub(crate) fn render(
+        &mut self,
+        ui: &mut egui::Ui,
+        snap: &AppSnapshot,
+        config: &mut ClientConfig,
+    ) {
+        self.sync_battle_state(ui.ctx(), snap);
 
-        ui.horizontal(|ui| {
-            ui.label(rt_accent("TACTICAL MAP", 12.0, COLOR_TEXT_BRIGHT));
-            if let Some(level) = snap
-                .scout_view
-                .as_ref()
-                .and_then(|v| v.map_level.as_deref())
-            {
-                ui.label(rt_body(level, 11.0, COLOR_MUTED));
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.checkbox(&mut self.show_spaa_rings, "SPAA rings");
-            });
-        });
-        wt_divider(ui);
-
-        let avail = ui.available_size();
-        let side = avail.x.min(avail.y.max(460.0)).clamp(240.0, 500.0);
-        let pad_x = ((avail.x - side) * 0.5).max(0.0);
-        let rect = ui
-            .horizontal(|ui| {
-                if pad_x > 1.0 {
-                    ui.add_space(pad_x);
-                }
-                let (r, _resp) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::hover());
-                r
+        let title = snap
+            .scout_view
+            .as_ref()
+            .and_then(|v| {
+                v.tactical_map
+                    .as_ref()
+                    .and_then(|tm| tm.title.as_deref())
+                    .or(v.map_level.as_deref())
             })
-            .inner;
-        let painter = ui.painter_at(rect);
+            .map_or_else(
+                || "Tactical Map".to_owned(),
+                |lvl| format!("Tactical Map · {lvl}"),
+            );
 
-        // 1. Local `/map.img` texture or clean War Thunder dark tactical map fallback.
+        let available_horizons: Vec<u32> = snap
+            .scout_view
+            .as_ref()
+            .and_then(|v| v.positions_summary.first())
+            .map(|p| p.horizons.iter().map(|h| h.seconds).collect())
+            .unwrap_or_default();
+
+        wt_panel_header(ui, &title, 0.95, |ui| {
+            let zoom_opts = [
+                (MapViewZoom::BattleArea, "Battle", false),
+                (MapViewZoom::FullMap, "Full", false),
+            ];
+            wt_segmented_control(ui, &mut self.zoom, &zoom_opts);
+        });
+
+        egui::Frame::new()
+            .fill(Color32::TRANSPARENT)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                // Layer toggle toolbar
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    wt_toggle_chip(ui, &mut config.squadron.show_ally_trails, "Trails");
+                    wt_toggle_chip(ui, &mut config.squadron.show_detection_zones, "Detect");
+                    wt_toggle_chip(ui, &mut config.squadron.show_spaa_rings, "SPAA");
+                    if available_horizons.len() > 1 {
+                        ui.add_space(4.0);
+                        let mut h_opts: Vec<(u32, &'static str, bool)> = Vec::new();
+                        for &sec in &available_horizons {
+                            let lbl = match sec {
+                                60 => "60s",
+                                90 => "90s",
+                                120 => "120s",
+                                _ => continue,
+                            };
+                            h_opts.push((sec, lbl, false));
+                        }
+                        if !h_opts.is_empty() {
+                            wt_segmented_control(ui, &mut self.selected_horizon_sec, &h_opts);
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+
+                let avail = ui.available_size();
+                let side = avail.x.min(avail.y.max(460.0)).clamp(240.0, 520.0);
+                let pad_x = ((avail.x - side) * 0.5).max(0.0);
+                let (rect, resp) = ui
+                    .horizontal(|ui| {
+                        if pad_x > 1.0 {
+                            ui.add_space(pad_x);
+                        }
+                        ui.allocate_exact_size(Vec2::splat(side), Sense::hover())
+                    })
+                    .inner;
+
+                let proj = active_projection(snap, self.zoom);
+                self.paint_map_canvas(
+                    ui,
+                    rect,
+                    snap,
+                    config,
+                    proj.as_ref(),
+                    false,
+                    resp.hover_pos(),
+                );
+
+                // Compact legend strip inspired by wtbot's tactical heatmap panel
+                ui.add_space(5.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if config.squadron.show_ally_trails {
+                        ui.label(rt_micro("━ Ally path", 10.5, COLOR_OPENING_MARKER));
+                        ui.label(rt_micro("◯ Dwell stop", 10.5, COLOR_LABEL));
+                    }
+                    if config.squadron.show_detection_zones {
+                        ui.label(rt_micro("┄ Spawn detect", 10.5, COLOR_ENEMY));
+                    }
+                    if config.squadron.show_positions
+                        && snap.permissions().contains(Capability::ViewPositions)
+                    {
+                        ui.label(rt_micro("● Opening forecast", 10.5, COLOR_GOLD));
+                    }
+                });
+            });
+    }
+
+    /// Renders the floating draggable Tactical Map widget in transparent `--overlay` mode.
+    pub(crate) fn render_overlay(
+        &mut self,
+        ctx: &egui::Context,
+        snap: &AppSnapshot,
+        config: &ClientConfig,
+        reset_pos: bool,
+    ) -> Option<Rect> {
+        if !config.squadron.show_minimap {
+            return None;
+        }
+        if !snap.in_battle && !snap.edit_mode {
+            return None;
+        }
+
+        let side = config.overlay.minimap_size.clamp(180.0, 440.0);
+        let mut area_builder = egui::Area::new(egui::Id::new("tactical_minimap_overlay"))
+            .default_pos(config.overlay.minimap_pos)
+            .movable(snap.edit_mode)
+            .interactable(snap.edit_mode)
+            .constrain(true);
+        if reset_pos {
+            area_builder = area_builder.current_pos(config.overlay.minimap_pos);
+        }
+
+        let area = area_builder.show(ctx, |ui| {
+            let show_preview = snap.edit_mode && !snap.in_battle;
+            if snap.edit_mode {
+                let frame_resp = hud_frame(config.overlay.opacity).show(ui, |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::TRANSPARENT)
+                        .inner_margin(egui::Margin::same(4))
+                        .show(ui, |ui| {
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+                            if show_preview {
+                                paint_edit_mode_preview_map(ui, rect, config);
+                            } else {
+                                let proj = active_projection(snap, self.zoom);
+                                self.paint_map_canvas(
+                                    ui,
+                                    rect,
+                                    snap,
+                                    config,
+                                    proj.as_ref(),
+                                    true,
+                                    None,
+                                );
+                            }
+                        });
+                });
+                paint_panel_chrome(
+                    ui.painter(),
+                    frame_resp.response.rect,
+                    true,
+                    Some("Tactical Map"),
+                );
+            } else {
+                egui::Frame::new()
+                    .fill(battle_scrim_fill(config.overlay.opacity))
+                    .corner_radius(CornerRadius::ZERO)
+                    .inner_margin(egui::Margin::same(2))
+                    .show(ui, |ui| {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+                        let proj = active_projection(snap, self.zoom);
+                        self.paint_map_canvas(ui, rect, snap, config, proj.as_ref(), true, None);
+                    });
+            }
+        });
+
+        Some(area.response.rect)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_map_canvas(
+        &self,
+        ui: &egui::Ui,
+        rect: Rect,
+        snap: &AppSnapshot,
+        config: &ClientConfig,
+        proj: Option<&TacticalMapProjection>,
+        compact_overlay: bool,
+        hover_pos: Option<Pos2>,
+    ) {
+        let painter = ui.painter_at(rect);
+        let perms = snap.permissions();
+        let server_tm = snap
+            .scout_view
+            .as_ref()
+            .and_then(|v| v.tactical_map.as_ref());
+
+        // 1. Background texture UV-cropped to War Thunder's battle-area `viewRect`
         if let Some(tex) = &self.texture {
+            let (uv_min, uv_max) = proj.map_or(
+                ([0.0, 0.0], [1.0, 1.0]),
+                TacticalMapProjection::texture_uv_rect,
+            );
+            let tint = if compact_overlay {
+                let a = (0.72 + config.overlay.opacity * 0.28).clamp(0.72, 1.0);
+                with_alpha(Color32::from_gray(236), a)
+            } else {
+                Color32::from_gray(238)
+            };
             painter.image(
                 tex.id(),
                 rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
+                Rect::from_min_max(
+                    Pos2::new(uv_min[0], uv_min[1]),
+                    Pos2::new(uv_max[0], uv_max[1]),
+                ),
+                tint,
             );
         } else {
-            painter.rect_filled(rect, 0.0, BG_OBSIDIAN);
+            let bg = if compact_overlay {
+                with_alpha(
+                    BG_OBSIDIAN,
+                    (0.68 + config.overlay.opacity * 0.25).min(0.92),
+                )
+            } else {
+                BG_OBSIDIAN
+            };
+            painter.rect_filled(rect, CornerRadius::ZERO, bg);
         }
 
-        // Authentic War Thunder 8x8 tactical map grid (`A..H` / `1..8`)
-        let grid_stroke = Stroke::new(
-            0.8_f32,
-            if self.texture.is_some() {
-                Color32::from_rgba_unmultiplied(200, 212, 222, 38)
+        let to_screen = |vx: f32, vy: f32| -> Pos2 {
+            Pos2::new(
+                rect.min.x + vx * rect.width(),
+                rect.min.y + vy * rect.height(),
+            )
+        };
+        let map_img_to_view = |nx: f32, ny: f32| -> (f32, f32) {
+            proj.map_or((nx, ny), |p| p.map_img_norm_to_view_norm(nx, ny))
+        };
+        let server_to_view = |src_view: Option<WorldRect>, sx: f32, sy: f32| -> (f32, f32) {
+            proj.map_or((sx, sy), |p| {
+                p.server_view_norm_to_active_norm(src_view, sx, sy)
+            })
+        };
+        let server_rad_to_px = |src_view: Option<WorldRect>, rn: f32| -> f32 {
+            let norm = proj.map_or(rn, |p| p.server_radius_to_active_norm(src_view, rn));
+            norm * rect.width()
+        };
+
+        // 2. Out-of-bounds battle areas & kill zones (when server `tactical_map` is present)
+        if let Some(tm) = server_tm {
+            paint_battle_area_bounds(&painter, rect, tm, proj);
+        }
+
+        // 3. Exact War Thunder grid lattice + cell labels (`1..N`, `a..Z`) + metric scale bar
+        paint_grid_and_scale(&painter, rect, proj, self.texture.is_some());
+
+        // 4. Static spawn detection zone rings (`t1_killarea` / `t2_killarea`, dashed blue/red)
+        if config.squadron.show_detection_zones
+            && let Some(tm) = server_tm
+        {
+            for det in &tm.detection_zones {
+                let col = if det.side.eq_ignore_ascii_case("friendly") {
+                    COLOR_MAP_OWN
+                } else {
+                    COLOR_MAP_ENEMY
+                };
+                paint_dashed_shape(
+                    &painter,
+                    &det.shape,
+                    |sx, sy| {
+                        let (vx, vy) = server_to_view(Some(tm.view), sx, sy);
+                        to_screen(vx, vy)
+                    },
+                    |rn| server_rad_to_px(Some(tm.view), rn),
+                    Stroke::new(1.4_f32, with_alpha(col, 0.92)),
+                    6.0,
+                    4.0,
+                );
+            }
+        }
+
+        // 5. Directional airfield runways & static respawn bases (local `8111` + server `tactical_map`)
+        for af in &snap.airfields {
+            let (vx0, vy0) = map_img_to_view(af.sx, af.sy);
+            let (vx1, vy1) = map_img_to_view(af.ex, af.ey);
+            let p0 = to_screen(vx0, vy0);
+            let p1 = to_screen(vx1, vy1);
+            if rect.expand(24.0).contains(p0) || rect.expand(24.0).contains(p1) {
+                let col = match af.side {
+                    MapSpawnSide::Friendly => COLOR_FRIENDLY,
+                    MapSpawnSide::Enemy => COLOR_ENEMY,
+                    MapSpawnSide::Unknown => COLOR_NEUTRAL,
+                };
+                painter.line_segment([p0, p1], Stroke::new(4.2_f32, rgba_const(12, 14, 18, 210)));
+                painter.line_segment([p0, p1], Stroke::new(2.4_f32, col));
+            }
+        }
+
+        if let Some(tm) = server_tm
+            && !tm.spawns.is_empty()
+        {
+            for sp in &tm.spawns {
+                let (vx, vy) = server_to_view(Some(tm.view), sp.x, sp.y);
+                if !(-0.04..=1.04).contains(&vx) || !(-0.04..=1.04).contains(&vy) {
+                    continue;
+                }
+                let pt = to_screen(vx, vy);
+                let col = if sp.side.eq_ignore_ascii_case("friendly") {
+                    COLOR_MAP_OWN
+                } else {
+                    COLOR_MAP_ENEMY
+                };
+                let cls = match sp.kind.as_str() {
+                    "tank" => VehicleClass::Tank,
+                    "helicopter" => VehicleClass::Helicopter,
+                    "ucav" => VehicleClass::Drone,
+                    _ => VehicleClass::Fighter,
+                };
+                paint_class_icon_at(&painter, pt, cls, col, 12.0);
+            }
+        } else if let Some(ev) = &snap.local_map {
+            for sp in &ev.spawns {
+                if sp.kind == MapSpawnKind::Airfield {
+                    continue;
+                }
+                let Some((vx, vy)) = proj.map(|p| p.world_to_view_norm(sp.x, sp.z)) else {
+                    continue;
+                };
+                if !(-0.04..=1.04).contains(&vx) || !(-0.04..=1.04).contains(&vy) {
+                    continue;
+                }
+                let pt = to_screen(vx, vy);
+                let col = match sp.side {
+                    MapSpawnSide::Friendly => COLOR_MAP_OWN,
+                    MapSpawnSide::Enemy => COLOR_MAP_ENEMY,
+                    MapSpawnSide::Unknown => COLOR_NEUTRAL,
+                };
+                let cls = match sp.kind {
+                    MapSpawnKind::Tank => VehicleClass::Tank,
+                    MapSpawnKind::Helicopter => VehicleClass::Helicopter,
+                    MapSpawnKind::Fighter | MapSpawnKind::Airfield => VehicleClass::Fighter,
+                };
+                paint_class_icon_at(&painter, pt, cls, col, 11.0);
+            }
+        }
+
+        // 6. Historical enemy opening-position circles & numbered markers (`ViewPositions`, NEVER live enemy ESP)
+        if config.squadron.show_positions
+            && perms.contains(Capability::ViewPositions)
+            && let Some(scout) = &snap.scout_view
+            && let Some(primary_pos) = scout.positions_summary.first()
+        {
+            let src_view = primary_pos.view.or_else(|| server_tm.map(|t| t.view));
+            let active_circles = primary_pos
+                .horizons
+                .iter()
+                .find(|h| h.seconds == self.selected_horizon_sec)
+                .map_or(primary_pos.circles.as_slice(), |h| h.circles.as_slice());
+
+            for circle in active_circles {
+                let (vx, vy) = server_to_view(src_view, circle.x, circle.y);
+                if !(-0.05..=1.05).contains(&vx) || !(-0.05..=1.05).contains(&vy) {
+                    continue;
+                }
+                let center = to_screen(vx, vy);
+                let radius_px =
+                    server_rad_to_px(src_view, circle.radius_norm).clamp(8.0, rect.width() * 0.16);
+                let fill_alpha =
+                    (0.14 + circle.probability.clamp(0.0, 1.0) * 0.44).clamp(0.14, 0.58);
+                painter.circle_filled(
+                    center,
+                    radius_px,
+                    with_alpha(Color32::from_rgb(245, 132, 69), fill_alpha),
+                );
+                painter.circle_stroke(
+                    center,
+                    radius_px,
+                    Stroke::new(1.2_f32, rgba_const(255, 191, 141, 225)),
+                );
+                let pct_txt = format!("{:.0}%", (circle.probability * 100.0).min(99.0));
+                if circle.at_least_two >= 0.10 && radius_px >= 14.0 {
+                    paint_hud_text(
+                        &painter,
+                        Pos2::new(center.x, center.y - 4.5),
+                        Align2::CENTER_CENTER,
+                        pct_txt,
+                        font_accent(10.0),
+                        COLOR_TEXT_BRIGHT,
+                    );
+                    paint_hud_text(
+                        &painter,
+                        Pos2::new(center.x, center.y + 5.5),
+                        Align2::CENTER_CENTER,
+                        format!("2+ {:.0}%", (circle.at_least_two * 100.0).min(99.0)),
+                        font_micro(8.5),
+                        COLOR_GOLD,
+                    );
+                } else {
+                    paint_hud_text(
+                        &painter,
+                        center,
+                        Align2::CENTER_CENTER,
+                        pct_txt,
+                        font_accent(10.0),
+                        COLOR_TEXT_BRIGHT,
+                    );
+                }
+            }
+
+            // Numbered enemy player opening markers (`#1..#8`) grouped by shared spot
+            if !primary_pos.player_markers.is_empty() {
+                let mut grouped: Vec<(Pos2, Vec<u8>)> = Vec::new();
+                for m in &primary_pos.player_markers {
+                    let (vx, vy) = server_to_view(src_view, m.x, m.y);
+                    if !(0.0..=1.0).contains(&vx) || !(0.0..=1.0).contains(&vy) {
+                        continue;
+                    }
+                    let pt = to_screen(vx, vy);
+                    if let Some(slot) = grouped
+                        .iter_mut()
+                        .find(|(p, _)| (p.x - pt.x).hypot(p.y - pt.y) <= 8.0)
+                    {
+                        slot.1.push(m.row + 1);
+                    } else {
+                        grouped.push((pt, vec![m.row + 1]));
+                    }
+                }
+                for (pt, nums) in grouped {
+                    let tag = nums.iter().map(u8::to_string).collect::<Vec<_>>().join("·");
+                    painter.circle_filled(pt, 3.0, COLOR_OPENING_MARKER);
+                    painter.circle_stroke(
+                        pt,
+                        3.0,
+                        Stroke::new(1.1_f32, Color32::from_rgb(20, 32, 46)),
+                    );
+                    paint_hud_text(
+                        &painter,
+                        pt + Vec2::new(0.0, -9.0),
+                        Align2::CENTER_CENTER,
+                        tag,
+                        font_accent(10.5),
+                        COLOR_OPENING_MARKER,
+                    );
+                }
+            }
+
+            // Air approach directional badge at top-right of map
+            if let Some(air) = &primary_pos.air_approach {
+                paint_hud_text(
+                    &painter,
+                    Pos2::new(rect.max.x - 6.0, rect.min.y + 18.0),
+                    Align2::RIGHT_CENTER,
+                    format!("Air: {air}"),
+                    font_accent(10.0),
+                    COLOR_ACCENT,
+                );
+            }
+        }
+
+        // 7. SPAA / radar metric range rings around self
+        let span_m = proj
+            .map(TacticalMapProjection::active_span_meters)
+            .or_else(|| {
+                snap.scout_view
+                    .as_ref()
+                    .and_then(|v| v.positions_summary.first())
+                    .and_then(|p| p.map_size_meters)
+                    .map(|m| {
+                        #[allow(clippy::cast_precision_loss)]
+                        let f = m as f32;
+                        f
+                    })
+            });
+        if config.squadron.show_spaa_rings
+            && let (Some(me), Some(world_span_m)) = (snap.telemetry.map_pos, span_m)
+            && world_span_m > 200.0
+        {
+            let (vx, vy) = map_img_to_view(me.x, me.y);
+            let center = to_screen(vx, vy);
+            for (range_m, tag, col) in [
+                (2_000.0_f32, "2 km", rgba_const(196, 168, 235, 115)),
+                (4_000.0_f32, "4 km", rgba_const(196, 168, 235, 145)),
+                (10_000.0_f32, "10 km", rgba_const(138, 180, 198, 105)),
+            ] {
+                let r_px = (range_m / world_span_m) * rect.width();
+                if r_px >= 16.0 && r_px <= rect.width() * 1.35 {
+                    paint_dashed_circle(
+                        &painter,
+                        center,
+                        r_px,
+                        Stroke::new(1.0_f32, col),
+                        5.0,
+                        4.0,
+                    );
+                    let top_y = center.y - r_px;
+                    let (lbl_x, lbl_y) = if top_y >= rect.min.y + 22.0 {
+                        (
+                            center.x.clamp(rect.min.x + 28.0, rect.max.x - 28.0),
+                            top_y.clamp(rect.min.y + 22.0, rect.max.y - 14.0),
+                        )
+                    } else {
+                        // Top pole is above the column-header band; place label on upper-right arc.
+                        let diag = r_px * std::f32::consts::FRAC_1_SQRT_2;
+                        (
+                            (center.x + diag).clamp(rect.min.x + 28.0, rect.max.x - 28.0),
+                            (center.y - diag).clamp(rect.min.y + 26.0, rect.max.y - 18.0),
+                        )
+                    };
+                    paint_shadow_text(
+                        &painter,
+                        Pos2::new(lbl_x, lbl_y),
+                        Align2::CENTER_BOTTOM,
+                        tag,
+                        font_micro(9.5),
+                        col,
+                    );
+                }
+            }
+        }
+
+        // 8. Capture Zones (`A`, `B`, `C`) with optional exact capture-circle footprint + timers
+        let zone_timers: HashMap<&str, (bool, Option<u32>)> = snap
+            .battle_state
+            .as_ref()
+            .map(|bs| {
+                bs.zones
+                    .iter()
+                    .filter_map(|z| {
+                        let lbl = z.label.as_deref()?;
+                        let sec = if z.contested {
+                            z.contested_elapsed_sec
+                        } else {
+                            z.owned_elapsed_sec
+                        };
+                        Some((lbl, (z.contested, sec)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for (idx, z) in snap.capture_zones.iter().enumerate() {
+            #[allow(clippy::cast_possible_truncation)]
+            let (vx, vy) = map_img_to_view(z.x as f32, z.y as f32);
+            if !(-0.05..=1.05).contains(&vx) || !(-0.05..=1.05).contains(&vy) {
+                continue;
+            }
+            let center = to_screen(vx, vy);
+            let label = z
+                .label
+                .clone()
+                .unwrap_or_else(|| format!("{}", (b'A' + u8::try_from(idx).unwrap_or(0)) as char));
+            let col = match z.capturing_side {
+                CaptureZoneSide::Friendly => COLOR_FRIENDLY,
+                CaptureZoneSide::Enemy => COLOR_ENEMY,
+                CaptureZoneSide::Unknown => COLOR_NEUTRAL,
+            };
+
+            // Exact mission capture-zone ground circle when supplied by server `tactical_map`
+            if let Some(tm) = server_tm
+                && let Some(tz) = tm
+                    .zones
+                    .iter()
+                    .find(|tz| tz.letter.eq_ignore_ascii_case(&label))
+            {
+                let cap_r = server_rad_to_px(Some(tm.view), tz.radius_norm).clamp(8.0, 48.0);
+                painter.circle_filled(center, cap_r, with_alpha(col, 0.14));
+                painter.circle_stroke(center, cap_r, Stroke::new(1.0_f32, with_alpha(col, 0.52)));
+            }
+
+            let r = if compact_overlay { 9.5 } else { 11.0 };
+            let diamond = |rad: f32| {
+                vec![
+                    Pos2::new(center.x, center.y - rad),
+                    Pos2::new(center.x + rad, center.y),
+                    Pos2::new(center.x, center.y + rad),
+                    Pos2::new(center.x - rad, center.y),
+                ]
+            };
+            if z.blink != 0 {
+                painter.add(egui::Shape::closed_line(
+                    diamond(r + 2.5),
+                    Stroke::new(1.5_f32, COLOR_WARN),
+                ));
+            }
+            let fill_alpha = (0.32 + z.capture_progress.clamp(0.0, 1.0) * 0.58).clamp(0.32, 0.90);
+            painter.add(egui::Shape::convex_polygon(
+                diamond(r),
+                rgba_const(15, 20, 26, 215),
+                Stroke::NONE,
+            ));
+            painter.add(egui::Shape::convex_polygon(
+                diamond(r - 0.8),
+                with_alpha(col, fill_alpha),
+                Stroke::new(1.2_f32, if z.blink != 0 { COLOR_WARN } else { col }),
+            ));
+            paint_shadow_text(
+                &painter,
+                center + Vec2::new(0.0, 0.5),
+                Align2::CENTER_CENTER,
+                &label,
+                font_accent(if compact_overlay { 10.0 } else { 11.0 }),
+                COLOR_TEXT_BRIGHT,
+            );
+            if let Some(&(contested, Some(sec))) = zone_timers.get(label.as_str()) {
+                paint_hud_text(
+                    &painter,
+                    Pos2::new(center.x, center.y + r + 7.0),
+                    Align2::CENTER_CENTER,
+                    format_duration_mmss(sec),
+                    font_mono(9.0),
+                    if contested { COLOR_WARN } else { COLOR_TEXT },
+                );
+            }
+        }
+
+        // 9. Live squadron ally breadcrumb trails, dwell stops, minute marks & KIA skulls
+        let battle_elapsed = snap
+            .battle_state
+            .as_ref()
+            .map_or(0, |bs| bs.battle_elapsed_sec);
+        let ally_total = snap.allies.len().max(1);
+        if perms.contains(Capability::ViewAllies) {
+            if config.squadron.show_ally_trails {
+                #[allow(clippy::cast_possible_truncation)]
+                let stop_radius_norm = proj.map_or(0.018_f32, |p| {
+                    (35.0 / p.texture_bounds.width().max(200.0)) as f32
+                });
+                for (idx, ally) in snap.allies.iter().enumerate() {
+                    let Some(trail) = self.trails.trail_for(&ally.display_name) else {
+                        continue;
+                    };
+                    let col = ally_palette_color(idx, ally_total);
+                    if trail.points.len() >= 2 {
+                        let screen_pts: Vec<Pos2> = trail
+                            .points
+                            .iter()
+                            .map(|pt| {
+                                let (vx, vy) = map_img_to_view(pt.x, pt.y);
+                                to_screen(vx, vy)
+                            })
+                            .collect();
+                        // Dark casing underneath route line (Image 1 crispness)
+                        painter.add(egui::Shape::line(
+                            screen_pts.clone(),
+                            Stroke::new(3.4_f32, rgba_const(14, 17, 13, 195)),
+                        ));
+                        painter.add(egui::Shape::line(
+                            screen_pts.clone(),
+                            Stroke::new(2.0_f32, col),
+                        ));
+                        paint_trail_arrows(&painter, &screen_pts, col);
+                    }
+
+                    // Stationary stop / dwell rings (ground vehicles)
+                    let is_ground = !matches!(
+                        ally.vehicle_type.to_ascii_lowercase().as_str(),
+                        "air" | "fighter" | "bomber" | "attacker" | "heli" | "helicopter"
+                    );
+                    if is_ground {
+                        for stop in trail.detect_stops(45, stop_radius_norm) {
+                            let (vx, vy) = map_img_to_view(stop.x, stop.y);
+                            if !(0.0..=1.0).contains(&vx) || !(0.0..=1.0).contains(&vy) {
+                                continue;
+                            }
+                            let c = to_screen(vx, vy);
+                            let r = stop_ring_radius_px(stop.duration_sec, rect.width());
+                            painter.circle_filled(c, r, with_alpha(col, 0.24));
+                            painter.circle_stroke(
+                                c,
+                                r,
+                                Stroke::new(1.4_f32, with_alpha(col, 0.88)),
+                            );
+                            paint_hud_text(
+                                &painter,
+                                Pos2::new(c.x, c.y + r + 5.5),
+                                Align2::CENTER_CENTER,
+                                format_duration_mmss(stop.duration_sec),
+                                font_micro(9.0),
+                                COLOR_TEXT_BRIGHT,
+                            );
+                        }
+                    }
+
+                    // Battle-minute badges along route
+                    for mark in trail.minute_marks(battle_elapsed) {
+                        let (vx, vy) = map_img_to_view(mark.x, mark.y);
+                        if !(0.02..=0.98).contains(&vx) || !(0.02..=0.98).contains(&vy) {
+                            continue;
+                        }
+                        let c = to_screen(vx, vy);
+                        painter.circle_filled(c, 6.5, rgba_const(16, 19, 13, 210));
+                        painter.circle_stroke(c, 6.5, Stroke::new(1.4_f32, col));
+                        painter.text(
+                            c + Vec2::new(0.0, 0.5),
+                            Align2::CENTER_CENTER,
+                            mark.minute.to_string(),
+                            font_accent(8.5),
+                            COLOR_TEXT_BRIGHT,
+                        );
+                    }
+
+                    // Route-colored KIA skull at death position
+                    if let Some(death) = trail.death {
+                        let (vx, vy) = map_img_to_view(death.x, death.y);
+                        if !(0.0..=1.0).contains(&vx) || !(0.0..=1.0).contains(&vy) {
+                            continue;
+                        }
+                        let pt = to_screen(vx, vy);
+                        paint_skull_icon_at(&painter, pt, col, 6.2);
+                    }
+                }
+            }
+
+            // 10. Live ally markers + fire/repair alert rings + off-map edge arrows
+            for (idx, ally) in snap.allies.iter().enumerate() {
+                if !ally.alive || ally.in_spawn_screen {
+                    continue;
+                }
+                let Some(pos) = ally.map_pos else { continue };
+                let col = ally_palette_color(idx, ally_total);
+                let (vx, vy) = map_img_to_view(pos.x, pos.y);
+                let inside = (0.0..=1.0).contains(&vx) && (0.0..=1.0).contains(&vy);
+                if inside {
+                    let pt = to_screen(vx, vy);
+                    if ally.burns || ally.is_repairing {
+                        let ring_col = if ally.burns { COLOR_DANGER } else { COLOR_WARN };
+                        painter.circle_stroke(pt, 8.5, Stroke::new(1.6_f32, ring_col));
+                    }
+                    painter.circle_filled(pt, 4.8, col);
+                    painter.circle_stroke(
+                        pt,
+                        4.8,
+                        Stroke::new(1.4_f32, rgba_const(12, 14, 18, 225)),
+                    );
+                    if !compact_overlay || snap.allies.len() <= 5 {
+                        paint_hud_text(
+                            &painter,
+                            pt + Vec2::new(6.5, -2.5),
+                            Align2::LEFT_BOTTOM,
+                            &ally.display_name,
+                            font_accent(9.5),
+                            col,
+                        );
+                    }
+                } else {
+                    // Off-map directional edge arrow (e.g. allied aircraft outside ground battle area)
+                    paint_edge_arrow(&painter, rect, vx, vy, col);
+                }
+            }
+        }
+
+        // 11. Local player directional golden heading arrow
+        if let Some(me) = snap.telemetry.map_pos {
+            let (vx, vy) = map_img_to_view(me.x, me.y);
+            if (0.0..=1.0).contains(&vx) && (0.0..=1.0).contains(&vy) {
+                let pt = to_screen(vx, vy);
+                let angle = snap.telemetry.compass_deg.map_or(0.0_f32, f32::to_radians);
+                let rot = |dx: f32, dy: f32| -> Pos2 {
+                    let (s, c) = angle.sin_cos();
+                    Pos2::new(pt.x + dx * c - dy * s, pt.y + dx * s + dy * c)
+                };
+                let arrow = vec![rot(0.0, -7.5), rot(5.2, 5.8), rot(0.0, 2.6), rot(-5.2, 5.8)];
+                painter.add(egui::Shape::convex_polygon(
+                    arrow,
+                    COLOR_GOLD,
+                    Stroke::new(1.2_f32, rgba_const(0, 0, 0, 225)),
+                ));
             } else {
-                Color32::from_rgba_unmultiplied(120, 140, 156, 52)
-            },
+                paint_edge_arrow(&painter, rect, vx, vy, COLOR_GOLD);
+            }
+        }
+
+        // 12. Interactive cursor sector + distance readout (windowed mode)
+        if let (Some(cursor), Some(p)) = (hover_pos, proj)
+            && rect.contains(cursor)
+        {
+            let vx = (cursor.x - rect.min.x) / rect.width().max(1.0);
+            let vy = (cursor.y - rect.min.y) / rect.height().max(1.0);
+            let (wx, wz) = p.view_norm_to_world(vx, vy);
+            if let Some(cell) = p.grid_cell_for_world(wx, wz) {
+                let dist_str = snap
+                    .telemetry
+                    .map_pos
+                    .map(|me| {
+                        let (mx, mz) = p.map_img_norm_to_world(me.x, me.y);
+                        let d = (wx - mx).hypot(wz - mz);
+                        if d >= 1000.0 {
+                            format!(" · {:.2} km", d / 1000.0)
+                        } else {
+                            format!(" · {d:.0} m")
+                        }
+                    })
+                    .unwrap_or_default();
+                paint_hud_text(
+                    &painter,
+                    Pos2::new(rect.min.x + 8.0, rect.max.y - 8.0),
+                    Align2::LEFT_BOTTOM,
+                    format!("{cell}{dist_str}"),
+                    font_mono(10.5),
+                    COLOR_TEXT_BRIGHT,
+                );
+            }
+        }
+
+        painter.rect_stroke(
+            rect,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, with_alpha(BORDER_PANEL, 0.72)),
+            egui::StrokeKind::Inside,
         );
+
+        if !snap.in_battle && !compact_overlay {
+            paint_shadow_text(
+                &painter,
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "Waiting for active battle (127.0.0.1:8111/map.img)",
+                font_accent(12.5),
+                COLOR_ACCENT,
+            );
+        }
+    }
+}
+
+/// Paints exact War Thunder grid lattice, alphanumeric `1..` / `a..` labels, and metric scale bar.
+fn paint_grid_and_scale(
+    painter: &egui::Painter,
+    rect: Rect,
+    proj: Option<&TacticalMapProjection>,
+    has_texture: bool,
+) {
+    let grid_stroke = Stroke::new(
+        0.9_f32,
+        if has_texture {
+            rgba_const(0, 0, 0, 92)
+        } else {
+            rgba_const(135, 152, 168, 56)
+        },
+    );
+    let label_col = if has_texture {
+        Color32::from_rgb(236, 240, 244)
+    } else {
+        with_alpha(COLOR_NEUTRAL, 0.85)
+    };
+
+    if let Some(p) = proj {
+        let (xs, ys) = p.grid_lines();
+        for nx in xs {
+            let x = (rect.min.x + nx * rect.width()).floor() + 0.5;
+            painter.line_segment(
+                [Pos2::new(x, rect.min.y), Pos2::new(x, rect.max.y)],
+                grid_stroke,
+            );
+        }
+        for ny in ys {
+            let y = (rect.min.y + ny * rect.height()).floor() + 0.5;
+            painter.line_segment(
+                [Pos2::new(rect.min.x, y), Pos2::new(rect.max.x, y)],
+                grid_stroke,
+            );
+        }
+        let (cols, rows) = p.grid_labels();
+        for (nx, lbl) in cols {
+            paint_hud_text(
+                painter,
+                Pos2::new(rect.min.x + nx * rect.width(), rect.min.y + 8.0),
+                Align2::CENTER_CENTER,
+                lbl,
+                font_body(9.5),
+                label_col,
+            );
+        }
+        for (ny, lbl) in rows {
+            paint_hud_text(
+                painter,
+                Pos2::new(rect.min.x + 8.0, rect.min.y + ny * rect.height()),
+                Align2::CENTER_CENTER,
+                lbl,
+                font_body(9.5),
+                label_col,
+            );
+        }
+        if let Some(bar) = p.scale_bar() {
+            let x0 = rect.min.x + bar.x0_norm * rect.width();
+            let x1 = rect.min.x + bar.x1_norm * rect.width();
+            let y = rect.max.y - 4.0;
+            painter.line_segment(
+                [Pos2::new(x0, y), Pos2::new(x1, y)],
+                Stroke::new(3.2_f32, rgba_const(10, 12, 14, 195)),
+            );
+            painter.line_segment(
+                [Pos2::new(x0, y), Pos2::new(x1, y)],
+                Stroke::new(1.6_f32, COLOR_TEXT_BRIGHT),
+            );
+            paint_hud_text(
+                painter,
+                Pos2::new(f32::midpoint(x0, x1), y - 3.0),
+                Align2::CENTER_BOTTOM,
+                bar.label,
+                font_micro(9.5),
+                COLOR_TEXT_BRIGHT,
+            );
+        }
+    } else {
+        // Fallback uniform grid only when no /map_info.json exists yet
         for i in 1..8 {
             #[allow(clippy::cast_precision_loss)]
             let f = i as f32 / 8.0;
@@ -137,222 +1092,386 @@ impl MiniMapState {
                 grid_stroke,
             );
         }
-        // Grid coordinate labels along top (`A`..`H`) and left (`1`..`8`)
         for i in 0..8_u8 {
-            let col_ch = (b'A' + i) as char;
-            let row_num = i + 1;
             let f_mid = (f32::from(i) + 0.5) / 8.0;
-            paint_shadow_text(
-                &painter,
+            paint_hud_text(
+                painter,
                 Pos2::new(rect.min.x + rect.width() * f_mid, rect.min.y + 8.0),
                 Align2::CENTER_CENTER,
-                col_ch.to_string(),
-                font_mono(9.0),
-                with_alpha(COLOR_NEUTRAL, 0.72),
+                (i + 1).to_string(),
+                font_body(9.5),
+                label_col,
             );
-            paint_shadow_text(
-                &painter,
+            paint_hud_text(
+                painter,
                 Pos2::new(rect.min.x + 8.0, rect.min.y + rect.height() * f_mid),
                 Align2::CENTER_CENTER,
-                row_num.to_string(),
-                font_mono(9.0),
-                with_alpha(COLOR_NEUTRAL, 0.72),
-            );
-        }
-        painter.rect_stroke(
-            rect,
-            0.0,
-            Stroke::new(1.0_f32, BORDER_PANEL),
-            egui::StrokeKind::Inside,
-        );
-
-        let to_screen = |nx: f32, ny: f32| -> Pos2 {
-            Pos2::new(
-                rect.min.x + nx.clamp(0.0, 1.0) * rect.width(),
-                rect.min.y + ny.clamp(0.0, 1.0) * rect.height(),
-            )
-        };
-
-        // 2. Historical 100 m opening-forecast circles (server-supplied statistical priors,
-        //    strictly gated by `view_positions`; NEVER live enemy positions).
-        let mut map_size_m: Option<f32> = snap.local_map.as_ref().map(|m| {
-            #[allow(clippy::cast_possible_truncation)]
-            let span = ((m.bounds.x1 - m.bounds.x0) + (m.bounds.z1 - m.bounds.z0)) as f32 * 0.5;
-            span.max(200.0)
-        });
-        if config.squadron.show_positions
-            && perms.contains(Capability::ViewPositions)
-            && let Some(scout) = &snap.scout_view
-            && let Some(primary_pos) = scout.positions_summary.first()
-        {
-            if let Some(m) = primary_pos.map_size_meters {
-                #[allow(clippy::cast_precision_loss)]
-                {
-                    map_size_m = Some(m as f32);
-                }
-            }
-            for circle in &primary_pos.circles {
-                let center = to_screen(circle.x, circle.y);
-                let radius_px = (circle.radius_norm * rect.width()).clamp(8.0, rect.width() * 0.18);
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let alpha = (circle.probability.clamp(0.15, 0.95) * 90.0).round() as u8;
-                painter.circle_filled(
-                    center,
-                    radius_px,
-                    Color32::from_rgba_unmultiplied(229, 168, 56, alpha),
-                );
-                painter.circle_stroke(
-                    center,
-                    radius_px,
-                    Stroke::new(1.2_f32, with_alpha(COLOR_GOLD, 0.82)),
-                );
-                paint_shadow_text(
-                    &painter,
-                    center,
-                    Align2::CENTER_CENTER,
-                    format!("{} {:.0}%", circle.label, circle.probability * 100.0),
-                    font_mono(9.0),
-                    COLOR_TEXT_BRIGHT,
-                );
-            }
-        }
-
-        // 3. Static SPAA engagement range rings centered on local player (4 km / 10 km).
-        if self.show_spaa_rings
-            && let (Some(pos), Some(span_m)) = (snap.telemetry.map_pos, map_size_m)
-            && span_m > 200.0
-        {
-            let center = to_screen(pos.x, pos.y);
-            for (range_m, tag, color) in [
-                (
-                    4_000.0_f32,
-                    "4km",
-                    Color32::from_rgba_unmultiplied(200, 162, 245, 130),
-                ),
-                (
-                    10_000.0_f32,
-                    "10km",
-                    Color32::from_rgba_unmultiplied(143, 184, 196, 95),
-                ),
-            ] {
-                let r_px = (range_m / span_m) * rect.width();
-                if r_px >= 12.0 && r_px <= rect.width() * 1.4 {
-                    painter.circle_stroke(center, r_px, Stroke::new(1.0_f32, color));
-                    paint_shadow_text(
-                        &painter,
-                        Pos2::new(center.x, (center.y - r_px).max(rect.min.y + 12.0)),
-                        Align2::CENTER_BOTTOM,
-                        tag,
-                        font_mono(8.5),
-                        color,
-                    );
-                }
-            }
-        }
-
-        // 4. Authentic War Thunder 45° diamond capture zones from local `/map_obj.json`.
-        for (idx, z) in snap.capture_zones.iter().enumerate() {
-            #[allow(clippy::cast_possible_truncation)]
-            let center = to_screen(z.x as f32, z.y as f32);
-            let col = match z.capturing_side {
-                CaptureZoneSide::Friendly => COLOR_FRIENDLY,
-                CaptureZoneSide::Enemy => COLOR_ENEMY,
-                CaptureZoneSide::Unknown => COLOR_NEUTRAL,
-            };
-            let r = 11.0_f32;
-            let diamond = |rad: f32| {
-                vec![
-                    Pos2::new(center.x, center.y - rad),
-                    Pos2::new(center.x + rad, center.y),
-                    Pos2::new(center.x, center.y + rad),
-                    Pos2::new(center.x - rad, center.y),
-                ]
-            };
-            if z.blink != 0 {
-                painter.add(egui::Shape::closed_line(
-                    diamond(r + 2.5),
-                    Stroke::new(1.4_f32, COLOR_WARN),
-                ));
-            }
-            let fill_alpha = (0.30 + z.capture_progress.clamp(0.0, 1.0) * 0.58).clamp(0.30, 0.88);
-            painter.add(egui::Shape::convex_polygon(
-                diamond(r),
-                Color32::from_rgba_unmultiplied(15, 20, 26, 210),
-                Stroke::NONE,
-            ));
-            painter.add(egui::Shape::convex_polygon(
-                diamond(r - 0.8),
-                with_alpha(col, fill_alpha),
-                Stroke::new(1.2_f32, if z.blink != 0 { COLOR_WARN } else { col }),
-            ));
-            let label = z
-                .label
-                .clone()
-                .unwrap_or_else(|| format!("{}", (b'A' + u8::try_from(idx).unwrap_or(0)) as char));
-            paint_shadow_text(
-                &painter,
-                center + Vec2::new(0.0, 0.5),
-                Align2::CENTER_CENTER,
-                label,
-                font_accent(10.5),
-                COLOR_TEXT_BRIGHT,
-            );
-        }
-
-        // 5. Friendly squad positions (`view_allies`) in War Thunder Squad Green + directional gold self arrow.
-        if perms.contains(Capability::ViewAllies) {
-            for ally in &snap.allies {
-                if !ally.alive {
-                    continue;
-                }
-                if let Some(pos) = ally.map_pos {
-                    let pt = to_screen(pos.x, pos.y);
-                    let d = 4.5;
-                    painter.add(egui::Shape::convex_polygon(
-                        vec![
-                            Pos2::new(pt.x, pt.y - d),
-                            Pos2::new(pt.x + d, pt.y),
-                            Pos2::new(pt.x, pt.y + d),
-                            Pos2::new(pt.x - d, pt.y),
-                        ],
-                        COLOR_SQUAD,
-                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 190)),
-                    ));
-                    paint_shadow_text(
-                        &painter,
-                        pt + Vec2::new(6.0, -3.0),
-                        Align2::LEFT_BOTTOM,
-                        &ally.display_name,
-                        font_accent(9.5),
-                        COLOR_SQUAD,
-                    );
-                }
-            }
-        }
-        if let Some(me) = snap.telemetry.map_pos {
-            let pt = to_screen(me.x, me.y);
-            let angle = snap.telemetry.compass_deg.map_or(0.0_f32, f32::to_radians);
-            let rot = |vx: f32, vy: f32| -> Pos2 {
-                let (s, c) = angle.sin_cos();
-                Pos2::new(pt.x + vx * c - vy * s, pt.y + vx * s + vy * c)
-            };
-            let arrow = vec![rot(0.0, -7.0), rot(5.0, 5.5), rot(0.0, 2.5), rot(-5.0, 5.5)];
-            painter.add(egui::Shape::convex_polygon(
-                arrow,
-                COLOR_GOLD,
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 215)),
-            ));
-        }
-
-        if !snap.in_battle {
-            paint_shadow_text(
-                &painter,
-                rect.center(),
-                Align2::CENTER_CENTER,
-                "Waiting for active battle (127.0.0.1:8111/map.img)",
-                font_accent(11.5),
-                COLOR_ACCENT,
+                ((b'a' + i) as char).to_string(),
+                font_body(9.5),
+                label_col,
             );
         }
     }
+}
+
+/// Paints static battle-area outer borders & kill exclusion zones from `OverlayTacticalMapView`.
+fn paint_battle_area_bounds(
+    painter: &egui::Painter,
+    rect: Rect,
+    tm: &OverlayTacticalMapView,
+    proj: Option<&TacticalMapProjection>,
+) {
+    let to_screen = |sx: f32, sy: f32| -> Pos2 {
+        let (vx, vy) = proj.map_or((sx, sy), |p| {
+            p.server_view_norm_to_active_norm(Some(tm.view), sx, sy)
+        });
+        Pos2::new(
+            rect.min.x + vx * rect.width(),
+            rect.min.y + vy * rect.height(),
+        )
+    };
+    let rad_px = |rn: f32| -> f32 {
+        let norm = proj.map_or(rn, |p| p.server_radius_to_active_norm(Some(tm.view), rn));
+        norm * rect.width()
+    };
+
+    for shape in &tm.allowed_areas {
+        paint_dashed_shape(
+            painter,
+            shape,
+            to_screen,
+            rad_px,
+            Stroke::new(1.1_f32, rgba_const(235, 72, 58, 165)),
+            7.0,
+            4.0,
+        );
+    }
+    for shape in &tm.kill_areas {
+        match shape {
+            TacticalMapShape::Circle { x, y, r } => {
+                let c = to_screen(*x, *y);
+                let rp = rad_px(*r);
+                painter.circle_filled(c, rp, rgba_const(220, 45, 40, 48));
+                painter.circle_stroke(c, rp, Stroke::new(1.1_f32, rgba_const(235, 60, 50, 185)));
+            }
+            TacticalMapShape::Polygon { points } if points.len() >= 3 => {
+                let pts: Vec<Pos2> = points.iter().map(|p| to_screen(p[0], p[1])).collect();
+                painter.add(egui::Shape::closed_line(
+                    pts,
+                    Stroke::new(1.1_f32, rgba_const(235, 60, 50, 185)),
+                ));
+            }
+            TacticalMapShape::Polygon { .. } => {}
+        }
+    }
+}
+
+fn paint_dashed_shape(
+    painter: &egui::Painter,
+    shape: &TacticalMapShape,
+    to_screen: impl Fn(f32, f32) -> Pos2,
+    rad_px: impl Fn(f32) -> f32,
+    stroke: Stroke,
+    dash_px: f32,
+    gap_px: f32,
+) {
+    match shape {
+        TacticalMapShape::Circle { x, y, r } => {
+            paint_dashed_circle(
+                painter,
+                to_screen(*x, *y),
+                rad_px(*r),
+                stroke,
+                dash_px,
+                gap_px,
+            );
+        }
+        TacticalMapShape::Polygon { points } if points.len() >= 2 => {
+            let pts: Vec<Pos2> = points.iter().map(|p| to_screen(p[0], p[1])).collect();
+            for i in 0..pts.len() {
+                let a = pts[i];
+                let b = pts[(i + 1) % pts.len()];
+                paint_dashed_segment(painter, a, b, stroke, dash_px, gap_px);
+            }
+        }
+        TacticalMapShape::Polygon { .. } => {}
+    }
+}
+
+fn paint_dashed_circle(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    stroke: Stroke,
+    dash_px: f32,
+    gap_px: f32,
+) {
+    if radius < 3.0 {
+        return;
+    }
+    let circum = std::f32::consts::TAU * radius;
+    let period = (dash_px + gap_px).max(4.0);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let count = ((circum / period).round() as usize).clamp(8, 128);
+    let step = std::f32::consts::TAU / {
+        #[allow(clippy::cast_precision_loss)]
+        let c = count as f32;
+        c
+    };
+    let dash_frac = (dash_px / period).clamp(0.2, 0.85);
+    for i in 0..count {
+        #[allow(clippy::cast_precision_loss)]
+        let a0 = i as f32 * step;
+        let a1 = a0 + step * dash_frac;
+        let p0 = Pos2::new(center.x + radius * a0.cos(), center.y + radius * a0.sin());
+        let p1 = Pos2::new(center.x + radius * a1.cos(), center.y + radius * a1.sin());
+        painter.line_segment([p0, p1], stroke);
+    }
+}
+
+fn paint_dashed_segment(
+    painter: &egui::Painter,
+    a: Pos2,
+    b: Pos2,
+    stroke: Stroke,
+    dash_px: f32,
+    gap_px: f32,
+) {
+    let delta = b - a;
+    let len = delta.length();
+    if len < 1.0 {
+        return;
+    }
+    let dir = delta / len;
+    let step = (dash_px + gap_px).max(4.0);
+    let mut d = 0.0_f32;
+    while d < len {
+        let end = (d + dash_px).min(len);
+        painter.line_segment([a + dir * d, a + dir * end], stroke);
+        d += step;
+    }
+}
+
+/// Paints subtle directional arrowheads along an ally trail (matching Image 1's `directionArrows`).
+fn paint_trail_arrows(painter: &egui::Painter, pts: &[Pos2], color: Color32) {
+    let mut accum = 0.0_f32;
+    let spacing = 58.0_f32;
+    for pair in pts.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        let seg = (b - a).length();
+        accum += seg;
+        if accum >= spacing && seg >= 4.0 {
+            accum = 0.0;
+            let dir = (b - a) / seg;
+            let perp = Vec2::new(-dir.y, dir.x);
+            let tip = b;
+            let left = tip - dir * 5.5 + perp * 3.2;
+            let right = tip - dir * 5.5 - perp * 3.2;
+            painter.line_segment([left, tip], Stroke::new(1.5_f32, color));
+            painter.line_segment([right, tip], Stroke::new(1.5_f32, color));
+        }
+    }
+}
+
+/// Paints an edge-clamped directional indicator arrow when a friendly unit is outside `active_view`.
+fn paint_edge_arrow(painter: &egui::Painter, rect: Rect, vx: f32, vy: f32, color: Color32) {
+    let dx = vx - 0.5;
+    let dy = vy - 0.5;
+    let len = dx.hypot(dy).max(1e-4);
+    let ux = dx / len;
+    let uy = dy / len;
+    let max_coord = dx.abs().max(dy.abs()).max(1e-4);
+    let ex = 0.5 + (dx / max_coord) * 0.46;
+    let ey = 0.5 + (dy / max_coord) * 0.46;
+    let tip = Pos2::new(
+        rect.min.x + ex * rect.width(),
+        rect.min.y + ey * rect.height(),
+    );
+    let perp = Vec2::new(-uy, ux);
+    let dir = Vec2::new(ux, uy);
+    let tri = vec![
+        tip,
+        tip - dir * 7.5 + perp * 4.2,
+        tip - dir * 7.5 - perp * 4.2,
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        tri,
+        color,
+        Stroke::new(1.0_f32, rgba_const(10, 12, 14, 220)),
+    ));
+}
+
+/// Realistic Image-1-inspired Tactical Map preview rendered inside `--edit` Layout Editor mode.
+fn paint_edit_mode_preview_map(ui: &egui::Ui, rect: Rect, config: &ClientConfig) {
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::ZERO, rgba_const(24, 29, 25, 225));
+
+    // Preview projection: 7×7 grid (`225 m` cells)
+    let preview_info = overlay_core::wt8111::LocalMapInfo {
+        valid: true,
+        map_generation: 0,
+        map_min: (0.0, 0.0),
+        map_max: (1600.0, 1600.0),
+        grid_zero: (0.0, 1600.0),
+        grid_size: (1600.0, 1600.0),
+        grid_steps: (225.0, 225.0),
+    };
+    let proj = TacticalMapProjection::from_map_info(&preview_info, MapViewZoom::BattleArea);
+    paint_grid_and_scale(&painter, rect, proj.as_ref(), false);
+
+    let pt = |nx: f32, ny: f32| -> Pos2 {
+        Pos2::new(
+            rect.min.x + nx * rect.width(),
+            rect.min.y + ny * rect.height(),
+        )
+    };
+
+    // Dashed spawn detection rings (friendly right, enemy left — matching Image 1)
+    if config.squadron.show_detection_zones {
+        paint_dashed_circle(
+            &painter,
+            pt(0.84, 0.38),
+            rect.width() * 0.11,
+            Stroke::new(1.4_f32, COLOR_MAP_OWN),
+            5.5,
+            3.5,
+        );
+        paint_dashed_circle(
+            &painter,
+            pt(0.16, 0.64),
+            rect.width() * 0.11,
+            Stroke::new(1.4_f32, COLOR_MAP_ENEMY),
+            5.5,
+            3.5,
+        );
+    }
+    paint_class_icon_at(
+        &painter,
+        pt(0.84, 0.38),
+        VehicleClass::Tank,
+        COLOR_MAP_OWN,
+        12.0,
+    );
+    paint_class_icon_at(
+        &painter,
+        pt(0.16, 0.64),
+        VehicleClass::Tank,
+        COLOR_MAP_ENEMY,
+        12.0,
+    );
+
+    // Opening position forecast circles (offset cleanly from capture diamonds A & B)
+    if config.squadron.show_positions {
+        for (nx, ny, lbl, p_txt) in [(0.33, 0.34, "72%", "2+ 38%"), (0.60, 0.44, "54%", "")] {
+            let c = pt(nx, ny);
+            let r = rect.width() * 0.085;
+            painter.circle_filled(c, r, rgba_const(245, 132, 69, 92));
+            painter.circle_stroke(c, r, Stroke::new(1.2_f32, rgba_const(255, 191, 141, 225)));
+            paint_hud_text(
+                &painter,
+                c,
+                Align2::CENTER_CENTER,
+                lbl,
+                font_accent(9.5),
+                COLOR_TEXT_BRIGHT,
+            );
+            if !p_txt.is_empty() {
+                paint_hud_text(
+                    &painter,
+                    c + Vec2::new(0.0, 9.0),
+                    Align2::CENTER_CENTER,
+                    p_txt,
+                    font_micro(8.0),
+                    COLOR_GOLD,
+                );
+            }
+        }
+    }
+
+    // Sample capture diamonds A & B
+    for (nx, ny, lbl, owner) in [
+        (0.45, 0.26, "A", ZoneOwner::Friendly),
+        (0.51, 0.56, "B", ZoneOwner::Enemy),
+    ] {
+        let c = pt(nx, ny);
+        let col = if matches!(owner, ZoneOwner::Friendly) {
+            COLOR_FRIENDLY
+        } else {
+            COLOR_ENEMY
+        };
+        let r = 9.0;
+        let d = vec![
+            Pos2::new(c.x, c.y - r),
+            Pos2::new(c.x + r, c.y),
+            Pos2::new(c.x, c.y + r),
+            Pos2::new(c.x - r, c.y),
+        ];
+        painter.add(egui::Shape::convex_polygon(
+            d,
+            with_alpha(col, 0.80),
+            Stroke::new(1.1_f32, col),
+        ));
+        paint_shadow_text(
+            &painter,
+            c,
+            Align2::CENTER_CENTER,
+            lbl,
+            font_accent(10.0),
+            COLOR_TEXT_BRIGHT,
+        );
+    }
+
+    // Sample 3-ally trails synced with Squadron preview (`Eternal man`, `Horvate`, `Venukbr`)
+    if config.squadron.show_ally_trails {
+        let paths: [&[(f32, f32)]; 3] = [
+            &[(0.84, 0.38), (0.70, 0.24), (0.52, 0.22), (0.44, 0.36)],
+            &[(0.84, 0.38), (0.68, 0.42), (0.56, 0.58), (0.48, 0.68)],
+            &[(0.84, 0.38), (0.76, 0.54), (0.68, 0.72)],
+        ];
+        for (idx, coords) in paths.iter().enumerate() {
+            let col = ally_palette_color(idx, 3);
+            let pts: Vec<Pos2> = coords.iter().map(|&(x, y)| pt(x, y)).collect();
+            painter.add(egui::Shape::line(
+                pts.clone(),
+                Stroke::new(3.2_f32, rgba_const(14, 17, 13, 195)),
+            ));
+            painter.add(egui::Shape::line(pts.clone(), Stroke::new(2.0_f32, col)));
+            paint_trail_arrows(&painter, &pts, col);
+            let last = *pts.last().unwrap();
+            if idx == 1 {
+                // Horvate: repairing amber ring + dwell stop
+                painter.circle_filled(last, 9.5, with_alpha(col, 0.22));
+                painter.circle_stroke(last, 9.5, Stroke::new(1.3_f32, COLOR_WARN));
+            }
+            painter.circle_filled(last, 4.2, col);
+            painter.circle_stroke(last, 4.2, Stroke::new(1.2_f32, rgba_const(12, 14, 18, 220)));
+        }
+        // Minute badge on Horvate's route
+        let m2 = pt(0.68, 0.42);
+        painter.circle_filled(m2, 6.0, rgba_const(16, 19, 13, 215));
+        painter.circle_stroke(m2, 6.0, Stroke::new(1.3_f32, ally_palette_color(1, 3)));
+        painter.text(
+            m2,
+            Align2::CENTER_CENTER,
+            "2",
+            font_accent(8.5),
+            COLOR_TEXT_BRIGHT,
+        );
+    }
+
+    paint_hud_text(
+        &painter,
+        Pos2::new(rect.max.x - 6.0, rect.min.y + 10.0),
+        Align2::RIGHT_CENTER,
+        "PREVIEW",
+        font_micro(9.5),
+        COLOR_MUTED,
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::ZERO,
+        Stroke::new(1.0_f32, with_alpha(BORDER_PANEL, 0.72)),
+        egui::StrokeKind::Inside,
+    );
 }

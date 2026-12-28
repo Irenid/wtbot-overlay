@@ -1,35 +1,76 @@
-//! Opponent team tactical intel table styled as a native continuation of War Thunder 2.61's
-//! `Tab` scoreboard & 2.55+ interactive stat card (Protocol v1.1, RBAC-gated).
+//! Opponent team tactical intel list:
+//! - In live battle (`render_scout_panel`): zero header bar, zero outer border, zero column-header
+//!   chrome, whisper-subtle glass scrim hugging only the actual roster rows with crisp dark-outlined
+//!   War Thunder scoreboard typography (and hidden completely when signed out).
+//! - In `--windowed` companion mode (`render_scout_panel_contents`): full War Thunder table card.
 
 use std::collections::HashMap;
 
-use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
+use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
 use overlay_core::config::ClientConfig;
 use overlay_core::permissions::Capability;
-use overlay_core::protocol::{EnemyLiveStatus, OverlayEnemyLiveView, ScoutState, VehicleClass};
+use overlay_core::protocol::{
+    EnemyLiveStatus, EnemySquadronInfo, OverlayEnemyLiveView, OverlayScoutView, ScoutState,
+    VehicleClass,
+};
 use overlay_core::state::AppSnapshot;
 
 use super::theme::{
-    BG_WELL, BORDER_PANEL, BORDER_SUBTLE, COLOR_ACCENT, COLOR_DANGER, COLOR_DIM, COLOR_ENEMY,
-    COLOR_GOLD, COLOR_MUTED, COLOR_OK, COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_WARN, class_color,
-    format_duration_mmss, panel_frame, rt_accent, rt_body, rt_micro, rt_mono, with_alpha,
-    zebra_row_fill,
+    BG_WELL, BORDER_RULE, COLOR_ACCENT, COLOR_DANGER, COLOR_DIM, COLOR_ENEMY, COLOR_ENEMY_DIM,
+    COLOR_GOLD, COLOR_LABEL, COLOR_MUTED, COLOR_OK, COLOR_OPENING_MARKER, COLOR_PARACHUTE,
+    COLOR_TEXT_BRIGHT, COLOR_WARN, battle_scrim_fill, class_color, font_accent, font_body,
+    format_duration_mmss, hud_frame, rt_accent, rt_body, rt_micro, with_alpha, zebra_row_fill,
 };
 use super::wt_widgets::{
     WtStatusIcon, paint_class_icon, paint_panel_chrome, paint_right_chevron, paint_status_icon,
-    wt_divider, wt_left_cell, wt_micro_tag,
+    wt_hud_cell, wt_hud_label, wt_left_cell, wt_micro_tag, wt_panel_header, wt_table_header_bar,
 };
 
-/// Paints a sleek 3-segment expected composition bar (`AIR` | `SPAA` | `TANK`).
-fn paint_setup_ratio_bar(ui: &mut egui::Ui, air: f32, spaa: f32, tank: f32) {
+/// Formats the enemy squadron title, preserving native `symbols_skyquake.ttf` clan decorators
+/// (from `raw_tag`) whenever War Thunder's font set is loaded locally.
+fn format_enemy_squadron_title(sq: &EnemySquadronInfo, wt_fonts_loaded: bool) -> String {
+    let place = sq.place.map_or_else(String::new, |p| format!(" #{p}"));
+    if wt_fonts_loaded
+        && let Some(raw) = sq.raw_tag.as_deref().map(str::trim)
+        && !raw.is_empty()
+    {
+        return format!("{raw}{place}");
+    }
+    format!("[{}]{place}", sq.tag)
+}
+
+/// Finds the `#1..#8` opening-position marker index on the tactical map for an enemy player,
+/// allowing 1:1 visual cross-referencing between the Enemy Intel roster and map pins.
+fn enemy_opening_marker_index(view: &OverlayScoutView, row: u8, nick: &str) -> Option<u8> {
+    for pos in &view.positions_summary {
+        for m in &pos.player_markers {
+            if m.row == row || (!nick.is_empty() && m.nick.eq_ignore_ascii_case(nick)) {
+                return Some(m.row.saturating_add(1));
+            }
+        }
+    }
+    None
+}
+
+fn format_enemy_kd(live: &OverlayEnemyLiveView) -> Option<String> {
+    let kills = u16::from(live.air_kills) + u16::from(live.ground_kills);
+    if kills > 0 || live.deaths > 0 {
+        Some(format!("{kills}/{}", live.deaths))
+    } else {
+        None
+    }
+}
+
+/// Paints a sleek 3-segment expected composition bar (`Air` | `SPAA` | `Tank`).
+fn paint_setup_ratio_bar(ui: &mut egui::Ui, air: f32, spaa: f32, tank: f32, width: f32) {
     let total = (air + spaa + tank).max(0.01);
-    let width = ui.available_width().clamp(120.0, 260.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 4.0), Sense::hover());
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(width.clamp(120.0, 260.0), 2.5), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
     let painter = ui.painter();
-    painter.rect_filled(rect, 0.0, BG_WELL);
+    painter.rect_filled(rect, CornerRadius::ZERO, with_alpha(BG_WELL, 0.72));
 
     let w_air = rect.width() * (air / total).clamp(0.0, 1.0);
     let w_spaa = rect.width() * (spaa / total).clamp(0.0, 1.0);
@@ -44,21 +85,306 @@ fn paint_setup_ratio_bar(ui: &mut egui::Ui, air: f32, spaa: f32, tank: f32) {
         if w > 0.5 {
             painter.rect_filled(
                 Rect::from_min_size(Pos2::new(x, rect.min.y), Vec2::new(w, rect.height())),
-                0.0,
+                CornerRadius::ZERO,
                 col,
             );
             x += w;
         }
     }
-    painter.rect_stroke(
-        rect,
-        0.0,
-        Stroke::new(0.8_f32, with_alpha(BORDER_PANEL, 0.7)),
-        egui::StrokeKind::Inside,
-    );
 }
 
-/// Renders the opponent forecast contents inside any container (overlay panel or windowed workspace).
+/// Renders the ultra-minimal frameless live-battle enemy forecast (zero header slab, zero border).
+fn render_live_battle_scout_view(
+    ui: &mut egui::Ui,
+    snap: &AppSnapshot,
+    config: &ClientConfig,
+    view: &OverlayScoutView,
+) {
+    let perms = snap.permissions();
+    let live_by_uid: HashMap<&str, &OverlayEnemyLiveView> = snap
+        .battle_state
+        .as_ref()
+        .map(|bs| bs.enemies.iter().map(|e| (e.user_id.as_str(), e)).collect())
+        .unwrap_or_default();
+
+    // Compact single-line header info (outlined text, no dark title bar)
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let sq_lbl = if let Some(sq) = &view.enemy_squadron {
+            format_enemy_squadron_title(sq, snap.wt_fonts_loaded)
+        } else {
+            "Enemy".to_owned()
+        };
+        wt_hud_label(ui, &sq_lbl, font_accent(13.0), COLOR_ENEMY);
+        if let Some(br) = view.br_cap {
+            wt_hud_label(ui, &format!("{br:.1}"), font_accent(12.0), COLOR_GOLD);
+        }
+        if !live_by_uid.is_empty() {
+            let alive = live_by_uid
+                .values()
+                .filter(|e| {
+                    !matches!(
+                        e.status,
+                        EnemyLiveStatus::Dead | EnemyLiveStatus::Disconnected
+                    )
+                })
+                .count();
+            let total = view.players.len().max(live_by_uid.len());
+            wt_hud_label(
+                ui,
+                &format!("{alive}/{total}"),
+                font_accent(11.5),
+                COLOR_LABEL,
+            );
+        }
+        if perms.contains(Capability::ViewSetupHints)
+            && let Some(setup) = &view.setup_summary
+        {
+            ui.add_space(3.0);
+            paint_class_icon(
+                ui,
+                VehicleClass::Fighter,
+                class_color(VehicleClass::Fighter),
+                10.5,
+            );
+            wt_hud_label(
+                ui,
+                &format!("{:.1}", setup.air),
+                font_accent(12.0),
+                COLOR_TEXT_BRIGHT,
+            );
+            paint_class_icon(
+                ui,
+                VehicleClass::Spaa,
+                class_color(VehicleClass::Spaa),
+                10.5,
+            );
+            wt_hud_label(
+                ui,
+                &format!("{:.1}", setup.spaa),
+                font_accent(12.0),
+                COLOR_TEXT_BRIGHT,
+            );
+            paint_class_icon(
+                ui,
+                VehicleClass::Tank,
+                class_color(VehicleClass::Tank),
+                10.5,
+            );
+            wt_hud_label(
+                ui,
+                &format!("{:.1}", setup.tank),
+                font_accent(12.0),
+                COLOR_TEXT_BRIGHT,
+            );
+        }
+        if (snap.wants_flags_refresh || view.wants_flags_refresh)
+            && perms.contains(Capability::SubmitScoutImage)
+        {
+            wt_hud_label(ui, "TAB", font_accent(11.5), COLOR_GOLD);
+        }
+    });
+
+    if perms.contains(Capability::ViewSetupHints)
+        && let Some(setup) = &view.setup_summary
+    {
+        ui.add_space(2.0);
+        paint_setup_ratio_bar(ui, setup.air, setup.spaa, setup.tank, 240.0);
+    }
+    ui.add_space(3.0);
+
+    // Compact dark-outlined roster rows (zero borders, zero boxed pills)
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.5;
+
+        for player in &view.players {
+            let live = live_by_uid.get(player.user_id.as_str()).copied();
+            let is_dead = live.is_some_and(|e| matches!(e.status, EnemyLiveStatus::Dead));
+            let is_dc = live.is_some_and(|e| matches!(e.status, EnemyLiveStatus::Disconnected));
+            let is_crit = live.is_some_and(|e| matches!(e.status, EnemyLiveStatus::Crit));
+            let is_wait = live.is_some_and(|e| matches!(e.status, EnemyLiveStatus::Unspawned));
+            let dimmed = is_dead || is_dc;
+
+            let row_cls = if let Some(conf) = &player.confirmed_vehicle {
+                conf.cls
+            } else if let Some(top) = player.top_vehicles.first() {
+                top.cls
+            } else {
+                VehicleClass::Unknown
+            };
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+
+                if is_dead {
+                    paint_status_icon(ui, WtStatusIcon::KiaCross, COLOR_ENEMY_DIM, 11.0);
+                } else if is_wait {
+                    paint_status_icon(ui, WtStatusIcon::ReserveParachute, COLOR_PARACHUTE, 11.0);
+                } else if is_crit {
+                    paint_status_icon(ui, WtStatusIcon::FireFlame, COLOR_DANGER, 11.0);
+                } else {
+                    let icon_col = if player.confirmed_vehicle.is_some() {
+                        COLOR_TEXT_BRIGHT
+                    } else {
+                        class_color(row_cls)
+                    };
+                    paint_class_icon(ui, row_cls, icon_col, 11.5);
+                }
+
+                if config.squadron.show_positions
+                    && perms.contains(Capability::ViewPositions)
+                    && let Some(num) = enemy_opening_marker_index(view, player.row, &player.nick)
+                {
+                    let num_col = if dimmed {
+                        COLOR_DIM
+                    } else {
+                        COLOR_OPENING_MARKER
+                    };
+                    wt_hud_label(ui, &format!("#{num}"), font_accent(10.5), num_col);
+                }
+
+                let nick_str = if let Some(fake) = &player.probable_fake_name {
+                    format!("~{} ({fake})", player.nick)
+                } else {
+                    player.nick.clone()
+                };
+                let nick_col = if dimmed {
+                    COLOR_ENEMY_DIM
+                } else if is_crit {
+                    COLOR_DANGER
+                } else if player.probable_fake_name.is_some() {
+                    COLOR_GOLD
+                } else {
+                    COLOR_ENEMY
+                };
+                wt_hud_cell(
+                    ui,
+                    136.0,
+                    15.5,
+                    &truncate(&nick_str, 17),
+                    font_body(12.5),
+                    nick_col,
+                );
+
+                if let Some(conf) = &player.confirmed_vehicle {
+                    if !dimmed {
+                        paint_status_icon(ui, WtStatusIcon::ConfirmedCheck, COLOR_OK, 10.0);
+                    }
+                    wt_hud_label(
+                        ui,
+                        &conf.name,
+                        font_accent(12.5),
+                        if dimmed { COLOR_ENEMY_DIM } else { COLOR_OK },
+                    );
+                } else if let Some(top) = player.top_vehicles.first() {
+                    wt_hud_label(
+                        ui,
+                        &top.name,
+                        font_accent(12.5),
+                        if dimmed {
+                            COLOR_ENEMY_DIM
+                        } else {
+                            COLOR_TEXT_BRIGHT
+                        },
+                    );
+                    wt_hud_label(
+                        ui,
+                        &format!("{:.0}%", top.chance * 100.0),
+                        font_body(11.5),
+                        if dimmed { COLOR_DIM } else { COLOR_LABEL },
+                    );
+                    if let Some(second) = player.top_vehicles.get(1).filter(|v| v.chance >= 0.16) {
+                        wt_hud_label(
+                            ui,
+                            &format!("/ {} {:.0}%", second.name, second.chance * 100.0),
+                            font_body(11.0),
+                            COLOR_MUTED,
+                        );
+                    }
+                } else {
+                    wt_hud_label(ui, "—", font_body(11.5), COLOR_DIM);
+                }
+
+                if let Some(l) = live {
+                    if matches!(l.status, EnemyLiveStatus::Crit) {
+                        let lbl = l.crit_elapsed_sec.map_or_else(
+                            || "CRIT".to_owned(),
+                            |s| format!("CRIT {}", format_duration_mmss(s)),
+                        );
+                        wt_hud_label(ui, &lbl, font_accent(11.0), COLOR_DANGER);
+                    }
+                    if l.ground_only && player.confirmed_vehicle.is_none() && !dimmed {
+                        wt_hud_label(ui, "GND", font_accent(10.5), COLOR_ACCENT);
+                    }
+                    if let Some(kd) = format_enemy_kd(l) {
+                        let kd_col = if dimmed {
+                            COLOR_DIM
+                        } else if l.air_kills + l.ground_kills >= 2 {
+                            COLOR_GOLD
+                        } else {
+                            COLOR_LABEL
+                        };
+                        wt_hud_label(ui, &kd, font_body(11.0), kd_col);
+                    }
+                    if l.captures > 0 && !dimmed {
+                        wt_hud_label(
+                            ui,
+                            &format!("C{}", l.captures),
+                            font_accent(10.5),
+                            COLOR_GOLD,
+                        );
+                    }
+                }
+                if let Some(role) = &player.top_air_role {
+                    wt_hud_label(
+                        ui,
+                        role,
+                        font_accent(11.0),
+                        if dimmed { COLOR_DIM } else { COLOR_ACCENT },
+                    );
+                }
+                if let Some(ord) = &player.top_ordnance_summary {
+                    wt_hud_label(
+                        ui,
+                        ord,
+                        font_accent(11.0),
+                        if dimmed { COLOR_DIM } else { COLOR_WARN },
+                    );
+                }
+                if config.squadron.show_positions
+                    && perms.contains(Capability::ViewPositions)
+                    && let Some(sec) = &player.predicted_opening_sector
+                {
+                    let sec_col = if dimmed { COLOR_DIM } else { COLOR_GOLD };
+                    paint_right_chevron(ui, sec_col);
+                    wt_hud_label(ui, sec, font_accent(11.5), sec_col);
+                }
+            });
+        }
+    });
+
+    if config.squadron.show_positions
+        && perms.contains(Capability::ViewPositions)
+        && !view.positions_summary.is_empty()
+    {
+        ui.add_space(3.0);
+        for pos in &view.positions_summary {
+            let sectors = pos.sectors.join(" · ");
+            let air = pos
+                .air_approach
+                .as_deref()
+                .map_or_else(String::new, |a| format!("  |  Air: {a}"));
+            wt_hud_label(
+                ui,
+                &format!("{}  {sectors}{air}", pos.side),
+                font_body(11.0),
+                COLOR_LABEL,
+            );
+        }
+    }
+}
+
+/// Renders the full opponent forecast table inside the `--windowed` companion workspace.
 pub(crate) fn render_scout_panel_contents(
     ui: &mut egui::Ui,
     snap: &AppSnapshot,
@@ -74,138 +400,151 @@ pub(crate) fn render_scout_panel_contents(
 
     match &snap.scout_view {
         None => {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(rt_accent("ENEMY INTEL", 12.0, COLOR_ENEMY));
+            wt_panel_header(ui, "Enemy Intel", opacity, |ui| {
                 if snap.member.is_some() {
                     let badge = match snap.scout_state {
-                        ScoutState::Needed => "AWAITING TAB",
-                        ScoutState::Processing => "SCANNING",
-                        ScoutState::Ready => "SYNCING",
+                        ScoutState::Needed => "Awaiting Tab",
+                        ScoutState::Processing => "Analyzing",
+                        ScoutState::Ready => "Syncing",
                     };
-                    wt_micro_tag(ui, badge, COLOR_GOLD);
+                    ui.label(rt_body(badge, 11.5, COLOR_GOLD));
                 }
             });
-            wt_divider(ui);
-            let status_text = if snap.member.is_none() {
-                "Sign in via Alt+O Settings to connect squadron scouting".to_owned()
-            } else {
-                match snap.scout_state {
-                    ScoutState::Needed => {
-                        if perms.contains(Capability::SubmitScoutImage) {
-                            "Hold Tab (or press F9) to capture enemy scoreboard".to_owned()
-                        } else {
-                            "Waiting for teammate Tab scoreboard capture...".to_owned()
+            egui::Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    let status_text = if snap.member.is_none() {
+                        "Sign in via Alt+O Options to connect squadron scouting".to_owned()
+                    } else {
+                        match snap.scout_state {
+                            ScoutState::Needed => {
+                                if perms.contains(Capability::SubmitScoutImage) {
+                                    "Hold Tab (or press F9) to capture enemy scoreboard".to_owned()
+                                } else {
+                                    "Waiting for teammate Tab scoreboard capture...".to_owned()
+                                }
+                            }
+                            ScoutState::Processing => match &snap.scout_submitted_by {
+                                Some(who) => format!("Analyzing scoreboard ({who})..."),
+                                None => "Analyzing scoreboard & vehicle forecast...".to_owned(),
+                            },
+                            ScoutState::Ready => "Awaiting forecast payload...".to_owned(),
                         }
-                    }
-                    ScoutState::Processing => match &snap.scout_submitted_by {
-                        Some(who) => format!("Analyzing scoreboard ({who})..."),
-                        None => "Analyzing scoreboard & vehicle model...".to_owned(),
-                    },
-                    ScoutState::Ready => "Awaiting forecast payload...".to_owned(),
-                }
-            };
-            let color = if snap.member.is_none() {
-                COLOR_MUTED
-            } else {
-                COLOR_GOLD
-            };
-            ui.add(egui::Label::new(rt_body(status_text, 11.5, color)).wrap());
+                    };
+                    let color = if snap.member.is_none() {
+                        COLOR_MUTED
+                    } else {
+                        COLOR_GOLD
+                    };
+                    ui.add(egui::Label::new(rt_body(status_text, 12.0, color)).wrap());
+                });
         }
         Some(view) => {
-            // ── Header: Enemy Squadron + Rank + BR + Map + Revision ──────────
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if let Some(sq) = &view.enemy_squadron {
-                    let place = sq.place.map_or_else(String::new, |p| format!(" #{p}"));
-                    ui.label(rt_accent(format!("[{}]{place}", sq.tag), 13.0, COLOR_ENEMY));
-                } else {
-                    ui.label(rt_accent("ENEMY SQUADRON", 13.0, COLOR_ENEMY));
-                }
-                if let Some(br) = view.br_cap {
-                    wt_micro_tag(ui, &format!("BR {br:.1}"), COLOR_GOLD);
-                }
-                if let Some(map) = &view.map_level {
-                    ui.label(rt_body(map, 11.0, COLOR_MUTED));
-                }
-                ui.label(rt_mono(format!("r{}", view.revision), 10.0, COLOR_DIM));
-                if view.unread_count > 0 {
-                    wt_micro_tag(ui, &format!("{} UNREAD", view.unread_count), COLOR_WARN);
-                }
-                if view.stat_shark_pending {
-                    wt_micro_tag(ui, "SYNC", COLOR_ACCENT);
+            let header_title = if let Some(sq) = &view.enemy_squadron {
+                format_enemy_squadron_title(sq, snap.wt_fonts_loaded)
+            } else {
+                "Enemy Squadron".to_owned()
+            };
+            wt_panel_header(ui, &header_title, opacity, |ui| {
+                if !live_by_uid.is_empty() {
+                    let alive = live_by_uid
+                        .values()
+                        .filter(|e| {
+                            !matches!(
+                                e.status,
+                                EnemyLiveStatus::Dead | EnemyLiveStatus::Disconnected
+                            )
+                        })
+                        .count();
+                    let total = view.players.len().max(live_by_uid.len());
+                    ui.label(rt_accent(format!("{alive}/{total}"), 11.5, COLOR_ENEMY));
                 }
                 if (snap.wants_flags_refresh || view.wants_flags_refresh)
                     && perms.contains(Capability::SubmitScoutImage)
                 {
-                    wt_micro_tag(ui, "TAB: FLAGS", COLOR_GOLD);
+                    wt_micro_tag(ui, "Tab: Flags", COLOR_GOLD);
+                }
+                if view.stat_shark_pending {
+                    wt_micro_tag(ui, "Sync", COLOR_ACCENT);
+                }
+                if view.unread_count > 0 {
+                    wt_micro_tag(ui, &format!("{} Unread", view.unread_count), COLOR_WARN);
+                }
+                ui.label(rt_micro(format!("r{}", view.revision), 10.5, COLOR_DIM));
+                if let Some(map) = &view.map_level {
+                    ui.label(rt_body(map, 12.0, COLOR_LABEL));
+                }
+                if let Some(br) = view.br_cap {
+                    ui.label(rt_accent(format!("BR {br:.1}"), 12.0, COLOR_GOLD));
                 }
             });
 
-            // ── Expected Force Composition Bar (`ViewSetupHints`) ────────────
             if perms.contains(Capability::ViewSetupHints)
                 && let Some(setup) = &view.setup_summary
             {
-                ui.add_space(3.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    paint_class_icon(
-                        ui,
-                        VehicleClass::Fighter,
-                        class_color(VehicleClass::Fighter),
-                        10.5,
-                    );
-                    ui.label(rt_mono(
-                        format!("{:.1}", setup.air),
-                        10.5,
-                        class_color(VehicleClass::Fighter),
-                    ));
-                    ui.add_space(3.0);
-                    paint_class_icon(
-                        ui,
-                        VehicleClass::Spaa,
-                        class_color(VehicleClass::Spaa),
-                        10.5,
-                    );
-                    ui.label(rt_mono(
-                        format!("{:.1}", setup.spaa),
-                        10.5,
-                        class_color(VehicleClass::Spaa),
-                    ));
-                    ui.add_space(3.0);
-                    paint_class_icon(
-                        ui,
-                        VehicleClass::Tank,
-                        class_color(VehicleClass::Tank),
-                        10.5,
-                    );
-                    ui.label(rt_mono(
-                        format!("{:.1}", setup.tank),
-                        10.5,
-                        class_color(VehicleClass::Tank),
-                    ));
-                    if !view.enemy_flags.is_empty() {
-                        ui.label(rt_micro("|", 10.0, BORDER_SUBTLE));
-                        ui.label(rt_micro(view.enemy_flags.join(" · "), 10.0, COLOR_MUTED));
-                    }
-                });
-                paint_setup_ratio_bar(ui, setup.air, setup.spaa, setup.tank);
-            } else if !view.enemy_flags.is_empty() {
-                ui.add(
-                    egui::Label::new(rt_micro(
-                        format!("Nations: {}", view.enemy_flags.join(" · ")),
-                        10.0,
-                        COLOR_MUTED,
-                    ))
-                    .wrap(),
-                );
+                egui::Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(egui::Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            paint_class_icon(
+                                ui,
+                                VehicleClass::Fighter,
+                                class_color(VehicleClass::Fighter),
+                                11.0,
+                            );
+                            ui.label(rt_accent(
+                                format!("{:.1}", setup.air),
+                                12.0,
+                                COLOR_TEXT_BRIGHT,
+                            ));
+                            ui.add_space(4.0);
+                            paint_class_icon(
+                                ui,
+                                VehicleClass::Spaa,
+                                class_color(VehicleClass::Spaa),
+                                11.0,
+                            );
+                            ui.label(rt_accent(
+                                format!("{:.1}", setup.spaa),
+                                12.0,
+                                COLOR_TEXT_BRIGHT,
+                            ));
+                            ui.add_space(4.0);
+                            paint_class_icon(
+                                ui,
+                                VehicleClass::Tank,
+                                class_color(VehicleClass::Tank),
+                                11.0,
+                            );
+                            ui.label(rt_accent(
+                                format!("{:.1}", setup.tank),
+                                12.0,
+                                COLOR_TEXT_BRIGHT,
+                            ));
+                            if !view.enemy_flags.is_empty() {
+                                ui.label(rt_micro("|", 11.0, COLOR_DIM));
+                                ui.label(rt_body(view.enemy_flags.join(" · "), 11.5, COLOR_MUTED));
+                            }
+                        });
+                        ui.add_space(2.0);
+                        paint_setup_ratio_bar(ui, setup.air, setup.spaa, setup.tank, 240.0);
+                    });
             }
 
-            wt_divider(ui);
+            wt_table_header_bar(ui, opacity, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add_space(18.0);
+                    wt_left_cell(ui, 174.0, 15.0, rt_body("Player", 11.5, COLOR_LABEL));
+                    ui.label(rt_body("Vehicle / Forecast", 11.5, COLOR_LABEL));
+                });
+            });
 
-            // ── War Thunder 2.61 Zebra-Striped Enemy Roster Table ────────────
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.5;
+                ui.spacing_mut().item_spacing.y = 0.0;
 
                 for (row_idx, player) in view.players.iter().enumerate() {
                     let live = live_by_uid.get(player.user_id.as_str()).copied();
@@ -225,66 +564,51 @@ pub(crate) fn render_scout_panel_contents(
                         (VehicleClass::Unknown, None)
                     };
 
-                    let edge_col = if dimmed {
-                        COLOR_DIM
-                    } else if is_crit {
-                        COLOR_DANGER
-                    } else if player.confirmed_vehicle.is_some() {
-                        COLOR_OK
-                    } else if is_wait {
-                        COLOR_ACCENT
-                    } else {
-                        with_alpha(class_color(row_cls), 0.7)
-                    };
-
-                    // Paint clean alternating zebra band behind each scoreboard row
                     let bg_idx = ui.painter().add(egui::Shape::Noop);
                     let row_resp = egui::Frame::new()
                         .fill(Color32::TRANSPARENT)
-                        .inner_margin(egui::Margin {
-                            left: 6,
-                            right: 5,
-                            top: 3,
-                            bottom: 3,
-                        })
+                        .inner_margin(egui::Margin::symmetric(8, 3))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
 
-                                // Left status / class silhouette slot
                                 if is_dead {
-                                    paint_status_icon(ui, WtStatusIcon::KiaCross, COLOR_DIM, 11.0);
+                                    paint_status_icon(
+                                        ui,
+                                        WtStatusIcon::KiaCross,
+                                        COLOR_ENEMY_DIM,
+                                        11.5,
+                                    );
                                 } else if is_wait {
                                     paint_status_icon(
                                         ui,
                                         WtStatusIcon::ReserveParachute,
-                                        COLOR_ACCENT,
-                                        11.0,
+                                        COLOR_PARACHUTE,
+                                        11.5,
                                     );
                                 } else if is_crit {
                                     paint_status_icon(
                                         ui,
                                         WtStatusIcon::FireFlame,
                                         COLOR_DANGER,
-                                        11.0,
+                                        11.5,
                                     );
                                 } else {
                                     let icon_col = if player.confirmed_vehicle.is_some() {
-                                        COLOR_OK
+                                        COLOR_TEXT_BRIGHT
                                     } else {
                                         class_color(row_cls)
                                     };
-                                    paint_class_icon(ui, row_cls, icon_col, 11.5);
+                                    paint_class_icon(ui, row_cls, icon_col, 12.0);
                                 }
 
-                                // Column 1: Left-aligned player nickname + inline live status/threat badges
                                 ui.allocate_ui_with_layout(
-                                    Vec2::new(178.0, 15.0),
+                                    Vec2::new(174.0, 16.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        ui.set_min_width(178.0);
-                                        ui.set_max_width(178.0);
+                                        ui.set_min_width(174.0);
+                                        ui.set_max_width(174.0);
                                         ui.spacing_mut().item_spacing.x = 4.0;
                                         let nick_str =
                                             if let Some(fake) = &player.probable_fake_name {
@@ -293,19 +617,34 @@ pub(crate) fn render_scout_panel_contents(
                                                 player.nick.clone()
                                             };
                                         let nick_col = if dimmed {
-                                            COLOR_DIM
+                                            COLOR_ENEMY_DIM
                                         } else if is_crit {
                                             COLOR_DANGER
                                         } else if player.probable_fake_name.is_some() {
                                             COLOR_GOLD
                                         } else {
-                                            COLOR_TEXT
+                                            COLOR_ENEMY
                                         };
-                                        let mut nick_rt =
-                                            rt_body(truncate(&nick_str, 18), 11.5, nick_col);
-                                        if is_dead {
-                                            nick_rt = nick_rt.strikethrough();
+                                        if config.squadron.show_positions
+                                            && perms.contains(Capability::ViewPositions)
+                                            && let Some(num) = enemy_opening_marker_index(
+                                                view,
+                                                player.row,
+                                                &player.nick,
+                                            )
+                                        {
+                                            ui.label(rt_accent(
+                                                format!("#{num}"),
+                                                10.5,
+                                                if dimmed {
+                                                    COLOR_DIM
+                                                } else {
+                                                    COLOR_OPENING_MARKER
+                                                },
+                                            ));
                                         }
+                                        let nick_rt =
+                                            rt_body(truncate(&nick_str, 18), 12.5, nick_col);
                                         ui.add(egui::Label::new(nick_rt).truncate());
 
                                         if let Some(l) = live {
@@ -327,6 +666,26 @@ pub(crate) fn render_scout_panel_contents(
                                                 }
                                                 _ => {}
                                             }
+                                            if l.ground_only
+                                                && player.confirmed_vehicle.is_none()
+                                                && !dimmed
+                                            {
+                                                wt_micro_tag(ui, "GND", COLOR_ACCENT);
+                                            }
+                                            if let Some(kd) = format_enemy_kd(l) {
+                                                ui.label(rt_micro(
+                                                    kd,
+                                                    10.5,
+                                                    if dimmed { COLOR_DIM } else { COLOR_LABEL },
+                                                ));
+                                            }
+                                            if l.captures > 0 && !dimmed {
+                                                wt_micro_tag(
+                                                    ui,
+                                                    &format!("C{}", l.captures),
+                                                    COLOR_GOLD,
+                                                );
+                                            }
                                         }
                                         for badge in player.threat_badges.iter().take(1) {
                                             wt_micro_tag(
@@ -338,7 +697,6 @@ pub(crate) fn render_scout_panel_contents(
                                     },
                                 );
 
-                                // Column 2: Confirmed or Predicted Vehicle + Role/Ordnance + Sector
                                 if let Some(conf) = &player.confirmed_vehicle {
                                     if !dimmed {
                                         paint_status_icon(
@@ -350,24 +708,23 @@ pub(crate) fn render_scout_panel_contents(
                                     }
                                     ui.label(rt_accent(
                                         &conf.name,
-                                        11.5,
-                                        if dimmed { COLOR_DIM } else { COLOR_OK },
+                                        12.5,
+                                        if dimmed { COLOR_ENEMY_DIM } else { COLOR_OK },
                                     ));
                                 } else if let Some(top) = player.top_vehicles.first() {
-                                    let pct_col = if dimmed {
-                                        COLOR_DIM
-                                    } else {
-                                        class_color(top.cls)
-                                    };
                                     ui.label(rt_accent(
                                         &top.name,
-                                        11.5,
-                                        if dimmed { COLOR_DIM } else { COLOR_TEXT_BRIGHT },
+                                        12.5,
+                                        if dimmed {
+                                            COLOR_ENEMY_DIM
+                                        } else {
+                                            COLOR_TEXT_BRIGHT
+                                        },
                                     ));
-                                    ui.label(rt_mono(
+                                    ui.label(rt_body(
                                         format!("{:.0}%", top.chance * 100.0),
-                                        10.5,
-                                        pct_col,
+                                        11.5,
+                                        if dimmed { COLOR_DIM } else { COLOR_LABEL },
                                     ));
                                     if let Some(second) =
                                         player.top_vehicles.get(1).filter(|v| v.chance >= 0.14)
@@ -378,7 +735,7 @@ pub(crate) fn render_scout_panel_contents(
                                                 second.name,
                                                 second.chance * 100.0
                                             ),
-                                            10.0,
+                                            11.0,
                                             COLOR_MUTED,
                                         ));
                                     }
@@ -386,8 +743,8 @@ pub(crate) fn render_scout_panel_contents(
                                     wt_left_cell(
                                         ui,
                                         76.0,
-                                        15.0,
-                                        rt_micro("no history", 10.5, COLOR_DIM),
+                                        16.0,
+                                        rt_micro("no history", 11.0, COLOR_DIM),
                                     );
                                 }
 
@@ -413,7 +770,7 @@ pub(crate) fn render_scout_panel_contents(
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 1.0;
                                         paint_right_chevron(ui, sec_col);
-                                        ui.label(rt_mono(sec, 10.0, sec_col));
+                                        ui.label(rt_accent(sec, 11.5, sec_col));
                                     });
                                 }
                             });
@@ -421,62 +778,67 @@ pub(crate) fn render_scout_panel_contents(
 
                     let row_rect = row_resp.response.rect;
                     let fill = zebra_row_fill(row_idx, opacity);
-                    ui.painter()
-                        .set(bg_idx, egui::Shape::rect_filled(row_rect, 0.0, fill));
-                    // 2px crisp left status edge
-                    ui.painter().rect_filled(
-                        Rect::from_min_max(
-                            row_rect.min,
-                            Pos2::new(row_rect.min.x + 2.0, row_rect.max.y),
-                        ),
-                        0.0,
-                        edge_col,
+                    ui.painter().set(
+                        bg_idx,
+                        egui::Shape::rect_filled(row_rect, CornerRadius::ZERO, fill),
                     );
-                    // Subtle inline 1.5px bottom probability meter on non-dead predicted rows
                     if !dimmed
                         && player.confirmed_vehicle.is_none()
                         && let Some(chance) = row_conf_chance
                         && chance > 0.05
                     {
-                        let bar_w = (row_rect.width() - 2.0) * chance.clamp(0.0, 1.0);
+                        let bar_w = row_rect.width() * chance.clamp(0.0, 1.0);
                         ui.painter().line_segment(
                             [
-                                Pos2::new(row_rect.min.x + 2.0, row_rect.max.y - 0.8),
-                                Pos2::new(row_rect.min.x + 2.0 + bar_w, row_rect.max.y - 0.8),
+                                Pos2::new(row_rect.min.x, row_rect.max.y - 0.5),
+                                Pos2::new(row_rect.min.x + bar_w, row_rect.max.y - 0.5),
                             ],
-                            Stroke::new(1.2_f32, with_alpha(class_color(row_cls), 0.35)),
+                            Stroke::new(1.0_f32, with_alpha(COLOR_ACCENT, 0.30)),
                         );
                     }
                 }
             });
 
-            // ── Opening Positions Footer (`ViewPositions`) ───────────────────
             if config.squadron.show_positions
                 && perms.contains(Capability::ViewPositions)
                 && !view.positions_summary.is_empty()
             {
-                wt_divider(ui);
-                for pos in &view.positions_summary {
-                    let sectors = pos.sectors.join(" · ");
-                    let air = pos
-                        .air_approach
-                        .as_deref()
-                        .map_or_else(String::new, |a| format!("  |  AIR: {a}"));
-                    ui.add(
-                        egui::Label::new(rt_micro(
-                            format!("SIDE {}  {sectors}{air}", pos.side),
-                            10.0,
-                            COLOR_MUTED,
-                        ))
-                        .wrap(),
-                    );
-                }
+                let foot = egui::Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(egui::Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        for pos in &view.positions_summary {
+                            let sectors = pos.sectors.join(" · ");
+                            let air = pos
+                                .air_approach
+                                .as_deref()
+                                .map_or_else(String::new, |a| format!("  |  Air: {a}"));
+                            ui.add(
+                                egui::Label::new(rt_micro(
+                                    format!("Side {}  {sectors}{air}", pos.side),
+                                    11.0,
+                                    COLOR_MUTED,
+                                ))
+                                .wrap(),
+                            );
+                        }
+                    });
+                let fr = foot.response.rect;
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(fr.min.x, fr.min.y + 0.5),
+                        Pos2::new(fr.max.x, fr.min.y + 0.5),
+                    ],
+                    Stroke::new(1.0_f32, BORDER_RULE),
+                );
             }
         }
     }
 }
 
-/// Renders the compact floating 8-row opponent intel table in transparent overlay mode.
+/// Renders the minimal floating 8-row opponent intel list in transparent overlay mode:
+/// completely hidden while logged out in battle; zero header bar or border when active.
 pub(crate) fn render_scout_panel(
     ctx: &egui::Context,
     snap: &AppSnapshot,
@@ -490,8 +852,13 @@ pub(crate) fn render_scout_panel(
     if !perms.contains(Capability::ViewScout) && !snap.edit_mode {
         return None;
     }
-    if !snap.in_battle && snap.scout_view.is_none() && !snap.edit_mode {
-        return None;
+    if !snap.edit_mode {
+        if !snap.in_battle && snap.scout_view.is_none() {
+            return None;
+        }
+        if snap.scout_view.is_none() && snap.member.is_none() {
+            return None;
+        }
     }
 
     let mut area_builder = egui::Area::new(egui::Id::new("scout_panel"))
@@ -504,18 +871,116 @@ pub(crate) fn render_scout_panel(
     }
 
     let area = area_builder.show(ctx, |ui| {
-        let frame_resp = panel_frame(config.overlay.opacity).show(ui, |ui| {
-            ui.set_min_width(350.0);
-            ui.set_max_width(610.0);
-            render_scout_panel_contents(ui, snap, config);
-        });
-        paint_panel_chrome(
-            ui.painter(),
-            frame_resp.response.rect,
-            Some(COLOR_ENEMY),
-            snap.edit_mode,
-            Some("ENEMY INTEL"),
-        );
+        if snap.edit_mode {
+            let frame_resp = hud_frame(config.overlay.opacity).show(ui, |ui| {
+                ui.set_min_width(260.0);
+                ui.set_max_width(540.0);
+                egui::Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        if let Some(view) = &snap.scout_view {
+                            render_live_battle_scout_view(ui, snap, config, view);
+                        } else {
+                            // Realistic Layout Editor sample enemy forecast
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    wt_hud_label(ui, "[NASHI] #7", font_accent(13.0), COLOR_ENEMY);
+                                    wt_hud_label(ui, "12.7", font_accent(12.0), COLOR_GOLD);
+                                    wt_hud_label(ui, "PREVIEW", font_body(10.0), COLOR_MUTED);
+                                });
+                                paint_setup_ratio_bar(ui, 3.0, 1.2, 3.8, 220.0);
+                                ui.add_space(2.0);
+                                for (idx, (cls, nick, veh, col, pct, sector)) in [
+                                    (
+                                        VehicleClass::Fighter,
+                                        "Valkyrie_Ace",
+                                        "F-15E",
+                                        COLOR_OK,
+                                        "CONF · 1/0",
+                                        "B2",
+                                    ),
+                                    (
+                                        VehicleClass::Spaa,
+                                        "IronWolf_99",
+                                        "Pantsir-S1",
+                                        COLOR_TEXT_BRIGHT,
+                                        "78%",
+                                        "E6",
+                                    ),
+                                    (
+                                        VehicleClass::Tank,
+                                        "SturmPanzer",
+                                        "Leopard 2A7V",
+                                        COLOR_TEXT_BRIGHT,
+                                        "64%",
+                                        "D5",
+                                    ),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        paint_class_icon(ui, cls, class_color(cls), 11.0);
+                                        wt_hud_label(
+                                            ui,
+                                            &format!("#{}", idx + 1),
+                                            font_accent(10.5),
+                                            COLOR_OPENING_MARKER,
+                                        );
+                                        wt_hud_cell(
+                                            ui,
+                                            112.0,
+                                            15.0,
+                                            nick,
+                                            font_body(12.0),
+                                            COLOR_ENEMY,
+                                        );
+                                        wt_hud_label(ui, veh, font_accent(12.0), col);
+                                        wt_hud_label(ui, pct, font_body(11.0), COLOR_LABEL);
+                                        paint_right_chevron(ui, COLOR_GOLD);
+                                        wt_hud_label(ui, sector, font_accent(11.0), COLOR_GOLD);
+                                    });
+                                }
+                            });
+                        }
+                    });
+            });
+            paint_panel_chrome(
+                ui.painter(),
+                frame_resp.response.rect,
+                true,
+                Some("Enemy Intel"),
+            );
+        } else if let Some(view) = &snap.scout_view {
+            egui::Frame::new()
+                .fill(battle_scrim_fill(config.overlay.opacity))
+                .corner_radius(CornerRadius::ZERO)
+                .inner_margin(egui::Margin::symmetric(7, 5))
+                .show(ui, |ui| {
+                    ui.set_max_width(540.0);
+                    render_live_battle_scout_view(ui, snap, config, view);
+                });
+        } else {
+            let hint = match snap.scout_state {
+                ScoutState::Needed if perms.contains(Capability::SubmitScoutImage) => {
+                    "Hold Tab / F9 — scout enemy team"
+                }
+                ScoutState::Processing => "Analyzing scoreboard...",
+                _ => "",
+            };
+            if !hint.is_empty() {
+                egui::Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(egui::Margin::same(2))
+                    .show(ui, |ui| {
+                        wt_hud_label(ui, hint, font_body(12.0), COLOR_GOLD);
+                    });
+            }
+        }
     });
 
     Some(area.response.rect)

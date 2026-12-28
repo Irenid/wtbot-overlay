@@ -29,14 +29,18 @@ monitor = ""
 hide_when_unfocused = true
 # Global UI scale factor (0.75 .. 2.0).
 ui_scale = 1.0
-# Panel background opacity (0.15 .. 0.95).
-opacity = 0.78
+# Panel background opacity (0.00 .. 0.95; 0 = pure outlined text with no backdrop).
+opacity = 0.55
+# Floating Tactical Map size in logical pixels (180 .. 440) when enabled in overlay mode.
+minimap_size = 300.0
 # Automatically switch transparent HUD panel positions across Air / Heli / Ground presets.
 per_vehicle_presets = false
 
 [hud]
 # Local WTRTI-style HUD widgets (never uploaded to server).
 enabled = true
+# In tanks, hide speed/RPM/gear/stabilizer already on War Thunder's native HUD and show only critical alerts (LWS, fire, repairs, crew loss, low ammo).
+ground_alerts_only = true
 show_speed = true
 show_altitude = true
 show_g_load = true
@@ -51,6 +55,11 @@ show_positions = true
 show_ally_bar = true
 show_tactical_toasts = true
 show_hangar_panel = true
+# Floating Tactical Map HUD (exact grid, scale bar, ally trails/stops/KIA, detection rings, opening positions).
+show_minimap = true
+show_ally_trails = true
+show_detection_zones = true
+show_spaa_rings = true
 # Opt-in: share compact live status (alive, vehicle, altitude, IAS, fuel %, crew/damage) with teammates.
 share_self_telemetry = true
 
