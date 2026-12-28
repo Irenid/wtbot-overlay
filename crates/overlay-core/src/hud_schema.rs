@@ -1401,6 +1401,9 @@ pub struct HudWorkspace {
     pub active_profile_id: String,
     pub bindings: VehicleProfileBindings,
     pub profiles: Vec<HudProfile>,
+    /// Unlimited user-created reusable HUD templates persisted alongside profiles.
+    #[serde(default)]
+    pub user_templates: Vec<HudProfile>,
 }
 
 impl Default for HudWorkspace {
@@ -1409,24 +1412,270 @@ impl Default for HudWorkspace {
     }
 }
 
+fn slugify_hud_id(raw: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(32));
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if (ch == ' ' || ch == '-' || ch == '_') && !out.ends_with('_') && !out.is_empty() {
+            out.push('_');
+        }
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 impl HudWorkspace {
     pub fn sanitize(&mut self) {
         self.schema_version = HUD_SCHEMA_VERSION;
         if self.profiles.is_empty() {
+            let preserved_templates = std::mem::take(&mut self.user_templates);
             *self = default_workspace();
-            return;
+            self.user_templates = preserved_templates;
         }
         let mut seen = HashSet::new();
         for (idx, p) in self.profiles.iter_mut().enumerate() {
             if p.id.trim().is_empty() || !seen.insert(p.id.clone()) {
-                p.id = format!("profile_{idx}");
-                seen.insert(p.id.clone());
+                let mut cand = format!("profile_{idx}");
+                let mut n = idx + 1;
+                while !seen.insert(cand.clone()) {
+                    cand = format!("profile_{n}");
+                    n += 1;
+                }
+                p.id = cand;
             }
             p.sanitize();
+        }
+        let mut seen_tpl = HashSet::new();
+        for (idx, t) in self.user_templates.iter_mut().enumerate() {
+            if t.id.trim().is_empty() || !seen_tpl.insert(t.id.clone()) {
+                let mut cand = format!("tmpl_{idx}");
+                let mut n = idx + 1;
+                while !seen_tpl.insert(cand.clone()) {
+                    cand = format!("tmpl_{n}");
+                    n += 1;
+                }
+                t.id = cand;
+            }
+            t.sanitize();
         }
         if !self.profiles.iter().any(|p| p.id == self.active_profile_id) {
             self.active_profile_id = self.profiles[0].id.clone();
         }
+    }
+
+    /// Generates a guaranteed-unique profile ID based on `base`.
+    pub fn next_unique_profile_id(&self, base: &str) -> String {
+        let stem = slugify_hud_id(base, "profile");
+        if !self.profiles.iter().any(|p| p.id == stem) {
+            return stem;
+        }
+        let mut idx = 2_usize;
+        loop {
+            let cand = format!("{stem}_{idx}");
+            if !self.profiles.iter().any(|p| p.id == cand) {
+                return cand;
+            }
+            idx += 1;
+        }
+    }
+
+    /// Generates a guaranteed-unique user template ID based on `base`.
+    pub fn next_unique_template_id(&self, base: &str) -> String {
+        let stem = slugify_hud_id(base, "template");
+        if !self.user_templates.iter().any(|t| t.id == stem) {
+            return stem;
+        }
+        let mut idx = 2_usize;
+        loop {
+            let cand = format!("{stem}_{idx}");
+            if !self.user_templates.iter().any(|t| t.id == cand) {
+                return cand;
+            }
+            idx += 1;
+        }
+    }
+
+    /// Captures a snapshot of any profile into an unlimited reusable user template.
+    pub fn save_profile_as_template(
+        &mut self,
+        source: &HudProfile,
+        name: Option<String>,
+        description: Option<String>,
+    ) -> String {
+        let mut tmpl = source.clone();
+        let resolved_name = name
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if source.name.trim().is_empty() {
+                    format!("Template {}", self.user_templates.len() + 1)
+                } else {
+                    source.name.clone()
+                }
+            });
+        tmpl.name.clone_from(&resolved_name);
+        if let Some(desc) = description {
+            desc.trim().clone_into(&mut tmpl.description);
+        }
+        tmpl.id = self.next_unique_template_id(&resolved_name);
+        tmpl.sanitize();
+        let id = tmpl.id.clone();
+        self.user_templates.push(tmpl);
+        id
+    }
+
+    /// Saves the currently active profile as a brand-new user template.
+    pub fn save_active_as_template(&mut self, name: &str, description: &str) -> String {
+        let active = self.active_profile().clone();
+        let desc = if description.trim().is_empty() {
+            if active.description.trim().is_empty() {
+                format!("Saved from {} ({} items)", active.name, active.nodes.len())
+            } else {
+                active.description.clone()
+            }
+        } else {
+            description.to_owned()
+        };
+        self.save_profile_as_template(&active, Some(name.to_owned()), Some(desc))
+    }
+
+    /// Creates a brand-new empty reusable template ready to build from scratch.
+    pub fn create_blank_template(&mut self, name: &str, description: &str) -> String {
+        let resolved_name = if name.trim().is_empty() {
+            format!("Custom Template {}", self.user_templates.len() + 1)
+        } else {
+            name.trim().to_owned()
+        };
+        let resolved_desc = if description.trim().is_empty() {
+            "Blank custom HUD template".to_owned()
+        } else {
+            description.trim().to_owned()
+        };
+        let id = self.next_unique_template_id(&resolved_name);
+        let mut tmpl = HudProfile {
+            id: id.clone(),
+            name: resolved_name,
+            description: resolved_desc,
+            nodes: Vec::new(),
+            ..HudProfile::default()
+        };
+        tmpl.sanitize();
+        self.user_templates.push(tmpl);
+        id
+    }
+
+    /// Creates a brand-new empty active profile and switches to it.
+    pub fn create_blank_profile(&mut self, name: &str) -> String {
+        let resolved_name = if name.trim().is_empty() {
+            format!("Custom HUD {}", self.profiles.len() + 1)
+        } else {
+            name.trim().to_owned()
+        };
+        let id = self.next_unique_profile_id(&resolved_name);
+        let mut prof = HudProfile {
+            id: id.clone(),
+            name: resolved_name,
+            description: "Blank custom HUD profile".to_owned(),
+            nodes: Vec::new(),
+            ..HudProfile::default()
+        };
+        prof.sanitize();
+        self.profiles.push(prof);
+        self.active_profile_id.clone_from(&id);
+        id
+    }
+
+    /// Duplicates the currently active profile and switches to the copy.
+    pub fn duplicate_active_profile(&mut self) -> String {
+        let mut copy = self.active_profile().clone();
+        copy.name = format!("{} Copy", copy.name);
+        copy.id = self.next_unique_profile_id(&copy.name);
+        copy.sanitize();
+        let id = copy.id.clone();
+        self.profiles.push(copy);
+        self.active_profile_id.clone_from(&id);
+        id
+    }
+
+    /// Clones an existing user template into a new independent user template.
+    pub fn duplicate_user_template(&mut self, template_id: &str) -> Option<String> {
+        let orig = self
+            .user_templates
+            .iter()
+            .find(|t| t.id == template_id)?
+            .clone();
+        let copy_name = format!("{} Copy", orig.name);
+        Some(self.save_profile_as_template(&orig, Some(copy_name), None))
+    }
+
+    /// Updates an existing user template in-place with the current active profile's layout.
+    pub fn overwrite_user_template_from_active(&mut self, template_id: &str) -> bool {
+        let active = self.active_profile().clone();
+        let Some(slot) = self.user_templates.iter_mut().find(|t| t.id == template_id) else {
+            return false;
+        };
+        let kept_id = slot.id.clone();
+        let kept_name = slot.name.clone();
+        let kept_desc = slot.description.clone();
+        *slot = active;
+        slot.id = kept_id;
+        slot.name = kept_name;
+        slot.description = kept_desc;
+        slot.sanitize();
+        true
+    }
+
+    /// Renames a user template and updates its optional description.
+    pub fn rename_user_template(
+        &mut self,
+        template_id: &str,
+        name: &str,
+        description: &str,
+    ) -> bool {
+        let Some(slot) = self.user_templates.iter_mut().find(|t| t.id == template_id) else {
+            return false;
+        };
+        if !name.trim().is_empty() {
+            name.trim().clone_into(&mut slot.name);
+        }
+        description.trim().clone_into(&mut slot.description);
+        slot.sanitize();
+        true
+    }
+
+    /// Deletes a user template by ID.
+    pub fn delete_user_template(&mut self, template_id: &str) -> bool {
+        let before = self.user_templates.len();
+        self.user_templates.retain(|t| t.id != template_id);
+        self.user_templates.len() != before
+    }
+
+    /// Instantiates any template (factory or custom) as a brand-new active profile.
+    pub fn apply_template_as_new_profile(&mut self, tmpl: &HudProfile) -> String {
+        let mut prof = tmpl.clone();
+        prof.id = self.next_unique_profile_id(&tmpl.name);
+        prof.sanitize();
+        let id = prof.id.clone();
+        self.profiles.push(prof);
+        self.active_profile_id.clone_from(&id);
+        id
+    }
+
+    /// Replaces the active profile's layout with a template while preserving its profile ID.
+    pub fn apply_template_replace_active(&mut self, tmpl: &HudProfile) {
+        let cur_id = self.active_profile().id.clone();
+        let mut next = tmpl.clone();
+        next.id = cur_id;
+        next.sanitize();
+        *self.active_profile_mut() = next;
     }
 
     /// Resolves the active profile ID for current live context (or explicit `active_profile_id`).
@@ -2006,5 +2255,57 @@ mod tests {
         let json = profile.to_share_json().expect("export");
         let imported = HudProfile::from_share_json(&json).expect("import");
         assert_eq!(imported.nodes.len(), profile.nodes.len());
+    }
+
+    #[test]
+    fn unlimited_user_templates_and_profiles_roundtrip_crud_cleanly() {
+        let mut ws = HudWorkspace::default();
+        ws.sanitize();
+        assert_eq!(ws.user_templates.len(), 0);
+
+        // Create 25 custom templates (verifying no artificial cap and unique ID generation).
+        let mut created_ids = Vec::new();
+        for i in 0..25 {
+            let id = if i % 2 == 0 {
+                ws.save_active_as_template("Squadron Layout", &format!("Variant #{i}"))
+            } else {
+                ws.create_blank_template(&format!("Minimal #{i}"), "")
+            };
+            created_ids.push(id);
+        }
+        assert_eq!(ws.user_templates.len(), 25);
+        let unique: HashSet<&String> = created_ids.iter().collect();
+        assert_eq!(unique.len(), 25);
+
+        // Rename, duplicate, overwrite from active, instantiate as new profile, and delete.
+        let first_id = created_ids[0].clone();
+        assert!(ws.rename_user_template(&first_id, "Renamed Air Pro", "Updated desc"));
+        let dup_id = ws.duplicate_user_template(&first_id).expect("duplicate");
+        assert_eq!(ws.user_templates.len(), 26);
+
+        let blank_prof_id = ws.create_blank_profile("Fresh Scratch");
+        assert_eq!(ws.active_profile().id, blank_prof_id);
+        assert_eq!(ws.active_profile().nodes.len(), 0);
+
+        assert!(ws.overwrite_user_template_from_active(&dup_id));
+        let dup_tmpl = ws
+            .user_templates
+            .iter()
+            .find(|t| t.id == dup_id)
+            .expect("dup exists")
+            .clone();
+        assert_eq!(dup_tmpl.nodes.len(), 0);
+
+        let loaded_prof = ws.apply_template_as_new_profile(&dup_tmpl);
+        assert_eq!(ws.active_profile().id, loaded_prof);
+        assert!(ws.delete_user_template(&dup_id));
+        assert_eq!(ws.user_templates.len(), 25);
+
+        // Full workspace JSON roundtrip preserves all 25 custom templates.
+        let raw = serde_json::to_string(&ws).expect("serialize workspace");
+        let mut restored: HudWorkspace = serde_json::from_str(&raw).expect("deserialize");
+        restored.sanitize();
+        assert_eq!(restored.user_templates.len(), 25);
+        assert_eq!(restored.user_templates[0].name, "Renamed Air Pro");
     }
 }

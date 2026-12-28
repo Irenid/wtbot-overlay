@@ -46,6 +46,8 @@ pub(crate) struct EditModeState {
     pub(crate) modal_pos: Option<Pos2>,
     pub(crate) draft_ui_scale: Option<f32>,
     pub(crate) last_saved_at: Option<Instant>,
+    pub(crate) new_template_name: String,
+    pub(crate) new_profile_name: String,
 }
 
 /// Interactive rectangles emitted by the Options modal or Layout Editor dock (including open popups).
@@ -890,7 +892,7 @@ fn render_hud_layout_tab(
         );
     }
 
-    // Active HUD Profile Selector
+    // Active HUD Profile Selector + Create Unlimited Profiles
     let profile_options: Vec<(String, String)> = workspace
         .profiles
         .iter()
@@ -905,7 +907,7 @@ fn render_hud_layout_tab(
     wt_flat_row(
         ui,
         "Active HUD profile",
-        Some("Switch between your custom atomic HUD layouts (saved in hud_layout.json)"),
+        Some("Switch between unlimited custom atomic HUD profiles (saved in hud_layout.json)"),
         220.0,
         |ui| {
             let (changed, popup_r) = wt_dropdown(
@@ -922,6 +924,30 @@ fn render_hud_layout_tab(
             if changed {
                 actions.push(UiAction::SaveHudWorkspaceQuiet);
             }
+        },
+    );
+    wt_flat_row(
+        ui,
+        "New / Clone profile",
+        Some("Create unlimited blank or cloned HUD profiles"),
+        270.0,
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            if wt_small_button(ui, "Clone", WtButtonTone::Standard).clicked() {
+                workspace.duplicate_active_profile();
+                actions.push(UiAction::SaveHudWorkspaceQuiet);
+            }
+            if wt_small_button(ui, "+ Blank", WtButtonTone::Standard).clicked() {
+                let name = std::mem::take(&mut state.new_profile_name);
+                workspace.create_blank_profile(&name);
+                actions.push(UiAction::SaveHudWorkspaceQuiet);
+            }
+            wt_text_input(
+                ui,
+                &mut state.new_profile_name,
+                "New profile name...",
+                146.0,
+            );
         },
     );
 
@@ -1040,7 +1066,83 @@ fn render_hud_layout_tab(
         }
     }
 
-    wt_group_header(ui, "Quick Factory Templates", 10.0);
+    wt_group_header(
+        ui,
+        &format!("My Templates ({})", workspace.user_templates.len()),
+        10.0,
+    );
+    wt_flat_row(
+        ui,
+        "Create template",
+        Some("Save current HUD or create unlimited blank reusable templates"),
+        304.0,
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            if wt_small_button(ui, "+ Blank", WtButtonTone::Standard)
+                .on_hover_text("Create an empty custom template")
+                .clicked()
+            {
+                let name = std::mem::take(&mut state.new_template_name);
+                workspace.create_blank_template(&name, "");
+                actions.push(UiAction::SaveHudWorkspaceQuiet);
+            }
+            if wt_small_button(ui, "+ Save Active", WtButtonTone::PrimaryBlue)
+                .on_hover_text("Snapshot current HUD profile into a reusable template")
+                .clicked()
+            {
+                let name = std::mem::take(&mut state.new_template_name);
+                workspace.save_active_as_template(&name, "");
+                actions.push(UiAction::SaveHudWorkspaceQuiet);
+            }
+            wt_text_input(ui, &mut state.new_template_name, "Template name...", 142.0);
+        },
+    );
+    if !workspace.user_templates.is_empty() {
+        let mut load_tmpl: Option<overlay_core::hud_schema::HudProfile> = None;
+        let mut delete_tmpl_id: Option<String> = None;
+        egui::Frame::new()
+            .fill(Color32::TRANSPARENT)
+            .inner_margin(egui::Margin::symmetric(4, 4))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                    for tmpl in &workspace.user_templates {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if wt_small_button(
+                                ui,
+                                &format!("{} ({})", tmpl.name, tmpl.nodes.len()),
+                                WtButtonTone::Standard,
+                            )
+                            .on_hover_text(format!(
+                                "Load '{}' into a new active profile\n{}",
+                                tmpl.name, tmpl.description
+                            ))
+                            .clicked()
+                            {
+                                load_tmpl = Some(tmpl.clone());
+                            }
+                            if wt_small_button(ui, "X", WtButtonTone::GhostDanger)
+                                .on_hover_text("Delete custom template")
+                                .clicked()
+                            {
+                                delete_tmpl_id = Some(tmpl.id.clone());
+                            }
+                        });
+                    }
+                });
+            });
+        if let Some(tmpl) = load_tmpl {
+            workspace.apply_template_as_new_profile(&tmpl);
+            actions.push(UiAction::SaveHudWorkspaceQuiet);
+        }
+        if let Some(id) = delete_tmpl_id {
+            workspace.delete_user_template(&id);
+            actions.push(UiAction::SaveHudWorkspaceQuiet);
+        }
+    }
+
+    wt_group_header(ui, "Built-in Factory Templates", 10.0);
     egui::Frame::new()
         .fill(Color32::TRANSPARENT)
         .inner_margin(egui::Margin::symmetric(4, 4))
@@ -1052,14 +1154,7 @@ fn render_hud_layout_tab(
                         .on_hover_text(tmpl.description.as_str())
                         .clicked()
                     {
-                        if let Some(existing) = workspace.profiles.iter().find(|p| p.id == tmpl.id)
-                        {
-                            workspace.active_profile_id.clone_from(&existing.id);
-                        } else {
-                            let id = tmpl.id.clone();
-                            workspace.profiles.push(tmpl);
-                            workspace.active_profile_id = id;
-                        }
+                        workspace.apply_template_as_new_profile(&tmpl);
                         actions.push(UiAction::SaveHudWorkspaceQuiet);
                     }
                 }

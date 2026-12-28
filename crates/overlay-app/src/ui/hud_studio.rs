@@ -63,15 +63,16 @@ use super::wt_widgets::{
 };
 
 const MAX_UNDO_HISTORY: usize = 64;
-const TOOLBAR_HEIGHT: f32 = 34.0;
-const LEFT_DRAWER_W: f32 = 236.0;
-const RIGHT_DRAWER_W: f32 = 338.0;
+const DEFAULT_LEFT_SIZE: Vec2 = Vec2::new(272.0, 520.0);
+const DEFAULT_RIGHT_SIZE: Vec2 = Vec2::new(350.0, 560.0);
+const FLOATING_HEADER_H: f32 = 26.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum StudioLeftTab {
     #[default]
     Widgets,
     Layers,
+    Templates,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -117,13 +118,34 @@ pub(crate) struct HudStudioState {
     pub(crate) widget_category: Option<CatalogCategory>,
     pub(crate) show_hidden_widgets: bool,
     pub(crate) simulator: StudioSimulator,
+    /// Malleable floating window positions, sizes, shade/Zen/Auto-Dodge & chrome opacity.
+    pub(crate) toolbar_pos: Option<Pos2>,
+    pub(crate) toolbar_collapsed: bool,
+    pub(crate) left_pos: Option<Pos2>,
+    pub(crate) left_size: Vec2,
+    pub(crate) left_shaded: bool,
+    pub(crate) right_pos: Option<Pos2>,
+    pub(crate) right_size: Vec2,
+    pub(crate) right_shaded: bool,
+    pub(crate) zen_mode: bool,
+    pub(crate) auto_dodge: bool,
+    pub(crate) chrome_opacity: f32,
+    pub(crate) edge_snap_margin: f32,
+    last_chrome_rects: Vec<Rect>,
+    /// Unlimited custom template & profile editor drafts.
+    new_template_name: String,
+    new_template_desc: String,
+    template_search: String,
+    editing_template_id: Option<String>,
+    editing_template_name: String,
+    editing_template_desc: String,
+    new_profile_name: String,
     drag_state: Option<StudioDragState>,
     active_guides: Vec<SnapGuide>,
     context_menu: Option<(Pos2, String)>,
     pub(crate) json_modal_open: bool,
     json_buffer: String,
     json_status: Option<String>,
-    template_picker_open: bool,
     profile_picker_open: bool,
     pub(crate) expanded_color_key: Option<String>,
     hex_drafts: HashMap<String, String>,
@@ -143,15 +165,34 @@ impl Default for HudStudioState {
             inspector_tab: StudioInspectorTab::Data,
             widget_search: String::new(),
             widget_category: None,
-            show_hidden_widgets: true,
+            show_hidden_widgets: false,
             simulator: StudioSimulator::default(),
+            toolbar_pos: None,
+            toolbar_collapsed: false,
+            left_pos: None,
+            left_size: DEFAULT_LEFT_SIZE,
+            left_shaded: false,
+            right_pos: None,
+            right_size: DEFAULT_RIGHT_SIZE,
+            right_shaded: false,
+            zen_mode: false,
+            auto_dodge: true,
+            chrome_opacity: 0.90,
+            edge_snap_margin: 12.0,
+            last_chrome_rects: Vec::new(),
+            new_template_name: String::new(),
+            new_template_desc: String::new(),
+            template_search: String::new(),
+            editing_template_id: None,
+            editing_template_name: String::new(),
+            editing_template_desc: String::new(),
+            new_profile_name: String::new(),
             drag_state: None,
             active_guides: Vec::new(),
             context_menu: None,
             json_modal_open: false,
             json_buffer: String::new(),
             json_status: None,
-            template_picker_open: false,
             profile_picker_open: false,
             expanded_color_key: None,
             hex_drafts: HashMap::new(),
@@ -161,6 +202,112 @@ impl Default for HudStudioState {
 }
 
 impl HudStudioState {
+    fn is_point_over_chrome(&self, pos: Pos2) -> bool {
+        self.last_chrome_rects.iter().any(|r| r.contains(pos))
+    }
+
+    fn is_canvas_dragging(&self) -> bool {
+        matches!(
+            self.drag_state,
+            Some(StudioDragState::Move { .. } | StudioDragState::Resize { .. })
+        )
+    }
+
+    fn default_left_pos(screen: Rect, size: Vec2) -> Pos2 {
+        // Place in open center-left sky area so ALL 4 screen edges (left Telemetry/Scout/Squad,
+        // top Force Bar/Zones, right Alerts/MiniMap, bottom bar) remain 100% visible & clickable!
+        let ideal_x = (screen.center().x - size.x - 14.0).max(screen.min.x + 12.0);
+        let max_x = (screen.max.x - size.x - 12.0).max(screen.min.x + 12.0);
+        let x = ideal_x.min(max_x);
+        let ideal_y = screen.min.y + 128.0;
+        let max_y = (screen.max.y - size.y - 54.0).max(screen.min.y + 12.0);
+        Pos2::new(x, ideal_y.min(max_y))
+    }
+
+    fn default_right_pos(screen: Rect, size: Vec2) -> Pos2 {
+        // Place in open center-right area beside Library so the entire right edge (Tactical
+        // Alerts, Hangar panels, MiniMap) remains 100% visible & clickable immediately!
+        let ideal_x =
+            (screen.center().x + 14.0).min((screen.max.x - size.x - 12.0).max(screen.min.x + 12.0));
+        let ideal_y = screen.min.y + 128.0;
+        let max_y = (screen.max.y - size.y - 54.0).max(screen.min.y + 12.0);
+        Pos2::new(ideal_x, ideal_y.min(max_y))
+    }
+
+    fn clamp_panel_pos(screen: Rect, pos: Pos2, size: Vec2) -> Pos2 {
+        let max_x = (screen.max.x - size.x - 6.0).max(screen.min.x + 6.0);
+        let max_y = (screen.max.y - size.y - 6.0).max(screen.min.y + 6.0);
+        Pos2::new(
+            pos.x.clamp(screen.min.x + 6.0, max_x),
+            pos.y.clamp(screen.min.y + 6.0, max_y),
+        )
+    }
+
+    /// Smoothly slides floating panels away from `target_rect` when Auto-Dodge is enabled so the
+    /// Inspector or Palette never hides the edge/corner element the user just clicked.
+    fn dodge_panels_around(&mut self, screen: Rect, target_rect: Rect) {
+        if !self.auto_dodge || self.zen_mode {
+            return;
+        }
+        let target_cx = target_rect.center().x;
+        let screen_cx = screen.center().x;
+        let gap = 16.0_f32;
+
+        if self.show_right_drawer && !self.right_shaded {
+            let sz = self.effective_panel_size(screen, self.right_size, false);
+            let cur = Self::clamp_panel_pos(
+                screen,
+                self.right_pos
+                    .unwrap_or_else(|| Self::default_right_pos(screen, sz)),
+                sz,
+            );
+            let cur_r = Rect::from_min_size(cur, sz);
+            if cur_r.expand(6.0).intersects(target_rect) {
+                let new_x = if target_cx >= screen_cx {
+                    (target_rect.min.x - sz.x - gap).max(screen.min.x + 12.0)
+                } else {
+                    (target_rect.max.x + gap)
+                        .min((screen.max.x - sz.x - 12.0).max(screen.min.x + 12.0))
+                };
+                self.right_pos = Some(Self::clamp_panel_pos(screen, Pos2::new(new_x, cur.y), sz));
+            }
+        }
+        if self.show_left_drawer && !self.left_shaded {
+            let sz = self.effective_panel_size(screen, self.left_size, false);
+            let cur = Self::clamp_panel_pos(
+                screen,
+                self.left_pos
+                    .unwrap_or_else(|| Self::default_left_pos(screen, sz)),
+                sz,
+            );
+            let cur_r = Rect::from_min_size(cur, sz);
+            if cur_r.expand(6.0).intersects(target_rect) {
+                let new_x = if target_cx < screen_cx {
+                    (target_rect.max.x + gap)
+                        .min((screen.max.x - sz.x - 12.0).max(screen.min.x + 12.0))
+                } else {
+                    (target_rect.min.x - sz.x - gap).max(screen.min.x + 12.0)
+                };
+                self.left_pos = Some(Self::clamp_panel_pos(screen, Pos2::new(new_x, cur.y), sz));
+            }
+        }
+    }
+
+    fn effective_panel_size(&self, screen: Rect, requested: Vec2, shaded: bool) -> Vec2 {
+        let max_w = (screen.width() - 24.0).max(220.0);
+        let max_h = (screen.height() - 24.0).max(160.0);
+        let w = requested
+            .x
+            .clamp(220.0_f32.min(max_w), 560.0_f32.min(max_w));
+        let h = if shaded {
+            FLOATING_HEADER_H
+        } else {
+            requested.y.clamp(160.0_f32.min(max_h), max_h)
+        };
+        let _ = self;
+        Vec2::new(w, h)
+    }
+
     fn push_undo(&mut self, snapshot: &HudProfile) {
         if self.undo_stack.last().is_some_and(|last| last == snapshot) {
             return;
@@ -430,6 +577,7 @@ pub(crate) fn render_hud_studio(
     // 1. Handle keyboard shortcuts when no text input has focus.
     handle_studio_keyboard(
         ctx,
+        screen,
         workspace.active_profile_mut(),
         hit_map,
         viewport,
@@ -437,7 +585,7 @@ pub(crate) fn render_hud_studio(
         studio,
     );
 
-    // 2. Render full-screen transparent canvas interaction layer (selection, drag+snap, resize, marquee).
+    // 2. Render 100% full-screen transparent canvas interaction layer (every edge & corner active!).
     render_studio_canvas(
         ctx,
         workspace.active_profile_mut(),
@@ -446,62 +594,105 @@ pub(crate) fn render_hud_studio(
         studio,
     );
 
-    // 3. Top slim Studio toolbar.
-    let top_rect = render_studio_toolbar(
-        ctx,
-        workspace,
-        hit_map,
-        viewport,
-        layout_editor,
-        studio,
-        actions,
-    );
-    output.interactive_rects.push(top_rect);
+    let drag_ghost = studio.is_canvas_dragging();
+    let space_peek = !ctx.wants_keyboard_input() && ctx.input(|i| i.key_down(egui::Key::Space));
+    let hide_chrome = drag_ghost || space_peek;
+    let mut frame_chrome_rects: Vec<Rect> = Vec::new();
 
-    // 4. Left collapsible drawer (Widget Palette / Layers Hierarchy).
-    if studio.show_left_drawer {
-        let lr = render_left_drawer(
+    if hide_chrome {
+        // While dragging/resizing a HUD widget or holding Space to peek, hide all interactive
+        // floating panels and draw ultra-subtle wireframe silhouettes so every pixel of every
+        // edge/corner is 100% visible and unblocked!
+        if drag_ghost && !studio.zen_mode {
+            paint_panel_drag_ghosts(ctx, screen, studio);
+        }
+    } else if studio.zen_mode {
+        // Clean-canvas Zen mode (`Tab`): only a tiny draggable corner pill stays visible!
+        let zen_r = render_zen_floating_pill(ctx, screen, layout_editor, studio, actions);
+        frame_chrome_rects.push(zen_r);
+        output.interactive_rects.push(zen_r);
+
+        if let Some(pill_r) = render_selection_quick_pill(
             ctx,
             screen,
-            workspace.active_profile_mut(),
-            viewport,
-            studio,
-        );
-        output.interactive_rects.push(lr);
-    }
-
-    // 5. Right collapsible drawer (Data / Style / Layout / Rules Inspector).
-    if studio.show_right_drawer {
-        let rr = render_right_inspector(
-            ctx,
-            screen,
-            preview_snap,
             workspace.active_profile_mut(),
             hit_map,
             viewport,
-            formula_cache,
-            time_sec,
             studio,
+        ) {
+            frame_chrome_rects.push(pill_r);
+            output.interactive_rects.push(pill_r);
+        }
+    } else {
+        // 3. Compact floating draggable Studio toolbar (does NOT block top-left/top-right corners!).
+        let top_rect = render_studio_toolbar(
+            ctx,
+            workspace,
+            hit_map,
+            viewport,
+            layout_editor,
+            studio,
+            actions,
+            &mut frame_chrome_rects,
         );
-        output.interactive_rects.push(rr);
+        frame_chrome_rects.push(top_rect);
+        output.interactive_rects.push(top_rect);
+
+        // 4. Floating draggable, resizable, shadable Left Window (Widgets | Layers | Templates).
+        if studio.show_left_drawer {
+            let lr = render_left_drawer(ctx, screen, workspace, viewport, studio);
+            frame_chrome_rects.push(lr);
+            output.interactive_rects.push(lr);
+        }
+
+        // 5. Floating draggable, resizable, shadable Right Window (Data | Style | Layout | Rules).
+        if studio.show_right_drawer {
+            let rr = render_right_inspector(
+                ctx,
+                screen,
+                preview_snap,
+                workspace.active_profile_mut(),
+                hit_map,
+                viewport,
+                formula_cache,
+                time_sec,
+                studio,
+            );
+            frame_chrome_rects.push(rr);
+            output.interactive_rects.push(rr);
+        } else if let Some(pill_r) = render_selection_quick_pill(
+            ctx,
+            screen,
+            workspace.active_profile_mut(),
+            hit_map,
+            viewport,
+            studio,
+        ) {
+            frame_chrome_rects.push(pill_r);
+            output.interactive_rects.push(pill_r);
+        }
+
+        // 6. Floating right-click context menu.
+        if let Some(menu_r) = render_context_menu(
+            ctx,
+            workspace.active_profile_mut(),
+            hit_map,
+            viewport,
+            studio,
+        ) {
+            frame_chrome_rects.push(menu_r);
+            output.interactive_rects.push(menu_r);
+        }
+
+        // 7. JSON Import / Export modal.
+        if studio.json_modal_open {
+            let jr = render_json_modal(ctx, screen, workspace, studio);
+            frame_chrome_rects.push(jr);
+            output.interactive_rects.push(jr);
+        }
     }
 
-    // 6. Floating right-click context menu.
-    if let Some(menu_r) = render_context_menu(
-        ctx,
-        workspace.active_profile_mut(),
-        hit_map,
-        viewport,
-        studio,
-    ) {
-        output.interactive_rects.push(menu_r);
-    }
-
-    // 7. JSON Import / Export modal.
-    if studio.json_modal_open {
-        let jr = render_json_modal(ctx, screen, workspace, studio);
-        output.interactive_rects.push(jr);
-    }
+    studio.last_chrome_rects = frame_chrome_rects;
 
     // Keep entire screen interactive while Studio is open so empty-canvas marquee & drags work seamlessly.
     output.interactive_rects.push(screen);
@@ -513,8 +704,10 @@ pub(crate) fn render_hud_studio(
 // Keyboard Shortcuts
 // ===========================================================================
 
+#[allow(clippy::too_many_arguments)]
 fn handle_studio_keyboard(
     ctx: &egui::Context,
+    screen: Rect,
     profile: &mut HudProfile,
     hit_map: &FrameHitMap,
     viewport: [f32; 2],
@@ -525,48 +718,97 @@ fn handle_studio_keyboard(
         return;
     }
 
-    let (ctrl, shift, undo, redo, group_k, ungroup_k, dup_k, del_k, esc_k, nudge) =
-        ctx.input(|i| {
-            let ctrl = i.modifiers.ctrl || i.modifiers.command;
-            let shift = i.modifiers.shift;
-            let undo = ctrl && !shift && i.key_pressed(egui::Key::Z);
-            let redo = (ctrl && i.key_pressed(egui::Key::Y))
-                || (ctrl && shift && i.key_pressed(egui::Key::Z));
-            let group_k = ctrl && !shift && i.key_pressed(egui::Key::G);
-            let ungroup_k = ctrl && shift && i.key_pressed(egui::Key::G);
-            let dup_k = ctrl && i.key_pressed(egui::Key::D);
-            let del_k = i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace);
-            let esc_k = i.key_pressed(egui::Key::Escape);
-            let step = if shift { 8.0 } else { 1.0 };
-            let mut dx = 0.0_f32;
-            let mut dy = 0.0_f32;
-            if i.key_pressed(egui::Key::ArrowLeft) {
-                dx -= step;
-            }
-            if i.key_pressed(egui::Key::ArrowRight) {
-                dx += step;
-            }
-            if i.key_pressed(egui::Key::ArrowUp) {
-                dy -= step;
-            }
-            if i.key_pressed(egui::Key::ArrowDown) {
-                dy += step;
-            }
-            (
-                ctrl,
-                shift,
-                undo,
-                redo,
-                group_k,
-                ungroup_k,
-                dup_k,
-                del_k,
-                esc_k,
-                [dx, dy],
-            )
-        });
+    let (
+        ctrl,
+        shift,
+        undo,
+        redo,
+        group_k,
+        ungroup_k,
+        dup_k,
+        sel_all_k,
+        del_k,
+        esc_k,
+        tab_k,
+        key_1,
+        key_2,
+        key_3,
+        nudge,
+    ) = ctx.input(|i| {
+        let ctrl = i.modifiers.ctrl || i.modifiers.command;
+        let shift = i.modifiers.shift;
+        let alt = i.modifiers.alt;
+        let undo = ctrl && !shift && i.key_pressed(egui::Key::Z);
+        let redo =
+            (ctrl && i.key_pressed(egui::Key::Y)) || (ctrl && shift && i.key_pressed(egui::Key::Z));
+        let group_k = ctrl && !shift && i.key_pressed(egui::Key::G);
+        let ungroup_k = ctrl && shift && i.key_pressed(egui::Key::G);
+        let dup_k = ctrl && i.key_pressed(egui::Key::D);
+        let sel_all_k = ctrl && i.key_pressed(egui::Key::A);
+        let del_k = i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace);
+        let esc_k = i.key_pressed(egui::Key::Escape);
+        let tab_k = !ctrl && !alt && i.key_pressed(egui::Key::Tab);
+        let key_1 = !ctrl && !alt && i.key_pressed(egui::Key::Num1);
+        let key_2 = !ctrl && !alt && i.key_pressed(egui::Key::Num2);
+        let key_3 = !ctrl && !alt && i.key_pressed(egui::Key::Num3);
+        let step = if shift { 8.0 } else { 1.0 };
+        let mut dx = 0.0_f32;
+        let mut dy = 0.0_f32;
+        if i.key_pressed(egui::Key::ArrowLeft) {
+            dx -= step;
+        }
+        if i.key_pressed(egui::Key::ArrowRight) {
+            dx += step;
+        }
+        if i.key_pressed(egui::Key::ArrowUp) {
+            dy -= step;
+        }
+        if i.key_pressed(egui::Key::ArrowDown) {
+            dy += step;
+        }
+        (
+            ctrl,
+            shift,
+            undo,
+            redo,
+            group_k,
+            ungroup_k,
+            dup_k,
+            sel_all_k,
+            del_k,
+            esc_k,
+            tab_k,
+            key_1,
+            key_2,
+            key_3,
+            [dx, dy],
+        )
+    });
     let _ = (ctrl, shift);
 
+    if tab_k {
+        studio.zen_mode = !studio.zen_mode;
+        studio.profile_picker_open = false;
+        studio.context_menu = None;
+        return;
+    }
+    if key_1 {
+        studio.zen_mode = false;
+        studio.show_left_drawer = !studio.show_left_drawer;
+        return;
+    }
+    if key_2 {
+        studio.zen_mode = false;
+        studio.show_right_drawer = !studio.show_right_drawer;
+        return;
+    }
+    if key_3 {
+        studio.zen_mode = false;
+        studio.show_right_drawer = true;
+        let right_sz = studio.effective_panel_size(screen, studio.right_size, studio.right_shaded);
+        flip_floating_panel_side(screen, &mut studio.right_pos, right_sz, true);
+        return;
+    }
     if undo {
         let _ = studio.undo(profile);
         return;
@@ -575,9 +817,21 @@ fn handle_studio_keyboard(
         let _ = studio.redo(profile);
         return;
     }
+    if sel_all_k {
+        studio.selected_ids = profile
+            .root_indices()
+            .into_iter()
+            .map(|idx| profile.nodes[idx].id.clone())
+            .collect();
+        return;
+    }
     if esc_k {
         if studio.context_menu.is_some() {
             studio.context_menu = None;
+        } else if studio.profile_picker_open {
+            studio.profile_picker_open = false;
+        } else if studio.zen_mode {
+            studio.zen_mode = false;
         } else if !studio.selected_ids.is_empty() {
             studio.selected_ids.clear();
         } else {
@@ -659,26 +913,6 @@ fn render_studio_canvas(
     studio: &mut HudStudioState,
 ) {
     let screen = ctx.screen_rect();
-    let canvas_rect = Rect::from_min_max(
-        Pos2::new(
-            screen.min.x
-                + if studio.show_left_drawer {
-                    LEFT_DRAWER_W
-                } else {
-                    0.0
-                },
-            screen.min.y + TOOLBAR_HEIGHT,
-        ),
-        Pos2::new(
-            screen.max.x
-                - if studio.show_right_drawer {
-                    RIGHT_DRAWER_W
-                } else {
-                    0.0
-                },
-            screen.max.y,
-        ),
-    );
 
     egui::Area::new(egui::Id::new("hud_studio_canvas_layer"))
         .fixed_pos(screen.min)
@@ -690,7 +924,7 @@ fn render_studio_canvas(
             let _ = full_r;
             let painter = ui.painter();
 
-            // Subtle viewport crosshair & optional grid overlay on canvas area
+            // Subtle viewport crosshair & optional grid overlay across the ENTIRE screen
             if profile.snap.show_guides {
                 let cx = screen.center().x.round();
                 let cy = screen.center().y.round();
@@ -707,10 +941,10 @@ fn render_studio_canvas(
             if profile.snap.grid_enabled && profile.snap.grid_size_px >= 6.0 {
                 let step = (profile.snap.grid_size_px * 2.0).max(16.0);
                 let dot_col = rgba_const(255, 255, 255, 18);
-                let mut y = (canvas_rect.min.y / step).ceil() * step;
-                while y < canvas_rect.max.y {
-                    let mut x = (canvas_rect.min.x / step).ceil() * step;
-                    while x < canvas_rect.max.x {
+                let mut y = (screen.min.y / step).ceil() * step;
+                while y < screen.max.y {
+                    let mut x = (screen.min.x / step).ceil() * step;
+                    while x < screen.max.x {
                         painter.rect_filled(
                             Rect::from_min_size(Pos2::new(x, y), Vec2::splat(1.0)),
                             CornerRadius::ZERO,
@@ -723,8 +957,10 @@ fn render_studio_canvas(
             }
 
             let cursor_pos = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
-            let pointer_in_canvas =
-                cursor_pos.is_some_and(|p| canvas_rect.contains(p)) && !studio.json_modal_open;
+            let pointer_in_canvas = cursor_pos.is_some_and(|p| {
+                screen.contains(p)
+                    && (studio.is_canvas_dragging() || !studio.is_point_over_chrome(p))
+            }) && !studio.json_modal_open;
             let hovered_id = if pointer_in_canvas && studio.drag_state.is_none() {
                 cursor_pos.and_then(|p| pick_node_at_pos(p, profile, hit_map, studio))
             } else {
@@ -750,8 +986,9 @@ fn render_studio_canvas(
             // Right-click context menu trigger
             if resp.secondary_clicked()
                 && let Some(pos) = resp.interact_pointer_pos()
-                && canvas_rect.contains(pos)
+                && !studio.is_point_over_chrome(pos)
             {
+                studio.profile_picker_open = false;
                 if let Some(hit_id) = pick_node_at_pos(pos, profile, hit_map, studio) {
                     if !studio.is_selected(&hit_id) {
                         studio.select_single(hit_id.clone());
@@ -762,18 +999,22 @@ fn render_studio_canvas(
                 }
             }
 
-            // Left-click selection
+            // Left-click selection (triggers Auto-Dodge so floating panels sidestep selected edge widgets)
             if resp.clicked()
                 && let Some(pos) = resp.interact_pointer_pos()
-                && canvas_rect.contains(pos)
+                && !studio.is_point_over_chrome(pos)
             {
                 studio.context_menu = None;
+                studio.profile_picker_open = false;
                 let shift = ctx.input(|i| i.modifiers.shift);
                 if let Some(hit_id) = pick_node_at_pos(pos, profile, hit_map, studio) {
                     if shift {
-                        studio.toggle_selected(hit_id);
+                        studio.toggle_selected(hit_id.clone());
                     } else {
-                        studio.select_single(hit_id);
+                        studio.select_single(hit_id.clone());
+                    }
+                    if let Some(&r) = hit_map.rects.get(&hit_id) {
+                        studio.dodge_panels_around(screen, r);
                     }
                 } else if !shift {
                     studio.selected_ids.clear();
@@ -783,9 +1024,10 @@ fn render_studio_canvas(
             // Drag start: resize handle, move node(s), or empty-canvas marquee
             if resp.drag_started_by(egui::PointerButton::Primary)
                 && let Some(start_pos) = resp.interact_pointer_pos()
-                && canvas_rect.contains(start_pos)
+                && !studio.is_point_over_chrome(start_pos)
             {
                 studio.context_menu = None;
+                studio.profile_picker_open = false;
                 if let Some((rid, hrect)) = &resize_handle_node
                     && hrect.expand(5.0).contains(start_pos)
                     && let Some(cur_r) = hit_map.rects.get(rid)
@@ -805,9 +1047,6 @@ fn render_studio_canvas(
                             studio.select_single(hit_id);
                         }
                     }
-                    // Promote dragged selection to movable targets (if node is in an auto-layout stack,
-                    // drag its nearest Free/root ancestor so grabbing a metric inside a Vertical Stack
-                    // smoothly drags the whole stack!).
                     let movable_ids = resolve_draggable_ids(&studio.selected_ids, profile);
                     let mut initial_rects = HashMap::new();
                     let mut initial_offsets = HashMap::new();
@@ -1071,6 +1310,44 @@ fn render_studio_canvas(
                     paint_snap_guide(painter, *guide);
                 }
             }
+
+            // Paint live coordinate / size HUD pill while dragging or resizing
+            if studio.is_canvas_dragging()
+                && let Some(first_id) = studio.selected_ids.first()
+                && let Some(&r) = hit_map.rects.get(first_id)
+                && let Some(node) = profile.node(first_id)
+            {
+                let alt_free = ctx.input(|i| i.modifiers.alt);
+                let free_tag = if alt_free { " · FREE" } else { "" };
+                let info = format!(
+                    "X:{:.0} Y:{:.0} · {:.0}x{:.0} [{}]{free_tag}",
+                    r.min.x,
+                    r.min.y,
+                    r.width(),
+                    r.height(),
+                    node.anchor.short_label()
+                );
+                let g = painter.layout_no_wrap(info, font_mono(10.0), COLOR_TEXT_BRIGHT);
+                let pill_sz = g.size() + Vec2::new(10.0, 4.0);
+                let px = r.min.x.clamp(
+                    screen.min.x + 6.0,
+                    (screen.max.x - pill_sz.x - 6.0).max(screen.min.x + 6.0),
+                );
+                let py = if r.max.y + pill_sz.y + 8.0 <= screen.max.y {
+                    r.max.y + 6.0
+                } else {
+                    (r.min.y - pill_sz.y - 6.0).max(screen.min.y + 6.0)
+                };
+                let pr = Rect::from_min_size(Pos2::new(px, py), pill_sz);
+                painter.rect_filled(pr, CornerRadius::same(2), rgba_const(12, 15, 20, 236));
+                painter.rect_stroke(
+                    pr,
+                    CornerRadius::same(2),
+                    Stroke::new(1.0_f32, with_alpha(COLOR_GOLD, 0.85)),
+                    egui::StrokeKind::Inside,
+                );
+                painter.galley(pr.min + Vec2::new(5.0, 2.0), g, COLOR_TEXT_BRIGHT);
+            }
         });
 }
 
@@ -1186,10 +1463,7 @@ fn paint_canvas_tag(painter: &egui::Painter, top_left: Pos2, label: &str, accent
     let tag_h = 15.0;
     let tag_w = galley.size().x + 10.0;
     let tag_r = Rect::from_min_size(
-        Pos2::new(
-            top_left.x,
-            (top_left.y - tag_h - 2.0).max(TOOLBAR_HEIGHT + 2.0),
-        ),
+        Pos2::new(top_left.x.max(4.0), (top_left.y - tag_h - 2.0).max(4.0)),
         Vec2::new(tag_w, tag_h),
     );
     painter.rect_filled(tag_r, CornerRadius::same(2), rgba_const(14, 16, 19, 235));
@@ -1276,8 +1550,254 @@ fn paint_snap_guide(painter: &egui::Painter, guide: SnapGuide) {
 }
 
 // ===========================================================================
-// Top Studio Toolbar
+// Floating Malleable Studio Chrome (Toolbar, Zen Pill, Quick-Action Pill, Drag Ghosts)
 // ===========================================================================
+
+fn flip_floating_panel_side(
+    screen: Rect,
+    pos_slot: &mut Option<Pos2>,
+    size: Vec2,
+    default_right: bool,
+) {
+    let cur = pos_slot.unwrap_or_else(|| {
+        if default_right {
+            HudStudioState::default_right_pos(screen, size)
+        } else {
+            HudStudioState::default_left_pos(screen, size)
+        }
+    });
+    let panel_cx = cur.x + size.x * 0.5;
+    let margin = 16.0_f32;
+    let new_x = if panel_cx >= screen.center().x {
+        screen.min.x + margin
+    } else {
+        (screen.max.x - size.x - margin).max(screen.min.x + margin)
+    };
+    *pos_slot = Some(HudStudioState::clamp_panel_pos(
+        screen,
+        Pos2::new(new_x, cur.y),
+        size,
+    ));
+}
+
+/// Paints ultra-subtle wireframe silhouettes where floating windows sit while the user drags
+/// or resizes a widget on the canvas, leaving 100% of every screen edge crystal-clear!
+fn paint_panel_drag_ghosts(ctx: &egui::Context, screen: Rect, studio: &HudStudioState) {
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("hud_studio_drag_ghosts"),
+    ));
+    let ghost_stroke = Stroke::new(1.0_f32, rgba_const(154, 188, 208, 34));
+    let ghost_fill = rgba_const(16, 18, 22, 18);
+    if studio.show_left_drawer {
+        let sz = studio.effective_panel_size(screen, studio.left_size, studio.left_shaded);
+        let pos = HudStudioState::clamp_panel_pos(
+            screen,
+            studio
+                .left_pos
+                .unwrap_or_else(|| HudStudioState::default_left_pos(screen, sz)),
+            sz,
+        );
+        let r = Rect::from_min_size(pos, sz);
+        painter.rect_filled(r, CornerRadius::same(2), ghost_fill);
+        painter.rect_stroke(
+            r,
+            CornerRadius::same(2),
+            ghost_stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    if studio.show_right_drawer {
+        let sz = studio.effective_panel_size(screen, studio.right_size, studio.right_shaded);
+        let pos = HudStudioState::clamp_panel_pos(
+            screen,
+            studio
+                .right_pos
+                .unwrap_or_else(|| HudStudioState::default_right_pos(screen, sz)),
+            sz,
+        );
+        let r = Rect::from_min_size(pos, sz);
+        painter.rect_filled(r, CornerRadius::same(2), ghost_fill);
+        painter.rect_stroke(
+            r,
+            CornerRadius::same(2),
+            ghost_stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+/// Tiny draggable corner pill shown in `Tab` Zen / Clean-Canvas mode so every edge & corner of
+/// the screen is completely open while retaining 1-click access back to panels or Done.
+fn render_zen_floating_pill(
+    ctx: &egui::Context,
+    screen: Rect,
+    layout_editor: &mut bool,
+    studio: &mut HudStudioState,
+    actions: &mut Vec<UiAction>,
+) -> Rect {
+    let default_pos = Pos2::new(
+        (screen.center().x - 165.0).max(screen.min.x + 12.0),
+        screen.min.y + 10.0,
+    );
+    let current_pos = studio.toolbar_pos.unwrap_or(default_pos);
+    let clamped_pos = HudStudioState::clamp_panel_pos(screen, current_pos, Vec2::new(330.0, 30.0));
+    let alpha = studio.chrome_opacity.clamp(0.45, 1.0);
+
+    let area = egui::Area::new(egui::Id::new("hud_studio_zen_pill"))
+        .current_pos(clamped_pos)
+        .movable(false)
+        .constrain(true)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let resp = egui::Frame::new()
+                .fill(with_alpha(BG_MODAL_HEADER, alpha))
+                .stroke(Stroke::new(1.0_f32, BORDER_MODAL_RIM))
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (_, grip) =
+                            ui.allocate_exact_size(Vec2::new(72.0, 20.0), Sense::click_and_drag());
+                        if grip.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                        }
+                        if grip.double_clicked() {
+                            studio.toolbar_pos = None;
+                        } else if grip.dragged() {
+                            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                            studio.toolbar_pos = Some(HudStudioState::clamp_panel_pos(
+                                screen,
+                                clamped_pos + grip.drag_delta(),
+                                Vec2::new(330.0, 30.0),
+                            ));
+                        }
+                        ui.painter().text(
+                            grip.rect.center(),
+                            Align2::CENTER_CENTER,
+                            ":: CLEAN VIEW",
+                            font_accent(10.5),
+                            COLOR_GOLD,
+                        );
+                        if wt_small_button(ui, "Show Panels (Tab)", WtButtonTone::Standard)
+                            .clicked()
+                        {
+                            studio.zen_mode = false;
+                        }
+                        if wt_small_button(ui, "Done", WtButtonTone::PrimaryBlue).clicked() {
+                            *layout_editor = false;
+                            actions.push(UiAction::SaveHudWorkspace);
+                            actions.push(UiAction::CloseEditMode);
+                        }
+                    });
+                });
+            resp.response.rect
+        });
+    area.response.rect
+}
+
+/// Compact floating micro-toolbar anchored right beside the selected widget whenever the Inspector
+/// is hidden or in Zen mode, so quick edits never require opening full panels.
+fn render_selection_quick_pill(
+    ctx: &egui::Context,
+    screen: Rect,
+    profile: &mut HudProfile,
+    hit_map: &FrameHitMap,
+    viewport: [f32; 2],
+    studio: &mut HudStudioState,
+) -> Option<Rect> {
+    if studio.selected_ids.is_empty() {
+        return None;
+    }
+    let union = union_rects(
+        studio
+            .selected_ids
+            .iter()
+            .filter_map(|id| hit_map.rects.get(id).copied()),
+    )?;
+    let est_w = 270.0_f32;
+    let est_h = 28.0_f32;
+    let px = union.min.x.clamp(
+        screen.min.x + 8.0,
+        (screen.max.x - est_w - 8.0).max(screen.min.x + 8.0),
+    );
+    let py = if union.max.y + est_h + 10.0 <= screen.max.y {
+        union.max.y + 8.0
+    } else {
+        (union.min.y - est_h - 8.0).max(screen.min.y + 8.0)
+    };
+    let single_group = studio.selected_ids.len() == 1
+        && profile
+            .node(&studio.selected_ids[0])
+            .is_some_and(HudNode::is_group);
+
+    let area = egui::Area::new(egui::Id::new("hud_studio_selection_quick_pill"))
+        .fixed_pos(Pos2::new(px, py))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(with_alpha(BG_SETTINGS_CARD, 0.94))
+                .stroke(Stroke::new(1.0_f32, BORDER_MODAL_RIM))
+                .corner_radius(CornerRadius::same(2))
+                .inner_margin(egui::Margin::symmetric(6, 3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if wt_small_button(ui, "Inspect", WtButtonTone::PrimaryBlue).clicked() {
+                            studio.zen_mode = false;
+                            studio.show_right_drawer = true;
+                            studio.dodge_panels_around(screen, union);
+                        }
+                        if wt_small_button(ui, "Dup", WtButtonTone::Standard).clicked() {
+                            studio.push_undo(profile);
+                            let mut new_sel = Vec::new();
+                            for id in studio.selected_ids.clone() {
+                                if let Some(nid) =
+                                    profile.duplicate_node_recursive(&id, [14.0, 14.0])
+                                {
+                                    new_sel.push(nid);
+                                }
+                            }
+                            if !new_sel.is_empty() {
+                                studio.selected_ids = new_sel;
+                                studio.dirty_workspace = true;
+                            }
+                        }
+                        if single_group {
+                            if wt_small_button(ui, "Ungroup", WtButtonTone::Standard).clicked() {
+                                studio.push_undo(profile);
+                                let gid = studio.selected_ids[0].clone();
+                                let sr = hit_map_to_snap_rects(hit_map);
+                                studio.selected_ids = profile.ungroup_node(&gid, &sr, viewport);
+                                studio.dirty_workspace = true;
+                            }
+                        } else if wt_small_button(ui, "Group", WtButtonTone::Standard).clicked() {
+                            studio.push_undo(profile);
+                            let sr = hit_map_to_snap_rects(hit_map);
+                            if let Some(gid) = profile.group_nodes(
+                                &studio.selected_ids,
+                                &sr,
+                                viewport,
+                                GroupLayoutMode::Free,
+                            ) {
+                                studio.select_single(gid);
+                                studio.dirty_workspace = true;
+                            }
+                        }
+                        if wt_small_button(ui, "Del", WtButtonTone::GhostDanger).clicked() {
+                            studio.push_undo(profile);
+                            for id in studio.selected_ids.clone() {
+                                profile.delete_node_recursive(&id);
+                            }
+                            studio.selected_ids.clear();
+                            studio.dirty_workspace = true;
+                        }
+                    });
+                });
+        });
+    Some(area.response.rect)
+}
 
 #[allow(clippy::too_many_arguments)]
 fn render_studio_toolbar(
@@ -1288,174 +1808,265 @@ fn render_studio_toolbar(
     layout_editor: &mut bool,
     studio: &mut HudStudioState,
     actions: &mut Vec<UiAction>,
+    extra_chrome_rects: &mut Vec<Rect>,
 ) -> Rect {
     let screen = ctx.screen_rect();
-    let bar_rect = Rect::from_min_size(screen.min, Vec2::new(screen.width(), TOOLBAR_HEIGHT));
+    let max_bar_w = (screen.width() - 360.0).clamp(480.0, 1280.0);
+    let est_w = if studio.toolbar_collapsed {
+        230.0
+    } else {
+        1180.0_f32.min(max_bar_w)
+    };
+    // Default at bottom-center (shifted slightly left of MiniMap so ALL 4 corners stay clear!)
+    let default_pos = Pos2::new(
+        ((screen.width() - 310.0 - est_w) * 0.5).max(screen.min.x + 12.0),
+        (screen.max.y - 42.0).max(screen.min.y + 12.0),
+    );
+    let current_pos = HudStudioState::clamp_panel_pos(
+        screen,
+        studio.toolbar_pos.unwrap_or(default_pos),
+        Vec2::new(est_w.min(screen.width() - 16.0), 34.0),
+    );
+    let alpha = studio.chrome_opacity.clamp(0.45, 1.0);
 
-    egui::Area::new(egui::Id::new("hud_studio_top_toolbar"))
-        .fixed_pos(bar_rect.min)
+    let area = egui::Area::new(egui::Id::new("hud_studio_top_toolbar"))
+        .current_pos(current_pos)
         .movable(false)
-        .constrain(false)
+        .constrain(true)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            let p = ui.painter();
-            p.rect_filled(
-                bar_rect,
-                CornerRadius::ZERO,
-                with_alpha(BG_MODAL_HEADER, 0.96),
-            );
-            p.line_segment(
-                [
-                    Pos2::new(bar_rect.min.x, bar_rect.max.y),
-                    Pos2::new(bar_rect.max.x, bar_rect.max.y),
-                ],
-                Stroke::new(1.0_f32, BORDER_RULE),
-            );
+            let shadow = ui.painter().add(egui::Shape::Noop);
+            let resp = egui::Frame::new()
+                .fill(with_alpha(BG_MODAL_HEADER, alpha))
+                .stroke(Stroke::new(1.0_f32, BORDER_MODAL_RIM))
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(egui::Margin::symmetric(6, 4))
+                .show(ui, |ui| {
+                    ui.set_max_width(max_bar_w);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
 
-            ui.allocate_ui_with_layout(
-                bar_rect.size(),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.add_space(10.0);
-                    ui.spacing_mut().item_spacing.x = 6.0;
-
-                    ui.label(rt_accent("HUD STUDIO", 12.5, COLOR_TEXT_BRIGHT));
-                    ui.label(rt_ui("|", 11.5, COLOR_DIM));
-
-                    // Active profile selector button (opens lightweight inline popover)
-                    let active_name = workspace.active_profile().name.clone();
-                    let prof_btn = wt_small_button(
-                        ui,
-                        &format!("Profile: {active_name} v"),
-                        WtButtonTone::Standard,
-                    );
-                    if prof_btn.clicked() {
-                        studio.profile_picker_open = !studio.profile_picker_open;
-                        studio.template_picker_open = false;
-                    }
-                    if studio.profile_picker_open {
-                        render_profile_popover(
-                            ctx,
-                            prof_btn.rect.left_bottom() + Vec2::new(0.0, 2.0),
-                            workspace,
-                            studio,
+                        // Draggable toolbar grip (drag anywhere on screen; double-click re-centers!)
+                        let (grip_r, grip_resp) = ui.allocate_exact_size(
+                            Vec2::new(66.0, 22.0),
+                            Sense::click_and_drag(),
                         );
-                    }
-
-                    let tmpl_btn = wt_small_button(ui, "Templates v", WtButtonTone::Standard);
-                    if tmpl_btn.clicked() {
-                        studio.template_picker_open = !studio.template_picker_open;
-                        studio.profile_picker_open = false;
-                    }
-                    if studio.template_picker_open {
-                        render_template_popover(
-                            ctx,
-                            tmpl_btn.rect.left_bottom() + Vec2::new(0.0, 2.0),
-                            workspace,
-                            studio,
+                        if grip_resp.double_clicked() {
+                            studio.toolbar_pos = None;
+                        } else if grip_resp.dragged() {
+                            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                            studio.toolbar_pos = Some(HudStudioState::clamp_panel_pos(
+                                screen,
+                                current_pos + grip_resp.drag_delta(),
+                                Vec2::new(120.0, 34.0),
+                            ));
+                        } else if grip_resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                        }
+                        ui.painter().text(
+                            grip_r.center(),
+                            Align2::CENTER_CENTER,
+                            ":: STUDIO",
+                            font_accent(11.0),
+                            COLOR_TEXT_BRIGHT,
                         );
-                    }
+                        let _ = grip_resp.on_hover_text(
+                            "Drag bar anywhere on screen (double-click to re-center)",
+                        );
 
-                    if wt_small_button(ui, "JSON", WtButtonTone::Standard)
-                        .on_hover_text("Import or export profile JSON")
+                        let fold_lbl = if studio.toolbar_collapsed { "+" } else { "-" };
+                        if wt_small_button(ui, fold_lbl, WtButtonTone::Standard)
+                            .on_hover_text("Collapse / expand toolbar")
+                            .clicked()
+                        {
+                            studio.toolbar_collapsed = !studio.toolbar_collapsed;
+                        }
+
+                        if studio.toolbar_collapsed {
+                            if wt_small_button(ui, "Zen (Tab)", WtButtonTone::Standard).clicked() {
+                                studio.zen_mode = true;
+                            }
+                            if wt_small_button(ui, "Done", WtButtonTone::PrimaryBlue).clicked() {
+                                *layout_editor = false;
+                                actions.push(UiAction::SaveHudWorkspace);
+                                actions.push(UiAction::CloseEditMode);
+                            }
+                            return;
+                        }
+
+                        // Profile selector popover
+                        let active_name = workspace.active_profile().name.clone();
+                        let prof_btn = wt_small_button(
+                            ui,
+                            &format!("{active_name} v"),
+                            WtButtonTone::Standard,
+                        )
+                        .on_hover_text("Switch, create blank, clone, or delete HUD profiles");
+                        if prof_btn.clicked() {
+                            studio.profile_picker_open = !studio.profile_picker_open;
+                        }
+                        if studio.profile_picker_open {
+                            let pop_y = if prof_btn.rect.max.y + 290.0 > screen.max.y {
+                                (prof_btn.rect.min.y - 280.0).max(screen.min.y + 8.0)
+                            } else {
+                                prof_btn.rect.max.y + 4.0
+                            };
+                            let pr = render_profile_popover(
+                                ctx,
+                                Pos2::new(prof_btn.rect.min.x, pop_y),
+                                workspace,
+                                studio,
+                            );
+                            extra_chrome_rects.push(pr);
+                        }
+
+                        // Unlimited Templates shortcut -> opens floating Palette straight to Templates tab
+                        let tmpl_count = workspace.user_templates.len();
+                        let tmpl_label = if tmpl_count > 0 {
+                            format!("Tmpl ({tmpl_count})")
+                        } else {
+                            "Tmpl".to_owned()
+                        };
+                        let tmpl_active =
+                            studio.show_left_drawer && studio.left_tab == StudioLeftTab::Templates;
+                        if wt_small_button(
+                            ui,
+                            &tmpl_label,
+                            if tmpl_active {
+                                WtButtonTone::PrimaryBlue
+                            } else {
+                                WtButtonTone::Standard
+                            },
+                        )
+                        .on_hover_text("Open unlimited custom & factory Templates library")
                         .clicked()
-                    {
-                        studio.json_buffer = workspace
-                            .active_profile()
-                            .to_share_json()
-                            .unwrap_or_default();
-                        studio.json_status = None;
-                        studio.json_modal_open = true;
-                    }
+                        {
+                            studio.show_left_drawer = true;
+                            studio.left_shaded = false;
+                            studio.left_tab = StudioLeftTab::Templates;
+                        }
 
-                    ui.label(rt_ui("|", 11.5, COLOR_DIM));
+                        if wt_small_button(ui, "JSON", WtButtonTone::Standard)
+                            .on_hover_text("Import or export profile / template JSON")
+                            .clicked()
+                        {
+                            studio.json_buffer = workspace
+                                .active_profile()
+                                .to_share_json()
+                                .unwrap_or_default();
+                            studio.json_status = None;
+                            studio.json_modal_open = true;
+                        }
 
-                    // Preview mode switcher
-                    let prev_opts = [
-                        (StudioPreviewMode::Auto, "Auto", false),
-                        (StudioPreviewMode::Air, "Air", false),
-                        (StudioPreviewMode::Ground, "Tank", false),
-                        (StudioPreviewMode::Heli, "Heli", false),
-                        (StudioPreviewMode::Hangar, "Hangar", false),
-                        (StudioPreviewMode::LiveOnly, "Live", false),
-                    ];
-                    wt_segmented_control(ui, &mut studio.simulator.preview_mode, &prev_opts);
+                        // Preview mode switcher
+                        let prev_opts = [
+                            (StudioPreviewMode::Auto, "Auto", false),
+                            (StudioPreviewMode::Air, "Air", false),
+                            (StudioPreviewMode::Ground, "Tank", false),
+                            (StudioPreviewMode::Heli, "Heli", false),
+                            (StudioPreviewMode::Hangar, "Hangar", false),
+                            (StudioPreviewMode::LiveOnly, "Live", false),
+                        ];
+                        wt_segmented_control(ui, &mut studio.simulator.preview_mode, &prev_opts);
 
-                    ui.label(rt_ui("|", 11.5, COLOR_DIM));
-
-                    let profile = workspace.active_profile_mut();
-                    if wt_toggle_chip(ui, &mut profile.snap.magnetic_enabled, "Snap") {
-                        studio.dirty_workspace = true;
-                    }
-                    if wt_toggle_chip(ui, &mut profile.snap.grid_enabled, "Grid") {
-                        studio.dirty_workspace = true;
-                    }
-                    wt_toggle_chip(ui, &mut studio.show_hidden_widgets, "All");
-
-                    ui.label(rt_ui("|", 11.5, COLOR_DIM));
-
-                    let has_sel = !studio.selected_ids.is_empty();
-                    let is_single_group = studio.selected_ids.len() == 1
-                        && profile
-                            .node(&studio.selected_ids[0])
-                            .is_some_and(HudNode::is_group);
-
-                    if wt_small_button_enabled(ui, has_sel, "Group", WtButtonTone::Standard)
-                        .on_hover_text("Wrap selected elements into a Group (Ctrl+G)")
-                        .clicked()
-                    {
-                        studio.push_undo(profile);
-                        let snap_rects = hit_map_to_snap_rects(hit_map);
-                        if let Some(gid) = profile.group_nodes(
-                            &studio.selected_ids,
-                            &snap_rects,
-                            viewport,
-                            GroupLayoutMode::Free,
-                        ) {
-                            studio.select_single(gid);
+                        let profile = workspace.active_profile_mut();
+                        if wt_toggle_chip(ui, &mut profile.snap.magnetic_enabled, "Snap") {
                             studio.dirty_workspace = true;
                         }
-                    }
-                    if is_single_group
-                        && wt_small_button(ui, "Ungroup", WtButtonTone::Standard)
+                        if wt_toggle_chip(ui, &mut profile.snap.grid_enabled, "Grid") {
+                            studio.dirty_workspace = true;
+                        }
+                        wt_toggle_chip(ui, &mut studio.show_hidden_widgets, "All");
+
+                        let has_sel = !studio.selected_ids.is_empty();
+                        let is_single_group = studio.selected_ids.len() == 1
+                            && profile
+                                .node(&studio.selected_ids[0])
+                                .is_some_and(HudNode::is_group);
+
+                        if wt_small_button_enabled(ui, has_sel, "Grp", WtButtonTone::Standard)
+                            .on_hover_text("Wrap selected elements into a Group (Ctrl+G)")
+                            .clicked()
+                        {
+                            studio.push_undo(profile);
+                            let snap_rects = hit_map_to_snap_rects(hit_map);
+                            if let Some(gid) = profile.group_nodes(
+                                &studio.selected_ids,
+                                &snap_rects,
+                                viewport,
+                                GroupLayoutMode::Free,
+                            ) {
+                                studio.select_single(gid);
+                                studio.dirty_workspace = true;
+                            }
+                        }
+                        if is_single_group
+                            && wt_small_button(ui, "Ungrp", WtButtonTone::Standard)
+                                .on_hover_text(
+                                    "Dissolve group keeping element positions (Ctrl+Shift+G)",
+                                )
+                                .clicked()
+                        {
+                            studio.push_undo(profile);
+                            let gid = studio.selected_ids[0].clone();
+                            let snap_rects = hit_map_to_snap_rects(hit_map);
+                            studio.selected_ids = profile.ungroup_node(&gid, &snap_rects, viewport);
+                            studio.dirty_workspace = true;
+                        }
+                        if wt_small_button_enabled(
+                            ui,
+                            !studio.undo_stack.is_empty(),
+                            "Undo",
+                            WtButtonTone::Standard,
+                        )
+                        .on_hover_text("Undo (Ctrl+Z)")
+                        .clicked()
+                        {
+                            let _ = studio.undo(profile);
+                        }
+                        if wt_small_button_enabled(
+                            ui,
+                            !studio.redo_stack.is_empty(),
+                            "Redo",
+                            WtButtonTone::Standard,
+                        )
+                        .on_hover_text("Redo (Ctrl+Y)")
+                        .clicked()
+                        {
+                            let _ = studio.redo(profile);
+                        }
+
+                        // Floating panel visibility, Auto-Dodge, Chrome opacity, Zen & Done
+                        wt_toggle_chip(ui, &mut studio.show_left_drawer, "Lib");
+                        wt_toggle_chip(ui, &mut studio.show_right_drawer, "Insp");
+                        wt_toggle_chip(ui, &mut studio.auto_dodge, "Dodge");
+
+                        let op_lbl = format!("{:.0}%", studio.chrome_opacity * 100.0);
+                        wt_slider_f32(
+                            ui,
+                            &mut studio.chrome_opacity,
+                            0.45..=1.0,
+                            Some(0.05),
+                            &op_lbl,
+                            62.0,
+                        );
+
+                        if wt_small_button(ui, "Zen", WtButtonTone::Standard)
                             .on_hover_text(
-                                "Dissolve group keeping element positions (Ctrl+Shift+G)",
+                                "Hide all panels for 100% unobstructed edge editing (Tab; or hold Space to peek)",
                             )
                             .clicked()
-                    {
-                        studio.push_undo(profile);
-                        let gid = studio.selected_ids[0].clone();
-                        let snap_rects = hit_map_to_snap_rects(hit_map);
-                        studio.selected_ids = profile.ungroup_node(&gid, &snap_rects, viewport);
-                        studio.dirty_workspace = true;
-                    }
-                    if wt_small_button_enabled(
-                        ui,
-                        !studio.undo_stack.is_empty(),
-                        "Undo",
-                        WtButtonTone::Standard,
-                    )
-                    .on_hover_text("Undo (Ctrl+Z)")
-                    .clicked()
-                    {
-                        let _ = studio.undo(profile);
-                    }
-                    if wt_small_button_enabled(
-                        ui,
-                        !studio.redo_stack.is_empty(),
-                        "Redo",
-                        WtButtonTone::Standard,
-                    )
-                    .on_hover_text("Redo (Ctrl+Y)")
-                    .clicked()
-                    {
-                        let _ = studio.redo(profile);
-                    }
-
-                    // Right-side controls: Drawers + Settings + Done
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_space(10.0);
-                        ui.spacing_mut().item_spacing.x = 6.0;
+                        {
+                            studio.zen_mode = true;
+                            studio.profile_picker_open = false;
+                        }
+                        if wt_small_button(ui, "Cfg", WtButtonTone::Standard)
+                            .on_hover_text("Return to Settings modal")
+                            .clicked()
+                        {
+                            *layout_editor = false;
+                            actions.push(UiAction::SaveHudWorkspaceQuiet);
+                        }
                         if wt_small_button(ui, "Done", WtButtonTone::PrimaryBlue)
                             .on_hover_text("Save HUD layout & return to game")
                             .clicked()
@@ -1464,21 +2075,16 @@ fn render_studio_toolbar(
                             actions.push(UiAction::SaveHudWorkspace);
                             actions.push(UiAction::CloseEditMode);
                         }
-                        if wt_small_button(ui, "Settings", WtButtonTone::Standard)
-                            .on_hover_text("Return to Settings modal")
-                            .clicked()
-                        {
-                            *layout_editor = false;
-                            actions.push(UiAction::SaveHudWorkspaceQuiet);
-                        }
-                        wt_toggle_chip(ui, &mut studio.show_right_drawer, "Inspector");
-                        wt_toggle_chip(ui, &mut studio.show_left_drawer, "Palette");
                     });
-                },
+                });
+            ui.painter().set(
+                shadow,
+                soft_shadow_shape_rounded(resp.response.rect, 0.72 * alpha, CornerRadius::same(3)),
             );
+            resp.response.rect
         });
 
-    bar_rect
+    area.response.rect
 }
 
 fn render_profile_popover(
@@ -1486,8 +2092,8 @@ fn render_profile_popover(
     pos: Pos2,
     workspace: &mut HudWorkspace,
     studio: &mut HudStudioState,
-) {
-    egui::Area::new(egui::Id::new("studio_profile_popover"))
+) -> Rect {
+    let area = egui::Area::new(egui::Id::new("studio_profile_popover"))
         .fixed_pos(pos)
         .order(egui::Order::Tooltip)
         .show(ctx, |ui| {
@@ -1495,32 +2101,50 @@ fn render_profile_popover(
                 .fill(BG_SETTINGS_CARD)
                 .stroke(Stroke::new(1.0_f32, BORDER_PANEL))
                 .corner_radius(CornerRadius::same(2))
-                .inner_margin(egui::Margin::same(6))
+                .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
-                    ui.set_min_width(210.0);
-                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.set_min_width(248.0);
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.label(rt_accent(
+                        format!("Profiles ({})", workspace.profiles.len()),
+                        11.5,
+                        COLOR_TEXT_BRIGHT,
+                    ));
                     let active_id = workspace.active_profile_id.clone();
                     let mut switch_to = None;
                     let mut delete_id = None;
                     let count = workspace.profiles.len();
-                    for p in &workspace.profiles {
-                        let is_cur = p.id == active_id;
-                        ui.horizontal(|ui| {
-                            let tone = if is_cur {
-                                WtButtonTone::PrimaryBlue
-                            } else {
-                                WtButtonTone::Standard
-                            };
-                            if wt_small_button(ui, &p.name, tone).clicked() {
-                                switch_to = Some(p.id.clone());
-                            }
-                            if count > 1
-                                && wt_small_button(ui, "X", WtButtonTone::GhostDanger).clicked()
-                            {
-                                delete_id = Some(p.id.clone());
+                    egui::ScrollArea::vertical()
+                        .id_salt("studio_profile_popover_scroll")
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            for p in &workspace.profiles {
+                                let is_cur = p.id == active_id;
+                                ui.horizontal(|ui| {
+                                    let tone = if is_cur {
+                                        WtButtonTone::PrimaryBlue
+                                    } else {
+                                        WtButtonTone::Standard
+                                    };
+                                    if wt_small_button(
+                                        ui,
+                                        &format!("{} ({})", p.name, p.nodes.len()),
+                                        tone,
+                                    )
+                                    .clicked()
+                                    {
+                                        switch_to = Some(p.id.clone());
+                                    }
+                                    if count > 1
+                                        && wt_small_button(ui, "X", WtButtonTone::GhostDanger)
+                                            .clicked()
+                                    {
+                                        delete_id = Some(p.id.clone());
+                                    }
+                                });
                             }
                         });
-                    }
                     if let Some(id) = switch_to {
                         workspace.active_profile_id = id;
                         studio.selected_ids.clear();
@@ -1536,16 +2160,24 @@ fn render_profile_popover(
                         studio.dirty_workspace = true;
                     }
                     ui.separator();
+                    wt_text_input(
+                        ui,
+                        &mut studio.new_profile_name,
+                        "New profile name...",
+                        232.0,
+                    );
                     ui.horizontal(|ui| {
-                        if wt_small_button(ui, "+ Duplicate Active", WtButtonTone::Standard)
-                            .clicked()
-                        {
-                            let mut copy = workspace.active_profile().clone();
-                            copy.id = format!("{}_copy_{}", copy.id, workspace.profiles.len() + 1);
-                            copy.name = format!("{} Copy", copy.name);
-                            let new_id = copy.id.clone();
-                            workspace.profiles.push(copy);
-                            workspace.active_profile_id = new_id;
+                        if wt_small_button(ui, "+ Blank", WtButtonTone::PrimaryBlue).clicked() {
+                            let name = std::mem::take(&mut studio.new_profile_name);
+                            workspace.create_blank_profile(&name);
+                            studio.selected_ids.clear();
+                            studio.undo_stack.clear();
+                            studio.redo_stack.clear();
+                            studio.profile_picker_open = false;
+                            studio.dirty_workspace = true;
+                        }
+                        if wt_small_button(ui, "+ Clone Active", WtButtonTone::Standard).clicked() {
+                            workspace.duplicate_active_profile();
                             studio.profile_picker_open = false;
                             studio.dirty_workspace = true;
                         }
@@ -1555,142 +2187,284 @@ fn render_profile_popover(
                     });
                 });
         });
-}
-
-fn render_template_popover(
-    ctx: &egui::Context,
-    pos: Pos2,
-    workspace: &mut HudWorkspace,
-    studio: &mut HudStudioState,
-) {
-    egui::Area::new(egui::Id::new("studio_template_popover"))
-        .fixed_pos(pos)
-        .order(egui::Order::Tooltip)
-        .show(ctx, |ui| {
-            egui::Frame::new()
-                .fill(BG_SETTINGS_CARD)
-                .stroke(Stroke::new(1.0_f32, BORDER_PANEL))
-                .corner_radius(CornerRadius::same(2))
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    ui.set_min_width(270.0);
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    ui.label(rt_accent("Load Factory Template", 12.0, COLOR_TEXT_BRIGHT));
-                    for tmpl in builtin_templates() {
-                        ui.horizontal(|ui| {
-                            if wt_small_button(ui, "Replace", WtButtonTone::Standard).clicked() {
-                                let cur_id = workspace.active_profile().id.clone();
-                                studio.push_undo(workspace.active_profile());
-                                let mut next = tmpl.clone();
-                                next.id = cur_id;
-                                *workspace.active_profile_mut() = next;
-                                studio.selected_ids.clear();
-                                studio.template_picker_open = false;
-                                studio.dirty_workspace = true;
-                            }
-                            if wt_small_button(ui, "+ New", WtButtonTone::Standard).clicked() {
-                                let mut next = tmpl.clone();
-                                next.id = format!("{}_{}", next.id, workspace.profiles.len() + 1);
-                                let new_id = next.id.clone();
-                                workspace.profiles.push(next);
-                                workspace.active_profile_id = new_id;
-                                studio.selected_ids.clear();
-                                studio.template_picker_open = false;
-                                studio.dirty_workspace = true;
-                            }
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 0.0;
-                                ui.label(rt_ui(&tmpl.name, 11.5, COLOR_TEXT));
-                                ui.label(rt_micro(&tmpl.description, 9.5, COLOR_MUTED));
-                            });
-                        });
-                    }
-                    if wt_small_button(ui, "Close", WtButtonTone::Standard).clicked() {
-                        studio.template_picker_open = false;
-                    }
-                });
-        });
+    area.response.rect
 }
 
 // ===========================================================================
-// Left Drawer: Atomic Widget Palette (50+) & Hierarchical Layer Tree
+// Reusable Draggable / Resizable / Shadable Floating Studio Window Chrome
+// ===========================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn show_floating_studio_window(
+    ctx: &egui::Context,
+    id_str: &str,
+    title: &str,
+    screen: Rect,
+    pos_slot: &mut Option<Pos2>,
+    size_slot: &mut Vec2,
+    shaded_slot: &mut bool,
+    visible_slot: &mut bool,
+    default_right: bool,
+    min_size: Vec2,
+    chrome_opacity: f32,
+    bg_color: Color32,
+    add_contents: impl FnOnce(&mut egui::Ui, f32, f32),
+) -> Rect {
+    let max_w = (screen.width() - 24.0).max(min_size.x);
+    let max_h = (screen.height() - 24.0).max(min_size.y);
+    size_slot.x = size_slot
+        .x
+        .clamp(min_size.x.min(max_w), 560.0_f32.min(max_w));
+    size_slot.y = size_slot.y.clamp(min_size.y.min(max_h), max_h);
+
+    let win_sz = Vec2::new(
+        size_slot.x,
+        if *shaded_slot {
+            FLOATING_HEADER_H
+        } else {
+            size_slot.y
+        },
+    );
+    let initial = pos_slot.unwrap_or_else(|| {
+        if default_right {
+            HudStudioState::default_right_pos(screen, win_sz)
+        } else {
+            HudStudioState::default_left_pos(screen, win_sz)
+        }
+    });
+    let clamped_pos = HudStudioState::clamp_panel_pos(screen, initial, win_sz);
+    let alpha = chrome_opacity.clamp(0.45, 1.0);
+
+    let area = egui::Area::new(egui::Id::new(id_str))
+        .current_pos(clamped_pos)
+        .movable(false)
+        .constrain(true)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let shadow_slot = ui.painter().add(egui::Shape::Noop);
+            let outer_r = Rect::from_min_size(clamped_pos, win_sz);
+            let p = ui.painter();
+            p.rect_filled(outer_r, CornerRadius::same(3), with_alpha(bg_color, alpha));
+            let hdr_r = Rect::from_min_size(clamped_pos, Vec2::new(win_sz.x, FLOATING_HEADER_H));
+            p.rect_filled(
+                hdr_r,
+                CornerRadius {
+                    nw: 3,
+                    ne: 3,
+                    sw: if *shaded_slot { 3 } else { 0 },
+                    se: if *shaded_slot { 3 } else { 0 },
+                },
+                with_alpha(BG_MODAL_HEADER, (alpha + 0.04).min(1.0)),
+            );
+
+            ui.allocate_ui_with_layout(win_sz, egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_min_size(win_sz);
+                ui.set_max_size(win_sz);
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                // ── Draggable Title Header (double-click shades/unshades!) ──
+                ui.allocate_ui_with_layout(
+                    Vec2::new(win_sz.x, FLOATING_HEADER_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add_space(7.0);
+                        let controls_w = 64.0_f32;
+                        let drag_w = (win_sz.x - controls_w - 14.0).max(60.0);
+                        let (drag_r, drag_resp) = ui.allocate_exact_size(
+                            Vec2::new(drag_w, FLOATING_HEADER_H - 2.0),
+                            Sense::click_and_drag(),
+                        );
+                        if drag_resp.double_clicked() {
+                            *shaded_slot = !*shaded_slot;
+                        } else if drag_resp.dragged() {
+                            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                            *pos_slot = Some(HudStudioState::clamp_panel_pos(
+                                screen,
+                                clamped_pos + drag_resp.drag_delta(),
+                                win_sz,
+                            ));
+                        } else if drag_resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                        }
+                        ui.painter().with_clip_rect(drag_r).text(
+                            Pos2::new(drag_r.min.x, drag_r.center().y),
+                            Align2::LEFT_CENTER,
+                            format!(":: {title}"),
+                            font_accent(11.0),
+                            COLOR_TEXT_BRIGHT,
+                        );
+                        let _ = drag_resp.on_hover_text(
+                            "Drag window anywhere (double-click header to fold/unfold)",
+                        );
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(5.0);
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if tiny_icon_btn(ui, "X", COLOR_MUTED, "Hide panel") {
+                                *visible_slot = false;
+                            }
+                            let shade_lbl = if *shaded_slot { "+" } else { "-" };
+                            if tiny_icon_btn(ui, shade_lbl, COLOR_LABEL, "Fold / unfold panel") {
+                                *shaded_slot = !*shaded_slot;
+                            }
+                            if tiny_icon_btn(
+                                ui,
+                                "<>",
+                                COLOR_ACCENT,
+                                "Flip panel to opposite side of screen",
+                            ) {
+                                flip_floating_panel_side(screen, pos_slot, win_sz, default_right);
+                            }
+                        });
+                    },
+                );
+
+                if !*shaded_slot {
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(outer_r.min.x, hdr_r.max.y),
+                            Pos2::new(outer_r.max.x, hdr_r.max.y),
+                        ],
+                        Stroke::new(1.0_f32, BORDER_RULE),
+                    );
+                    let body_h = (win_sz.y - FLOATING_HEADER_H).max(100.0);
+                    egui::Frame::new()
+                        .fill(Color32::TRANSPARENT)
+                        .inner_margin(egui::Margin::symmetric(8, 7))
+                        .show(ui, |ui| {
+                            let inner_w = (win_sz.x - 16.0).max(180.0);
+                            let inner_h = (body_h - 14.0).max(80.0);
+                            ui.set_min_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            add_contents(ui, inner_w, inner_h);
+                        });
+
+                    // Bottom-right corner resize grip
+                    let grip_r = Rect::from_min_max(
+                        Pos2::new(outer_r.max.x - 14.0, outer_r.max.y - 14.0),
+                        outer_r.max,
+                    );
+                    let grip_id = egui::Id::new((id_str, "resize_grip"));
+                    let grip_resp = ui.interact(grip_r, grip_id, Sense::drag());
+                    if grip_resp.hovered() || grip_resp.dragged() {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+                    }
+                    if grip_resp.dragged() {
+                        let d = grip_resp.drag_delta();
+                        size_slot.x = (size_slot.x + d.x).clamp(min_size.x, 560.0_f32.min(max_w));
+                        size_slot.y = (size_slot.y + d.y).clamp(min_size.y, max_h);
+                    }
+                    let grip_col = if grip_resp.hovered() || grip_resp.dragged() {
+                        COLOR_UI_ACCENT_BRIGHT
+                    } else {
+                        COLOR_DIM
+                    };
+                    let gp = ui.painter();
+                    for step in [4.0_f32, 8.0, 12.0] {
+                        gp.line_segment(
+                            [
+                                Pos2::new(outer_r.max.x - step, outer_r.max.y - 2.0),
+                                Pos2::new(outer_r.max.x - 2.0, outer_r.max.y - step),
+                            ],
+                            Stroke::new(1.0_f32, grip_col),
+                        );
+                    }
+                }
+            });
+
+            ui.painter().rect_stroke(
+                outer_r,
+                CornerRadius::same(3),
+                Stroke::new(1.0_f32, BORDER_MODAL_RIM),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().set(
+                shadow_slot,
+                soft_shadow_shape_rounded(outer_r, 0.78 * alpha, CornerRadius::same(3)),
+            );
+            outer_r
+        });
+
+    area.response.rect
+}
+
+// ===========================================================================
+// Floating Left Window: Atomic Widget Palette (50+), Layers Tree & Unlimited Templates
 // ===========================================================================
 
 fn render_left_drawer(
     ctx: &egui::Context,
     screen: Rect,
-    profile: &mut HudProfile,
+    workspace: &mut HudWorkspace,
     viewport: [f32; 2],
     studio: &mut HudStudioState,
 ) -> Rect {
-    let drawer_r = Rect::from_min_max(
-        Pos2::new(screen.min.x, screen.min.y + TOOLBAR_HEIGHT),
-        Pos2::new(screen.min.x + LEFT_DRAWER_W, screen.max.y),
+    let mut pos = studio.left_pos;
+    let mut sz = studio.left_size;
+    let mut shaded = studio.left_shaded;
+    let mut visible = studio.show_left_drawer;
+    let alpha = studio.chrome_opacity;
+
+    let rect = show_floating_studio_window(
+        ctx,
+        "hud_studio_left_drawer",
+        "LIBRARY",
+        screen,
+        &mut pos,
+        &mut sz,
+        &mut shaded,
+        &mut visible,
+        false,
+        Vec2::new(236.0, 220.0),
+        alpha,
+        BG_SIDEBAR,
+        |ui, inner_w, inner_h| {
+            let tab_opts = [
+                (StudioLeftTab::Widgets, "Widgets", false),
+                (StudioLeftTab::Layers, "Layers", false),
+                (StudioLeftTab::Templates, "Templates", false),
+            ];
+            wt_segmented_control(ui, &mut studio.left_tab, &tab_opts);
+
+            let content_h = (inner_h - 32.0).max(120.0);
+            match studio.left_tab {
+                StudioLeftTab::Widgets => {
+                    render_widget_palette(
+                        ui,
+                        inner_w,
+                        content_h,
+                        workspace.active_profile_mut(),
+                        viewport,
+                        studio,
+                    );
+                }
+                StudioLeftTab::Layers => {
+                    render_layers_tree(
+                        ui,
+                        inner_w,
+                        content_h,
+                        workspace.active_profile_mut(),
+                        studio,
+                    );
+                }
+                StudioLeftTab::Templates => {
+                    render_templates_tab(ui, inner_w, content_h, workspace, studio);
+                }
+            }
+        },
     );
 
-    egui::Area::new(egui::Id::new("hud_studio_left_drawer"))
-        .fixed_pos(drawer_r.min)
-        .movable(false)
-        .constrain(false)
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            let p = ui.painter();
-            p.rect_filled(drawer_r, CornerRadius::ZERO, with_alpha(BG_SIDEBAR, 0.95));
-            p.line_segment(
-                [
-                    Pos2::new(drawer_r.max.x, drawer_r.min.y),
-                    Pos2::new(drawer_r.max.x, drawer_r.max.y),
-                ],
-                Stroke::new(1.0_f32, BORDER_RULE),
-            );
-
-            ui.allocate_ui_with_layout(
-                drawer_r.size(),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    egui::Frame::new()
-                        .fill(Color32::TRANSPARENT)
-                        .inner_margin(egui::Margin::symmetric(8, 8))
-                        .show(ui, |ui| {
-                            ui.set_min_width(LEFT_DRAWER_W - 16.0);
-                            ui.set_max_width(LEFT_DRAWER_W - 16.0);
-                            ui.spacing_mut().item_spacing.y = 6.0;
-
-                            let tab_opts = [
-                                (StudioLeftTab::Widgets, "Widgets", false),
-                                (StudioLeftTab::Layers, "Layers", false),
-                            ];
-                            wt_segmented_control(ui, &mut studio.left_tab, &tab_opts);
-
-                            match studio.left_tab {
-                                StudioLeftTab::Widgets => {
-                                    render_widget_palette(
-                                        ui,
-                                        drawer_r.height() - 50.0,
-                                        profile,
-                                        viewport,
-                                        studio,
-                                    );
-                                }
-                                StudioLeftTab::Layers => {
-                                    render_layers_tree(
-                                        ui,
-                                        drawer_r.height() - 50.0,
-                                        profile,
-                                        studio,
-                                    );
-                                }
-                            }
-                        });
-                },
-            );
-        });
-
-    drawer_r
+    studio.left_pos = pos;
+    studio.left_size = sz;
+    studio.left_shaded = shaded;
+    studio.show_left_drawer = visible;
+    rect
 }
 
 fn render_widget_palette(
     ui: &mut egui::Ui,
+    inner_w: f32,
     avail_h: f32,
     profile: &mut HudProfile,
     viewport: [f32; 2],
@@ -1700,7 +2474,7 @@ fn render_widget_palette(
         ui,
         &mut studio.widget_search,
         "Search 50+ atomic widgets...",
-        LEFT_DRAWER_W - 20.0,
+        (inner_w - 4.0).max(140.0),
     );
 
     ui.horizontal_wrapped(|ui| {
@@ -1734,9 +2508,10 @@ fn render_widget_palette(
         ));
     }
 
+    let row_w = (inner_w - 8.0).max(160.0);
     egui::ScrollArea::vertical()
         .id_salt("studio_widget_palette_scroll")
-        .max_height((avail_h - 108.0).max(120.0))
+        .max_height((avail_h - 102.0).max(96.0))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
@@ -1754,8 +2529,7 @@ fn render_widget_palette(
                     continue;
                 }
 
-                let (row_r, resp) =
-                    ui.allocate_exact_size(Vec2::new(LEFT_DRAWER_W - 24.0, 34.0), Sense::click());
+                let (row_r, resp) = ui.allocate_exact_size(Vec2::new(row_w, 34.0), Sense::click());
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
@@ -1819,8 +2593,8 @@ fn render_widget_palette(
                     } else {
                         node.anchor = Anchor9::TopLeft;
                         node.offset = [
-                            (viewport[0] * 0.5 - 60.0).max(LEFT_DRAWER_W + 24.0),
-                            (viewport[1] * 0.45).max(TOOLBAR_HEIGHT + 40.0),
+                            (viewport[0] * 0.5 - 60.0).max(24.0),
+                            (viewport[1] * 0.45).max(56.0),
                         ];
                     }
                     let nid = node.id.clone();
@@ -1831,6 +2605,305 @@ fn render_widget_palette(
                 }
             }
         });
+}
+
+/// Unlimited reusable Templates Manager inside the floating Library window:
+/// create infinite custom templates from active layout or blank, rename, update, clone,
+/// export JSON, delete, or instantiate as a new profile in 1 click.
+fn render_templates_tab(
+    ui: &mut egui::Ui,
+    inner_w: f32,
+    avail_h: f32,
+    workspace: &mut HudWorkspace,
+    studio: &mut HudStudioState,
+) {
+    let field_w = (inner_w - 6.0).max(160.0);
+
+    // ── Create New Template Form (Unlimited) ──
+    wt_text_input(
+        ui,
+        &mut studio.new_template_name,
+        "Template name...",
+        field_w,
+    );
+    wt_text_input(
+        ui,
+        &mut studio.new_template_desc,
+        "Short description (optional)...",
+        field_w,
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        if wt_small_button(ui, "+ Save Current", WtButtonTone::PrimaryBlue)
+            .on_hover_text("Save the current HUD layout as a new reusable custom template")
+            .clicked()
+        {
+            let name = std::mem::take(&mut studio.new_template_name);
+            let desc = std::mem::take(&mut studio.new_template_desc);
+            workspace.save_active_as_template(&name, &desc);
+            studio.dirty_workspace = true;
+        }
+        if wt_small_button(ui, "+ Blank Tmpl", WtButtonTone::Standard)
+            .on_hover_text("Create a new empty reusable template")
+            .clicked()
+        {
+            let name = std::mem::take(&mut studio.new_template_name);
+            let desc = std::mem::take(&mut studio.new_template_desc);
+            workspace.create_blank_template(&name, &desc);
+            studio.dirty_workspace = true;
+        }
+        if wt_small_button(ui, "+ Blank Prof", WtButtonTone::Standard)
+            .on_hover_text("Create a new blank HUD profile and start editing it")
+            .clicked()
+        {
+            let name = std::mem::take(&mut studio.new_template_name);
+            workspace.create_blank_profile(&name);
+            studio.selected_ids.clear();
+            studio.undo_stack.clear();
+            studio.redo_stack.clear();
+            studio.dirty_workspace = true;
+        }
+    });
+
+    wt_text_input(
+        ui,
+        &mut studio.template_search,
+        "Filter templates...",
+        field_w,
+    );
+
+    let q = studio.template_search.trim().to_ascii_lowercase();
+    let mut action_load: Option<HudProfile> = None;
+    let mut action_new_prof: Option<HudProfile> = None;
+    let mut action_overwrite_id: Option<String> = None;
+    let mut action_clone_id: Option<String> = None;
+    let mut action_delete_id: Option<String> = None;
+    let mut action_copy_factory: Option<HudProfile> = None;
+    let mut action_export_json: Option<HudProfile> = None;
+    let mut action_commit_rename: Option<(String, String, String)> = None;
+
+    egui::ScrollArea::vertical()
+        .id_salt("studio_templates_tab_scroll")
+        .max_height((avail_h - 118.0).max(100.0))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 5.0;
+
+            inspector_heading(
+                ui,
+                &format!("My Templates ({})", workspace.user_templates.len()),
+            );
+            if workspace.user_templates.is_empty() {
+                ui.label(rt_micro(
+                    "No custom templates yet. Click '+ Save Current' above to create as many reusable templates as you want!",
+                    10.0,
+                    COLOR_MUTED,
+                ));
+            }
+            for tmpl in &workspace.user_templates {
+                if !q.is_empty()
+                    && !tmpl.name.to_ascii_lowercase().contains(&q)
+                    && !tmpl.description.to_ascii_lowercase().contains(&q)
+                {
+                    continue;
+                }
+                let is_renaming = studio.editing_template_id.as_deref() == Some(tmpl.id.as_str());
+                egui::Frame::new()
+                    .fill(BG_BADGE_SUBTLE)
+                    .stroke(Stroke::new(1.0_f32, BORDER_WELL_SUBTLE))
+                    .corner_radius(CornerRadius::same(2))
+                    .inner_margin(egui::Margin::symmetric(6, 5))
+                    .show(ui, |ui| {
+                        ui.set_min_width((inner_w - 22.0).max(150.0));
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        if is_renaming {
+                            wt_text_input(
+                                ui,
+                                &mut studio.editing_template_name,
+                                "Template name",
+                                (inner_w - 26.0).max(140.0),
+                            );
+                            wt_text_input(
+                                ui,
+                                &mut studio.editing_template_desc,
+                                "Description",
+                                (inner_w - 26.0).max(140.0),
+                            );
+                            ui.horizontal(|ui| {
+                                if wt_small_button(ui, "Save", WtButtonTone::PrimaryBlue).clicked() {
+                                    action_commit_rename = Some((
+                                        tmpl.id.clone(),
+                                        studio.editing_template_name.clone(),
+                                        studio.editing_template_desc.clone(),
+                                    ));
+                                }
+                                if wt_small_button(ui, "Cancel", WtButtonTone::Standard).clicked() {
+                                    studio.editing_template_id = None;
+                                }
+                            });
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.label(rt_accent(&tmpl.name, 11.5, COLOR_TEXT_BRIGHT));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(rt_mono(
+                                            format!("{} items", tmpl.nodes.len()),
+                                            9.5,
+                                            COLOR_DIM,
+                                        ));
+                                    },
+                                );
+                            });
+                            if !tmpl.description.trim().is_empty() {
+                                ui.label(rt_micro(&tmpl.description, 9.5, COLOR_MUTED));
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+                                if wt_small_button(ui, "Load", WtButtonTone::PrimaryBlue)
+                                    .on_hover_text("Replace active HUD with this template (Ctrl+Z undoable)")
+                                    .clicked()
+                                {
+                                    action_load = Some(tmpl.clone());
+                                }
+                                if wt_small_button(ui, "+Prof", WtButtonTone::Standard)
+                                    .on_hover_text("Create a new independent profile from this template")
+                                    .clicked()
+                                {
+                                    action_new_prof = Some(tmpl.clone());
+                                }
+                                if wt_small_button(ui, "Upd", WtButtonTone::Standard)
+                                    .on_hover_text("Overwrite this template with your current active HUD")
+                                    .clicked()
+                                {
+                                    action_overwrite_id = Some(tmpl.id.clone());
+                                }
+                                if wt_small_button(ui, "Dup", WtButtonTone::Standard)
+                                    .on_hover_text("Duplicate this template")
+                                    .clicked()
+                                {
+                                    action_clone_id = Some(tmpl.id.clone());
+                                }
+                                if wt_small_button(ui, "Ren", WtButtonTone::Standard)
+                                    .on_hover_text("Rename template")
+                                    .clicked()
+                                {
+                                    studio.editing_template_id = Some(tmpl.id.clone());
+                                    studio.editing_template_name.clone_from(&tmpl.name);
+                                    studio.editing_template_desc.clone_from(&tmpl.description);
+                                }
+                                if wt_small_button(ui, "JSON", WtButtonTone::Standard)
+                                    .on_hover_text("Open JSON export for this template")
+                                    .clicked()
+                                {
+                                    action_export_json = Some(tmpl.clone());
+                                }
+                                if wt_small_button(ui, "Del", WtButtonTone::GhostDanger)
+                                    .on_hover_text("Delete this custom template")
+                                    .clicked()
+                                {
+                                    action_delete_id = Some(tmpl.id.clone());
+                                }
+                            });
+                        }
+                    });
+            }
+
+            inspector_heading(ui, "Built-in Factory Templates");
+            for tmpl in builtin_templates() {
+                if !q.is_empty()
+                    && !tmpl.name.to_ascii_lowercase().contains(&q)
+                    && !tmpl.description.to_ascii_lowercase().contains(&q)
+                {
+                    continue;
+                }
+                egui::Frame::new()
+                    .fill(BG_WELL)
+                    .stroke(Stroke::new(1.0_f32, BORDER_WELL_SUBTLE))
+                    .corner_radius(CornerRadius::same(2))
+                    .inner_margin(egui::Margin::symmetric(6, 5))
+                    .show(ui, |ui| {
+                        ui.set_min_width((inner_w - 22.0).max(150.0));
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.horizontal(|ui| {
+                            ui.label(rt_ui(&tmpl.name, 11.5, COLOR_TEXT));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(rt_mono(
+                                        format!("{} items", tmpl.nodes.len()),
+                                        9.5,
+                                        COLOR_DIM,
+                                    ));
+                                },
+                            );
+                        });
+                        ui.label(rt_micro(&tmpl.description, 9.5, COLOR_MUTED));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if wt_small_button(ui, "Load", WtButtonTone::Standard).clicked() {
+                                action_load = Some(tmpl.clone());
+                            }
+                            if wt_small_button(ui, "+Prof", WtButtonTone::Standard).clicked() {
+                                action_new_prof = Some(tmpl.clone());
+                            }
+                            if wt_small_button(ui, "+Copy to Mine", WtButtonTone::Standard)
+                                .on_hover_text("Copy into your editable My Templates list")
+                                .clicked()
+                            {
+                                action_copy_factory = Some(tmpl.clone());
+                            }
+                        });
+                    });
+            }
+        });
+
+    if let Some(tmpl) = action_load {
+        studio.push_undo(workspace.active_profile());
+        workspace.apply_template_replace_active(&tmpl);
+        studio.selected_ids.clear();
+        studio.dirty_workspace = true;
+    }
+    if let Some(tmpl) = action_new_prof {
+        workspace.apply_template_as_new_profile(&tmpl);
+        studio.selected_ids.clear();
+        studio.undo_stack.clear();
+        studio.redo_stack.clear();
+        studio.dirty_workspace = true;
+    }
+    if let Some(id) = action_overwrite_id
+        && workspace.overwrite_user_template_from_active(&id)
+    {
+        studio.dirty_workspace = true;
+    }
+    if let Some(id) = action_clone_id
+        && workspace.duplicate_user_template(&id).is_some()
+    {
+        studio.dirty_workspace = true;
+    }
+    if let Some((id, name, desc)) = action_commit_rename {
+        if workspace.rename_user_template(&id, &name, &desc) {
+            studio.dirty_workspace = true;
+        }
+        studio.editing_template_id = None;
+    }
+    if let Some(tmpl) = action_copy_factory {
+        workspace.save_profile_as_template(&tmpl, None, None);
+        studio.dirty_workspace = true;
+    }
+    if let Some(tmpl) = action_export_json {
+        studio.json_buffer = tmpl.to_share_json().unwrap_or_default();
+        studio.json_status = Some(format!("Exported template '{}'.", tmpl.name));
+        studio.json_modal_open = true;
+    }
+    if let Some(id) = action_delete_id
+        && workspace.delete_user_template(&id)
+    {
+        if studio.editing_template_id.as_deref() == Some(id.as_str()) {
+            studio.editing_template_id = None;
+        }
+        studio.dirty_workspace = true;
+    }
 }
 
 fn short_cat_label(cat: CatalogCategory) -> &'static str {
@@ -1850,6 +2923,7 @@ fn short_cat_label(cat: CatalogCategory) -> &'static str {
 
 fn render_layers_tree(
     ui: &mut egui::Ui,
+    inner_w: f32,
     avail_h: f32,
     profile: &mut HudProfile,
     studio: &mut HudStudioState,
@@ -1869,13 +2943,14 @@ fn render_layers_tree(
     let root_indices = profile.root_indices();
     egui::ScrollArea::vertical()
         .id_salt("studio_layers_tree_scroll")
-        .max_height((avail_h - 32.0).max(120.0))
+        .max_height((avail_h - 24.0).max(100.0))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.5;
             for ri in root_indices {
                 render_layer_row_recursive(
                     ui,
+                    inner_w,
                     profile,
                     ri,
                     0,
@@ -1928,6 +3003,7 @@ fn render_layers_tree(
 #[allow(clippy::too_many_arguments)]
 fn render_layer_row_recursive(
     ui: &mut egui::Ui,
+    inner_w: f32,
     profile: &HudProfile,
     idx: usize,
     depth: usize,
@@ -1948,7 +3024,7 @@ fn render_layer_row_recursive(
         if indent > 0.5 {
             ui.add_space(indent);
         }
-        let btn_w = (LEFT_DRAWER_W - 26.0 - indent - 64.0).max(60.0);
+        let btn_w = (inner_w - 14.0 - indent - 64.0).max(60.0);
         let (r, resp) = ui.allocate_exact_size(Vec2::new(btn_w, 21.0), Sense::click());
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -2028,6 +3104,7 @@ fn render_layer_row_recursive(
         for ci in profile.child_indices(&node.id) {
             render_layer_row_recursive(
                 ui,
+                inner_w,
                 profile,
                 ci,
                 depth + 1,
@@ -2043,7 +3120,8 @@ fn render_layer_row_recursive(
 }
 
 fn tiny_icon_btn(ui: &mut egui::Ui, lbl: &str, col: Color32, tip: &str) -> bool {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(15.0, 18.0), Sense::click());
+    let w = if lbl.len() >= 2 { 20.0 } else { 15.0 };
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         ui.painter()
@@ -2055,7 +3133,7 @@ fn tiny_icon_btn(ui: &mut egui::Ui, lbl: &str, col: Color32, tip: &str) -> bool 
 }
 
 // ===========================================================================
-// Right Drawer: Context-Aware Inspector (Data | Style | Layout | Rules)
+// Floating Right Window: Context-Aware Inspector (Data | Style | Layout | Rules)
 // ===========================================================================
 
 #[allow(clippy::too_many_arguments)]
@@ -2070,105 +3148,124 @@ fn render_right_inspector(
     time_sec: f64,
     studio: &mut HudStudioState,
 ) -> Rect {
-    let drawer_r = Rect::from_min_max(
-        Pos2::new(screen.max.x - RIGHT_DRAWER_W, screen.min.y + TOOLBAR_HEIGHT),
-        screen.max,
+    let mut pos = studio.right_pos;
+    let mut sz = studio.right_size;
+    let mut shaded = studio.right_shaded;
+    let mut visible = studio.show_right_drawer;
+    let alpha = studio.chrome_opacity;
+
+    let title = if studio.selected_ids.is_empty() {
+        "INSPECTOR".to_owned()
+    } else if studio.selected_ids.len() == 1 {
+        profile.node(&studio.selected_ids[0]).map_or_else(
+            || "INSPECTOR".to_owned(),
+            |n| format!("INSPECT · {}", n.name),
+        )
+    } else {
+        format!("INSPECT · {} ITEMS", studio.selected_ids.len())
+    };
+
+    let rect = show_floating_studio_window(
+        ctx,
+        "hud_studio_right_inspector",
+        &title,
+        screen,
+        &mut pos,
+        &mut sz,
+        &mut shaded,
+        &mut visible,
+        true,
+        Vec2::new(316.0, 240.0),
+        alpha,
+        BG_MODAL_CANVAS,
+        |ui, inner_w, inner_h| {
+            let tabs = [
+                (StudioInspectorTab::Data, "Data", false),
+                (StudioInspectorTab::Style, "Style", false),
+                (StudioInspectorTab::Layout, "Layout", false),
+                (StudioInspectorTab::Rules, "Rules", false),
+            ];
+            wt_segmented_control(ui, &mut studio.inspector_tab, &tabs);
+
+            let sim_snap = studio.simulator.clone();
+            let mut eval_ctx = HudEvalContext::new(preview_snap, time_sec, Some(&sim_snap));
+            eval_ctx.populate_widget_values(profile, formula_cache);
+
+            let numeric_widgets: Vec<String> = profile
+                .nodes
+                .iter()
+                .filter(|n| {
+                    matches!(&n.content, NodeContent::Widget(k) if k.primary_value_expr().is_some())
+                })
+                .map(|n| n.id.clone())
+                .collect();
+
+            egui::ScrollArea::vertical()
+                .id_salt("studio_inspector_scroll")
+                .max_height((inner_h - 32.0).max(120.0))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_min_width((inner_w - 6.0).max(260.0));
+                    ui.set_max_width((inner_w - 6.0).max(260.0));
+                    ui.spacing_mut().item_spacing.y = 6.0;
+
+                    if studio.selected_ids.is_empty() {
+                        render_profile_overview_inspector(ui, profile, studio);
+                    } else if studio.selected_ids.len() > 1 {
+                        render_multi_select_inspector(ui, profile, hit_map, viewport, studio);
+                    } else {
+                        let sel_id = studio.selected_ids[0].clone();
+                        let self_val = eval_ctx.get_widget_val(&sel_id);
+                        match studio.inspector_tab {
+                            StudioInspectorTab::Data => {
+                                render_inspector_data(
+                                    ui,
+                                    profile,
+                                    &sel_id,
+                                    &eval_ctx,
+                                    formula_cache,
+                                    studio,
+                                );
+                            }
+                            StudioInspectorTab::Style => {
+                                render_inspector_style(
+                                    ui,
+                                    profile,
+                                    &sel_id,
+                                    &eval_ctx,
+                                    self_val,
+                                    formula_cache,
+                                    &numeric_widgets,
+                                    studio,
+                                );
+                            }
+                            StudioInspectorTab::Layout => {
+                                render_inspector_layout(
+                                    ui, profile, &sel_id, hit_map, viewport, studio,
+                                );
+                            }
+                            StudioInspectorTab::Rules => {
+                                render_inspector_rules(
+                                    ui,
+                                    profile,
+                                    &sel_id,
+                                    &eval_ctx,
+                                    self_val,
+                                    formula_cache,
+                                    studio,
+                                );
+                            }
+                        }
+                    }
+                });
+        },
     );
 
-    egui::Area::new(egui::Id::new("hud_studio_right_inspector"))
-        .fixed_pos(drawer_r.min)
-        .movable(false)
-        .constrain(false)
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            let p = ui.painter();
-            p.rect_filled(drawer_r, CornerRadius::ZERO, with_alpha(BG_MODAL_CANVAS, 0.96));
-            p.line_segment(
-                [Pos2::new(drawer_r.min.x, drawer_r.min.y), Pos2::new(drawer_r.min.x, drawer_r.max.y)],
-                Stroke::new(1.0_f32, BORDER_RULE),
-            );
-
-            ui.allocate_ui_with_layout(
-                drawer_r.size(),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    egui::Frame::new()
-                        .fill(Color32::TRANSPARENT)
-                        .inner_margin(egui::Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            let inner_w = RIGHT_DRAWER_W - 20.0;
-                            ui.set_min_width(inner_w);
-                            ui.set_max_width(inner_w);
-                            ui.spacing_mut().item_spacing.y = 6.0;
-
-                            let tabs = [
-                                (StudioInspectorTab::Data, "Data", false),
-                                (StudioInspectorTab::Style, "Style", false),
-                                (StudioInspectorTab::Layout, "Layout", false),
-                                (StudioInspectorTab::Rules, "Rules", false),
-                            ];
-                            wt_segmented_control(ui, &mut studio.inspector_tab, &tabs);
-
-                            let sim_snap = studio.simulator.clone();
-                            let mut eval_ctx = HudEvalContext::new(preview_snap, time_sec, Some(&sim_snap));
-                            eval_ctx.populate_widget_values(profile, formula_cache);
-
-                            let numeric_widgets: Vec<String> = profile
-                                .nodes
-                                .iter()
-                                .filter(|n| {
-                                    matches!(&n.content, NodeContent::Widget(k) if k.primary_value_expr().is_some())
-                                })
-                                .map(|n| n.id.clone())
-                                .collect();
-
-                            egui::ScrollArea::vertical()
-                                .id_salt("studio_inspector_scroll")
-                                .max_height((drawer_r.height() - 46.0).max(160.0))
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.set_min_width(inner_w - 4.0);
-                                    ui.set_max_width(inner_w - 4.0);
-                                    ui.spacing_mut().item_spacing.y = 6.0;
-
-                                    if studio.selected_ids.is_empty() {
-                                        render_profile_overview_inspector(ui, profile, studio);
-                                    } else if studio.selected_ids.len() > 1 {
-                                        render_multi_select_inspector(ui, profile, hit_map, viewport, studio);
-                                    } else {
-                                        let sel_id = studio.selected_ids[0].clone();
-                                        let self_val = eval_ctx.get_widget_val(&sel_id);
-                                        match studio.inspector_tab {
-                                            StudioInspectorTab::Data => {
-                                                render_inspector_data(ui, profile, &sel_id, &eval_ctx, formula_cache, studio);
-                                            }
-                                            StudioInspectorTab::Style => {
-                                                render_inspector_style(
-                                                    ui,
-                                                    profile,
-                                                    &sel_id,
-                                                    &eval_ctx,
-                                                    self_val,
-                                                    formula_cache,
-                                                    &numeric_widgets,
-                                                    studio,
-                                                );
-                                            }
-                                            StudioInspectorTab::Layout => {
-                                                render_inspector_layout(ui, profile, &sel_id, hit_map, viewport, studio);
-                                            }
-                                            StudioInspectorTab::Rules => {
-                                                render_inspector_rules(ui, profile, &sel_id, &eval_ctx, self_val, formula_cache, studio);
-                                            }
-                                        }
-                                    }
-                                });
-                        });
-                },
-            );
-        });
-
-    drawer_r
+    studio.right_pos = pos;
+    studio.right_size = sz;
+    studio.right_shaded = shaded;
+    studio.show_right_drawer = visible;
+    rect
 }
 
 fn render_profile_overview_inspector(
@@ -4169,6 +5266,117 @@ fn render_inspector_layout(
                     }
                 }
             });
+
+        inspector_heading(ui, "Quick Snap to Screen Edge");
+        let mlbl = format!("Edge margin {:.0}px", studio.edge_snap_margin);
+        wt_slider_f32(
+            ui,
+            &mut studio.edge_snap_margin,
+            0.0..=48.0,
+            Some(2.0),
+            &mlbl,
+            265.0,
+        );
+        let sz = cur_rect.map_or([120.0, 28.0], |r| [r.width(), r.height()]);
+        let cur_tl = cur_rect.map_or_else(
+            || node.anchor.resolve_top_left(viewport, node.offset, sz),
+            |r| [r.min.x, r.min.y],
+        );
+        let m = studio.edge_snap_margin;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if wt_small_button(ui, "|< Left", WtButtonTone::Standard).clicked() {
+                node.anchor = match node.anchor {
+                    Anchor9::TopLeft | Anchor9::TopCenter | Anchor9::TopRight => Anchor9::TopLeft,
+                    Anchor9::MidLeft | Anchor9::Center | Anchor9::MidRight => Anchor9::MidLeft,
+                    Anchor9::BottomLeft | Anchor9::BottomCenter | Anchor9::BottomRight => {
+                        Anchor9::BottomLeft
+                    }
+                };
+                node.offset = node
+                    .anchor
+                    .offset_from_top_left(viewport, [m, cur_tl[1]], sz);
+                changed = true;
+            }
+            if wt_small_button(ui, "<> Center X", WtButtonTone::Standard).clicked() {
+                node.anchor = match node.anchor {
+                    Anchor9::TopLeft | Anchor9::TopCenter | Anchor9::TopRight => Anchor9::TopCenter,
+                    Anchor9::MidLeft | Anchor9::Center | Anchor9::MidRight => Anchor9::Center,
+                    Anchor9::BottomLeft | Anchor9::BottomCenter | Anchor9::BottomRight => {
+                        Anchor9::BottomCenter
+                    }
+                };
+                let cx = (viewport[0] - sz[0]) * 0.5;
+                node.offset = node
+                    .anchor
+                    .offset_from_top_left(viewport, [cx, cur_tl[1]], sz);
+                changed = true;
+            }
+            if wt_small_button(ui, "Right >|", WtButtonTone::Standard).clicked() {
+                node.anchor = match node.anchor {
+                    Anchor9::TopLeft | Anchor9::TopCenter | Anchor9::TopRight => Anchor9::TopRight,
+                    Anchor9::MidLeft | Anchor9::Center | Anchor9::MidRight => Anchor9::MidRight,
+                    Anchor9::BottomLeft | Anchor9::BottomCenter | Anchor9::BottomRight => {
+                        Anchor9::BottomRight
+                    }
+                };
+                let rx = (viewport[0] - sz[0] - m).max(0.0);
+                node.offset = node
+                    .anchor
+                    .offset_from_top_left(viewport, [rx, cur_tl[1]], sz);
+                changed = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if wt_small_button(ui, "^ Top", WtButtonTone::Standard).clicked() {
+                node.anchor = match node.anchor {
+                    Anchor9::TopLeft | Anchor9::MidLeft | Anchor9::BottomLeft => Anchor9::TopLeft,
+                    Anchor9::TopCenter | Anchor9::Center | Anchor9::BottomCenter => {
+                        Anchor9::TopCenter
+                    }
+                    Anchor9::TopRight | Anchor9::MidRight | Anchor9::BottomRight => {
+                        Anchor9::TopRight
+                    }
+                };
+                node.offset = node
+                    .anchor
+                    .offset_from_top_left(viewport, [cur_tl[0], m], sz);
+                changed = true;
+            }
+            if wt_small_button(ui, "Center Y", WtButtonTone::Standard).clicked() {
+                node.anchor = match node.anchor {
+                    Anchor9::TopLeft | Anchor9::MidLeft | Anchor9::BottomLeft => Anchor9::MidLeft,
+                    Anchor9::TopCenter | Anchor9::Center | Anchor9::BottomCenter => Anchor9::Center,
+                    Anchor9::TopRight | Anchor9::MidRight | Anchor9::BottomRight => {
+                        Anchor9::MidRight
+                    }
+                };
+                let cy = (viewport[1] - sz[1]) * 0.5;
+                node.offset = node
+                    .anchor
+                    .offset_from_top_left(viewport, [cur_tl[0], cy], sz);
+                changed = true;
+            }
+            if wt_small_button(ui, "v Bottom", WtButtonTone::Standard).clicked() {
+                node.anchor = match node.anchor {
+                    Anchor9::TopLeft | Anchor9::MidLeft | Anchor9::BottomLeft => {
+                        Anchor9::BottomLeft
+                    }
+                    Anchor9::TopCenter | Anchor9::Center | Anchor9::BottomCenter => {
+                        Anchor9::BottomCenter
+                    }
+                    Anchor9::TopRight | Anchor9::MidRight | Anchor9::BottomRight => {
+                        Anchor9::BottomRight
+                    }
+                };
+                let by = (viewport[1] - sz[1] - m).max(0.0);
+                node.offset = node
+                    .anchor
+                    .offset_from_top_left(viewport, [cur_tl[0], by], sz);
+                changed = true;
+            }
+        });
     } else {
         ui.label(rt_micro(
             "Child node — position controlled by parent group.",
@@ -4678,22 +5886,37 @@ fn render_json_modal(
                         ui.label(rt_ui(st, 11.0, COLOR_GOLD));
                     }
 
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                         if wt_small_button(ui, "Copy JSON", WtButtonTone::Standard).clicked() {
                             ctx.copy_text(studio.json_buffer.clone());
-                            studio.json_status =
-                                Some("Copied profile JSON to clipboard.".to_owned());
+                            studio.json_status = Some("Copied JSON to clipboard.".to_owned());
                         }
-                        if wt_small_button(ui, "Import as New Profile", WtButtonTone::PrimaryBlue)
+                        if wt_small_button(ui, "Import as Template", WtButtonTone::PrimaryBlue)
+                            .on_hover_text(
+                                "Save this JSON into your unlimited My Templates library",
+                            )
                             .clicked()
                         {
                             match HudProfile::from_share_json(&studio.json_buffer) {
-                                Ok(mut imported) => {
-                                    imported.id =
-                                        format!("imported_{}", workspace.profiles.len() + 1);
-                                    let nid = imported.id.clone();
-                                    workspace.profiles.push(imported);
-                                    workspace.active_profile_id = nid;
+                                Ok(imported) => {
+                                    workspace.save_profile_as_template(&imported, None, None);
+                                    studio.dirty_workspace = true;
+                                    studio.left_tab = StudioLeftTab::Templates;
+                                    studio.show_left_drawer = true;
+                                    studio.json_modal_open = false;
+                                }
+                                Err(err) => {
+                                    studio.json_status = Some(err);
+                                }
+                            }
+                        }
+                        if wt_small_button(ui, "Import as Profile", WtButtonTone::Standard)
+                            .clicked()
+                        {
+                            match HudProfile::from_share_json(&studio.json_buffer) {
+                                Ok(imported) => {
+                                    workspace.apply_template_as_new_profile(&imported);
                                     studio.selected_ids.clear();
                                     studio.dirty_workspace = true;
                                     studio.json_modal_open = false;
@@ -4705,11 +5928,9 @@ fn render_json_modal(
                         }
                         if wt_small_button(ui, "Replace Active", WtButtonTone::Standard).clicked() {
                             match HudProfile::from_share_json(&studio.json_buffer) {
-                                Ok(mut imported) => {
-                                    let cur_id = workspace.active_profile().id.clone();
+                                Ok(imported) => {
                                     studio.push_undo(workspace.active_profile());
-                                    imported.id = cur_id;
-                                    *workspace.active_profile_mut() = imported;
+                                    workspace.apply_template_replace_active(&imported);
                                     studio.selected_ids.clear();
                                     studio.dirty_workspace = true;
                                     studio.json_modal_open = false;

@@ -20,13 +20,17 @@ RAM, <1% CPU):
 
 - **Atomic HUD Studio Constructor (`Alt+O -> HUD Studio`):** splits the entire
   gameplay HUD into 36 atomic widgets and hierarchical `Group` containers
-  (`Free` / `Vertical` / `Horizontal` / `Grid`) with magnetic edge/center/gap
-  snapping, 9-point screen anchoring, per-element & cascading per-group
-  styling (text color, 4/8-way outline, drop shadow, solid or 2D rotated
-  linear-gradient background, per-element/group opacity), and a compiled
-  formula + cross-field/cross-widget (`@id`) multi-stop color gradient engine
-  (`Oklab` / `LinearRgb` / `Hsv` / `Step`), saved in `hud_layout.json` with
-  per-vehicle profile auto-switching.
+  (`Free` / `Vertical` / `Horizontal` / `Grid`) inside a **malleable floating
+  workspace** (draggable, resizable, foldable panels positioned inward so all 4
+  screen edges stay unobstructed, Auto-Dodge around selected widgets, auto-ghost
+  fade while dragging/resizing, `Tab` Clean Canvas / hold `Space` peek, live UI
+  opacity slider, 1-click edge snap), magnetic edge/center/gap snapping,
+  9-point screen anchoring, per-element & cascading per-group styling (text
+  color, 4/8-way outline, drop shadow, solid or 2D rotated linear-gradient
+  background, per-element/group opacity), a compiled formula +
+  cross-field/cross-widget (`@id`) multi-stop color gradient engine (`Oklab` /
+  `LinearRgb` / `Hsv` / `Step`), and **unlimited custom reusable templates &
+  profiles** saved in `hud_layout.json` with per-vehicle auto-switching.
 - **Tabbed Control Center (`Alt+O`):** organized into 5 clean tabs
   (`General`, `HUD & Layout`, `Battle & Audio`, `Display`, `Updates`), plus a
   3-tab `--windowed` 2nd-monitor workspace (`Battle`, `Hangar & Setup`,

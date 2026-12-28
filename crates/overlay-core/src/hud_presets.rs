@@ -1822,6 +1822,7 @@ pub fn default_workspace() -> HudWorkspace {
             preset_ground_minimal(),
             preset_squadron_commander(),
         ],
+        user_templates: Vec::new(),
     }
 }
 
