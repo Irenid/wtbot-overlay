@@ -44,8 +44,6 @@ pub(crate) struct EditModeState {
     pub(crate) modal_pos: Option<Pos2>,
     pub(crate) dock_pos: Option<Pos2>,
     pub(crate) draft_ui_scale: Option<f32>,
-    pub(crate) copied_link_at: Option<Instant>,
-    pub(crate) copied_wt_at: Option<Instant>,
     pub(crate) last_saved_at: Option<Instant>,
     pub(crate) snap_to_grid: bool,
 }
@@ -56,8 +54,6 @@ impl Default for EditModeState {
             modal_pos: None,
             dock_pos: None,
             draft_ui_scale: None,
-            copied_link_at: None,
-            copied_wt_at: None,
             last_saved_at: None,
             snap_to_grid: true,
         }
@@ -73,15 +69,7 @@ pub(crate) struct EditModeOutput {
 /// User actions emitted from the interactive `Alt+O` Options modal, `CommanderBar`, or `HangarPanel`.
 #[derive(Debug, Clone)]
 pub(crate) enum UiAction {
-    StartDiscordOAuth {
-        server_url: String,
-    },
-    StartLinkCode {
-        server_url: String,
-    },
-    CancelAuth,
-    Logout,
-    StartWtVerify,
+    ReconnectServer,
     ManualTabCapture {
         force_refresh: bool,
     },
@@ -140,17 +128,6 @@ fn format_elapsed_since(ms: Option<u64>) -> String {
     } else {
         format!("{}h ago", secs / 3_600)
     }
-}
-
-fn recently_copied(at: Option<Instant>, ctx: &egui::Context) -> bool {
-    if let Some(t) = at {
-        let elapsed = t.elapsed();
-        if elapsed < Duration::from_millis(1_500) {
-            ctx.request_repaint_after(Duration::from_millis(1_500).saturating_sub(elapsed));
-            return true;
-        }
-    }
-    false
 }
 
 fn clamp_floating_pos(pos: Pos2, size: Vec2, screen: Rect) -> Pos2 {
@@ -354,7 +331,7 @@ pub(crate) fn render_edit_mode(
                                 if wt_nav_tab(
                                     ui,
                                     *active_tab == SettingsTab::Overview,
-                                    "Account",
+                                    "General",
                                     None,
                                 ) {
                                     *active_tab = SettingsTab::Overview;
@@ -500,8 +477,8 @@ pub(crate) fn render_edit_mode(
                                                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
                                                 match *active_tab {
                                                     SettingsTab::Overview => {
-                                                        render_account_tab(
-                                                            ctx, ui, snap, config, state, actions,
+                                                        render_general_tab(
+                                                            ui, snap, config, actions,
                                                         );
                                                     }
                                                     SettingsTab::HudLayout => {
@@ -875,152 +852,91 @@ fn render_layout_editor_dock(
     output.interactive_rects.push(area.response.rect);
 }
 
-fn render_account_tab(
-    ctx: &egui::Context,
+fn render_general_tab(
     ui: &mut egui::Ui,
     snap: &AppSnapshot,
     config: &mut ClientConfig,
-    state: &mut EditModeState,
     actions: &mut Vec<UiAction>,
 ) {
-    wt_group_header(ui, "Squadron Account", 0.0);
+    wt_group_header(ui, "Connection & Identity", 0.0);
 
-    if let Some(member) = &snap.member {
-        let wt_info = member.wt_account.as_ref().map_or_else(
-            || ("WT not linked".to_owned(), COLOR_WARN),
-            |a| {
-                if a.in_roster {
-                    (format!("WT: {} (roster)", a.nick), COLOR_OK)
-                } else {
-                    (format!("WT: {} (not in roster)", a.nick), COLOR_WARN)
-                }
-            },
-        );
-        egui::Frame::new()
-            .fill(Color32::TRANSPARENT)
-            .inner_margin(egui::Margin::symmetric(4, 6))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(rt_accent(&member.display_name, 13.5, COLOR_TEXT_BRIGHT));
-                    ui.label(rt_accent(format!("[{}]", member.clan_tag), 12.5, COLOR_OK));
-                    ui.label(rt_ui("·", 12.0, COLOR_DIM));
-                    ui.label(rt_ui(wt_info.0, 11.5, wt_info.1));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if wt_small_button(ui, "Logout", WtButtonTone::GhostDanger).clicked() {
-                            actions.push(UiAction::Logout);
-                        }
-                        if wt_small_button(ui, "Verify WT", WtButtonTone::Standard).clicked() {
-                            actions.push(UiAction::StartWtVerify);
-                        }
-                    });
-                });
-                if let Some(reason) = &member.access_blocked_reason {
-                    ui.add_space(4.0);
-                    ui.add(
-                        egui::Label::new(rt_ui(
-                            format!("Room access blocked: {reason}"),
-                            11.5,
-                            COLOR_DANGER,
-                        ))
-                        .wrap(),
-                    );
-                }
-            });
-        let r = ui.min_rect();
-        ui.painter().line_segment(
-            [Pos2::new(r.min.x, r.max.y), Pos2::new(r.max.x, r.max.y)],
-            Stroke::new(1.0_f32, BORDER_RULE),
-        );
+    let (status_text, status_col) = match &snap.connection {
+        ConnectionState::Connected => {
+            if let Some(member) = &snap.member {
+                (
+                    format!("Connected · [{}] {}", member.clan_tag, member.display_name),
+                    COLOR_OK,
+                )
+            } else {
+                ("Connected".to_owned(), COLOR_OK)
+            }
+        }
+        ConnectionState::Connecting => ("Connecting to server...".to_owned(), COLOR_WARN),
+        ConnectionState::Revoked { .. } => ("Reconnecting...".to_owned(), COLOR_WARN),
+        ConnectionState::Disconnected => ("Local HUD (waiting for server)".to_owned(), COLOR_MUTED),
+    };
+    wt_flat_row(
+        ui,
+        "Room status",
+        Some("Automatic open-access connection (no registration required)"),
+        320.0,
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if wt_small_button(ui, "Reconnect", WtButtonTone::Standard)
+                .on_hover_text("Reconnect to the companion wtbot server")
+                .clicked()
+            {
+                actions.push(UiAction::ReconnectServer);
+            }
+            ui.add(egui::Label::new(rt_ui(status_text, 11.5, status_col)).truncate());
+        },
+    );
+
+    if let Some(local_id) = &snap.local_wt_identity {
+        let streamer_tag = if local_id.streamer_mode == Some(true) {
+            " · Streamer"
+        } else {
+            ""
+        };
+        let (val_text, val_col, tip) = if local_id.not_logged_in {
+            (
+                format!("Login screen (last: {})", local_id.display_label()),
+                COLOR_WARN,
+                "War Thunder is currently on the login screen; live account will confirm automatically after sign-in.".to_owned(),
+            )
+        } else {
+            let badge = if local_id.verified_live {
+                "live"
+            } else {
+                local_id.source.label()
+            };
+            let col = if local_id.verified_live {
+                COLOR_OK
+            } else {
+                COLOR_TEXT
+            };
+            (
+                format!("{} ({badge}){streamer_tag}", local_id.display_label()),
+                col,
+                format!(
+                    "Auto-detected local War Thunder account (source: {}, verified_live: {}, candidates: {}).",
+                    local_id.source.label(),
+                    local_id.verified_live,
+                    local_id.candidate_count
+                ),
+            )
+        };
+        wt_flat_row(ui, "Detected WT", Some(&tip), 320.0, |ui| {
+            ui.add(egui::Label::new(rt_ui(val_text, 11.5, val_col)).truncate());
+        });
     } else {
         wt_flat_row(
             ui,
-            "Discord login",
-            Some("Sign in via Discord OAuth2 or generate a one-time /overlay link code"),
-            260.0,
+            "Detected WT",
+            Some("Reads local War Thunder Saves/ and verifies live via 127.0.0.1:8111"),
+            320.0,
             |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if config.session_token().is_some()
-                    && wt_small_button(ui, "Logout", WtButtonTone::GhostDanger).clicked()
-                {
-                    actions.push(UiAction::Logout);
-                }
-                if snap.auth_in_progress
-                    && wt_small_button(ui, "Cancel", WtButtonTone::Standard).clicked()
-                {
-                    actions.push(UiAction::CancelAuth);
-                }
-                if wt_small_button(ui, "Link Code", WtButtonTone::Standard)
-                    .on_hover_text("Generate one-time /overlay link code for Discord")
-                    .clicked()
-                {
-                    if config.server.url.trim().is_empty() {
-                        DEFAULT_SERVER_URL.clone_into(&mut config.server.url);
-                    }
-                    actions.push(UiAction::StartLinkCode {
-                        server_url: config.server.url.clone(),
-                    });
-                }
-                if wt_small_button_enabled(
-                    ui,
-                    !snap.auth_in_progress,
-                    "Login via Discord",
-                    WtButtonTone::PrimaryBlue,
-                )
-                .clicked()
-                {
-                    if config.server.url.trim().is_empty() {
-                        DEFAULT_SERVER_URL.clone_into(&mut config.server.url);
-                    }
-                    actions.push(UiAction::StartDiscordOAuth {
-                        server_url: config.server.url.clone(),
-                    });
-                }
-            },
-        );
-    }
-
-    if let Some(code) = &snap.active_link_code {
-        let cmd = format!("/overlay link {code}");
-        let copied = recently_copied(state.copied_link_at, ctx);
-        wt_flat_row(ui, "Link command", None, 280.0, |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if wt_small_button(
-                ui,
-                if copied { "Copied" } else { "Copy" },
-                WtButtonTone::Standard,
-            )
-            .clicked()
-            {
-                ctx.copy_text(cmd.clone());
-                state.copied_link_at = Some(Instant::now());
-            }
-            ui.label(rt_mono(&cmd, 11.5, COLOR_GOLD));
-        });
-    }
-
-    if let Some(wt_code) = &snap.active_wt_verify_code {
-        let copied = recently_copied(state.copied_wt_at, ctx);
-        wt_flat_row(
-            ui,
-            "WT verify code",
-            Some("Send this code in-game to the bot DM or squadron chat"),
-            280.0,
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if wt_small_button(
-                    ui,
-                    if copied { "Copied" } else { "Copy" },
-                    WtButtonTone::Standard,
-                )
-                .clicked()
-                {
-                    ctx.copy_text(wt_code.clone());
-                    state.copied_wt_at = Some(Instant::now());
-                }
-                ui.label(rt_mono(wt_code, 11.5, COLOR_GOLD));
+                ui.label(rt_ui("Waiting for War Thunder...", 11.5, COLOR_MUTED));
             },
         );
     }

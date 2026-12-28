@@ -416,16 +416,30 @@ pub struct NormalizedMapPos {
     pub y: f32,
 }
 
-/// Compact teammate telemetry item shown in `squad_panel` (`view_allies`).
+fn default_true() -> bool {
+    true
+}
+
+/// Compact teammate/squadmate telemetry item shown in `squad_panel` (`view_allies`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AllyStatus {
     pub display_name: String,
+    #[serde(default)]
+    pub wt_user_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub in_battle: bool,
+    #[serde(default)]
+    pub is_squadmate: bool,
+    #[serde(default)]
+    pub squad_source: Option<String>,
     pub alive: bool,
     pub vehicle_type: String,
     pub vehicle_name: Option<String>,
     pub altitude_m: Option<f32>,
     pub ias_kmh: Option<f32>,
+    #[serde(default)]
+    pub ground_speed_kmh: Option<f32>,
     pub fuel_pct: Option<u8>,
     pub map_pos: Option<NormalizedMapPos>,
     #[serde(default)]
@@ -437,11 +451,46 @@ pub struct AllyStatus {
     #[serde(default)]
     pub is_repairing: bool,
     #[serde(default)]
+    pub repair_time_sec: Option<u16>,
+    #[serde(default)]
+    pub lws: bool,
+    #[serde(default)]
+    pub ircm: bool,
+    #[serde(default)]
+    pub first_stage_ammo: Option<u16>,
+    #[serde(default)]
     pub damaged_modules: Vec<String>,
     #[serde(default)]
     pub crew_current: Option<u8>,
     #[serde(default)]
     pub crew_total: Option<u8>,
+}
+
+/// Normalized `[0..1]` squadmate map dot sent in `POST /heartbeat` for automatic battle squad linking.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeartbeatSquadmateDot {
+    pub x: f32,
+    pub y: f32,
+    pub kind: String,
+}
+
+/// One member of a premade squad (`autoSquad == false`) reported in `POST /heartbeat.recentSquad`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeartbeatRecentSquadMember {
+    pub wt_user_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nick: Option<String>,
+}
+
+/// Premade squad hint read from the newest client `.wrpl` for hangar & next-battle continuity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeartbeatRecentSquad {
+    pub squad_key: String,
+    pub battle_ended_at_ms: u64,
+    pub members: Vec<HeartbeatRecentSquadMember>,
 }
 
 /// Capture zone telemetry sent in `POST /api/overlay/v1/heartbeat` (Protocol v1.1).
@@ -477,6 +526,8 @@ pub struct HeartbeatSelfStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ias_kmh: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub ground_speed_kmh: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fuel_pct: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub in_spawn_screen: Option<bool>,
@@ -484,6 +535,8 @@ pub struct HeartbeatSelfStatus {
     pub burns: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_repairing: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repair_time_sec: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub damaged_modules: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -498,6 +551,19 @@ pub struct HeartbeatSelfStatus {
     pub first_stage_ammo: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub map_pos: Option<NormalizedMapPos>,
+}
+
+/// Server-resolved display metadata for a locally detected War Thunder account
+/// (UX enrichment only — never grants RBAC permissions).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedWtAccountWire {
+    pub wt_user_id: String,
+    pub nick: String,
+    #[serde(default)]
+    pub clan_tag: Option<String>,
+    #[serde(default)]
+    pub in_roster: bool,
 }
 
 /// Payload sent at 1 Hz during battle (15 s in hangar) to `POST /heartbeat`.
@@ -519,6 +585,21 @@ pub struct HeartbeatPayload {
     pub capture_zones: Option<Vec<HeartbeatCaptureZone>>,
     #[serde(rename = "self", skip_serializing_if = "Option::is_none")]
     pub self_status: Option<HeartbeatSelfStatus>,
+    /// Locally detected War Thunder numeric user ID (for zero-friction personal checklists/debriefs).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detected_wt_user_id: Option<String>,
+    /// `true` when `detected_wt_user_id` was confirmed live via `127.0.0.1:8111/replay/start`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detected_wt_verified_live: Option<bool>,
+    /// Squadmate map dots (`colorTeam` / `colorTeamGround`) from `/map_obj.json` for battle auto-linking.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub squadmate_dots: Option<Vec<HeartbeatSquadmateDot>>,
+    /// Distinct friendly squad-chat senders observed on `/gamechat` in the current battle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub squad_chat_senders: Option<Vec<String>>,
+    /// Most recent premade squad (`autoSquad == false`) from local client `.wrpl` for hangar continuity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recent_squad: Option<HeartbeatRecentSquad>,
 }
 
 /// Batched `/hudmsg` lines sent to `POST /hudmsg`.

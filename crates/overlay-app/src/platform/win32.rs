@@ -816,3 +816,128 @@ pub(crate) fn run_win32_overlay(
     }
     Ok(())
 }
+
+fn read_hkcu_string(subkey: &str, value_name: &str) -> Option<String> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+        RegOpenKeyExW, RegQueryValueExW,
+    };
+    use windows::core::PCWSTR;
+
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let val_w: Vec<u16> = value_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: Read-only HKCU registry query with bounded UTF-16 buffer and guaranteed `RegCloseKey`.
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_READ,
+            &raw mut hkey,
+        ) != ERROR_SUCCESS
+        {
+            return None;
+        }
+        let mut reg_type = REG_VALUE_TYPE(0);
+        let mut byte_len = 0_u32;
+        let rc = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&raw mut reg_type),
+            None,
+            Some(&raw mut byte_len),
+        );
+        if rc != ERROR_SUCCESS
+            || !(2..=16_384).contains(&byte_len)
+            || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ)
+        {
+            let _ = RegCloseKey(hkey);
+            return None;
+        }
+        let buf_len = usize::try_from(byte_len).unwrap_or(0);
+        let mut buf = vec![0_u8; buf_len];
+        let rc2 = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&raw mut reg_type),
+            Some(buf.as_mut_ptr()),
+            Some(&raw mut byte_len),
+        );
+        let _ = RegCloseKey(hkey);
+        if rc2 != ERROR_SUCCESS {
+            return None;
+        }
+        let actual = usize::try_from(byte_len).unwrap_or(0).min(buf.len());
+        let wide: Vec<u16> = buf[..actual]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&u| u != 0)
+            .collect();
+        let text = String::from_utf16_lossy(&wide).trim().to_owned();
+        if text.is_empty() { None } else { Some(text) }
+    }
+}
+
+fn expand_basic_win_env(raw: &str) -> String {
+    let mut out = raw.to_owned();
+    for var in [
+        "USERPROFILE",
+        "OneDrive",
+        "OneDriveConsumer",
+        "OneDriveCommercial",
+        "LOCALAPPDATA",
+    ] {
+        if let Ok(val) = std::env::var(var)
+            && !val.trim().is_empty()
+        {
+            let needle = format!("%{var}%").to_ascii_lowercase();
+            let lower = out.to_ascii_lowercase();
+            if lower.contains(&needle) {
+                // Case-insensitive replacement for standard Windows Registry %VAR% tokens.
+                let mut rebuilt = String::with_capacity(out.len() + val.len());
+                let mut cursor = 0;
+                while let Some(rel) = lower[cursor..].find(&needle) {
+                    rebuilt.push_str(&out[cursor..cursor + rel]);
+                    rebuilt.push_str(&val);
+                    cursor += rel + needle.len();
+                }
+                rebuilt.push_str(&out[cursor..]);
+                out = rebuilt;
+            }
+        }
+    }
+    out
+}
+
+/// Resolves Windows Registry `Documents` (handling `OneDrive` / custom redirection) and `SteamPath`
+/// for War Thunder local `Saves/` and `Replays/` discovery.
+pub(crate) fn resolve_windows_wt_path_hints() -> overlay_net::wt_identity::LocalWtPathHints {
+    use std::path::PathBuf;
+
+    let mut hints = overlay_net::wt_identity::LocalWtPathHints::default();
+    for subkey in [
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders",
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+    ] {
+        if let Some(raw_docs) = read_hkcu_string(subkey, "Personal") {
+            let docs = expand_basic_win_env(&raw_docs);
+            hints.extra_saves_roots.push(
+                PathBuf::from(docs)
+                    .join("My Games")
+                    .join("WarThunder")
+                    .join("Saves"),
+            );
+        }
+    }
+    if let Some(steam_path) = read_hkcu_string(r"Software\Valve\Steam", "SteamPath") {
+        hints.extra_steam_roots.push(PathBuf::from(steam_path));
+    }
+    hints
+}

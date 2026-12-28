@@ -10,9 +10,10 @@ use crate::protocol::{
     OverlayCommanderPingView, OverlayPostBattleDebriefView, OverlayScoutView,
     OverlaySetupHintsView, ScoutState, TacticalAdviceView,
 };
+use crate::wt_identity::LocalWtIdentity;
 use crate::wt8111::{
-    HudVehiclePreset, LocalAirfield, LocalCaptureZone, LocalMapInfo, LocalVehicleTelemetry,
-    ScoutLocalMapEvidence,
+    HudVehiclePreset, LocalAirfield, LocalCaptureZone, LocalMapInfo, LocalSquadmateDot,
+    LocalVehicleTelemetry, ScoutLocalMapEvidence,
 };
 
 /// Display/output discovered by the active platform host for the Settings monitor picker.
@@ -42,6 +43,7 @@ pub struct AppSnapshot {
     pub wt_connected: bool,
     pub wt_active_url: Option<String>,
     pub webui_hud_degraded: bool,
+    pub local_wt_identity: Option<LocalWtIdentity>,
     pub in_battle: bool,
     pub map_generation: Option<u64>,
     pub mission_objective: Option<String>,
@@ -51,6 +53,8 @@ pub struct AppSnapshot {
     pub map_image_generation: Option<u64>,
     pub map_image_bytes: Option<Arc<Vec<u8>>>,
     pub capture_zones: Vec<LocalCaptureZone>,
+    pub squadmate_dots: Vec<LocalSquadmateDot>,
+    pub squad_chat_senders: Vec<String>,
     pub recent_hud_lines: Vec<String>,
     pub telemetry: LocalVehicleTelemetry,
     pub connection: ConnectionState,
@@ -103,6 +107,7 @@ impl Default for AppSnapshot {
             wt_connected: false,
             wt_active_url: None,
             webui_hud_degraded: false,
+            local_wt_identity: None,
             in_battle: false,
             map_generation: None,
             mission_objective: None,
@@ -112,6 +117,8 @@ impl Default for AppSnapshot {
             map_image_generation: None,
             map_image_bytes: None,
             capture_zones: Vec::new(),
+            squadmate_dots: Vec::new(),
+            squad_chat_senders: Vec::new(),
             recent_hud_lines: Vec::new(),
             telemetry: LocalVehicleTelemetry::default(),
             connection: ConnectionState::Disconnected,
@@ -166,6 +173,42 @@ impl AppSnapshot {
         self.member
             .as_ref()
             .map_or(Permissions::EMPTY, |m| m.permissions)
+    }
+
+    /// Best War Thunder numeric user ID for personal UI highlighting (prefers server-verified
+    /// account link, falls back to locally detected game client identity).
+    pub fn effective_wt_user_id(&self) -> Option<&str> {
+        if let Some(uid) = self
+            .member
+            .as_ref()
+            .and_then(|m| m.wt_account.as_ref())
+            .map(|a| a.wt_user_id.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(uid);
+        }
+        self.local_wt_identity
+            .as_ref()
+            .filter(|id| !id.not_logged_in)
+            .map(|id| id.wt_user_id.as_str())
+    }
+
+    /// War Thunder numeric user ID currently active inside the running game client (prefers
+    /// locally detected live client identity so `/replay/start` matches the actual open account).
+    pub fn active_game_wt_user_id(&self) -> Option<&str> {
+        if let Some(uid) = self
+            .local_wt_identity
+            .as_ref()
+            .filter(|id| !id.not_logged_in)
+            .map(|id| id.wt_user_id.as_str())
+        {
+            return Some(uid);
+        }
+        self.member
+            .as_ref()
+            .and_then(|m| m.wt_account.as_ref())
+            .map(|a| a.wt_user_id.as_str())
+            .filter(|s| !s.is_empty())
     }
 }
 

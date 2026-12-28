@@ -14,7 +14,8 @@ use overlay_core::protocol::{
     CommanderActionKind, CommanderActionRequest, ScoutState, ScoutUploadMeta,
 };
 use overlay_core::state::{AppSnapshot, ConnectionState, StateStore};
-use overlay_net::client::OverlayApiClient;
+use overlay_core::wt_identity::{LocalWtIdentity, LocalWtIdentitySource, SquadPaletteHues};
+use overlay_net::client::{OpenAuthRequest, OverlayApiClient};
 use overlay_net::sse::{SseAudioCue, run_sse_loop};
 use overlay_net::sync::{InitialBattleContext, TabUploadJob, TabUploadKind, run_sync_loop};
 use overlay_net::wt8111_poller::{Wt8111Event, run_wt8111_poller, trigger_local_replay_jump};
@@ -96,6 +97,7 @@ async fn write_http_response(
 
 #[derive(Default)]
 struct MockServerState {
+    open_auth_requests: Vec<serde_json::Value>,
     heartbeats: Vec<serde_json::Value>,
     hudmsg_batches: Vec<serde_json::Value>,
     flags_refresh_count: usize,
@@ -110,7 +112,7 @@ async fn spawn_mock_wt8111(recorded: Arc<Mutex<MockServerState>>) -> u16 {
         while let Ok((mut stream, _)) = listener.accept().await {
             let recorded = recorded.clone();
             tokio::spawn(async move {
-                let Some((_method, path, body)) = read_http_request(&mut stream).await else {
+                let Some((method, path, body)) = read_http_request(&mut stream).await else {
                     return;
                 };
                 if path.starts_with("/map_info.json") {
@@ -119,9 +121,17 @@ async fn spawn_mock_wt8111(recorded: Arc<Mutex<MockServerState>>) -> u16 {
                 } else if path.starts_with("/map_obj.json") {
                     let body = br##"[
                         {"type":"aircraft","icon":"Player","color":"#ffffff","x":0.42,"y":0.58},
+                        {"type":"ground_model","icon":"Tank","color":"#3E9E2F","color[]":[62,158,47],"x":0.47,"y":0.53},
                         {"type":"capture_zone","icon":"capture_zone","color":"#174dff","x":0.5,"y":0.5,"blink":1},
                         {"type":"respawn_base_tank","color":"#174dff","x":0.2,"y":0.8}
                     ]"##;
+                    write_http_response(&mut stream, "200 OK", "application/json", body).await;
+                } else if path.starts_with("/gamechat") {
+                    let body = if path.contains("lastId=0") {
+                        r#"[{"id":0,"msg":"pushing A","sender":"┾WLILY┿ Horvate","enemy":false,"mode":"Squad","time":14}]"#.as_bytes()
+                    } else {
+                        b"[]".as_slice()
+                    };
                     write_http_response(&mut stream, "200 OK", "application/json", body).await;
                 } else if path.starts_with("/indicators") {
                     let body = br#"{"valid":true,"type":"f_16c","army":"air","speed":230.0,"compass":135.0}"#;
@@ -142,12 +152,23 @@ async fn spawn_mock_wt8111(recorded: Arc<Mutex<MockServerState>>) -> u16 {
                 } else if path.starts_with("/map.img") {
                     write_http_response(&mut stream, "200 OK", "image/png", TINY_PNG).await;
                 } else if path.starts_with("/replay/start") {
+                    // Real War Thunder `aces` strictly enforces GET on `/replay/start` (405 on POST).
+                    if method != "GET" {
+                        write_http_response(
+                            &mut stream,
+                            "405 Method Not Allowed",
+                            "text/plain",
+                            b"Method Not Allowed",
+                        )
+                        .await;
+                        return;
+                    }
                     let body_str = String::from_utf8_lossy(&body).into_owned();
                     recorded
                         .lock()
                         .expect("lock")
                         .replay_jumps
-                        .push(format!("{path}|{body_str}"));
+                        .push(format!("{method} {path}|{body_str}"));
                     write_http_response(
                         &mut stream,
                         "200 OK",
@@ -175,7 +196,13 @@ async fn spawn_mock_overlay_server(recorded: Arc<Mutex<MockServerState>>) -> u16
                 let Some((_method, path, body)) = read_http_request(&mut stream).await else {
                     return;
                 };
-                if path == "/api/overlay/v1/me" {
+                if path == "/api/overlay/v1/auth/open" {
+                    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) {
+                        recorded.lock().expect("lock").open_auth_requests.push(json);
+                    }
+                    let resp = br#"{"ok":true,"token":"wto_open_test_token_1234567890","expiresAt":1899999999,"sessionId":"open-sess-1"}"#;
+                    write_http_response(&mut stream, "200 OK", "application/json", resp).await;
+                } else if path == "/api/overlay/v1/me" {
                     let resp = concat!(
                         "{\"ok\":true,\"protocolVersion\":1,\"protocolMinor\":1,\"minClientVersion\":\"0.1.0\",\"oauthEnabled\":true,",
                         "\"member\":{\"discordUserId\":\"1\",\"displayName\":\"Ace\",\"clanTag\":\"TEST\",\"wtAccount\":{\"wtUserId\":\"999\",\"nick\":\"AcePilot\",\"inRoster\":true,\"rosterRole\":\"Commander\"},",
@@ -218,7 +245,7 @@ async fn spawn_mock_overlay_server(recorded: Arc<Mutex<MockServerState>>) -> u16
                     if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) {
                         recorded.lock().expect("lock").heartbeats.push(json);
                     }
-                    let resp = br#"{"ok":true,"matchFingerprint":"fp-42","wantsFlagsRefresh":true,"scoutState":"ready"}"#;
+                    let resp = br#"{"ok":true,"matchFingerprint":"fp-42","wantsFlagsRefresh":true,"scoutState":"ready","detectedWtAccount":{"wtUserId":"999","nick":"AcePilot","clanTag":"TEST","inRoster":true}}"#;
                     write_http_response(&mut stream, "200 OK", "application/json", resp).await;
                 } else if path == "/api/overlay/v1/hudmsg" {
                     if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) {
@@ -269,9 +296,36 @@ async fn end_to_end_protocol_v1_1_poller_sse_sync_and_actions() {
     cfg.overlay.display_mode = DisplayMode::Windowed;
 
     let config_store = Arc::new(ConfigStore::new(cfg));
-    let store = Arc::new(StateStore::new(AppSnapshot::default()));
-    let client =
-        OverlayApiClient::new(&api_url, Some("wto_test_token".to_owned())).expect("client");
+    let initial_snap = AppSnapshot {
+        local_wt_identity: Some(LocalWtIdentity {
+            wt_user_id: "999".to_owned(),
+            nick: None,
+            clan_tag: None,
+            in_roster: None,
+            verified_live: true,
+            not_logged_in: false,
+            source: LocalWtIdentitySource::LiveOracle,
+            streamer_mode: Some(false),
+            candidate_count: 1,
+            squad_hues: SquadPaletteHues::default(),
+            recent_premade_squad: None,
+        }),
+        ..AppSnapshot::default()
+    };
+    let store = Arc::new(StateStore::new(initial_snap));
+    let anon_client = OverlayApiClient::new(&api_url, None).expect("anon client");
+    let open_resp = anon_client
+        .open_session(&OpenAuthRequest {
+            wt_user_id: Some("999".to_owned()),
+            wt_nick: Some("AcePilot".to_owned()),
+            verified_live: Some(true),
+            device_name: "e2e-host".to_owned(),
+        })
+        .await
+        .expect("open auth session");
+    assert!(open_resp.token.starts_with("wto_open_"));
+
+    let client = OverlayApiClient::new(&api_url, Some(open_resp.token)).expect("client");
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (wt_tx, mut wt_rx) = mpsc::channel(64);
@@ -433,13 +487,50 @@ async fn end_to_end_protocol_v1_1_poller_sse_sync_and_actions() {
     );
 
     let rec = recorded.lock().expect("lock");
+    assert_eq!(rec.open_auth_requests.len(), 1);
+    assert_eq!(
+        rec.open_auth_requests[0]["wtUserId"],
+        serde_json::json!("999")
+    );
+    assert_eq!(
+        rec.open_auth_requests[0]["verifiedLive"],
+        serde_json::json!(true)
+    );
     let first_hb = rec.heartbeats.first().expect("at least one heartbeat");
     assert_eq!(first_hb["inBattle"], serde_json::json!(true));
     assert_eq!(first_hb["mapGeneration"], serde_json::json!(42));
+    assert_eq!(first_hb["detectedWtUserId"], serde_json::json!("999"));
+    assert_eq!(first_hb["detectedWtVerifiedLive"], serde_json::json!(true));
+    assert_eq!(
+        snap.local_wt_identity
+            .as_ref()
+            .and_then(|id| id.nick.as_deref()),
+        Some("AcePilot")
+    );
+    assert_eq!(
+        snap.local_wt_identity.as_ref().and_then(|id| id.in_roster),
+        Some(true)
+    );
     assert_eq!(first_hb["self"]["vehicleType"], serde_json::json!("air"));
     assert_eq!(
         first_hb["captureZones"][0]["capturingSide"],
         serde_json::json!("friendly")
+    );
+    assert!(
+        rec.heartbeats.iter().any(|hb| {
+            hb["squadmateDots"]
+                .as_array()
+                .is_some_and(|dots| !dots.is_empty() && dots[0]["kind"] == "ground_model")
+        }),
+        "heartbeat must stream extracted squadmateDots from /map_obj.json"
+    );
+    assert!(
+        rec.heartbeats.iter().any(|hb| {
+            hb["squadChatSenders"]
+                .as_array()
+                .is_some_and(|senders| senders.iter().any(|s| s == "Horvate"))
+        }),
+        "heartbeat must stream squadChatSenders from /gamechat"
     );
     assert!(
         rec.hudmsg_batches.iter().any(|b| {
@@ -453,6 +544,10 @@ async fn end_to_end_protocol_v1_1_poller_sse_sync_and_actions() {
     assert_eq!(rec.commander_actions.len(), 1);
     assert_eq!(rec.replay_jumps.len(), 1);
     let jump_req = &rec.replay_jumps[0];
+    assert!(
+        jump_req.starts_with("GET /replay/start?"),
+        "expected GET /replay/start in {jump_req}"
+    );
     assert!(
         jump_req.contains("uid=999"),
         "expected uid=999 in {jump_req}"

@@ -78,11 +78,7 @@ impl CommanderBarState {
             }
         });
         if snap.member.is_none() {
-            ui.label(rt_micro(
-                "Sign in via Options to dispatch commander actions.",
-                11.0,
-                COLOR_MUTED,
-            ));
+            ui.label(rt_micro("Connecting to server...", 11.0, COLOR_MUTED));
         }
     }
 }

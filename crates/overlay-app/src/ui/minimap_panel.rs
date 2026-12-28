@@ -886,9 +886,9 @@ impl MiniMapState {
                 }
             }
 
-            // 10. Live ally markers + fire/repair alert rings + off-map edge arrows
+            // 10. Live ally & squadmate markers + LWS/fire/repair alert rings + off-map edge arrows
             for (idx, ally) in snap.allies.iter().enumerate() {
-                if !ally.alive || ally.in_spawn_screen {
+                if !ally.in_battle || !ally.alive || ally.in_spawn_screen {
                     continue;
                 }
                 let Some(pos) = ally.map_pos else { continue };
@@ -897,9 +897,18 @@ impl MiniMapState {
                 let inside = (0.0..=1.0).contains(&vx) && (0.0..=1.0).contains(&vy);
                 if inside {
                     let pt = to_screen(vx, vy);
+                    if ally.lws {
+                        painter.circle_stroke(pt, 11.0, Stroke::new(1.8_f32, COLOR_DANGER));
+                    }
                     if ally.burns || ally.is_repairing {
                         let ring_col = if ally.burns { COLOR_DANGER } else { COLOR_WARN };
                         painter.circle_stroke(pt, 8.5, Stroke::new(1.6_f32, ring_col));
+                    } else if ally.is_squadmate && snap.allies.len() > 4 {
+                        painter.circle_stroke(
+                            pt,
+                            7.2,
+                            Stroke::new(1.2_f32, super::theme::COLOR_SQUAD),
+                        );
                     }
                     painter.circle_filled(pt, 4.8, col);
                     painter.circle_stroke(
@@ -907,7 +916,7 @@ impl MiniMapState {
                         4.8,
                         Stroke::new(1.4_f32, rgba_const(12, 14, 18, 225)),
                     );
-                    if !compact_overlay || snap.allies.len() <= 5 {
+                    if !compact_overlay || snap.allies.len() <= 5 || ally.is_squadmate {
                         paint_hud_text(
                             &painter,
                             pt + Vec2::new(6.5, -2.5),

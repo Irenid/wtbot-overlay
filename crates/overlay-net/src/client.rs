@@ -6,8 +6,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use overlay_core::config::normalize_server_url;
 use overlay_core::protocol::{
-    CommanderActionRequest, ConfirmSetupLoadoutsRequest, HeartbeatPayload, HudMsgBatch,
-    MAX_SCOUT_IMAGE_BYTES, MeResponse, OverlayCommanderPingView, OverlayFontsManifest,
+    CommanderActionRequest, ConfirmSetupLoadoutsRequest, DetectedWtAccountWire, HeartbeatPayload,
+    HudMsgBatch, MAX_SCOUT_IMAGE_BYTES, MeResponse, OverlayCommanderPingView, OverlayFontsManifest,
     OverlayScoutView, RecordSetupHoldRequest, ScoutState, ScoutUploadMeta,
 };
 use reqwest::{Client, StatusCode};
@@ -98,6 +98,10 @@ impl ApiEndpoints {
         format!("{}/api/overlay/v1/commander/action", self.base)
     }
 
+    pub fn auth_open(&self) -> String {
+        format!("{}/api/overlay/v1/auth/open", self.base)
+    }
+
     pub fn auth_exchange(&self) -> String {
         format!("{}/api/overlay/v1/auth/exchange", self.base)
     }
@@ -137,6 +141,18 @@ impl ApiEndpoints {
     pub fn font_file(&self, id: &str) -> String {
         format!("{}/api/overlay/v1/fonts/{id}", self.base)
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenAuthRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wt_user_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wt_nick: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_live: Option<bool>,
+    pub device_name: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -187,6 +203,8 @@ pub struct HeartbeatResponse {
     pub scout_state: ScoutState,
     #[serde(default)]
     pub wants_flags_refresh: bool,
+    #[serde(default)]
+    pub detected_wt_account: Option<DetectedWtAccountWire>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -305,6 +323,20 @@ impl OverlayApiClient {
             .await
             .map_err(|err| ApiError::Transport(format!("GET /me failed: {err}")))?;
         decode_json_detailed(resp, "GET /me").await
+    }
+
+    pub async fn open_session(
+        &self,
+        req: &OpenAuthRequest,
+    ) -> Result<AuthExchangeResponse, String> {
+        let resp = self
+            .http
+            .post(self.endpoints.auth_open())
+            .json(req)
+            .send()
+            .await
+            .map_err(|err| format!("POST /auth/open failed: {err}"))?;
+        decode_json(resp, "POST /auth/open").await
     }
 
     pub async fn exchange_oauth(

@@ -176,11 +176,7 @@ pub(crate) fn render_hangar_panel_contents(
                     ui.add_space(3.0);
                 }
 
-                let own_wt_id = snap
-                    .member
-                    .as_ref()
-                    .and_then(|m| m.wt_account.as_ref())
-                    .map(|a| a.wt_user_id.as_str());
+                let own_wt_id = snap.effective_wt_user_id();
                 let mut own_seat = None;
 
                 wt_table_header_bar(ui, opacity, |ui| {

@@ -41,6 +41,19 @@ pub(crate) fn is_war_thunder_window_name(class: &str, title: &str) -> bool {
     wt_detect::war_thunder_window_score(class, "", title, None) > 0
 }
 
+/// Collects OS-specific War Thunder `Saves/` and Steam path hints (e.g. Windows Registry
+/// `Documents` / `OneDrive` redirection and custom `SteamPath`).
+pub(crate) fn collect_local_wt_path_hints() -> overlay_net::wt_identity::LocalWtPathHints {
+    #[cfg(target_os = "windows")]
+    {
+        win32::resolve_windows_wt_path_hints()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        overlay_net::wt_identity::LocalWtPathHints::default()
+    }
+}
+
 /// Resolves `OverlayBackend::Auto` + `DisplayMode` to a concrete host backend.
 pub(crate) fn resolve_backend(
     requested: OverlayBackend,

@@ -9,11 +9,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use overlay_core::config::{ConfigStore, DisplayMode, OverlayBackend};
 use overlay_core::state::StateStore;
+use overlay_core::wt_identity::SquadPaletteHues;
 use overlay_core::wt8111::{
-    LocalAirfield, LocalCaptureZone, LocalHudMessage, LocalMapInfo, LocalVehicleTelemetry,
-    MatchDetector, MatchTransition, ScoutLocalMapEvidence, build_local_map_evidence,
-    compute_specific_excess_power_ms, extract_airfields, extract_capture_zones,
-    extract_player_map_pos, parse_hudmsg_json, parse_map_info_json, parse_map_objects_json,
+    LocalAirfield, LocalCaptureZone, LocalHudMessage, LocalMapInfo, LocalSquadmateDot,
+    LocalVehicleTelemetry, MatchDetector, MatchTransition, ScoutLocalMapEvidence,
+    build_local_map_evidence, compute_specific_excess_power_ms, extract_airfields,
+    extract_capture_zones, extract_player_map_pos, extract_squadmate_dots, is_squad_chat_mode,
+    parse_gamechat_json, parse_hudmsg_json, parse_map_info_json, parse_map_objects_json,
     parse_mission_json, parse_vehicle_telemetry_json,
 };
 use reqwest::{Client, Url};
@@ -96,9 +98,10 @@ pub fn fallback_wt_urls(configured_base: &str) -> Result<Vec<String>, String> {
 }
 
 /// Triggers a local 1-click replay playback jump via War Thunder's official
-/// `POST http://127.0.0.1:{8111,9222,10333}/replay/start` (`WebUIReplay`) endpoint.
+/// `GET http://127.0.0.1:{8111,9222,10333}/replay/start` (`WebUIReplay`) endpoint.
 ///
-/// Requires the signed-in player's numeric War Thunder user ID (`uid`) checked by the game client.
+/// War Thunder's `WebUIReplay` enforces `GET` (returning `405 Method Not Allowed` on `POST`)
+/// and checks `uid=` against the currently signed-in account's numeric War Thunder user ID.
 pub async fn trigger_local_replay_jump(
     local_api_url: &str,
     session_id: &str,
@@ -112,7 +115,8 @@ pub async fn trigger_local_replay_jump(
         || !uid.bytes().all(|b| b.is_ascii_digit())
     {
         return Err(
-            "Link your War Thunder account first (Verify WT) to open replays in-client".to_owned(),
+            "War Thunder account ID not detected yet (open War Thunder hangar or Verify WT)"
+                .to_owned(),
         );
     }
 
@@ -153,9 +157,8 @@ pub async fn trigger_local_replay_jump(
     let mut last_err = "War Thunder local WebUI unreachable".to_owned();
     for base in candidates {
         match http
-            .post(format!("{base}/replay/start"))
+            .get(format!("{base}/replay/start"))
             .query(&params)
-            .form(&params)
             .send()
             .await
         {
@@ -454,6 +457,7 @@ pub async fn run_wt8111_poller(
     let mut detector = MatchDetector::default();
     let mut last_evt: Option<u64> = None;
     let mut last_dmg: Option<u64> = None;
+    let mut last_chat_id: Option<u64> = None;
     let mut sent_map_gen: Option<u64> = None;
     let mut fetched_map_img_gen: Option<u64> = None;
     let mut slow_tick: u64 = 0;
@@ -461,6 +465,8 @@ pub async fn run_wt8111_poller(
     let mut cached_objective: Option<String> = None;
     let mut cached_map_info: Option<LocalMapInfo> = None;
     let mut cached_capture_zones: Vec<LocalCaptureZone> = Vec::new();
+    let mut cached_squadmate_dots: Vec<LocalSquadmateDot> = Vec::new();
+    let mut cached_squad_chat_senders: Vec<String> = Vec::new();
     let mut cached_airfields: Vec<LocalAirfield> = Vec::new();
     let mut cached_local_map: Option<ScoutLocalMapEvidence> = None;
     let mut recent_hud_lines: Vec<String> = Vec::new();
@@ -509,12 +515,15 @@ pub async fn run_wt8111_poller(
                     MatchTransition::BattleStarted { map_generation } => {
                         last_evt = None;
                         last_dmg = None;
+                        last_chat_id = None;
                         sent_map_gen = None;
                         fetched_map_img_gen = None;
                         cached_objective = None;
                         cached_map_info = None;
                         cached_local_map = None;
                         cached_capture_zones.clear();
+                        cached_squadmate_dots.clear();
+                        cached_squad_chat_senders.clear();
                         cached_airfields.clear();
                         recent_hud_lines.clear();
                         invalid_telemetry_streak = 0;
@@ -530,12 +539,15 @@ pub async fn run_wt8111_poller(
                     MatchTransition::BattleSwitched { current, .. } => {
                         last_evt = None;
                         last_dmg = None;
+                        last_chat_id = None;
                         sent_map_gen = None;
                         fetched_map_img_gen = None;
                         cached_objective = None;
                         cached_map_info = None;
                         cached_local_map = None;
                         cached_capture_zones.clear();
+                        cached_squadmate_dots.clear();
+                        cached_squad_chat_senders.clear();
                         cached_airfields.clear();
                         recent_hud_lines.clear();
                         invalid_telemetry_streak = 0;
@@ -551,6 +563,7 @@ pub async fn run_wt8111_poller(
                     MatchTransition::BattleEnded { .. } => {
                         last_evt = None;
                         last_dmg = None;
+                        last_chat_id = None;
                         sent_map_gen = None;
                         fetched_map_img_gen = None;
                         cached_map_pos = None;
@@ -558,6 +571,8 @@ pub async fn run_wt8111_poller(
                         cached_map_info = None;
                         cached_local_map = None;
                         cached_capture_zones.clear();
+                        cached_squadmate_dots.clear();
+                        cached_squad_chat_senders.clear();
                         cached_airfields.clear();
                         recent_hud_lines.clear();
                         invalid_telemetry_streak = 0;
@@ -581,6 +596,12 @@ pub async fn run_wt8111_poller(
                             degraded_hud_streak = 0;
                         }
                         cached_capture_zones = extract_capture_zones(&objects);
+                        let squad_hues = store
+                            .load()
+                            .local_wt_identity
+                            .as_ref()
+                            .map_or_else(SquadPaletteHues::default, |id| id.squad_hues);
+                        cached_squadmate_dots = extract_squadmate_dots(&objects, squad_hues);
                         cached_airfields = extract_airfields(&objects);
                         cached_map_pos = extract_player_map_pos(&objects);
                         if sent_map_gen != Some(info.map_generation)
@@ -628,6 +649,7 @@ pub async fn run_wt8111_poller(
                 if let MatchTransition::BattleEnded { .. } = detector.observe(false, None) {
                     last_evt = None;
                     last_dmg = None;
+                    last_chat_id = None;
                     sent_map_gen = None;
                     fetched_map_img_gen = None;
                     cached_map_pos = None;
@@ -635,6 +657,8 @@ pub async fn run_wt8111_poller(
                     cached_map_info = None;
                     cached_local_map = None;
                     cached_capture_zones.clear();
+                    cached_squadmate_dots.clear();
+                    cached_squad_chat_senders.clear();
                     cached_airfields.clear();
                     recent_hud_lines.clear();
                     invalid_telemetry_streak = 0;
@@ -649,6 +673,7 @@ pub async fn run_wt8111_poller(
 
         if detector.in_battle() {
             let poll_hud = slow_tick.is_multiple_of(4);
+            let poll_chat = slow_tick.is_multiple_of(10);
             let state_url = format!("{active_base}/state");
             let indicators_url = format!("{active_base}/indicators");
             let hud_url = format!(
@@ -656,7 +681,11 @@ pub async fn run_wt8111_poller(
                 last_evt.unwrap_or(0),
                 last_dmg.unwrap_or(0)
             );
-            let (state_raw, ind_raw, hud_raw) = tokio::join!(
+            let chat_url = format!(
+                "{active_base}/gamechat?lastId={}",
+                last_chat_id.unwrap_or(0)
+            );
+            let (state_raw, ind_raw, hud_raw, chat_raw) = tokio::join!(
                 fetch_text(&http, &state_url),
                 fetch_text(&http, &indicators_url),
                 async {
@@ -665,8 +694,30 @@ pub async fn run_wt8111_poller(
                     } else {
                         None
                     }
+                },
+                async {
+                    if poll_chat {
+                        fetch_text(&http, &chat_url).await
+                    } else {
+                        None
+                    }
                 }
             );
+
+            if let Some(raw) = chat_raw {
+                let chat_msgs = parse_gamechat_json(&raw, &mut last_chat_id);
+                for msg in chat_msgs {
+                    if !msg.enemy
+                        && is_squad_chat_mode(&msg.mode)
+                        && !cached_squad_chat_senders
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(&msg.sender))
+                        && cached_squad_chat_senders.len() < 8
+                    {
+                        cached_squad_chat_senders.push(msg.sender);
+                    }
+                }
+            }
 
             if let Some(raw) = hud_raw {
                 let messages = parse_hudmsg_json(&raw, &mut last_evt, &mut last_dmg);
@@ -721,6 +772,8 @@ pub async fn run_wt8111_poller(
                 || prev.local_map != cached_local_map
                 || prev.airfields != cached_airfields
                 || prev.capture_zones != cached_capture_zones
+                || prev.squadmate_dots != cached_squadmate_dots
+                || prev.squad_chat_senders != cached_squad_chat_senders
                 || prev.recent_hud_lines != recent_hud_lines
                 || prev.telemetry != telemetry
                 || prev.mission_objective != cached_objective;
@@ -736,6 +789,8 @@ pub async fn run_wt8111_poller(
                     s.local_map.clone_from(&cached_local_map);
                     s.airfields.clone_from(&cached_airfields);
                     s.capture_zones.clone_from(&cached_capture_zones);
+                    s.squadmate_dots.clone_from(&cached_squadmate_dots);
+                    s.squad_chat_senders.clone_from(&cached_squad_chat_senders);
                     s.recent_hud_lines.clone_from(&recent_hud_lines);
                     s.telemetry = telemetry;
                 });
@@ -749,6 +804,8 @@ pub async fn run_wt8111_poller(
                 || prev.webui_hud_degraded
                 || prev.in_battle
                 || !prev.capture_zones.is_empty()
+                || !prev.squadmate_dots.is_empty()
+                || !prev.squad_chat_senders.is_empty()
                 || !prev.airfields.is_empty()
                 || !prev.recent_hud_lines.is_empty()
                 || prev.map_info.is_some()
@@ -769,6 +826,8 @@ pub async fn run_wt8111_poller(
                     s.map_image_generation = None;
                     s.map_image_bytes = None;
                     s.capture_zones.clear();
+                    s.squadmate_dots.clear();
+                    s.squad_chat_senders.clear();
                     s.recent_hud_lines.clear();
                     s.telemetry = LocalVehicleTelemetry::default();
                 });

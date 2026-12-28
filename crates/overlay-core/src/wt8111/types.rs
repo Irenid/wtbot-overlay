@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::protocol::NormalizedMapPos;
+use crate::wt_identity::{SquadPaletteHues, split_author_clan_and_nick};
 
 /// Ownership / capturing side derived from locale-independent `/map_obj.json` RGB colors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -238,6 +239,25 @@ pub struct LocalHudMessage {
     pub time_sec: Option<u32>,
 }
 
+/// Normalized `[0..1]` squadmate map dot extracted from `/map_obj.json` (`colorTeam` / `colorTeamGround`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalSquadmateDot {
+    pub x: f32,
+    pub y: f32,
+    pub kind: String,
+}
+
+/// Single chat message entry from `/gamechat?lastId=N`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalGameChatMessage {
+    pub id: u64,
+    pub sender: String,
+    pub mode: String,
+    pub enemy: bool,
+    pub time_sec: Option<u32>,
+}
+
 /// Parsed `/mission.json` summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalMissionSummary {
@@ -429,6 +449,153 @@ pub fn extract_player_map_pos(objects: &[LocalMapObject]) -> Option<NormalizedMa
         }
     }
     None
+}
+
+fn rgb_to_hsv(rgb: [u8; 3]) -> (f32, f32, f32) {
+    let red = f32::from(rgb[0]) / 255.0;
+    let green = f32::from(rgb[1]) / 255.0;
+    let blue = f32::from(rgb[2]) / 255.0;
+    let max = red.max(green).max(blue);
+    let min = red.min(green).min(blue);
+    let delta = max - min;
+    let val = max;
+    let sat = if max <= 1e-6 { 0.0 } else { delta / max };
+    let hue = if delta <= 1e-6 {
+        0.0
+    } else if (max - red).abs() <= 1e-6 {
+        60.0 * (((green - blue) / delta).rem_euclid(6.0))
+    } else if (max - green).abs() <= 1e-6 {
+        60.0 * (((blue - red) / delta) + 2.0)
+    } else {
+        60.0 * (((red - green) / delta) + 4.0)
+    };
+    (hue.rem_euclid(360.0), sat, val)
+}
+
+fn circular_hue_dist_deg(a: f32, b: f32) -> f32 {
+    let diff = (a - b).abs().rem_euclid(360.0);
+    diff.min(360.0 - diff)
+}
+
+/// Extracts squadmate map dots (`colorTeam` / `colorTeamGround`, default ~112° green or custom
+/// `hueSquad` from `machine.blk`) from `/map_obj.json` using continuous HSV hue separation.
+///
+/// Strictly excludes `icon == "Player"` (self), capture zones, spawns, airfields, and structures.
+#[allow(clippy::cast_possible_truncation)]
+pub fn extract_squadmate_dots(
+    objects: &[LocalMapObject],
+    hues: SquadPaletteHues,
+) -> Vec<LocalSquadmateDot> {
+    let squad_hue = hues.squad_hue_deg.map_or(112.0_f32, f32::from);
+    let ally_hue = hues.ally_hue_deg.map_or(220.0_f32, f32::from);
+    let enemy_hue = hues.enemy_hue_deg.map_or(0.0_f32, f32::from);
+
+    let mut dots = Vec::new();
+    for obj in objects {
+        if obj.icon.eq_ignore_ascii_case("player") {
+            continue;
+        }
+        if !matches!(obj.kind.as_str(), "aircraft" | "ground_model") {
+            continue;
+        }
+        if !(0.0..=1.0).contains(&obj.x) || !(0.0..=1.0).contains(&obj.y) {
+            continue;
+        }
+        let Some(rgb) = obj.color_rgb.or_else(|| parse_hex_rgb(&obj.color)) else {
+            continue;
+        };
+        let (h, s, v) = rgb_to_hsv(rgb);
+        // Reject white/grey/black icons (neutral or self accents).
+        if s < 0.25 || v < 0.20 {
+            continue;
+        }
+        let d_squad = circular_hue_dist_deg(h, squad_hue);
+        let d_ally = circular_hue_dist_deg(h, ally_hue);
+        let d_enemy = circular_hue_dist_deg(h, enemy_hue);
+        if d_squad <= 42.0 && d_squad + 8.0 < d_ally && d_squad + 8.0 < d_enemy {
+            dots.push(LocalSquadmateDot {
+                x: obj.x as f32,
+                y: obj.y as f32,
+                kind: obj.kind.clone(),
+            });
+            if dots.len() >= 11 {
+                break;
+            }
+        }
+    }
+    dots
+}
+
+/// Returns `true` when a `/gamechat` `mode` string represents War Thunder's Squad chat channel
+/// across all major client localizations.
+pub fn is_squad_chat_mode(mode: &str) -> bool {
+    let lower = mode.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower == "chat/squad"
+        || lower == "squad"
+        || lower == "отряд"
+        || lower == "escouade"
+        || lower == "staffel"
+        || lower == "escuadrón"
+        || lower == "escuadron"
+        || lower == "squadra"
+        || lower == "oddział"
+        || lower == "oddzial"
+        || lower == "分队"
+        || lower == "小隊"
+        || lower == "分隊"
+        || lower == "분대"
+    {
+        return true;
+    }
+    lower.contains("squad") || lower.contains("отряд")
+}
+
+/// Parses `GET /gamechat?lastId=N` JSON array and advances `last_id` cleanly (handling ID `0`).
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn parse_gamechat_json(raw: &str, last_id: &mut Option<u64>) -> Vec<LocalGameChatMessage> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) else {
+        return Vec::new();
+    };
+    let prev_cursor = *last_id;
+    let mut out = Vec::new();
+    for item in items.into_iter().take(128) {
+        let Some(entry) = item.as_object() else {
+            continue;
+        };
+        let Some(id) = entry.get("id").and_then(Value::as_u64) else {
+            continue;
+        };
+        if prev_cursor.is_some_and(|prev| id <= prev) {
+            continue;
+        }
+        if last_id.is_none_or(|cur| id > cur) {
+            *last_id = Some(id);
+        }
+        let Some(raw_sender) = clean_string(entry.get("sender"), 80) else {
+            continue;
+        };
+        let (_, pure_sender) = split_author_clan_and_nick(&raw_sender);
+        if pure_sender.is_empty() {
+            continue;
+        }
+        let mode = clean_string(entry.get("mode"), 48).unwrap_or_default();
+        let enemy = entry.get("enemy").and_then(Value::as_bool).unwrap_or(false);
+        out.push(LocalGameChatMessage {
+            id,
+            sender: pure_sender,
+            mode,
+            enemy,
+            time_sec: as_f64(entry.get("time")).map(|t| t.max(0.0) as u32),
+        });
+    }
+    out
 }
 
 /// Extracts normalized `capture_zone` states (`color`, continuous RGB progress, `blink`, `zone_label`)
@@ -950,5 +1117,60 @@ mod tests {
 
         // Re-feeding the exact same payload (even with id == 0!) must emit nothing.
         assert_eq!(parse_hudmsg_json(raw, &mut evt, &mut dmg), Vec::new());
+    }
+
+    #[test]
+    fn extracts_squadmate_dots_with_default_and_custom_hue_and_parses_gamechat() {
+        let objs = parse_map_objects_json(
+            r##"[
+                {"type":"ground_model","icon":"Player","color":"#faC81E","color[]":[250,200,30],"x":0.40,"y":0.50},
+                {"type":"ground_model","icon":"Tank","color":"#3E9E2F","color[]":[62,158,47],"x":0.42,"y":0.51},
+                {"type":"aircraft","icon":"Fighter","color":"#4AB838","color[]":[74,184,56],"x":0.22,"y":0.18},
+                {"type":"ground_model","icon":"Tank","color":"#174DFF","color[]":[23,77,255],"x":0.55,"y":0.55},
+                {"type":"ground_model","icon":"Tank","color":"#FA0C00","color[]":[250,12,0],"x":0.80,"y":0.80},
+                {"type":"capture_zone","icon":"capture_zone","color":"#3E9E2F","color[]":[62,158,47],"x":0.50,"y":0.50}
+            ]"##,
+        );
+        let dots = extract_squadmate_dots(&objs, SquadPaletteHues::default());
+        assert_eq!(dots.len(), 2);
+        assert_eq!(dots[0].kind, "ground_model");
+        assert!((dots[0].x - 0.42).abs() < 1e-4);
+        assert_eq!(dots[1].kind, "aircraft");
+
+        // Custom purple squad hue (285 deg) must detect purple dots and skip green ones.
+        let custom_objs = parse_map_objects_json(
+            r##"[
+                {"type":"ground_model","icon":"Tank","color":"#B042FF","color[]":[176,66,255],"x":0.33,"y":0.66},
+                {"type":"ground_model","icon":"Tank","color":"#3E9E2F","color[]":[62,158,47],"x":0.42,"y":0.51}
+            ]"##,
+        );
+        let custom_dots = extract_squadmate_dots(
+            &custom_objs,
+            SquadPaletteHues {
+                squad_hue_deg: Some(285),
+                ally_hue_deg: None,
+                enemy_hue_deg: None,
+            },
+        );
+        assert_eq!(custom_dots.len(), 1);
+        assert!((custom_dots[0].x - 0.33).abs() < 1e-4);
+
+        // /gamechat parsing across EN & RU squad chat modes.
+        let chat_raw = r#"[
+            {"id": 0, "msg": "hi team", "sender": "RandomBlue", "enemy": false, "mode": "Team", "time": 10},
+            {"id": 1, "msg": "go A", "sender": "┾WLILY┿ Horvate", "enemy": false, "mode": "Отряд", "time": 12},
+            {"id": 2, "msg": "omw", "sender": "Wingman", "enemy": false, "mode": "Squad", "time": 15}
+        ]"#;
+        let mut cursor = None;
+        let msgs = parse_gamechat_json(chat_raw, &mut cursor);
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(cursor, Some(2));
+        let squad_senders: Vec<&str> = msgs
+            .iter()
+            .filter(|m| !m.enemy && is_squad_chat_mode(&m.mode))
+            .map(|m| m.sender.as_str())
+            .collect();
+        assert_eq!(squad_senders, vec!["Horvate", "Wingman"]);
+        assert_eq!(parse_gamechat_json(chat_raw, &mut cursor), Vec::new());
     }
 }

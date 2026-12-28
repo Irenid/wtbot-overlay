@@ -43,8 +43,7 @@ use overlay_core::protocol::{
     ConfirmSetupLoadoutsRequest, RecordSetupHoldRequest, ScoutState,
 };
 use overlay_core::state::{AppSnapshot, ConnectionState, StateStore};
-use overlay_net::auth::{login_via_discord_oauth, poll_discord_link_code, start_discord_link_code};
-use overlay_net::client::OverlayApiClient;
+use overlay_net::client::{OpenAuthRequest, OverlayApiClient};
 use overlay_net::sse::{SseAudioCue, run_sse_loop};
 use overlay_net::sync::{
     InitialBattleContext, TabUploadJob, TabUploadKind, run_sync_loop, should_attempt_flags_refresh,
@@ -56,11 +55,11 @@ use overlay_net::updater::{
     fetch_signed_manifest, github_releases_page_url, is_install_dir_writable,
     parse_ed25519_pubkey_hex, parse_semver, resolve_replaceable_binary_path,
 };
+use overlay_net::wt_identity::{probe_local_wt_identity_once, run_wt_identity_watcher};
 use overlay_net::wt8111_poller::{
     Wt8111Event, probe_once, run_wt8111_poller, trigger_local_replay_jump,
 };
-use tokio::sync::{Mutex, mpsc, watch};
-use tokio::task::AbortHandle;
+use tokio::sync::{Mutex, Notify, mpsc, watch};
 
 use crate::audio::AudioAlertPlayer;
 use crate::instance::InstanceKind;
@@ -80,8 +79,6 @@ struct CliOptions {
     duration_secs: Option<u64>,
     probe_8111: bool,
     test_capture: bool,
-    login_discord: bool,
-    login_code: bool,
     cleanup_old: bool,
     show_help: bool,
     show_version: bool,
@@ -107,8 +104,6 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliOptions, Strin
             "--after-update" => opts.after_update = true,
             "--probe-8111" => opts.probe_8111 = true,
             "--test-capture" => opts.test_capture = true,
-            "--login-discord" => opts.login_discord = true,
-            "--login-code" => opts.login_code = true,
             "--cleanup-old" => opts.cleanup_old = true,
             "-h" | "--help" => opts.show_help = true,
             "-V" | "--version" => opts.show_version = true,
@@ -186,8 +181,6 @@ OPTIONS:
     --duration <SECS>    Exit cleanly after <SECS> seconds (useful for smoke tests)
     --probe-8111         Probe http://127.0.0.1:{{8111,9222,10333}} once and print live telemetry
     --test-capture       Capture War Thunder window once as lossless PNG and verify scoreboard detection
-    --login-discord      Authenticate via browser Discord OAuth2 (Method A) and save token
-    --login-code         Authenticate via /overlay link <code> (Method B) and save token
     --cleanup-old        Remove leftover .old binary after an in-app self-update
     -V, --version        Print version
     -h, --help           Print help"
@@ -200,8 +193,6 @@ fn attach_parent_console_if_cli(opts: &CliOptions) {
         || opts.show_version
         || opts.probe_8111
         || opts.test_capture
-        || opts.login_discord
-        || opts.login_code
         || matches!(opts.backend_override, Some(OverlayBackend::NoOverlay));
     if wants_console {
         use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
@@ -336,6 +327,28 @@ async fn run_probe_8111(local_api_url: &str) -> ExitCode {
             for msg in snap.hud_messages.iter().rev().take(5).rev() {
                 println!("    [{}] {}", msg.id, msg.msg);
             }
+            let hints = platform::collect_local_wt_path_hints();
+            match probe_local_wt_identity_once(
+                snap.active_url.as_deref(),
+                local_api_url,
+                snap.in_battle,
+                &hints,
+            )
+            .await
+            {
+                Some(id) => {
+                    println!(
+                        "  identity  : {} [verified_live={}, not_logged_in={}, source={}, streamer_mode={:?}, candidates={}]",
+                        id.display_label(),
+                        id.verified_live,
+                        id.not_logged_in,
+                        id.source.label(),
+                        id.streamer_mode,
+                        id.candidate_count
+                    );
+                }
+                None => println!("  identity  : not detected locally"),
+            }
             ExitCode::SUCCESS
         }
         Err(err) => {
@@ -366,91 +379,14 @@ async fn run_test_capture(backend: OverlayBackend, config: &ClientConfig) -> Exi
     }
 }
 
-async fn run_cli_login_discord(config: &mut ClientConfig, config_path: &Path) -> ExitCode {
-    let server_url = config
-        .server_url()
-        .map_or_else(|| DEFAULT_SERVER_URL.to_owned(), str::to_owned);
-    if config.server.url.trim().is_empty() {
-        config.server.url.clone_from(&server_url);
-    }
-    println!("Opening browser for Discord OAuth2 login at {server_url}...");
-    match login_via_discord_oauth(&server_url, &device_hostname(), Duration::from_secs(180)).await {
-        Ok(resp) => {
-            config.server.session_token = resp.token;
-            if let Err(err) = config.save(config_path) {
-                eprintln!(
-                    "Authenticated, but failed to save {}: {err}",
-                    config_path.display()
-                );
-                return ExitCode::FAILURE;
-            }
-            println!(
-                "Discord OAuth2 login succeeded (session_id={}). Saved to {}.",
-                resp.session_id,
-                config_path.display()
-            );
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!("Discord OAuth2 login failed: {err}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-async fn run_cli_login_code(config: &mut ClientConfig, config_path: &Path) -> ExitCode {
-    let server_url = config
-        .server_url()
-        .map_or_else(|| DEFAULT_SERVER_URL.to_owned(), str::to_owned);
-    if config.server.url.trim().is_empty() {
-        config.server.url.clone_from(&server_url);
-    }
-    let link = match start_discord_link_code(&server_url, &device_hostname()).await {
-        Ok(link) => link,
-        Err(err) => {
-            eprintln!("Failed to request link code: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    println!("Run this command in your squadron Discord server:");
-    println!("    /overlay link {}", link.code);
-    println!("Waiting for confirmation...");
-    match poll_discord_link_code(
-        &server_url,
-        &link.link_id,
-        &link.poll_secret,
-        Duration::from_secs(300),
-    )
-    .await
-    {
-        Ok(token) => {
-            config.server.session_token = token;
-            if let Err(err) = config.save(config_path) {
-                eprintln!(
-                    "Linked, but failed to save {}: {err}",
-                    config_path.display()
-                );
-                return ExitCode::FAILURE;
-            }
-            println!(
-                "Discord link succeeded. Saved to {}.",
-                config_path.display()
-            );
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!("Link code confirmation failed: {err}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
 struct ActiveSession {
     server_url: String,
     client: OverlayApiClient,
     shutdown_tx: watch::Sender<bool>,
     wt_forward_tx: mpsc::Sender<Wt8111Event>,
     upload_tx: mpsc::Sender<TabUploadJob>,
+    bound_wt_user_id: Option<String>,
+    is_open_session: bool,
 }
 
 fn spawn_session_tasks(
@@ -459,10 +395,12 @@ fn spawn_session_tasks(
     on_repaint: Arc<dyn Fn() + Send + Sync>,
     on_audio: Arc<dyn Fn(SseAudioCue) + Send + Sync>,
     initial_battle: InitialBattleContext,
+    bound_wt_user_id: Option<String>,
 ) -> Option<ActiveSession> {
     let cfg = config_store.load();
     let server_url = normalize_server_url(cfg.server_url()?).ok()?;
     let token = cfg.session_token()?.to_owned();
+    let is_open_session = token.starts_with("wto_open_");
     let client = OverlayApiClient::new(&server_url, Some(token)).ok()?;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -493,7 +431,57 @@ fn spawn_session_tasks(
         shutdown_tx,
         wt_forward_tx,
         upload_tx,
+        bound_wt_user_id,
+        is_open_session,
     })
+}
+
+async fn establish_open_session(
+    config_store: &Arc<ConfigStore>,
+    config_path: &Path,
+    store: &Arc<StateStore>,
+    session_slot: &Arc<Mutex<Option<ActiveSession>>>,
+    battle_ctx: &Arc<Mutex<InitialBattleContext>>,
+    on_repaint: &Arc<dyn Fn() + Send + Sync>,
+    on_audio: &Arc<dyn Fn(SseAudioCue) + Send + Sync>,
+) -> Result<(), String> {
+    let cfg = config_store.load();
+    let raw_url = cfg.server_url().unwrap_or(DEFAULT_SERVER_URL);
+    let server_url = normalize_server_url(raw_url)?;
+    let snap = store.load();
+    let local_id = snap
+        .local_wt_identity
+        .as_ref()
+        .filter(|id| !id.not_logged_in);
+    let req = OpenAuthRequest {
+        wt_user_id: local_id.map(|id| id.wt_user_id.clone()),
+        wt_nick: local_id.and_then(|id| id.nick.clone()),
+        verified_live: local_id.map(|id| id.verified_live),
+        device_name: device_hostname(),
+    };
+    let bound_uid = req.wt_user_id.clone();
+    let anon_client = OverlayApiClient::new(&server_url, None)?;
+    let resp = anon_client.open_session(&req).await?;
+    let saved = config_store.update(|c| {
+        c.server.url.clone_from(&server_url);
+        c.server.session_token = resp.token;
+    });
+    let _ = saved.save(config_path);
+
+    let seed = battle_ctx.lock().await.clone();
+    let mut guard = session_slot.lock().await;
+    if let Some(prev) = guard.take() {
+        let _ = prev.shutdown_tx.send(true);
+    }
+    *guard = spawn_session_tasks(
+        config_store.clone(),
+        store.clone(),
+        on_repaint.clone(),
+        on_audio.clone(),
+        seed,
+        bound_uid,
+    );
+    Ok(())
 }
 
 struct CaptureGuard {
@@ -626,7 +614,7 @@ async fn attempt_capture_and_queue(
             } else {
                 store.update(|s| {
                     s.status_banner = Some(format!(
-                        "Scoreboard verified ({}x{} PNG), sign in to upload.",
+                        "Scoreboard verified ({}x{} PNG), waiting for server connection...",
                         frame.width, frame.height
                     ));
                 });
@@ -907,11 +895,126 @@ async fn run_coordinator(
             on_repaint.clone(),
             on_audio.clone(),
             InitialBattleContext::default(),
+            None,
         )));
     let capture_in_flight = Arc::new(AtomicBool::new(false));
     let last_flags_refresh_ms = Arc::new(AtomicU64::new(0));
     let update_in_flight = Arc::new(AtomicBool::new(false));
-    let mut auth_abort: Option<AbortHandle> = None;
+    let reconnect_notify = Arc::new(Notify::new());
+
+    // Automatic registration-free session manager:
+    // - Obtains an open-access session via `POST /api/overlay/v1/auth/open` with the locally
+    //   detected War Thunder identity (`Saves/` + `8111/replay/start` oracle);
+    // - Automatically re-acquires a fresh session after server restarts / token expiry (`Revoked`);
+    // - Seamlessly upgrades the open session whenever War Thunder launches or switches accounts.
+    {
+        let ac_cfg = config_store.clone();
+        let ac_path = config_path.clone();
+        let ac_store = store.clone();
+        let ac_slot = session_slot.clone();
+        let ac_battle = battle_ctx.clone();
+        let ac_repaint = on_repaint.clone();
+        let ac_audio = on_audio.clone();
+        let ac_notify = reconnect_notify.clone();
+        let mut ac_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            // Brief head start so initial local Saves/ scan populates `local_wt_identity` first.
+            tokio::select! {
+                _ = ac_shutdown.changed() => return,
+                () = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+
+            let mut fail_streak: u8 = 0;
+            let mut last_attempt: Option<Instant> = None;
+            let mut tick = tokio::time::interval(Duration::from_secs(2));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            loop {
+                let manual_trigger = tokio::select! {
+                    _ = ac_shutdown.changed() => return,
+                    () = ac_notify.notified() => true,
+                    _ = tick.tick() => false,
+                };
+                if manual_trigger {
+                    fail_streak = 0;
+                    last_attempt = None;
+                }
+
+                let snap = ac_store.load();
+                let current_uid = snap
+                    .local_wt_identity
+                    .as_ref()
+                    .filter(|id| !id.not_logged_in)
+                    .map(|id| id.wt_user_id.clone());
+
+                let (has_session, needs_uid_upgrade) = {
+                    let guard = ac_slot.lock().await;
+                    match guard.as_ref() {
+                        None => (false, false),
+                        Some(active) => {
+                            let upgrade = active.is_open_session
+                                && current_uid.is_some()
+                                && active.bound_wt_user_id != current_uid;
+                            (true, upgrade)
+                        }
+                    }
+                };
+                let is_revoked = matches!(snap.connection, ConnectionState::Revoked { .. });
+                let needs_connect = !has_session || is_revoked || needs_uid_upgrade;
+                if !needs_connect {
+                    fail_streak = 0;
+                    continue;
+                }
+
+                let backoff = match fail_streak {
+                    0 => Duration::ZERO,
+                    1 => Duration::from_secs(2),
+                    2 => Duration::from_secs(5),
+                    3 => Duration::from_secs(15),
+                    _ => Duration::from_secs(30),
+                };
+                if !manual_trigger && last_attempt.is_some_and(|t| t.elapsed() < backoff) {
+                    continue;
+                }
+                last_attempt = Some(Instant::now());
+
+                if is_revoked {
+                    ac_cfg.update(|c| c.server.session_token.clear());
+                }
+
+                match establish_open_session(
+                    &ac_cfg,
+                    &ac_path,
+                    &ac_store,
+                    &ac_slot,
+                    &ac_battle,
+                    &ac_repaint,
+                    &ac_audio,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        fail_streak = 0;
+                        if manual_trigger {
+                            ac_store.update(|s| {
+                                s.status_banner = Some("Connected to overlay server.".to_owned());
+                            });
+                        }
+                        ac_repaint();
+                    }
+                    Err(err) => {
+                        fail_streak = fail_streak.saturating_add(1);
+                        if manual_trigger {
+                            ac_store.update(|s| {
+                                s.status_banner = Some(format!("Connection failed: {err}"));
+                            });
+                            ac_repaint();
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     // Background War Thunder font sync: fetches the full WT 2.55–2.63 UI font stack
     // (`symbols_skyquake`, `PT Sans`, `Fira Sans Condensed`, `JetBrains Mono NL`) from wtbot
@@ -1072,9 +1175,6 @@ async fn run_coordinator(
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
-                if let Some(handle) = auth_abort.take() {
-                    handle.abort();
-                }
                 if let Some(active) = session_slot.lock().await.take() {
                     let _ = active.shutdown_tx.send(true);
                 }
@@ -1169,243 +1269,17 @@ async fn run_coordinator(
             }
             Some(action) = action_rx.recv() => {
                 match action {
-                    UiAction::StartDiscordOAuth { server_url } => {
-                        let url = match normalize_server_url(&server_url) {
-                            Ok(u) => u,
-                            Err(err) => {
-                                store.update(|s| s.status_banner = Some(err));
-                                on_repaint();
-                                continue;
-                            }
-                        };
-                        if let Some(prev) = auth_abort.take() {
-                            prev.abort();
-                        }
-                        config_store.update(|c| c.server.url.clone_from(&url));
-                        store.update(|s| {
-                            s.auth_in_progress = true;
-                            s.active_link_code = None;
-                            s.status_banner = Some("Browser opened for Discord OAuth2...".to_owned());
-                        });
-                        on_repaint();
-
-                        let task_cfg = config_store.clone();
-                        let task_path = config_path.clone();
-                        let task_store = store.clone();
-                        let task_repaint = on_repaint.clone();
-                        let task_audio = on_audio.clone();
-                        let task_slot = session_slot.clone();
-                        let task_battle = battle_ctx.clone();
-                        let join = tokio::spawn(async move {
-                            match login_via_discord_oauth(&url, &device_hostname(), Duration::from_secs(180)).await {
-                                Ok(resp) => {
-                                    let saved_cfg = task_cfg.update(|c| {
-                                        c.server.url = url;
-                                        c.server.session_token = resp.token;
-                                    });
-                                    let save_warn = saved_cfg.save(&task_path).err();
-                                    let seed = task_battle.lock().await.clone();
-                                    let mut guard = task_slot.lock().await;
-                                    if let Some(prev) = guard.take() {
-                                        let _ = prev.shutdown_tx.send(true);
-                                    }
-                                    *guard = spawn_session_tasks(
-                                        task_cfg,
-                                        task_store.clone(),
-                                        task_repaint.clone(),
-                                        task_audio,
-                                        seed,
-                                    );
-                                    task_store.update(|s| {
-                                        s.auth_in_progress = false;
-                                        s.active_link_code = None;
-                                        s.status_banner = Some(match save_warn {
-                                            Some(err) => format!("Signed in, but config save failed: {err}"),
-                                            None => "Signed in via Discord OAuth2!".to_owned(),
-                                        });
-                                    });
-                                }
-                                Err(err) => {
-                                    task_store.update(|s| {
-                                        s.auth_in_progress = false;
-                                        s.status_banner = Some(format!("Discord OAuth2 failed: {err}"));
-                                    });
-                                }
-                            }
-                            task_repaint();
-                        });
-                        auth_abort = Some(join.abort_handle());
-                    }
-                    UiAction::StartLinkCode { server_url } => {
-                        let url = match normalize_server_url(&server_url) {
-                            Ok(u) => u,
-                            Err(err) => {
-                                store.update(|s| s.status_banner = Some(err));
-                                on_repaint();
-                                continue;
-                            }
-                        };
-                        if let Some(prev) = auth_abort.take() {
-                            prev.abort();
-                        }
-                        config_store.update(|c| c.server.url.clone_from(&url));
-                        store.update(|s| {
-                            s.auth_in_progress = true;
-                            s.active_link_code = None;
-                            s.status_banner = Some("Requesting Discord link code...".to_owned());
-                        });
-                        on_repaint();
-
-                        let task_cfg = config_store.clone();
-                        let task_path = config_path.clone();
-                        let task_store = store.clone();
-                        let task_repaint = on_repaint.clone();
-                        let task_audio = on_audio.clone();
-                        let task_slot = session_slot.clone();
-                        let task_battle = battle_ctx.clone();
-                        let join = tokio::spawn(async move {
-                            let link = match start_discord_link_code(&url, &device_hostname()).await {
-                                Ok(link) => link,
-                                Err(err) => {
-                                    task_store.update(|s| {
-                                        s.auth_in_progress = false;
-                                        s.status_banner = Some(format!("Link code error: {err}"));
-                                    });
-                                    task_repaint();
-                                    return;
-                                }
-                            };
-                            task_store.update(|s| {
-                                s.active_link_code = Some(link.code.clone());
-                                s.status_banner = Some("Waiting for /overlay link in Discord...".to_owned());
-                            });
-                            task_repaint();
-
-                            match poll_discord_link_code(
-                                &url,
-                                &link.link_id,
-                                &link.poll_secret,
-                                Duration::from_secs(300),
-                            )
-                            .await
-                            {
-                                Ok(token) => {
-                                    let saved_cfg = task_cfg.update(|c| {
-                                        c.server.url = url;
-                                        c.server.session_token = token;
-                                    });
-                                    let save_warn = saved_cfg.save(&task_path).err();
-                                    let seed = task_battle.lock().await.clone();
-                                    let mut guard = task_slot.lock().await;
-                                    if let Some(prev) = guard.take() {
-                                        let _ = prev.shutdown_tx.send(true);
-                                    }
-                                    *guard = spawn_session_tasks(
-                                        task_cfg,
-                                        task_store.clone(),
-                                        task_repaint.clone(),
-                                        task_audio,
-                                        seed,
-                                    );
-                                    task_store.update(|s| {
-                                        s.auth_in_progress = false;
-                                        s.active_link_code = None;
-                                        s.status_banner = Some(match save_warn {
-                                            Some(err) => format!("Linked, but config save failed: {err}"),
-                                            None => "Linked via /overlay link!".to_owned(),
-                                        });
-                                    });
-                                }
-                                Err(err) => {
-                                    task_store.update(|s| {
-                                        s.auth_in_progress = false;
-                                        s.active_link_code = None;
-                                        s.status_banner = Some(format!("Link code failed: {err}"));
-                                    });
-                                }
-                            }
-                            task_repaint();
-                        });
-                        auth_abort = Some(join.abort_handle());
-                    }
-                    UiAction::CancelAuth => {
-                        if let Some(prev) = auth_abort.take() {
-                            prev.abort();
-                        }
-                        store.update(|s| {
-                            s.auth_in_progress = false;
-                            s.active_link_code = None;
-                            s.status_banner = Some("Login cancelled.".to_owned());
-                        });
-                        on_repaint();
-                    }
-                    UiAction::Logout => {
-                        if let Some(prev) = auth_abort.take() {
-                            prev.abort();
-                        }
-                        let active = session_slot.lock().await.take();
-                        if let Some(prev) = active {
+                    UiAction::ReconnectServer => {
+                        if let Some(prev) = session_slot.lock().await.take() {
                             let _ = prev.shutdown_tx.send(true);
-                            let client = prev.client;
-                            tokio::spawn(async move {
-                                let _ = client.logout().await;
-                            });
                         }
-                        let saved_cfg = config_store.update(|c| c.server.session_token.clear());
-                        let save_warn = saved_cfg.save(&config_path).err();
+                        config_store.update(|c| c.server.session_token.clear());
                         store.update(|s| {
-                            s.auth_in_progress = false;
-                            s.connection = ConnectionState::Disconnected;
-                            s.member = None;
-                            s.match_fingerprint = None;
-                            s.scout_state = ScoutState::Needed;
-                            s.scout_submitted_by = None;
-                            s.wants_flags_refresh = false;
-                            s.wants_flags_refresh_reason = None;
-                            s.scout_view = None;
-                            s.allies.clear();
-                            s.battle_state = None;
-                            s.tactical_advice = None;
-                            s.last_commander_ping = None;
-                            s.hangar_checklist = None;
-                            s.setup_hints = None;
-                            s.active_link_code = None;
-                            s.active_wt_verify_code = None;
-                            s.status_banner = Some(match save_warn {
-                                Some(err) => format!("Logged out, but config save failed: {err}"),
-                                None => "Logged out.".to_owned(),
-                            });
+                            s.connection = ConnectionState::Connecting;
+                            s.status_banner = Some("Connecting to server...".to_owned());
                         });
                         on_repaint();
-                    }
-                    UiAction::StartWtVerify => {
-                        let client = {
-                            let guard = session_slot.lock().await;
-                            guard.as_ref().map(|s| s.client.clone())
-                        };
-                        if let Some(client) = client {
-                            let task_store = store.clone();
-                            let task_repaint = on_repaint.clone();
-                            tokio::spawn(async move {
-                                match client.start_wt_link().await {
-                                    Ok(resp) => {
-                                        task_store.update(|s| {
-                                            s.active_wt_verify_code = Some(resp.code);
-                                            s.status_banner = Some(resp.target_hint);
-                                        });
-                                    }
-                                    Err(err) => {
-                                        task_store.update(|s| {
-                                            s.status_banner = Some(format!("WT verify error: {err}"));
-                                        });
-                                    }
-                                }
-                                task_repaint();
-                            });
-                        } else {
-                            store.update(|s| s.status_banner = Some("Sign in first.".to_owned()));
-                            on_repaint();
-                        }
+                        reconnect_notify.notify_one();
                     }
                     UiAction::ManualTabCapture { force_refresh } => {
                         tokio::spawn(attempt_capture_and_queue(
@@ -1453,18 +1327,15 @@ async fn run_coordinator(
                                 task_repaint();
                             });
                         } else {
-                            store.update(|s| s.status_banner = Some("Sign in first.".to_owned()));
+                            store.update(|s| {
+                                s.status_banner = Some("Not connected to server yet.".to_owned());
+                            });
                             on_repaint();
                         }
                     }
                     UiAction::JumpReplay { session_id, timestamp_sec } => {
                         let api_url = config_store.load().war_thunder.local_api_url.clone();
-                        let wt_uid = store
-                            .load()
-                            .member
-                            .as_ref()
-                            .and_then(|m| m.wt_account.as_ref())
-                            .map(|a| a.wt_user_id.clone());
+                        let wt_uid = store.load().active_game_wt_user_id().map(str::to_owned);
                         let task_store = store.clone();
                         let task_repaint = on_repaint.clone();
                         tokio::spawn(async move {
@@ -1725,27 +1596,19 @@ async fn run_coordinator(
                                 let desired_url = current_cfg
                                     .server_url()
                                     .and_then(|u| normalize_server_url(u).ok());
-                                let has_token = current_cfg.session_token().is_some();
                                 let mut guard = session_slot.lock().await;
-                                let needs_restart = match (guard.as_ref(), desired_url.as_deref(), has_token) {
-                                    (Some(active), Some(url), true) => active.server_url != url,
-                                    (None, Some(_), true)
-                                    | (Some(_), None, _)
-                                    | (Some(_), _, false) => true,
-                                    _ => false,
+                                let needs_restart = match (guard.as_ref(), desired_url.as_deref()) {
+                                    (Some(active), Some(url)) => active.server_url != url,
+                                    (None, Some(_)) | (Some(_), None) => true,
+                                    (None, None) => false,
                                 };
                                 if needs_restart {
                                     if let Some(prev) = guard.take() {
                                         let _ = prev.shutdown_tx.send(true);
                                     }
-                                    let seed = battle_ctx.lock().await.clone();
-                                    *guard = spawn_session_tasks(
-                                        config_store.clone(),
-                                        store.clone(),
-                                        on_repaint.clone(),
-                                        on_audio.clone(),
-                                        seed,
-                                    );
+                                    drop(guard);
+                                    config_store.update(|c| c.server.session_token.clear());
+                                    reconnect_notify.notify_one();
                                 }
                                 store.update(|s| {
                                     s.status_banner = Some(format!("Saved {}", config_path.display()));
@@ -1854,7 +1717,6 @@ fn main() -> ExitCode {
 
     let custom_config_path = opts.config_path.clone();
     let config_path = opts.config_path.unwrap_or_else(default_config_path);
-    let first_run = !config_path.exists();
     let mut config = match ClientConfig::load_or_default(&config_path) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -1945,12 +1807,6 @@ fn main() -> ExitCode {
     if opts.test_capture {
         return rt.block_on(run_test_capture(resolved_backend, &config));
     }
-    if opts.login_discord {
-        return rt.block_on(run_cli_login_discord(&mut config, &config_path));
-    }
-    if opts.login_code {
-        return rt.block_on(run_cli_login_code(&mut config, &config_path));
-    }
 
     if opts.duration_secs.is_none() && !matches!(resolved_backend, OverlayBackend::NoOverlay) {
         if opts.after_update {
@@ -1990,12 +1846,7 @@ fn main() -> ExitCode {
 
     let config_store = Arc::new(ConfigStore::new(config));
 
-    let auto_open_edit = opts.start_edit_mode
-        || (first_run
-            && opts.duration_secs.is_none()
-            && !opts.managed_by_watcher
-            && !matches!(resolved_backend, OverlayBackend::NoOverlay)
-            && config_store.load().session_token().is_none());
+    let auto_open_edit = opts.start_edit_mode;
 
     let wt_fonts_loaded = if let Some(cached_fonts) = wt_fonts::load_cached_fonts(&config_path) {
         wt_fonts::publish_fonts(cached_fonts);
@@ -2066,6 +1917,14 @@ fn main() -> ExitCode {
         config_store.clone(),
         store.clone(),
         wt_tx,
+        on_repaint.clone(),
+        shutdown_rx.clone(),
+    ));
+
+    rt.spawn(run_wt_identity_watcher(
+        store.clone(),
+        config_store.load().war_thunder.local_api_url.clone(),
+        platform::collect_local_wt_path_hints(),
         on_repaint.clone(),
         shutdown_rx.clone(),
     ));

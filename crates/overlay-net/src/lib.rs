@@ -11,3 +11,4 @@ pub mod sse;
 pub mod sync;
 pub mod updater;
 pub mod wt8111_poller;
+pub mod wt_identity;

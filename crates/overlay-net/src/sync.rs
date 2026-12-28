@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use overlay_core::config::ConfigStore;
 use overlay_core::permissions::{Capability, Permissions};
 use overlay_core::protocol::{
-    HeartbeatCaptureZone, HeartbeatPayload, HeartbeatSelfStatus, HudMsgBatch, ScoutState,
-    ScoutUploadMeta,
+    HeartbeatCaptureZone, HeartbeatPayload, HeartbeatRecentSquad, HeartbeatRecentSquadMember,
+    HeartbeatSelfStatus, HeartbeatSquadmateDot, HudMsgBatch, ScoutState, ScoutUploadMeta,
 };
 use overlay_core::state::{AppSnapshot, StateStore};
 use overlay_core::wt8111::{
@@ -180,6 +180,11 @@ pub fn build_heartbeat_self_status(t: &LocalVehicleTelemetry) -> HeartbeatSelfSt
                 .collect(),
         )
     };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let repair_time_sec = t
+        .repair_time_sec
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| (v.ceil() as u16).min(600));
     HeartbeatSelfStatus {
         alive: t.is_alive(),
         vehicle_type: truncate_chars(t.resolved_vehicle_kind(), 32),
@@ -192,10 +197,15 @@ pub fn build_heartbeat_self_status(t: &LocalVehicleTelemetry) -> HeartbeatSelfSt
             .primary_speed_kmh()
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(-200.0, 5_000.0)),
+        ground_speed_kmh: t
+            .ground_speed_kmh
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-200.0, 500.0)),
         fuel_pct: t.fuel_pct().map(|p| p.min(100)),
         in_spawn_screen: Some(t.in_spawn_screen),
         burns: Some(t.burns),
         is_repairing: Some(t.is_repairing),
+        repair_time_sec,
         damaged_modules,
         crew_current: t.crew_current.map(|v| v.min(20)),
         crew_total: t.crew_total.map(|v| v.min(20)),
@@ -268,6 +278,61 @@ async fn dispatch_heartbeat(
     } else {
         None
     };
+    let (detected_wt_user_id, detected_wt_verified_live, recent_squad) = snap
+        .local_wt_identity
+        .as_ref()
+        .filter(|id| !id.not_logged_in)
+        .map_or((None, None, None), |id| {
+            let recent = id.recent_premade_squad.as_ref().and_then(|sq| {
+                let members: Vec<HeartbeatRecentSquadMember> = sq
+                    .members
+                    .iter()
+                    .take(12)
+                    .map(|m| HeartbeatRecentSquadMember {
+                        wt_user_id: m.wt_user_id.clone(),
+                        nick: m.nick.as_deref().map(|n| truncate_chars(n, 64)),
+                    })
+                    .collect();
+                (members.len() >= 2).then(|| HeartbeatRecentSquad {
+                    squad_key: truncate_chars(&sq.squad_key, 128),
+                    battle_ended_at_ms: sq.battle_ended_at_ms,
+                    members,
+                })
+            });
+            (Some(id.wt_user_id.clone()), Some(id.verified_live), recent)
+        });
+    let squadmate_dots = if snap.in_battle && !snap.squadmate_dots.is_empty() {
+        let dots: Vec<HeartbeatSquadmateDot> = snap
+            .squadmate_dots
+            .iter()
+            .take(11)
+            .filter(|d| {
+                d.x.is_finite()
+                    && d.y.is_finite()
+                    && (0.0..=1.0).contains(&d.x)
+                    && (0.0..=1.0).contains(&d.y)
+            })
+            .map(|d| HeartbeatSquadmateDot {
+                x: d.x,
+                y: d.y,
+                kind: truncate_chars(&d.kind, 32),
+            })
+            .collect();
+        (!dots.is_empty()).then_some(dots)
+    } else {
+        None
+    };
+    let squad_chat_senders = if snap.in_battle && !snap.squad_chat_senders.is_empty() {
+        Some(
+            snap.squad_chat_senders
+                .iter()
+                .take(8)
+                .map(|s| truncate_chars(s, 64))
+                .collect(),
+        )
+    } else {
+        None
+    };
     let payload = HeartbeatPayload {
         in_battle: snap.in_battle,
         map_generation: if snap.in_battle {
@@ -295,6 +360,11 @@ async fn dispatch_heartbeat(
         local_map: map_to_send,
         capture_zones,
         self_status,
+        detected_wt_user_id,
+        detected_wt_verified_live,
+        squadmate_dots,
+        squad_chat_senders,
+        recent_squad,
     };
     if let Ok(resp) = client.send_heartbeat(&payload).await {
         if let Some(generation) = sent_map_gen
@@ -311,16 +381,36 @@ async fn dispatch_heartbeat(
         } else {
             snap.match_fingerprint.clone()
         };
+        let detected_enriched = resp.detected_wt_account.as_ref().is_some_and(|acct| {
+            snap.local_wt_identity.as_ref().is_some_and(|cur| {
+                cur.wt_user_id == acct.wt_user_id
+                    && (cur.nick.as_deref() != Some(acct.nick.as_str())
+                        || (acct.clan_tag.is_some() && cur.clan_tag != acct.clan_tag)
+                        || cur.in_roster != Some(acct.in_roster))
+            })
+        });
         let changed = snap.match_fingerprint != next_fp
             || snap.wants_flags_refresh != resp.wants_flags_refresh
-            || snap.scout_state != resp.scout_state;
+            || snap.scout_state != resp.scout_state
+            || detected_enriched;
         if changed {
+            let detected_acct = resp.detected_wt_account;
             store.update(|s| {
                 s.match_fingerprint = next_fp;
                 s.wants_flags_refresh = resp.wants_flags_refresh;
                 s.scout_state = resp.scout_state;
                 if matches!(resp.scout_state, ScoutState::Needed) {
                     s.scout_view = None;
+                }
+                if let Some(acct) = detected_acct
+                    && let Some(cur) = s.local_wt_identity.as_mut()
+                    && cur.wt_user_id == acct.wt_user_id
+                {
+                    cur.nick = Some(acct.nick);
+                    if acct.clan_tag.is_some() {
+                        cur.clan_tag = acct.clan_tag;
+                    }
+                    cur.in_roster = Some(acct.in_roster);
                 }
             });
             on_repaint();
@@ -528,7 +618,10 @@ pub async fn run_sync_loop(
                     hangar_hb_counter = 0;
                 } else {
                     hangar_hb_counter = hangar_hb_counter.wrapping_add(1);
-                    if !hangar_hb_counter.is_multiple_of(15) {
+                    // Wait 1 s after startup so the 8111 poller and local WT identity scan finish
+                    // before sending the initial hangar heartbeat (avoids a false hangar ping when
+                    // launched mid-battle), then refresh hangar presence every 5 s for instant squad sync.
+                    if hangar_hb_counter != 2 && !hangar_hb_counter.is_multiple_of(5) {
                         continue;
                     }
                 }

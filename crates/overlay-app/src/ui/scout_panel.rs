@@ -415,7 +415,7 @@ pub(crate) fn render_scout_panel_contents(
                 .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     let status_text = if snap.member.is_none() {
-                        "Sign in via Alt+O Options to connect squadron scouting".to_owned()
+                        "Connecting to squadron scouting server...".to_owned()
                     } else {
                         match snap.scout_state {
                             ScoutState::Needed => {
