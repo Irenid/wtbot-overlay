@@ -38,9 +38,11 @@ use overlay_core::config::{
 };
 #[cfg(unix)]
 use overlay_core::permissions::Capability;
+#[cfg(unix)]
+use overlay_core::protocol::ScoutState;
 use overlay_core::protocol::{
     CommanderActionRequest, ConfirmLoadoutEntry, ConfirmLoadoutVehicle,
-    ConfirmSetupLoadoutsRequest, RecordSetupHoldRequest, ScoutState,
+    ConfirmSetupLoadoutsRequest, RecordSetupHoldRequest,
 };
 use overlay_core::state::{AppSnapshot, ConnectionState, StateStore};
 use overlay_net::client::{OpenAuthRequest, OverlayApiClient};
