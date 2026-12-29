@@ -204,6 +204,7 @@ fn render_live_battle_squad_rows(
                         wt_hud_label(ui, sec, font_accent(11.0), COLOR_LABEL);
                     }
                     if ally.lws {
+                        paint_status_icon(ui, WtStatusIcon::LwsAlert, COLOR_DANGER, 10.5);
                         wt_hud_label(ui, cmn.lws, font_accent(11.0), COLOR_DANGER);
                     }
                     if ally.burns {
@@ -540,6 +541,7 @@ pub(crate) fn render_squad_panel_contents(
                             }
                             if ally.lws {
                                 wt_micro_tag(ui, cmn.lws, COLOR_DANGER);
+                                paint_status_icon(ui, WtStatusIcon::LwsAlert, COLOR_DANGER, 11.0);
                             }
                         });
                     });

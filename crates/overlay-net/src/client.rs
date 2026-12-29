@@ -11,7 +11,7 @@ use overlay_core::i18n::UiLanguage;
 use overlay_core::protocol::{
     CommanderActionRequest, ConfirmSetupLoadoutsRequest, DetectedWtAccountWire, HeartbeatPayload,
     HudMsgBatch, MAX_SCOUT_IMAGE_BYTES, MeResponse, OverlayCommanderPingView, OverlayFontsManifest,
-    OverlayScoutView, RecordSetupHoldRequest, ScoutState, ScoutUploadMeta,
+    OverlayIconsManifest, OverlayScoutView, RecordSetupHoldRequest, ScoutState, ScoutUploadMeta,
 };
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -143,6 +143,14 @@ impl ApiEndpoints {
 
     pub fn font_file(&self, id: &str) -> String {
         format!("{}/api/overlay/v1/fonts/{id}", self.base)
+    }
+
+    pub fn icons_manifest(&self) -> String {
+        format!("{}/api/overlay/v1/icons/manifest", self.base)
+    }
+
+    pub fn icons_atlas(&self) -> String {
+        format!("{}/api/overlay/v1/icons/atlas", self.base)
     }
 }
 
@@ -659,6 +667,47 @@ impl OverlayApiClient {
             if actual != expected {
                 return Err(format!(
                     "font {id} SHA-256 mismatch (expected {expected}, got {actual})"
+                ));
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// Fetches the versioned War Thunder icon atlas manifest from `GET /api/overlay/v1/icons/manifest`.
+    pub async fn fetch_icons_manifest(&self) -> Result<OverlayIconsManifest, String> {
+        let resp = self
+            .http
+            .get(self.endpoints.icons_manifest())
+            .send()
+            .await
+            .map_err(|err| format!("GET /icons/manifest failed: {err}"))?;
+        decode_json(resp, "GET /icons/manifest").await
+    }
+
+    /// Downloads the packed War Thunder icon sprite atlas PNG from `GET /api/overlay/v1/icons/atlas`
+    /// and verifies its SHA-256 digest.
+    pub async fn download_icons_atlas(&self, expected_sha256: &str) -> Result<Vec<u8>, String> {
+        const MAX_ATLAS_BYTES: usize = 4 * 1024 * 1024;
+        let resp = self
+            .http
+            .get(self.endpoints.icons_atlas())
+            .send()
+            .await
+            .map_err(|err| format!("GET /icons/atlas failed: {err}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("GET /icons/atlas returned HTTP {status}"));
+        }
+        let bytes = read_bounded_response_bytes(resp, MAX_ATLAS_BYTES, "GET /icons/atlas").await?;
+        if bytes.is_empty() {
+            return Err("GET /icons/atlas returned empty body".to_owned());
+        }
+        let expected = expected_sha256.trim().to_ascii_lowercase();
+        if !expected.is_empty() {
+            let actual = sha256_hex(&bytes);
+            if actual != expected {
+                return Err(format!(
+                    "icons atlas SHA-256 mismatch (expected {expected}, got {actual})"
                 ));
             }
         }

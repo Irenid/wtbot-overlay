@@ -10,6 +10,11 @@ use egui::epaint::{Mesh, Vertex};
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Stroke, Vec2};
 use overlay_core::protocol::{VehicleClass, ZoneOwner};
 
+use crate::wt_icons::{
+    WtAtlasIcon, WtFontGlyph, has_icon_asset, paint_wt_atlas_icon_at, paint_wt_glyph_at,
+    paint_wt_icon_at, wt_symbols_available,
+};
+
 use super::theme::{
     BG_BADGE_SUBTLE, BG_CHIP_ACTIVE, BG_DANGER_HOVER_SOFT, BG_HEADER_BOT, BG_HEADER_TOP,
     BG_NAV_ACTIVE, BG_NAV_HOVER, BG_ROW_HOVER, BG_SEGMENT_ACTIVE, BG_SETTINGS_CARD, BG_WELL,
@@ -39,6 +44,7 @@ pub(crate) enum WtButtonTone {
 }
 
 /// Tactical micro-status icon vocabulary matching War Thunder's battle & scoreboard glyphs.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WtStatusIcon {
     ReserveParachute,
@@ -46,6 +52,12 @@ pub(crate) enum WtStatusIcon {
     FireFlame,
     RepairWrench,
     ConfirmedCheck,
+    LwsAlert,
+    GunBreech,
+    EngineWarn,
+    ScoutingEye,
+    CritBlast,
+    AceStar,
 }
 
 /// Paints a smooth 4-vertex vertical linear gradient rectangle (`top` -> `bottom`) via `Mesh`.
@@ -495,12 +507,25 @@ pub(crate) fn wt_flat_row_enabled(
     );
 }
 
-/// Crisp typography-only left-rail navigation tab (`32px` tall, `3px` sharp left bar, zero font swap).
+/// Crisp left-rail navigation tab (`32px` tall, `3px` sharp left bar, zero font swap).
+#[allow(dead_code)]
 pub(crate) fn wt_nav_tab(
     ui: &mut egui::Ui,
     selected: bool,
     label: &str,
     badge_color: Option<Color32>,
+) -> bool {
+    wt_nav_tab_icon(ui, selected, label, badge_color, None, None)
+}
+
+/// Left-rail navigation tab with optional leading War Thunder icon (`14px` fixed slot).
+pub(crate) fn wt_nav_tab_icon(
+    ui: &mut egui::Ui,
+    selected: bool,
+    label: &str,
+    badge_color: Option<Color32>,
+    atlas: Option<WtAtlasIcon>,
+    glyph: Option<WtFontGlyph>,
 ) -> bool {
     let avail_w = ui.available_width().max(100.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, 32.0), Sense::click());
@@ -528,9 +553,30 @@ pub(crate) fn wt_nav_tab(
         } else {
             COLOR_MUTED
         };
+        let show_icon = has_icon_asset(ui.ctx(), atlas, glyph);
+        let text_left = if show_icon {
+            let ic_col = if selected {
+                COLOR_UI_ACCENT_BRIGHT
+            } else {
+                text_col
+            };
+            let _ = paint_wt_icon_at(
+                p,
+                ui.ctx(),
+                Pos2::new(rect.min.x + 20.0, rect.center().y),
+                atlas,
+                glyph,
+                13.5,
+                ic_col,
+                false,
+            );
+            rect.min.x + 34.0
+        } else {
+            rect.min.x + 16.0
+        };
         let galley = p.layout_no_wrap(label.to_owned(), font, text_col);
         let clip = Rect::from_min_max(
-            Pos2::new(rect.min.x + 16.0, rect.min.y),
+            Pos2::new(text_left, rect.min.y),
             Pos2::new(
                 rect.max.x - if badge_color.is_some() { 24.0 } else { 10.0 },
                 rect.max.y,
@@ -538,7 +584,7 @@ pub(crate) fn wt_nav_tab(
         );
         p.with_clip_rect(clip).galley(
             Pos2::new(
-                (rect.min.x + 16.0).round(),
+                text_left.round(),
                 (rect.center().y - galley.size().y * 0.5).round(),
             ),
             galley,
@@ -657,22 +703,33 @@ pub(crate) fn wt_close_button(ui: &mut egui::Ui) -> Response {
 /// Renders a crisp `2px` flat game-UI button (`Standard`, `PrimaryBlue`, `DangerCrimson`, `GhostDanger`).
 #[allow(dead_code)]
 pub(crate) fn wt_button(ui: &mut egui::Ui, label: &str, tone: WtButtonTone) -> Response {
-    wt_button_inner(ui, label, tone, true, false, None)
+    wt_button_inner(ui, label, tone, true, false, None, None)
 }
 
 /// Renders a compact `2px` flat button for dense toolbars & setting rows.
 pub(crate) fn wt_small_button(ui: &mut egui::Ui, label: &str, tone: WtButtonTone) -> Response {
-    wt_button_inner(ui, label, tone, true, true, None)
+    wt_button_inner(ui, label, tone, true, true, None, None)
 }
 
-/// Renders an optionally disabled compact `2px` button (`22px` height).
+/// Renders a compact `2px` flat button with a leading War Thunder icon when synced.
+pub(crate) fn wt_small_button_icon(
+    ui: &mut egui::Ui,
+    label: &str,
+    tone: WtButtonTone,
+    atlas: Option<WtAtlasIcon>,
+    glyph: Option<WtFontGlyph>,
+) -> Response {
+    wt_button_inner(ui, label, tone, true, true, None, Some((atlas, glyph)))
+}
+
+/// Renders an optionally disabled compact `2px` button (`24px` height).
 pub(crate) fn wt_small_button_enabled(
     ui: &mut egui::Ui,
     enabled: bool,
     label: &str,
     tone: WtButtonTone,
 ) -> Response {
-    wt_button_inner(ui, label, tone, enabled, true, None)
+    wt_button_inner(ui, label, tone, enabled, true, None, None)
 }
 
 /// Renders a fixed-width compact `2px` button so toggling labels (`Mute`/`Unmute`, `>`/`v`,
@@ -684,7 +741,28 @@ pub(crate) fn wt_small_button_fixed(
     label: &str,
     tone: WtButtonTone,
 ) -> Response {
-    wt_button_inner(ui, label, tone, enabled, true, Some(width))
+    wt_button_inner(ui, label, tone, enabled, true, Some(width), None)
+}
+
+/// Fixed-width compact `2px` button with a leading War Thunder icon when synced.
+pub(crate) fn wt_small_button_fixed_icon(
+    ui: &mut egui::Ui,
+    width: f32,
+    enabled: bool,
+    label: &str,
+    tone: WtButtonTone,
+    atlas: Option<WtAtlasIcon>,
+    glyph: Option<WtFontGlyph>,
+) -> Response {
+    wt_button_inner(
+        ui,
+        label,
+        tone,
+        enabled,
+        true,
+        Some(width),
+        Some((atlas, glyph)),
+    )
 }
 
 /// Measures the exact button width needed to fit the widest candidate label without truncation,
@@ -791,7 +869,7 @@ pub(crate) fn wt_button_enabled(
     label: &str,
     tone: WtButtonTone,
 ) -> Response {
-    wt_button_inner(ui, label, tone, enabled, false, None)
+    wt_button_inner(ui, label, tone, enabled, false, None, None)
 }
 
 fn wt_button_inner(
@@ -801,16 +879,20 @@ fn wt_button_inner(
     enabled: bool,
     small: bool,
     fixed_width: Option<f32>,
+    icon: Option<(Option<WtAtlasIcon>, Option<WtFontGlyph>)>,
 ) -> Response {
     let enabled = enabled && ui.is_enabled();
     let font = font_ui(if small { 11.5 } else { 12.5 });
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+    let show_icon = icon.is_some_and(|(a, g)| has_icon_asset(ui.ctx(), a, g));
+    let icon_sz = if small { 12.5 } else { 14.0 };
+    let icon_slot = if show_icon { icon_sz + 5.0 } else { 0.0 };
     let pad_x = if small { 10.0 } else { 13.0 };
     let desired = Vec2::new(
         fixed_width.unwrap_or_else(|| {
-            (galley.size().x + pad_x * 2.0)
+            (galley.size().x + icon_slot + pad_x * 2.0)
                 .ceil()
                 .max(if small { 42.0 } else { 68.0 })
         }),
@@ -904,11 +986,15 @@ fn wt_button_inner(
                 egui::StrokeKind::Inside,
             );
         }
-        // Strictly zero press-offset: text stays pixel-locked across rest/hover/press.
+        // Strictly zero press-offset: text & icon stay pixel-locked across rest/hover/press.
         let clip = rect.shrink2(Vec2::new(4.0, 0.0));
-        let text_x = (rect.center().x - galley.size().x * 0.5)
-            .max(clip.min.x)
-            .round();
+        let content_w = galley.size().x + icon_slot;
+        let content_x = (rect.center().x - content_w * 0.5).max(clip.min.x).round();
+        if show_icon && let Some((a, g)) = icon {
+            let ic_center = Pos2::new((content_x + icon_sz * 0.5).round(), rect.center().y);
+            let _ = paint_wt_icon_at(painter, ui.ctx(), ic_center, a, g, icon_sz, text_col, false);
+        }
+        let text_x = (content_x + icon_slot).round();
         let text_y = (rect.center().y - galley.size().y * 0.5).round();
         painter
             .with_clip_rect(clip)
@@ -921,18 +1007,33 @@ fn wt_button_inner(
 /// Renders War Thunder 2.63's borderless text tab with a crisp `2px` terracotta-vermilion
 /// (`#B84432`) underline when selected — using one consistent font family so clicking tabs
 /// never shifts sibling tab coordinates.
+#[allow(dead_code)]
 pub(crate) fn wt_tab_button(
     ui: &mut egui::Ui,
     selected: bool,
     label: &str,
     badge_color: Option<Color32>,
 ) -> bool {
+    wt_tab_button_icon(ui, selected, label, badge_color, None, None)
+}
+
+/// Borderless top-bar tab with optional leading War Thunder icon (`13px` slot).
+pub(crate) fn wt_tab_button_icon(
+    ui: &mut egui::Ui,
+    selected: bool,
+    label: &str,
+    badge_color: Option<Color32>,
+    atlas: Option<WtAtlasIcon>,
+    glyph: Option<WtFontGlyph>,
+) -> bool {
     let font = font_ui(13.0);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+    let show_icon = has_icon_asset(ui.ctx(), atlas, glyph);
+    let icon_slot = if show_icon { 18.0 } else { 0.0 };
     let badge_w = if badge_color.is_some() { 10.0 } else { 0.0 };
-    let desired = Vec2::new((galley.size().x + 20.0 + badge_w).ceil(), 30.0);
+    let desired = Vec2::new((galley.size().x + icon_slot + 20.0 + badge_w).ceil(), 30.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -966,16 +1067,30 @@ pub(crate) fn wt_tab_button(
             );
         }
 
-        let content_x = (rect.min.x + 10.0).round();
+        let start_x = (rect.min.x + 10.0).round();
+        if show_icon {
+            let ic_col = if selected { COLOR_WT_ACCENT } else { text_col };
+            let _ = paint_wt_icon_at(
+                painter,
+                ui.ctx(),
+                Pos2::new(start_x + 6.5, rect.center().y - 1.0),
+                atlas,
+                glyph,
+                13.0,
+                ic_col,
+                false,
+            );
+        }
+        let text_x = (start_x + icon_slot).round();
         let text_pos = Pos2::new(
-            content_x,
+            text_x,
             (rect.center().y - galley.size().y * 0.5 - 1.0).round(),
         );
         let text_w = galley.size().x;
         painter.galley(text_pos, galley, text_col);
 
         if let Some(bcol) = badge_color {
-            let cx = content_x + text_w + 6.0;
+            let cx = text_x + text_w + 6.0;
             let cy = rect.center().y - 1.0;
             painter.circle_filled(Pos2::new(cx, cy), 3.0, bcol);
         }
@@ -1164,12 +1279,26 @@ fn wt_segmented_control_inner<T: Copy + PartialEq>(
 /// Renders a crisp `2px` multi-select tactical flag switch (`Speed`, `Alt`, `Critical`) with
 /// a sharp square annunciator pip when enabled — strictly invariant width across ON/OFF states.
 pub(crate) fn wt_toggle_chip(ui: &mut egui::Ui, active: &mut bool, label: &str) -> bool {
+    wt_toggle_chip_icon(ui, active, label, None, None)
+}
+
+/// Multi-select tactical toggle chip with an optional War Thunder glyph/atlas icon replacing the
+/// default square pip when synced (strictly invariant width across ON/OFF states).
+pub(crate) fn wt_toggle_chip_icon(
+    ui: &mut egui::Ui,
+    active: &mut bool,
+    label: &str,
+    atlas: Option<WtAtlasIcon>,
+    glyph: Option<WtFontGlyph>,
+) -> bool {
     let enabled = ui.is_enabled();
     let font = font_ui(11.5);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
-    let desired = Vec2::new((galley.size().x + 22.0).ceil().max(44.0), 24.0);
+    let show_icon = has_icon_asset(ui.ctx(), atlas, glyph);
+    let extra_w = if show_icon { 28.0 } else { 22.0 };
+    let desired = Vec2::new((galley.size().x + extra_w).ceil().max(44.0), 24.0);
     let sense = if enabled {
         Sense::click()
     } else {
@@ -1213,28 +1342,50 @@ pub(crate) fn wt_toggle_chip(ui: &mut egui::Ui, active: &mut bool, label: &str) 
             Stroke::new(1.0_f32, stroke),
             egui::StrokeKind::Inside,
         );
-        let pip_c = Pos2::new((rect.min.x + 8.5).round(), rect.center().y.round());
-        if *active {
-            p.rect_filled(
-                Rect::from_center_size(pip_c, Vec2::splat(4.0)),
-                CornerRadius::ZERO,
-                if enabled {
-                    COLOR_UI_ACCENT_BRIGHT
-                } else {
-                    COLOR_MUTED
-                },
+        let text_left = if show_icon {
+            let ic_col = if !enabled {
+                COLOR_DIM
+            } else if *active {
+                COLOR_UI_ACCENT_BRIGHT
+            } else {
+                text_col
+            };
+            let _ = paint_wt_icon_at(
+                p,
+                ui.ctx(),
+                Pos2::new((rect.min.x + 11.0).round(), rect.center().y),
+                atlas,
+                glyph,
+                11.5,
+                ic_col,
+                false,
             );
+            rect.min.x + 20.0
         } else {
-            p.rect_stroke(
-                Rect::from_center_size(pip_c, Vec2::splat(4.0)),
-                CornerRadius::ZERO,
-                Stroke::new(1.0_f32, COLOR_DIM),
-                egui::StrokeKind::Inside,
-            );
-        }
+            let pip_c = Pos2::new((rect.min.x + 8.5).round(), rect.center().y.round());
+            if *active {
+                p.rect_filled(
+                    Rect::from_center_size(pip_c, Vec2::splat(4.0)),
+                    CornerRadius::ZERO,
+                    if enabled {
+                        COLOR_UI_ACCENT_BRIGHT
+                    } else {
+                        COLOR_MUTED
+                    },
+                );
+            } else {
+                p.rect_stroke(
+                    Rect::from_center_size(pip_c, Vec2::splat(4.0)),
+                    CornerRadius::ZERO,
+                    Stroke::new(1.0_f32, COLOR_DIM),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            rect.min.x + 15.0
+        };
         p.galley(
             Pos2::new(
-                (rect.min.x + 15.0).round(),
+                text_left.round(),
                 (rect.center().y - galley.size().y * 0.5).round(),
             ),
             galley,
@@ -1985,7 +2136,9 @@ pub(crate) fn paint_class_icon(ui: &mut egui::Ui, cls: VehicleClass, color: Colo
     paint_class_icon_at(ui.painter(), rect.center(), cls, color, size);
 }
 
-/// Paints a War Thunder geometric vehicle-class silhouette directly at `center`.
+/// Paints a War Thunder vehicle-class silhouette directly at `center`.
+/// Uses official `symbols_skyquake.ttf` vector silhouettes when War Thunder fonts are synced,
+/// falling back cleanly to hand-drawn geometric silhouettes when offline.
 pub(crate) fn paint_class_icon_at(
     painter: &egui::Painter,
     c: Pos2,
@@ -1993,6 +2146,19 @@ pub(crate) fn paint_class_icon_at(
     color: Color32,
     size: f32,
 ) {
+    if wt_symbols_available() {
+        let glyph = match cls {
+            VehicleClass::Fighter => WtFontGlyph::SilFighter,
+            VehicleClass::Helicopter => WtFontGlyph::SilHeli,
+            VehicleClass::Tank => WtFontGlyph::SilTank,
+            VehicleClass::Spaa => WtFontGlyph::ClassSpaa,
+            VehicleClass::Drone => WtFontGlyph::ClassDrone,
+            VehicleClass::Unknown => WtFontGlyph::Waypoint,
+        };
+        if paint_wt_glyph_at(painter, c, glyph, (size * 1.08).max(10.0), color, true) {
+            return;
+        }
+    }
     let s = size * 0.52;
     let shadow_off = Vec2::new(0.7, 0.7);
     let draw_poly = |pts: &[Pos2], col: Color32| {
@@ -2148,7 +2314,10 @@ pub(crate) fn paint_class_icon_at(
     }
 }
 
-/// Paints crisp War Thunder battle status glyphs (parachute reserve, KIA pilot/cross, flame, wrench, check).
+/// Paints crisp War Thunder battle status glyphs (parachute reserve, KIA skull, flame, wrench,
+/// LWS laser triangle, gun breech, engine, scouting eye, crit explosion, ACE star).
+/// Prefers synced War Thunder `gameuiskin` atlas sprites and `symbols_skyquake.ttf` glyphs,
+/// falling back to clean procedural shapes offline.
 pub(crate) fn paint_status_icon(ui: &mut egui::Ui, kind: WtStatusIcon, color: Color32, size: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(size + 4.0, size), Sense::hover());
     if !ui.is_rect_visible(rect) {
@@ -2156,8 +2325,36 @@ pub(crate) fn paint_status_icon(ui: &mut egui::Ui, kind: WtStatusIcon, color: Co
     }
     let painter = ui.painter();
     let c = rect.center();
-    let s = size * 0.46;
 
+    // 1. Prefer official War Thunder `gameuiskin` sprite or `symbols_skyquake.ttf` glyph.
+    let (atlas_opt, glyph_opt): (Option<WtAtlasIcon>, Option<WtFontGlyph>) = match kind {
+        WtStatusIcon::ReserveParachute => {
+            (Some(WtAtlasIcon::Dead), Some(WtFontGlyph::ReserveCrate))
+        }
+        WtStatusIcon::KiaCross => (None, Some(WtFontGlyph::Skull)),
+        WtStatusIcon::FireFlame => (Some(WtAtlasIcon::FireIndicator), Some(WtFontGlyph::Fire)),
+        WtStatusIcon::RepairWrench => (Some(WtAtlasIcon::Repair), Some(WtFontGlyph::Wrench)),
+        WtStatusIcon::ConfirmedCheck => (Some(WtAtlasIcon::Check), Some(WtFontGlyph::Checkmark)),
+        WtStatusIcon::LwsAlert => (Some(WtAtlasIcon::LwsAlert), Some(WtFontGlyph::LwsTarget)),
+        WtStatusIcon::GunBreech => (Some(WtAtlasIcon::GunState), Some(WtFontGlyph::TankShell)),
+        WtStatusIcon::EngineWarn => (Some(WtAtlasIcon::EngineState), Some(WtFontGlyph::Fire)),
+        WtStatusIcon::ScoutingEye => (Some(WtAtlasIcon::Scouting), Some(WtFontGlyph::Binoculars)),
+        WtStatusIcon::CritBlast => (None, Some(WtFontGlyph::CritExplosion)),
+        WtStatusIcon::AceStar => (None, Some(WtFontGlyph::AceWreath)),
+    };
+    if let Some(a) = atlas_opt
+        && paint_wt_atlas_icon_at(painter, ui.ctx(), c, a, (size * 1.08).max(10.0), color)
+    {
+        return;
+    }
+    if let Some(g) = glyph_opt
+        && paint_wt_glyph_at(painter, c, g, (size * 1.05).max(10.0), color, true)
+    {
+        return;
+    }
+
+    // 2. Crisp procedural offline fallbacks.
+    let s = size * 0.46;
     match kind {
         WtStatusIcon::ReserveParachute => {
             let canopy = vec![
@@ -2177,7 +2374,7 @@ pub(crate) fn paint_status_icon(ui: &mut egui::Ui, kind: WtStatusIcon, color: Co
         WtStatusIcon::KiaCross => {
             paint_skull_icon_at(painter, c, color, (size * 0.52).max(4.5));
         }
-        WtStatusIcon::FireFlame => {
+        WtStatusIcon::FireFlame | WtStatusIcon::EngineWarn => {
             let flame = vec![
                 Pos2::new(c.x, c.y - s * 0.92),
                 Pos2::new(c.x + s * 0.66, c.y + s * 0.18),
@@ -2187,7 +2384,7 @@ pub(crate) fn paint_status_icon(ui: &mut egui::Ui, kind: WtStatusIcon, color: Co
             ];
             painter.add(egui::Shape::convex_polygon(flame, color, Stroke::NONE));
         }
-        WtStatusIcon::RepairWrench => {
+        WtStatusIcon::RepairWrench | WtStatusIcon::GunBreech => {
             let st = Stroke::new(1.5_f32, color);
             painter.line_segment(
                 [
@@ -2206,13 +2403,41 @@ pub(crate) fn paint_status_icon(ui: &mut egui::Ui, kind: WtStatusIcon, color: Co
             painter.line_segment([p0, p1], st);
             painter.line_segment([p1, p2], st);
         }
+        WtStatusIcon::LwsAlert | WtStatusIcon::CritBlast => {
+            let tri = vec![
+                Pos2::new(c.x, c.y - s * 0.85),
+                Pos2::new(c.x + s * 0.82, c.y + s * 0.72),
+                Pos2::new(c.x - s * 0.82, c.y + s * 0.72),
+            ];
+            painter.add(egui::Shape::closed_line(tri, Stroke::new(1.3_f32, color)));
+        }
+        WtStatusIcon::ScoutingEye => {
+            painter.circle_stroke(c, s * 0.62, Stroke::new(1.3_f32, color));
+            painter.circle_filled(c, s * 0.24, color);
+        }
+        WtStatusIcon::AceStar => {
+            painter.circle_filled(c, s * 0.55, color);
+        }
     }
 }
 
-/// Paints a tactical death skull icon with a dark `#15181C` halo & eye sockets
-/// (matching the tactical-map skull styling for clear visibility at small HUD/map sizes).
+/// Paints a tactical death skull icon with a dark `#15181C` halo (using official
+/// `symbols_skyquake.ttf` skull when loaded, falling back to procedural vector skull offline).
 pub(crate) fn paint_skull_icon_at(painter: &egui::Painter, c: Pos2, color: Color32, radius: f32) {
     let r = radius.max(4.0);
+    if wt_symbols_available() {
+        painter.circle_filled(c, r * 1.05, rgba_const(21, 24, 28, 175));
+        if paint_wt_glyph_at(
+            painter,
+            c,
+            WtFontGlyph::Skull,
+            (r * 2.15).max(10.0),
+            color,
+            true,
+        ) {
+            return;
+        }
+    }
     let dark = Color32::from_rgb(21, 24, 28);
     painter.circle_filled(c, r * 1.05, rgba_const(21, 24, 28, 175));
     let cranium_c = Pos2::new(c.x, c.y - r * 0.14);

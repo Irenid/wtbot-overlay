@@ -21,6 +21,7 @@ mod autostart;
 mod capture;
 mod instance;
 mod platform;
+mod relaunch;
 #[cfg(target_os = "linux")]
 mod tray;
 #[cfg(target_os = "windows")]
@@ -29,6 +30,7 @@ mod ui;
 mod watcher;
 mod web_fallback;
 mod wt_fonts;
+mod wt_icons;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -101,7 +103,7 @@ struct CliOptions {
 #[derive(Debug, Clone)]
 struct PendingRelaunch {
     exe_path: PathBuf,
-    reopen_edit: bool,
+    resume: relaunch::PostUpdateResumeState,
 }
 
 fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliOptions, String> {
@@ -292,6 +294,7 @@ fn show_windows_error_dialog(title: &str, message: &str) {
 #[derive(Clone, Copy)]
 struct StartupEditContext {
     start_edit_mode: bool,
+    after_update: bool,
     managed_by_watcher: bool,
     has_duration: bool,
     backend: OverlayBackend,
@@ -302,7 +305,8 @@ struct StartupEditContext {
 
 const fn should_auto_open_edit(ctx: StartupEditContext) -> bool {
     ctx.start_edit_mode
-        || (!ctx.managed_by_watcher
+        || (!ctx.after_update
+            && !ctx.managed_by_watcher
             && !ctx.has_duration
             && !matches!(ctx.backend, OverlayBackend::NoOverlay)
             && (!ctx.config_existed || (ctx.is_windows && !ctx.wt_already_running)))
@@ -785,16 +789,18 @@ async fn attempt_capture_and_queue(
 /// are completely torn down at the end of `main()`.
 #[allow(clippy::too_many_arguments)]
 fn spawn_apply_verified_update(
-    config_store: &ConfigStore,
+    config_store: &Arc<ConfigStore>,
+    config_path: PathBuf,
+    active_backend: OverlayBackend,
     store: Arc<StateStore>,
     on_repaint: Arc<dyn Fn() + Send + Sync>,
     update_in_flight: Arc<AtomicBool>,
     exit_flag: Arc<AtomicBool>,
     pending_relaunch: Arc<StdMutex<Option<PendingRelaunch>>>,
-    reopen_edit: bool,
+    force_in_battle: bool,
     manual_trigger: bool,
 ) {
-    if store.load().in_battle {
+    if store.load().in_battle && !force_in_battle {
         store.update(|s| {
             s.status_banner = Some(StatusBanner::WaitHangarForUpdate);
         });
@@ -828,6 +834,7 @@ fn spawn_apply_verified_update(
     });
     on_repaint();
 
+    let cfg_store_bg = config_store.clone();
     tokio::spawn(async move {
         match fetch_signed_manifest(&repo, &pubkey).await {
             Ok(manifest) => {
@@ -853,11 +860,27 @@ fn spawn_apply_verified_update(
                 if writable && let Some(asset) = manifest.targets.get(target) {
                     let battle_check_store = store.clone();
                     match download_and_replace_binary(asset, move || {
-                        battle_check_store.load().in_battle
+                        !force_in_battle && battle_check_store.load().in_battle
                     })
                     .await
                     {
                         Ok(replaced_path) => {
+                            // Flush any pending unsaved config / HUD layout changes before restart.
+                            let cfg_to_save = cfg_store_bg.load();
+                            let hud_to_save = cfg_store_bg.hud_workspace().load();
+                            let hud_path = HudWorkspace::path_for_config(&config_path);
+                            let _ = cfg_to_save.save(&config_path);
+                            let _ = hud_to_save.save(&hud_path);
+
+                            let snap_now = store.load();
+                            let resume = relaunch::PostUpdateResumeState::capture(
+                                active_backend,
+                                snap_now.edit_mode,
+                                snap_now.ui_hud_studio,
+                                snap_now.ui_settings_tab,
+                                snap_now.ui_workspace_tab,
+                                true,
+                            );
                             let version = manifest.version.clone();
                             {
                                 let mut slot = pending_relaunch
@@ -865,7 +888,7 @@ fn spawn_apply_verified_update(
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 *slot = Some(PendingRelaunch {
                                     exe_path: replaced_path,
-                                    reopen_edit,
+                                    resume,
                                 });
                             }
                             store.update(|s| {
@@ -923,6 +946,8 @@ fn spawn_apply_verified_update(
 #[allow(clippy::too_many_arguments)]
 async fn check_for_updates_once(
     config_store: &Arc<ConfigStore>,
+    config_path: &Path,
+    active_backend: OverlayBackend,
     store: &Arc<StateStore>,
     on_repaint: &Arc<dyn Fn() + Send + Sync>,
     update_in_flight: &Arc<AtomicBool>,
@@ -992,15 +1017,16 @@ async fn check_for_updates_once(
                     });
                     on_repaint();
                     if allow_auto_apply && cfg.updater.auto_apply_in_hangar {
-                        let reopen_edit = store.load().edit_mode;
                         spawn_apply_verified_update(
                             config_store,
+                            config_path.to_path_buf(),
+                            active_backend,
                             store.clone(),
                             on_repaint.clone(),
                             update_in_flight.clone(),
                             exit_flag.clone(),
                             pending_relaunch.clone(),
-                            reopen_edit,
+                            false,
                             false,
                         );
                     }
@@ -1386,12 +1412,103 @@ async fn run_coordinator(
         });
     }
 
+    // Background War Thunder icon atlas sync: fetches the packed War Thunder UI & nation flag
+    // sprite atlas (`atlas.png` + `manifest.json`) from wtbot on startup, whenever /me advertises
+    // a new `iconsVersion` after a War Thunder patch, on server URL change, and every 6 hours.
+    {
+        let icon_cfg = config_store.clone();
+        let icon_path = config_path.clone();
+        let icon_store = store.clone();
+        let icon_repaint = on_repaint.clone();
+        let mut icon_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            const PERIODIC_SYNC_INTERVAL: Duration = Duration::from_secs(6 * 3_600);
+            const WATCH_TICK: Duration = Duration::from_secs(15);
+            let mut last_attempt_at: Option<Instant> = None;
+            let mut fail_streak: u8 = 0;
+            let mut last_synced_url: Option<String> = None;
+            let mut last_synced_version: Option<String> =
+                wt_icons::current_snapshot().version.clone();
+            let mut interval = tokio::time::interval(WATCH_TICK);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            loop {
+                tokio::select! {
+                    _ = icon_shutdown.changed() => return,
+                    _ = interval.tick() => {
+                        let snap = icon_store.load();
+                        let Some(desired_url) = icon_cfg
+                            .load()
+                            .server_url()
+                            .and_then(|u| normalize_server_url(u).ok())
+                        else {
+                            continue;
+                        };
+                        let url_changed = last_synced_url.as_deref() != Some(desired_url.as_str());
+                        if url_changed {
+                            fail_streak = 0;
+                        }
+                        if snap.in_battle && last_synced_version.is_some() && !url_changed {
+                            continue;
+                        }
+                        let backoff = match fail_streak {
+                            0 => Duration::from_secs(60),
+                            1 => Duration::from_secs(180),
+                            _ => Duration::from_secs(600),
+                        };
+                        let version_changed = !snap.in_battle
+                            && snap
+                                .server_icons_version
+                                .as_ref()
+                                .is_some_and(|v| last_synced_version.as_deref() != Some(v.as_str()));
+                        let periodic_due = !snap.in_battle
+                            && last_attempt_at.is_none_or(|t| t.elapsed() >= PERIODIC_SYNC_INTERVAL);
+                        let initial_retry = last_synced_version.is_none()
+                            && last_attempt_at.is_none_or(|t| t.elapsed() >= backoff);
+
+                        if !(url_changed || version_changed || periodic_due || initial_retry) {
+                            continue;
+                        }
+                        if fail_streak > 0
+                            && last_attempt_at.is_some_and(|t| t.elapsed() < backoff)
+                        {
+                            continue;
+                        }
+                        last_attempt_at = Some(Instant::now());
+                        match wt_icons::sync_icon_atlas_from_server(&desired_url, &icon_path).await {
+                            Ok(Some(loaded)) => {
+                                fail_streak = 0;
+                                last_synced_version.clone_from(&loaded.version);
+                                last_synced_url = Some(desired_url);
+                                wt_icons::publish_icon_atlas(loaded);
+                                icon_store.update(|s| s.wt_icons_loaded = true);
+                                icon_repaint();
+                            }
+                            Ok(None) => {
+                                fail_streak = 0;
+                                last_synced_url = Some(desired_url);
+                                if let Some(v) = snap.server_icons_version.clone() {
+                                    last_synced_version = Some(v);
+                                }
+                            }
+                            Err(err) => {
+                                fail_streak = fail_streak.saturating_add(1);
+                                eprintln!("[icons] War Thunder icon atlas sync deferred ({desired_url}): {err}");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     // Smart adaptive auto-updater loop:
     // - checks immediately on startup (with fast 30s / 120s retry if offline at boot);
     // - re-checks periodically at the user's configured interval (default 15 minutes);
     // - reacts immediately when `/api/overlay/v1/me` advertises a newer `minClientVersion`.
     {
         let upd_cfg = config_store.clone();
+        let upd_cfg_path = config_path.clone();
         let upd_store = store.clone();
         let upd_repaint = on_repaint.clone();
         let upd_flag = update_in_flight.clone();
@@ -1454,6 +1571,8 @@ async fn run_coordinator(
                         last_attempt = Some(Instant::now());
                         let ok = check_for_updates_once(
                             &upd_cfg,
+                            &upd_cfg_path,
+                            backend,
                             &upd_store,
                             &upd_repaint,
                             &upd_flag,
@@ -1562,12 +1681,14 @@ async fn run_coordinator(
                             {
                                 spawn_apply_verified_update(
                                     &config_store,
+                                    config_path.clone(),
+                                    backend,
                                     store.clone(),
                                     on_repaint.clone(),
                                     update_in_flight.clone(),
                                     exit_flag.clone(),
                                     pending_relaunch.clone(),
-                                    snap_now.edit_mode,
+                                    false,
                                     false,
                                 );
                             } else if cfg_now.updater.check_on_startup {
@@ -1578,6 +1699,7 @@ async fn run_coordinator(
                                 });
                                 if stale {
                                     let u_cfg = config_store.clone();
+                                    let u_cfg_path = config_path.clone();
                                     let u_store = store.clone();
                                     let u_repaint = on_repaint.clone();
                                     let u_flag = update_in_flight.clone();
@@ -1586,6 +1708,8 @@ async fn run_coordinator(
                                     tokio::spawn(async move {
                                         let _ = check_for_updates_once(
                                             &u_cfg,
+                                            &u_cfg_path,
+                                            backend,
                                             &u_store,
                                             &u_repaint,
                                             &u_flag,
@@ -2337,6 +2461,7 @@ async fn run_coordinator(
                         });
                         on_repaint();
                         let upd_cfg = config_store.clone();
+                        let upd_cfg_path = config_path.clone();
                         let upd_store = store.clone();
                         let upd_repaint = on_repaint.clone();
                         let upd_flag = update_in_flight.clone();
@@ -2345,6 +2470,8 @@ async fn run_coordinator(
                         tokio::spawn(async move {
                             let _ = check_for_updates_once(
                                 &upd_cfg,
+                                &upd_cfg_path,
+                                backend,
                                 &upd_store,
                                 &upd_repaint,
                                 &upd_flag,
@@ -2356,18 +2483,30 @@ async fn run_coordinator(
                             .await;
                         });
                     }
-                    UiAction::ApplyUpdate => {
-                        let reopen_edit = store.load().edit_mode;
+                    UiAction::ApplyUpdate { force_in_battle } => {
                         spawn_apply_verified_update(
                             &config_store,
+                            config_path.clone(),
+                            backend,
                             store.clone(),
                             on_repaint.clone(),
                             update_in_flight.clone(),
                             exit_flag.clone(),
                             pending_relaunch.clone(),
-                            reopen_edit,
+                            force_in_battle,
                             true,
                         );
+                    }
+                    UiAction::SyncUiMode {
+                        hud_studio,
+                        settings_tab,
+                        workspace_tab,
+                    } => {
+                        store.update(|s| {
+                            s.ui_hud_studio = hud_studio;
+                            s.ui_settings_tab = settings_tab;
+                            s.ui_workspace_tab = workspace_tab;
+                        });
                     }
                     UiAction::OpenReleasesPage => {
                         let repo = config_store.load().updater.github_repo.clone();
@@ -2643,8 +2782,45 @@ fn main() -> ExitCode {
     }
     config.clamp();
 
-    let resolved_backend =
-        platform::resolve_backend(config.overlay.backend, config.overlay.display_mode);
+    let env_caps = relaunch::EnvironmentCapabilities::detect();
+    let restored_mode: Option<relaunch::ResolvedPostUpdateMode> = if opts.after_update
+        && !opts.watch_game
+        && !opts.probe_8111
+        && !opts.test_capture
+    {
+        match relaunch::take_resume_state(&config_path) {
+            Ok(Some(saved)) => Some(relaunch::resolve_post_update_mode(&saved, env_caps)),
+            Ok(None) => None,
+            Err(err) => {
+                eprintln!(
+                    "[overlay] warning: invalid post-update resume state ({err}); falling back to Overlay mode"
+                );
+                Some(relaunch::plain_overlay_fallback(env_caps))
+            }
+        }
+    } else {
+        if !opts.watch_game {
+            relaunch::purge_stale_resume_state(&config_path);
+        }
+        None
+    };
+
+    let (resolved_backend, effective_display_mode) = if let Some(restored) = restored_mode {
+        (restored.backend, restored.display_mode)
+    } else {
+        let mut backend =
+            platform::resolve_backend(config.overlay.backend, config.overlay.display_mode);
+        let mut mode = config.overlay.display_mode;
+        if opts.after_update && !env_caps.is_backend_available(backend) {
+            eprintln!(
+                "[overlay] warning: backend {backend:?} unavailable after update; falling back to Overlay mode"
+            );
+            backend = env_caps.default_plain_overlay_backend();
+            mode = DisplayMode::Overlay;
+        }
+        (backend, mode)
+    };
+    let _ = effective_display_mode;
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -2750,6 +2926,7 @@ fn main() -> ExitCode {
     let config_store = Arc::new(ConfigStore::new_with_hud_workspace(config, hud_workspace));
 
     let wt_already_running = !opts.start_edit_mode
+        && !opts.after_update
         && !opts.managed_by_watcher
         && opts.duration_secs.is_none()
         && !matches!(resolved_backend, OverlayBackend::NoOverlay)
@@ -2757,18 +2934,41 @@ fn main() -> ExitCode {
     // Open Settings automatically on first launch (no saved config yet), and on Windows when
     // manually launched while War Thunder is not running, so double-clicking the `.exe` always
     // shows immediate UI feedback instead of starting silently in the tray.
-    let auto_open_edit = should_auto_open_edit(StartupEditContext {
-        start_edit_mode: opts.start_edit_mode,
-        managed_by_watcher: opts.managed_by_watcher,
-        has_duration: opts.duration_secs.is_some(),
-        backend: resolved_backend,
-        config_existed,
-        is_windows: cfg!(target_os = "windows"),
-        wt_already_running,
-    });
+    // On post-update relaunch (`--after-update`), preserve the exact pre-update mode instead.
+    let auto_open_edit = if let Some(restored) = restored_mode {
+        restored.edit_mode
+    } else {
+        should_auto_open_edit(StartupEditContext {
+            start_edit_mode: opts.start_edit_mode,
+            after_update: opts.after_update,
+            managed_by_watcher: opts.managed_by_watcher,
+            has_duration: opts.duration_secs.is_some(),
+            backend: resolved_backend,
+            config_existed,
+            is_windows: cfg!(target_os = "windows"),
+            wt_already_running,
+        })
+    };
+    let initial_hud_studio = restored_mode.is_some_and(|r| r.hud_studio);
+    let initial_settings_tab = restored_mode
+        .map_or(overlay_core::state::SettingsTab::Overview, |r| {
+            r.settings_tab
+        });
+    let initial_workspace_tab = restored_mode
+        .map_or(overlay_core::state::WorkspaceTab::Battle, |r| {
+            r.workspace_tab
+        });
+    let initial_overlay_visible = restored_mode.is_none_or(|r| r.overlay_visible);
 
     let wt_fonts_loaded = if let Some(cached_fonts) = wt_fonts::load_cached_fonts(&config_path) {
         wt_fonts::publish_fonts(cached_fonts);
+        true
+    } else {
+        false
+    };
+    let wt_icons_loaded = if let Some(cached_icons) = wt_icons::load_cached_icon_atlas(&config_path)
+    {
+        wt_icons::publish_icon_atlas(cached_icons);
         true
     } else {
         false
@@ -2777,14 +2977,27 @@ fn main() -> ExitCode {
     let system_language = platform::detect_system_language();
     let initial_ui_lang = config_store.load().effective_language(system_language);
 
-    let initial_banner = opts
-        .after_update
-        .then(|| StatusBanner::UpdatedToVersion(CURRENT_VERSION.to_owned()));
+    let initial_banner = if opts.after_update {
+        if restored_mode.is_some_and(|r| r.fell_back_to_overlay) {
+            Some(StatusBanner::UpdatedWithModeFallback(
+                CURRENT_VERSION.to_owned(),
+            ))
+        } else {
+            Some(StatusBanner::UpdatedToVersion(CURRENT_VERSION.to_owned()))
+        }
+    } else {
+        None
+    };
 
     let store = Arc::new(StateStore::new(AppSnapshot {
         edit_mode: auto_open_edit,
+        ui_hud_studio: initial_hud_studio,
+        ui_settings_tab: initial_settings_tab,
+        ui_workspace_tab: initial_workspace_tab,
+        overlay_visible: initial_overlay_visible,
         system_language,
         wt_fonts_loaded,
+        wt_icons_loaded,
         autostart_registered: autostart_status.enabled,
         autostart_status: autostart_status.detail,
         watcher_active,
@@ -3031,19 +3244,51 @@ fn main() -> ExitCode {
     );
 
     let max_duration = opts.duration_secs.map(Duration::from_secs);
+    let run_host_guarded = |host_backend: OverlayBackend| -> Result<(), String> {
+        let cfg_arg = config_store.clone();
+        let store_arg = store.clone();
+        let repaint_arg = repaint_flag.clone();
+        let exit_arg = exit_flag.clone();
+        let action_arg = action_tx.clone();
+        let tab_arg = tab_tx.clone();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            platform::run_overlay_host(
+                host_backend,
+                cfg_arg,
+                store_arg,
+                repaint_arg,
+                exit_arg,
+                action_arg,
+                tab_arg,
+                evdev_active,
+                max_duration,
+            )
+        })) {
+            Ok(res) => res,
+            Err(panic_payload) => {
+                let msg = panic_payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_owned())
+                    .or_else(|| panic_payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unexpected panic in overlay host".to_owned());
+                Err(format!("overlay host panicked: {msg}"))
+            }
+        }
+    };
+
     let result = if matches!(resolved_backend, OverlayBackend::NoOverlay) {
         let srv_url = config_store.load().server_url().map(str::to_owned);
         rt.block_on(web_fallback::run_no_overlay_daemon(
             srv_url.as_deref(),
-            config_store,
-            store,
+            config_store.clone(),
+            store.clone(),
             exit_flag.clone(),
             max_duration,
         ));
         Ok(())
     } else {
         println!(
-            "wtbot-overlay {CURRENT_VERSION} starting (config={}, backend={resolved_backend:?}, capture={:?}, edit_mode={auto_open_edit})",
+            "wtbot-overlay {CURRENT_VERSION} starting (config={}, backend={resolved_backend:?}, capture={:?}, edit_mode={auto_open_edit}, hud_studio={initial_hud_studio})",
             config_path_display,
             capture::default_capture_backend(resolved_backend),
         );
@@ -3064,20 +3309,50 @@ fn main() -> ExitCode {
         init_windows_log(
             &config_path,
             &format!(
-                "wtbot-overlay {CURRENT_VERSION} starting (backend={resolved_backend:?}, edit_mode={auto_open_edit})"
+                "wtbot-overlay {CURRENT_VERSION} starting (backend={resolved_backend:?}, edit_mode={auto_open_edit}, hud_studio={initial_hud_studio})"
             ),
         );
-        platform::run_overlay_host(
-            resolved_backend,
-            config_store,
-            store,
-            repaint_flag,
-            exit_flag.clone(),
-            action_tx.clone(),
-            tab_tx.clone(),
-            evdev_active,
-            max_duration,
-        )
+
+        let primary_res = run_host_guarded(resolved_backend);
+        if let Err(primary_err) = primary_res {
+            let snap_failed = store.load();
+            if opts.after_update
+                && let Some(fallback) = relaunch::compute_runtime_fallback(
+                    resolved_backend,
+                    snap_failed.edit_mode,
+                    snap_failed.ui_hud_studio,
+                    env_caps,
+                )
+            {
+                eprintln!(
+                    "[overlay] warning: post-update mode {resolved_backend:?} failed ({primary_err}); falling back to plain Overlay ({:?})",
+                    fallback.backend
+                );
+                #[cfg(target_os = "windows")]
+                append_windows_log(
+                    &config_path,
+                    &format!(
+                        "post-update mode {resolved_backend:?} failed ({primary_err}); falling back to plain Overlay ({:?})",
+                        fallback.backend
+                    ),
+                );
+                exit_flag.store(false, Ordering::Release);
+                repaint_flag.store(true, Ordering::Release);
+                store.update(|s| {
+                    s.edit_mode = false;
+                    s.ui_hud_studio = false;
+                    s.overlay_visible = true;
+                    s.status_banner = Some(StatusBanner::UpdatedWithModeFallback(
+                        CURRENT_VERSION.to_owned(),
+                    ));
+                });
+                run_host_guarded(fallback.backend)
+            } else {
+                Err(primary_err)
+            }
+        } else {
+            Ok(())
+        }
     };
 
     // Completely release GUI host, single-instance `.instance` lock, IPC listener, and Tokio
@@ -3095,21 +3370,37 @@ fn main() -> ExitCode {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    if let Some(relaunch) = scheduled_relaunch {
+    if let Some(relaunch_job) = scheduled_relaunch {
+        if let Err(err) = relaunch::write_resume_state(&config_path, &relaunch_job.resume) {
+            eprintln!(
+                "[overlay] warning: failed to save post-update resume state ({err}); using CLI fallback flags"
+            );
+            #[cfg(target_os = "windows")]
+            append_windows_log(
+                &config_path,
+                &format!("warning: failed to save post-update resume state ({err})"),
+            );
+        }
         // Notify any active background watcher to reload onto the newly replaced binary,
         // even when `managed_by_watcher` (covers orphaned GUI after a prior watcher reload).
-        let _ = instance::request_watcher_relaunch_updated(&config_path);
-        if opts.managed_by_watcher {
-            // Hand off cleanly to `--watch-game` supervisor so BOTH watcher and GUI upgrade!
+        let watcher_notified = instance::request_watcher_relaunch_updated(&config_path);
+        if opts.managed_by_watcher && watcher_notified {
+            // Hand off cleanly to `--watch-game` supervisor so BOTH watcher and GUI upgrade
+            // and the reloaded watcher immediately reopens the GUI in its previous mode.
             return ExitCode::from(watcher::EXIT_CODE_RELAUNCH_UPDATED);
         }
-        let extra: &[&str] = if relaunch.reopen_edit {
-            &["--edit"]
-        } else {
-            &[]
-        };
-        if let Err(err) = exec_or_spawn_relaunch(&relaunch.exe_path, extra) {
+        let backup_flags = relaunch_job.resume.backup_cli_flags();
+        if let Err(err) = exec_or_spawn_relaunch(&relaunch_job.exe_path, &backup_flags) {
+            relaunch::clear_resume_state(&config_path);
             eprintln!("post-update relaunch failed: {err}");
+            #[cfg(target_os = "windows")]
+            {
+                append_windows_log(&config_path, &format!("post-update relaunch failed: {err}"));
+                show_windows_error_dialog(
+                    "wtbot-overlay — Update Relaunch Error",
+                    &format!("Updated binary installed, but automatic restart failed:\n{err}"),
+                );
+            }
             return ExitCode::FAILURE;
         }
         return ExitCode::SUCCESS;
@@ -3149,6 +3440,7 @@ mod tests {
         let base = |override_fn: fn(&mut StartupEditContext)| {
             let mut ctx = StartupEditContext {
                 start_edit_mode: false,
+                after_update: false,
                 managed_by_watcher: false,
                 has_duration: false,
                 backend: OverlayBackend::Win32,
@@ -3190,6 +3482,12 @@ mod tests {
         assert!(!base(|c| {
             c.backend = OverlayBackend::NoOverlay;
             c.config_existed = false;
+            c.wt_already_running = false;
+        }));
+        // Post-update relaunch never unexpectedly pops open Settings on Windows when the user
+        // was in plain HUD mode before updating.
+        assert!(!base(|c| {
+            c.after_update = true;
             c.wt_already_running = false;
         }));
     }

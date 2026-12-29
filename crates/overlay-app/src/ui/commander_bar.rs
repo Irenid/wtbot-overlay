@@ -8,7 +8,8 @@ use overlay_core::state::AppSnapshot;
 
 use super::edit_mode::UiAction;
 use super::theme::{COLOR_GOLD, rt_accent};
-use super::wt_widgets::{WtButtonTone, wt_small_button, wt_text_input};
+use super::wt_widgets::{WtButtonTone, wt_small_button, wt_small_button_icon, wt_text_input};
+use crate::wt_icons::{WtAtlasIcon, WtFontGlyph, has_icon_asset, paint_wt_icon};
 
 /// Persistent input state for quick commander sector pings.
 #[derive(Default)]
@@ -36,8 +37,29 @@ impl CommanderBarState {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
+            if has_icon_asset(
+                ui.ctx(),
+                Some(WtAtlasIcon::SquadLeader),
+                Some(WtFontGlyph::Bugle),
+            ) {
+                paint_wt_icon(
+                    ui,
+                    Some(WtAtlasIcon::SquadLeader),
+                    Some(WtFontGlyph::Bugle),
+                    13.0,
+                    COLOR_GOLD,
+                );
+            }
             ui.label(rt_accent(t.title, 12.5, COLOR_GOLD));
-            if wt_small_button(ui, t.accept_plan, WtButtonTone::PrimaryBlue).clicked() {
+            if wt_small_button_icon(
+                ui,
+                t.accept_plan,
+                WtButtonTone::PrimaryBlue,
+                Some(WtAtlasIcon::Check),
+                Some(WtFontGlyph::Checkmark),
+            )
+            .clicked()
+            {
                 actions.push(UiAction::CommanderAction {
                     action: CommanderActionKind::AcceptPlan,
                     sector: None,
@@ -51,7 +73,15 @@ impl CommanderBarState {
                     note: None,
                 });
             }
-            if wt_small_button(ui, t.refresh_scout, WtButtonTone::Standard).clicked() {
+            if wt_small_button_icon(
+                ui,
+                t.refresh_scout,
+                WtButtonTone::Standard,
+                Some(WtAtlasIcon::Scouting),
+                Some(WtFontGlyph::Binoculars),
+            )
+            .clicked()
+            {
                 actions.push(UiAction::CommanderAction {
                     action: CommanderActionKind::RefreshScout,
                     sector: None,
@@ -60,7 +90,15 @@ impl CommanderBarState {
             }
             wt_text_input(ui, &mut self.sector, t.sector_placeholder, 92.0);
             wt_text_input(ui, &mut self.note, t.note_placeholder, 156.0);
-            if wt_small_button(ui, t.ping, WtButtonTone::PrimaryBlue).clicked() {
+            if wt_small_button_icon(
+                ui,
+                t.ping,
+                WtButtonTone::PrimaryBlue,
+                Some(WtAtlasIcon::ChatAttack),
+                Some(WtFontGlyph::MapPin),
+            )
+            .clicked()
+            {
                 let sector = self.sector.trim().to_owned();
                 let note = self.note.trim().to_owned();
                 actions.push(UiAction::CommanderAction {

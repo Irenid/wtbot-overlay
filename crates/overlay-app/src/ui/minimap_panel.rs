@@ -39,6 +39,9 @@ use super::wt_widgets::{
     paint_class_icon_at, paint_hud_text, paint_panel_chrome, paint_shadow_text,
     paint_skull_icon_at, wt_panel_header, wt_segmented_control, wt_toggle_chip,
 };
+use crate::wt_icons::{
+    WtAtlasIcon, WtFontGlyph, paint_wt_atlas_icon_at, paint_wt_glyph_at, wt_symbols_available,
+};
 
 /// Resolves the best available `TacticalMapProjection` from `127.0.0.1:8111` `/map_info.json`,
 /// `ScoutLocalMapEvidence`, or server `OverlayTacticalMapView`.
@@ -575,6 +578,17 @@ impl MiniMapState {
                 };
                 painter.line_segment([p0, p1], Stroke::new(4.2_f32, rgba_const(12, 14, 18, 210)));
                 painter.line_segment([p0, p1], Stroke::new(2.4_f32, col));
+                let mid = Pos2::new(f32::midpoint(p0.x, p1.x), f32::midpoint(p0.y, p1.y));
+                if rect.contains(mid) {
+                    let _ = paint_wt_atlas_icon_at(
+                        &painter,
+                        ui.ctx(),
+                        mid,
+                        WtAtlasIcon::MapAirfield,
+                        13.0,
+                        col,
+                    );
+                }
             }
         }
 
@@ -593,6 +607,18 @@ impl MiniMapState {
                 } else {
                     COLOR_MAP_ENEMY
                 };
+                if sp.kind == "helicopter"
+                    && paint_wt_atlas_icon_at(
+                        &painter,
+                        ui.ctx(),
+                        pt,
+                        WtAtlasIcon::MapHelipad,
+                        12.0,
+                        col,
+                    )
+                {
+                    continue;
+                }
                 let cls = match sp.kind.as_str() {
                     "tank" => VehicleClass::Tank,
                     "helicopter" => VehicleClass::Helicopter,
@@ -819,7 +845,9 @@ impl MiniMapState {
             let y_off = 25.0 + air_idx as f32 * 16.0;
             let font = font_accent(10.0);
             let galley = painter.layout_no_wrap(text.clone(), font.clone(), COLOR_ACCENT);
-            let pill_w = galley.size().x + 8.0;
+            let has_glyph = wt_symbols_available();
+            let icon_w = if has_glyph { 13.0 } else { 0.0 };
+            let pill_w = galley.size().x + 8.0 + icon_w;
             let pill_h = galley.size().y + 3.0;
             let pill_r = Rect::from_min_size(
                 Pos2::new(rect.max.x - pill_w - 5.0, rect.min.y + y_off - pill_h * 0.5),
@@ -832,6 +860,16 @@ impl MiniMapState {
                 Stroke::new(1.0_f32, with_alpha(COLOR_ACCENT, 0.35)),
                 egui::StrokeKind::Inside,
             );
+            if has_glyph {
+                let _ = paint_wt_glyph_at(
+                    &painter,
+                    Pos2::new(pill_r.min.x + 8.5, pill_r.center().y),
+                    WtFontGlyph::SilFighter,
+                    10.5,
+                    COLOR_ACCENT,
+                    true,
+                );
+            }
             paint_hud_text(
                 &painter,
                 Pos2::new(pill_r.max.x - 4.0, pill_r.center().y),

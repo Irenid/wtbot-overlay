@@ -51,7 +51,10 @@ use super::theme::{
 };
 use super::wt_widgets::{
     WtButtonTone, WtStatusIcon, paint_class_icon, paint_color_swatch, paint_right_chevron,
-    paint_status_icon, soft_shadow_shape_rounded, wt_small_button,
+    paint_status_icon, soft_shadow_shape_rounded, wt_small_button, wt_small_button_icon,
+};
+use crate::wt_icons::{
+    WtAtlasIcon, WtFontGlyph, has_icon_asset, paint_wt_flag, paint_wt_glyph, paint_wt_icon,
 };
 
 const OVERLAY_PING_TTL_MS: u64 = 30_000;
@@ -2254,6 +2257,78 @@ fn render_atomic_widget(
                                 style.font_size,
                             );
                         }
+                        StatusBadgeKind::Lws => {
+                            paint_status_icon(
+                                ui,
+                                WtStatusIcon::LwsAlert,
+                                badge_col,
+                                style.font_size,
+                            );
+                        }
+                        StatusBadgeKind::TabRefreshHint => {
+                            paint_status_icon(
+                                ui,
+                                WtStatusIcon::ScoutingEye,
+                                badge_col,
+                                style.font_size,
+                            );
+                        }
+                        StatusBadgeKind::AudioMuted => {
+                            if has_icon_asset(ui.ctx(), Some(WtAtlasIcon::SoundOff), None) {
+                                paint_wt_icon(
+                                    ui,
+                                    Some(WtAtlasIcon::SoundOff),
+                                    None,
+                                    style.font_size,
+                                    badge_col,
+                                );
+                            }
+                        }
+                        StatusBadgeKind::Ircm => {
+                            if has_icon_asset(
+                                ui.ctx(),
+                                Some(WtAtlasIcon::Countermeasures),
+                                Some(WtFontGlyph::Shield),
+                            ) {
+                                paint_wt_icon(
+                                    ui,
+                                    Some(WtAtlasIcon::Countermeasures),
+                                    Some(WtFontGlyph::Shield),
+                                    style.font_size,
+                                    badge_col,
+                                );
+                            }
+                        }
+                        StatusBadgeKind::Overspeed | StatusBadgeKind::RollCritical => {
+                            if has_icon_asset(
+                                ui.ctx(),
+                                Some(WtAtlasIcon::UrgentWarning),
+                                Some(WtFontGlyph::Lightning),
+                            ) {
+                                paint_wt_icon(
+                                    ui,
+                                    Some(WtAtlasIcon::UrgentWarning),
+                                    Some(WtFontGlyph::Lightning),
+                                    style.font_size,
+                                    badge_col,
+                                );
+                            }
+                        }
+                        StatusBadgeKind::GunnerReplacing | StatusBadgeKind::DriverReplacing
+                            if has_icon_asset(
+                                ui.ctx(),
+                                Some(WtAtlasIcon::HitCrew),
+                                Some(WtFontGlyph::MedicalCross),
+                            ) =>
+                        {
+                            paint_wt_icon(
+                                ui,
+                                Some(WtAtlasIcon::HitCrew),
+                                Some(WtFontGlyph::MedicalCross),
+                                style.font_size,
+                                badge_col,
+                            );
+                        }
                         _ => {}
                     }
                 }
@@ -2875,6 +2950,14 @@ fn render_atomic_widget(
                             10.5,
                         );
                         styled_label(ui, &format!("{tank:.1}"), val_font, val_col, style);
+                        if let Some(sv) = &snap.scout_view
+                            && !sv.enemy_flags.is_empty()
+                        {
+                            ui.add_space(3.0);
+                            for flag in sv.enemy_flags.iter().take(5) {
+                                paint_wt_flag(ui, flag, 11.5, style.master_alpha);
+                            }
+                        }
                     });
                 }
                 if *show_bar {
@@ -2920,14 +3003,25 @@ fn render_atomic_widget(
                 .scout_view
                 .as_ref()
                 .map_or(&[][..], |v| v.enemy_flags.as_slice());
-            let txt = if !flags.is_empty() {
-                flags.join(" · ")
+            let sample = ["USA", "GER", "USSR"];
+            let iter_flags: Vec<&str> = if !flags.is_empty() {
+                flags.iter().map(String::as_str).collect()
             } else if opts.studio_mode {
-                "USA · GER · USSR".to_owned()
+                sample.to_vec()
             } else {
                 return;
             };
-            styled_label(ui, &txt, lbl_font, lbl_col, style);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                for flag in iter_flags {
+                    paint_wt_flag(
+                        ui,
+                        flag,
+                        (style.label_font_size + 1.5).clamp(11.0, 18.0),
+                        style.master_alpha,
+                    );
+                }
+            });
         }
 
         WidgetKind::EnemyRoster(rcfg) => {
@@ -2954,13 +3048,19 @@ fn render_atomic_widget(
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 1.5;
                 if pos_list.is_empty() {
-                    styled_label(
-                        ui,
-                        &format!("NORTH  D5 · E4 · C3  |  {}: NW", cmn.air),
-                        lbl_font,
-                        lbl_col,
-                        style,
-                    );
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if has_icon_asset(ui.ctx(), None, Some(WtFontGlyph::MapPin)) {
+                            paint_wt_glyph(ui, WtFontGlyph::MapPin, 11.5, lbl_col, true);
+                        }
+                        styled_label(
+                            ui,
+                            &format!("NORTH  D5 · E4 · C3  |  {}: NW", cmn.air),
+                            lbl_font,
+                            lbl_col,
+                            style,
+                        );
+                    });
                 } else {
                     for pos in pos_list {
                         let sectors = pos.sectors.join(" · ");
@@ -2971,13 +3071,19 @@ fn render_atomic_widget(
                         } else {
                             String::new()
                         };
-                        styled_label(
-                            ui,
-                            &format!("{}  {sectors}{air}", pos.side),
-                            lbl_font.clone(),
-                            lbl_col,
-                            style,
-                        );
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if has_icon_asset(ui.ctx(), None, Some(WtFontGlyph::MapPin)) {
+                                paint_wt_glyph(ui, WtFontGlyph::MapPin, 11.5, lbl_col, true);
+                            }
+                            styled_label(
+                                ui,
+                                &format!("{}  {sectors}{air}", pos.side),
+                                lbl_font.clone(),
+                                lbl_col,
+                                style,
+                            );
+                        });
                     }
                 }
             });
@@ -3004,7 +3110,23 @@ fn render_atomic_widget(
                     }
                 }
             };
-            styled_label(ui, txt, val_font, val_col, style);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if has_icon_asset(
+                    ui.ctx(),
+                    Some(WtAtlasIcon::Scouting),
+                    Some(WtFontGlyph::Binoculars),
+                ) {
+                    paint_wt_icon(
+                        ui,
+                        Some(WtAtlasIcon::Scouting),
+                        Some(WtFontGlyph::Binoculars),
+                        12.0,
+                        val_col,
+                    );
+                }
+                styled_label(ui, txt, val_font, val_col, style);
+            });
         }
 
         WidgetKind::SquadHeader { show_counts } => {
@@ -3017,6 +3139,19 @@ fn render_atomic_widget(
             );
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
+                if has_icon_asset(
+                    ui.ctx(),
+                    Some(WtAtlasIcon::SquadShield),
+                    Some(WtFontGlyph::RegimentTower),
+                ) {
+                    paint_wt_icon(
+                        ui,
+                        Some(WtAtlasIcon::SquadShield),
+                        Some(WtFontGlyph::RegimentTower),
+                        13.0,
+                        val_col,
+                    );
+                }
                 styled_label(ui, &title, val_font, val_col, style);
                 if *show_counts && !snap.allies.is_empty() {
                     let in_battle_total = snap.allies.iter().filter(|a| a.in_battle).count();
@@ -3101,6 +3236,19 @@ fn render_atomic_widget(
                     |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
+                            if has_icon_asset(
+                                ui.ctx(),
+                                Some(WtAtlasIcon::ChatAttack),
+                                Some(WtFontGlyph::Bugle),
+                            ) {
+                                paint_wt_icon(
+                                    ui,
+                                    Some(WtAtlasIcon::ChatAttack),
+                                    Some(WtFontGlyph::Bugle),
+                                    13.0,
+                                    with_alpha(COLOR_GOLD, style.master_alpha),
+                                );
+                            }
                             styled_label(
                                 ui,
                                 &p.actor_display_name,
@@ -3864,6 +4012,9 @@ fn render_force_counter(
                     style,
                 );
                 if dead > 0 {
+                    if has_icon_asset(ui.ctx(), None, Some(WtFontGlyph::Skull)) {
+                        paint_wt_glyph(ui, WtFontGlyph::Skull, 11.5, style.unit_color32(), true);
+                    }
                     styled_label(
                         ui,
                         &format!("{dead} {}", cmn.kia),
@@ -3873,6 +4024,15 @@ fn render_force_counter(
                     );
                 }
                 if crit > 0 {
+                    if has_icon_asset(ui.ctx(), None, Some(WtFontGlyph::CritExplosion)) {
+                        paint_wt_glyph(
+                            ui,
+                            WtFontGlyph::CritExplosion,
+                            11.5,
+                            with_alpha(COLOR_DANGER, style.master_alpha),
+                            true,
+                        );
+                    }
                     styled_label(
                         ui,
                         &format!("{crit} {}", cmn.crit),
@@ -3918,6 +4078,39 @@ fn render_force_counter(
                             with_alpha(class_color(VehicleClass::Spaa), style.master_alpha),
                             10.5,
                         ),
+                        ForceCounterKind::EnemiesKia => {
+                            if has_icon_asset(ui.ctx(), None, Some(WtFontGlyph::Skull)) {
+                                paint_wt_glyph(
+                                    ui,
+                                    WtFontGlyph::Skull,
+                                    11.5,
+                                    style.unit_color32(),
+                                    true,
+                                );
+                            }
+                        }
+                        ForceCounterKind::EnemiesCrit => {
+                            if has_icon_asset(ui.ctx(), None, Some(WtFontGlyph::CritExplosion)) {
+                                paint_wt_glyph(
+                                    ui,
+                                    WtFontGlyph::CritExplosion,
+                                    11.5,
+                                    with_alpha(COLOR_DANGER, style.master_alpha),
+                                    true,
+                                );
+                            }
+                        }
+                        ForceCounterKind::AlliesReserve
+                            if has_icon_asset(ui.ctx(), None, Some(WtFontGlyph::ReserveCrate)) =>
+                        {
+                            paint_wt_glyph(
+                                ui,
+                                WtFontGlyph::ReserveCrate,
+                                11.0,
+                                style.accent_color32(),
+                                true,
+                            );
+                        }
                         _ => {}
                     }
                 }
@@ -4387,6 +4580,17 @@ fn render_atomic_enemy_roster(
                 }
                 if !dimmed {
                     for badge in player.threat_badges.iter().take(1) {
+                        if badge.eq_ignore_ascii_case("ace")
+                            && has_icon_asset(ui.ctx(), None, Some(WtFontGlyph::AceWreath))
+                        {
+                            paint_wt_glyph(
+                                ui,
+                                WtFontGlyph::AceWreath,
+                                11.0,
+                                with_alpha(COLOR_GOLD, style.master_alpha),
+                                true,
+                            );
+                        }
                         styled_label(
                             ui,
                             badge,
@@ -4399,29 +4603,60 @@ fn render_atomic_enemy_roster(
                 if rcfg.show_air_role
                     && let Some(role) = &player.top_air_role
                 {
+                    let role_col = if dimmed {
+                        with_alpha(COLOR_DIM, style.master_alpha)
+                    } else {
+                        style.accent_color32()
+                    };
+                    let role_glyph = match role.to_ascii_uppercase().as_str() {
+                        "CAP" => Some(WtFontGlyph::DogfightCap),
+                        "CAS" | "SEAD" => Some(WtFontGlyph::Bomb),
+                        _ => None,
+                    };
+                    if let Some(g) = role_glyph
+                        && has_icon_asset(ui.ctx(), None, Some(g))
+                    {
+                        paint_wt_glyph(ui, g, 11.0, role_col, true);
+                    }
                     styled_label(
                         ui,
                         role,
                         font_for_choice(FontChoice::Accent, 11.0),
-                        if dimmed {
-                            with_alpha(COLOR_DIM, style.master_alpha)
-                        } else {
-                            style.accent_color32()
-                        },
+                        role_col,
                         style,
                     );
                 }
                 if rcfg.show_ordnance
                     && let Some(ord) = &player.top_ordnance_summary
                 {
+                    let ord_col = with_alpha(
+                        if dimmed { COLOR_DIM } else { COLOR_WARN },
+                        style.master_alpha,
+                    );
+                    let ord_up = ord.to_ascii_uppercase();
+                    let ord_glyph = if ord_up.contains("AGM")
+                        || ord_up.contains("ATGM")
+                        || ord_up.contains("AAM")
+                        || ord_up.contains("MISS")
+                    {
+                        Some(WtFontGlyph::Missile)
+                    } else if ord_up.contains("GBU") || ord_up.contains("BOMB") {
+                        Some(WtFontGlyph::GuidedBomb)
+                    } else if ord_up.contains("ROCK") {
+                        Some(WtFontGlyph::Rocket)
+                    } else {
+                        None
+                    };
+                    if let Some(g) = ord_glyph
+                        && has_icon_asset(ui.ctx(), None, Some(g))
+                    {
+                        paint_wt_glyph(ui, g, 11.0, ord_col, true);
+                    }
                     styled_label(
                         ui,
                         ord,
                         font_for_choice(FontChoice::Accent, 11.0),
-                        with_alpha(
-                            if dimmed { COLOR_DIM } else { COLOR_WARN },
-                            style.master_alpha,
-                        ),
+                        ord_col,
                         style,
                     );
                 }
@@ -4729,6 +4964,12 @@ fn render_atomic_ally_roster(
                     }
                     if acfg.show_alerts {
                         if ally.lws {
+                            paint_status_icon(
+                                ui,
+                                WtStatusIcon::LwsAlert,
+                                with_alpha(COLOR_DANGER, style.master_alpha),
+                                10.5,
+                            );
                             styled_label(
                                 ui,
                                 cmn.lws,
@@ -4738,6 +4979,12 @@ fn render_atomic_ally_roster(
                             );
                         }
                         if ally.burns {
+                            paint_status_icon(
+                                ui,
+                                WtStatusIcon::FireFlame,
+                                with_alpha(COLOR_DANGER, style.master_alpha),
+                                10.5,
+                            );
                             styled_label(
                                 ui,
                                 cmn.fire,
@@ -4746,6 +4993,12 @@ fn render_atomic_ally_roster(
                                 style,
                             );
                         } else if ally.is_repairing {
+                            paint_status_icon(
+                                ui,
+                                WtStatusIcon::RepairWrench,
+                                with_alpha(COLOR_WARN, style.master_alpha),
+                                10.5,
+                            );
                             let lbl = ally.repair_time_sec.filter(|&s| s > 0).map_or_else(
                                 || cmn.repair_short.to_owned(),
                                 |s| format!("{} {s}{}", cmn.repair_short, cmn.units.sec),
@@ -4770,6 +5023,25 @@ fn render_atomic_ally_roster(
                     }
                     if acfg.show_damaged_modules {
                         for dmg in ally.damaged_modules.iter().take(2) {
+                            let dmg_lc = dmg.to_ascii_lowercase();
+                            if dmg_lc.contains("breech")
+                                || dmg_lc.contains("cannon")
+                                || dmg_lc.contains("gun")
+                            {
+                                paint_status_icon(
+                                    ui,
+                                    WtStatusIcon::GunBreech,
+                                    with_alpha(COLOR_WARN, style.master_alpha),
+                                    10.5,
+                                );
+                            } else if dmg_lc.contains("engine") {
+                                paint_status_icon(
+                                    ui,
+                                    WtStatusIcon::EngineWarn,
+                                    with_alpha(COLOR_WARN, style.master_alpha),
+                                    10.5,
+                                );
+                            }
                             styled_label(
                                 ui,
                                 lang.damage_module_label(dmg),
@@ -4920,6 +5192,20 @@ fn render_atomic_hangar_checklist(
         if let Some(cl) = &snap.hangar_checklist {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
+                let (h_atlas, h_glyph, h_col) = if cl.ready {
+                    (WtAtlasIcon::TaskCheck, WtFontGlyph::Checkmark, COLOR_OK)
+                } else {
+                    (WtAtlasIcon::UrgentWarning, WtFontGlyph::Fire, COLOR_DANGER)
+                };
+                if has_icon_asset(ui.ctx(), Some(h_atlas), Some(h_glyph)) {
+                    paint_wt_icon(
+                        ui,
+                        Some(h_atlas),
+                        Some(h_glyph),
+                        13.0,
+                        with_alpha(h_col, style.master_alpha),
+                    );
+                }
                 styled_label(ui, h.title, val_font.clone(), style.text_color32(), style);
                 let (b, c) = if cl.ready {
                     (cmn.ready, COLOR_OK)
@@ -5021,13 +5307,29 @@ fn render_atomic_hangar_queue(
                     .cluster
                     .as_deref()
                     .map_or_else(String::new, |c| format!(" ({c})"));
-                styled_label(
-                    ui,
-                    &format!("{}: {n} {}{cluster}", h.sre_queue, h.queued_suffix),
-                    lbl_font.clone(),
-                    style.text_color32(),
-                    style,
-                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if has_icon_asset(
+                        ui.ctx(),
+                        Some(WtAtlasIcon::Hourglass),
+                        Some(WtFontGlyph::Hourglass),
+                    ) {
+                        paint_wt_icon(
+                            ui,
+                            Some(WtAtlasIcon::Hourglass),
+                            Some(WtFontGlyph::Hourglass),
+                            11.5,
+                            style.label_color32(),
+                        );
+                    }
+                    styled_label(
+                        ui,
+                        &format!("{}: {n} {}{cluster}", h.sre_queue, h.queued_suffix),
+                        lbl_font.clone(),
+                        style.text_color32(),
+                        style,
+                    );
+                });
             }
             if show_online && !cl.clanmates_online.is_empty() {
                 let names: Vec<&str> = cl
@@ -5036,18 +5338,34 @@ fn render_atomic_hangar_queue(
                     .take(6)
                     .map(|m| m.nick.as_str())
                     .collect();
-                styled_label(
-                    ui,
-                    &format!(
-                        "{} ({}): {}",
-                        h.online,
-                        cl.clanmates_online.len(),
-                        names.join(", ")
-                    ),
-                    lbl_font,
-                    style.label_color32(),
-                    style,
-                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if has_icon_asset(
+                        ui.ctx(),
+                        Some(WtAtlasIcon::PlayerOnline),
+                        Some(WtFontGlyph::CrewHelmets),
+                    ) {
+                        paint_wt_icon(
+                            ui,
+                            Some(WtAtlasIcon::PlayerOnline),
+                            Some(WtFontGlyph::CrewHelmets),
+                            11.5,
+                            with_alpha(COLOR_OK, style.master_alpha),
+                        );
+                    }
+                    styled_label(
+                        ui,
+                        &format!(
+                            "{} ({}): {}",
+                            h.online,
+                            cl.clanmates_online.len(),
+                            names.join(", ")
+                        ),
+                        lbl_font,
+                        style.label_color32(),
+                        style,
+                    );
+                });
             }
         } else if studio_mode {
             styled_label(
@@ -5121,6 +5439,19 @@ fn render_atomic_setup_table(
         ui.spacing_mut().item_spacing.y = 2.5;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
+            if has_icon_asset(
+                ui.ctx(),
+                Some(WtAtlasIcon::BestSquad),
+                Some(WtFontGlyph::Trophy),
+            ) {
+                paint_wt_icon(
+                    ui,
+                    Some(WtAtlasIcon::BestSquad),
+                    Some(WtFontGlyph::Trophy),
+                    13.5,
+                    with_alpha(COLOR_GOLD, style.master_alpha),
+                );
+            }
             styled_label(
                 ui,
                 &format!("{} · {}", h.setup_short, hints.mode),
@@ -5253,7 +5584,15 @@ fn render_atomic_setup_table(
             && let Some(vid) = &me.vehicle_id
         {
             ui.horizontal(|ui| {
-                if wt_small_button(ui, h.confirm_loadout, WtButtonTone::PrimaryBlue).clicked() {
+                if wt_small_button_icon(
+                    ui,
+                    h.confirm_loadout,
+                    WtButtonTone::PrimaryBlue,
+                    Some(WtAtlasIcon::Check),
+                    Some(WtFontGlyph::Checkmark),
+                )
+                .clicked()
+                {
                     actions.push(UiAction::ConfirmOwnLoadout {
                         decision_id: dec_id.clone(),
                         vehicle_id: vid.clone(),
@@ -5312,13 +5651,25 @@ fn render_atomic_debrief(
     };
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
-        styled_label(
-            ui,
-            &deb.battle_summary,
-            val_font,
-            with_alpha(COLOR_GOLD, style.master_alpha),
-            style,
-        );
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            if has_icon_asset(ui.ctx(), None, Some(WtFontGlyph::CheckeredFlag)) {
+                paint_wt_glyph(
+                    ui,
+                    WtFontGlyph::CheckeredFlag,
+                    12.5,
+                    with_alpha(COLOR_GOLD, style.master_alpha),
+                    true,
+                );
+            }
+            styled_label(
+                ui,
+                &deb.battle_summary,
+                val_font,
+                with_alpha(COLOR_GOLD, style.master_alpha),
+                style,
+            );
+        });
         for line in deb
             .highlights
             .iter()
@@ -5337,7 +5688,15 @@ fn render_atomic_debrief(
                 || h.open_replay_short.to_owned(),
                 |s| format!("{} ({})", h.jump_replay, format_duration_mmss(s)),
             );
-            if wt_small_button(ui, &lbl, WtButtonTone::PrimaryBlue).clicked() {
+            if wt_small_button_icon(
+                ui,
+                &lbl,
+                WtButtonTone::PrimaryBlue,
+                Some(WtAtlasIcon::ReplayPlay),
+                None,
+            )
+            .clicked()
+            {
                 actions.push(UiAction::JumpReplay {
                     session_id: deb.session_id.clone(),
                     timestamp_sec: deb.replay_timestamp_sec,

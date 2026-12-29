@@ -23,6 +23,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::instance::{self, GuiRunningKind, InstanceKind, WatcherCommand};
 use crate::platform::wt_detect;
+use crate::relaunch;
 
 /// Special exit code returned by a watcher-managed GUI child after it replaces the executable
 /// on disk so the watcher upgrades itself onto the new binary and respawns the updated GUI.
@@ -147,9 +148,13 @@ fn spawn_gui_child(
     exe_path: &Path,
     custom_config_path: Option<&Path>,
     wt_pid: Option<u32>,
+    after_update: bool,
 ) -> Result<Child, String> {
     let mut cmd = Command::new(exe_path);
     cmd.arg("--managed-by-watcher");
+    if after_update {
+        cmd.arg("--after-update");
+    }
     if let Some(cfg) = custom_config_path {
         cmd.arg("--config").arg(cfg);
     }
@@ -317,6 +322,36 @@ pub(crate) async fn run_game_watcher(
     let mut cached_cfg_mtime: Option<SystemTime> = None;
     let mut cached_cfg = ClientConfig::default();
 
+    // When the watcher just reloaded after an in-app GUI update, wait briefly for the old GUI
+    // instance lock to tear down and immediately reopen the updated GUI in its previous mode.
+    if after_update && relaunch::has_fresh_gui_resume(&config_path) {
+        let cfg_clone = config_path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            instance::wait_for_previous_instance_exit(
+                &cfg_clone,
+                InstanceKind::Gui,
+                Duration::from_secs(4),
+            );
+        })
+        .await;
+        if let Ok(exe) = resolve_replaceable_binary_path() {
+            let cfg_now =
+                load_config_cached(&config_path, &mut cached_cfg_mtime, &mut cached_cfg).await;
+            let wt =
+                wt_detect::detect_war_thunder_running(&cfg_now.war_thunder.local_api_url).await;
+            match spawn_gui_child(&exe, custom_config_path.as_deref(), wt.pid, true) {
+                Ok(spawned) => {
+                    println!("[watcher] reopened updated overlay GUI in previous mode");
+                    child = Some(spawned);
+                    wt_active_flag.store(true, Ordering::Release);
+                }
+                Err(err) => {
+                    eprintln!("[watcher] failed to reopen updated overlay GUI: {err}");
+                }
+            }
+        }
+    }
+
     #[cfg(unix)]
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
@@ -396,7 +431,7 @@ pub(crate) async fn run_game_watcher(
         ) {
             WatcherAction::SpawnGui => {
                 if let Ok(exe) = resolve_replaceable_binary_path() {
-                    match spawn_gui_child(&exe, custom_config_path.as_deref(), wt.pid) {
+                    match spawn_gui_child(&exe, custom_config_path.as_deref(), wt.pid, false) {
                         Ok(spawned) => {
                             println!(
                                 "[watcher] War Thunder detected (pid={:?}, via_8111={}) — launched overlay",

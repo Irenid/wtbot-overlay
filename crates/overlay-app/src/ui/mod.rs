@@ -29,13 +29,13 @@ use overlay_core::hud_schema::{HudWorkspace, NodeContent, WidgetKind};
 #[cfg(test)]
 use overlay_core::i18n::UiLanguage;
 use overlay_core::permissions::Capability;
-use overlay_core::state::AppSnapshot;
+use overlay_core::state::{AppSnapshot, SettingsTab, WorkspaceTab};
 use overlay_core::wt8111::HudVehiclePreset;
 
 use crate::platform::InteractiveRect;
 use atomic_renderer::{AtomicHudRuntime, AtomicRenderOptions, render_atomic_profile};
 use commander_bar::CommanderBarState;
-use edit_mode::{EditModeState, SettingsTab, UiAction};
+use edit_mode::{EditModeState, UiAction};
 use hud_studio::{HudStudioState, build_studio_preview_snapshot, render_hud_studio};
 use minimap_panel::MiniMapState;
 use theme::{
@@ -44,17 +44,7 @@ use theme::{
 };
 use wt_widgets::{
     WtButtonTone, paint_left_chevron, paint_panel_chrome, wt_keycap_badge, wt_panel_header,
-    wt_tab_button,
 };
-
-/// Active tab inside the dark `--windowed` companion workspace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum WorkspaceTab {
-    #[default]
-    Battle,
-    HangarSetup,
-    TelemetryLog,
-}
 
 /// Preserved UI tab selection (survives live Wayland monitor re-anchoring seamlessly).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -155,6 +145,7 @@ pub(crate) struct OverlayRenderer {
     pending_autosave_at: Option<Instant>,
     pending_hud_autosave_at: Option<Instant>,
     prev_edit_mode: bool,
+    tabs_synced_from_snapshot: bool,
     applied_font_generation: u64,
 }
 
@@ -330,6 +321,7 @@ impl OverlayRenderer {
             egui_ctx.set_fonts(crate::wt_fonts::default_egui_font_definitions());
             0
         };
+        crate::wt_icons::sync_egui_texture(&egui_ctx);
         egui_ctx.set_zoom_factor(initial_ui_scale.clamp(0.75, 2.0));
         let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
 
@@ -352,6 +344,7 @@ impl OverlayRenderer {
             pending_autosave_at: None,
             pending_hud_autosave_at: None,
             prev_edit_mode: false,
+            tabs_synced_from_snapshot: false,
             applied_font_generation,
         }
     }
@@ -405,6 +398,7 @@ impl OverlayRenderer {
         self.pending_autosave_at = state.pending_autosave_at;
         self.pending_hud_autosave_at = state.pending_hud_autosave_at;
         self.prev_edit_mode = state.prev_edit_mode;
+        self.tabs_synced_from_snapshot = true;
     }
 
     pub(crate) fn resize(&mut self, width: u32, height: u32) {
@@ -443,8 +437,15 @@ impl OverlayRenderer {
             self.egui_ctx.set_fonts(fonts.build_egui_font_definitions());
             self.applied_font_generation = font_snap.generation;
         }
+        crate::wt_icons::sync_egui_texture(&self.egui_ctx);
 
         let mut result = FrameResult::default();
+        if !self.tabs_synced_from_snapshot {
+            self.tabs_synced_from_snapshot = true;
+            self.tabs.settings_tab = snap.ui_settings_tab;
+            self.tabs.workspace_tab = snap.ui_workspace_tab;
+            self.tabs.layout_editor = snap.edit_mode && snap.ui_hud_studio && !self.windowed_mode;
+        }
         let initial_cfg = config_store.load();
         let initial_hud_ws = config_store.hud_workspace().load();
         let mutable_ui_frame = self.windowed_mode || snap.edit_mode;
@@ -614,6 +615,23 @@ impl OverlayRenderer {
             }
             _ => true,
         });
+
+        let effective_hud_studio = snap.edit_mode && self.tabs.layout_editor && !self.windowed_mode;
+        if snap.ui_hud_studio != effective_hud_studio
+            || snap.ui_settings_tab != self.tabs.settings_tab
+            || snap.ui_workspace_tab != self.tabs.workspace_tab
+        {
+            // Insert first so the coordinator updates `StateStore` before handling any
+            // `ApplyUpdate` click emitted on the same frame.
+            result.actions.insert(
+                0,
+                UiAction::SyncUiMode {
+                    hud_studio: effective_hud_studio,
+                    settings_tab: self.tabs.settings_tab,
+                    workspace_tab: self.tabs.workspace_tab,
+                },
+            );
+        }
 
         if sync_reset_hud_ws && let Some(hud_ws) = hud_ws_edit.as_mut() {
             let active_id = hud_ws.active_profile_id.clone();
@@ -991,27 +1009,33 @@ fn render_windowed_workspace(
                 ui.label(rt_accent(wt.header_command, 16.0, COLOR_TEXT_BRIGHT));
                 ui.add_space(12.0);
 
-                if wt_tab_button(
+                if wt_widgets::wt_tab_button_icon(
                     ui,
                     tabs.workspace_tab == WorkspaceTab::Battle,
                     wt.tab_battle,
                     snap.in_battle.then_some(COLOR_OK),
+                    None,
+                    Some(crate::wt_icons::WtFontGlyph::CrossedSabers),
                 ) {
                     tabs.workspace_tab = WorkspaceTab::Battle;
                 }
-                if wt_tab_button(
+                if wt_widgets::wt_tab_button_icon(
                     ui,
                     tabs.workspace_tab == WorkspaceTab::HangarSetup,
                     wt.tab_hangar_setup,
                     None,
+                    Some(crate::wt_icons::WtAtlasIcon::SquadShield),
+                    Some(crate::wt_icons::WtFontGlyph::Shield),
                 ) {
                     tabs.workspace_tab = WorkspaceTab::HangarSetup;
                 }
-                if wt_tab_button(
+                if wt_widgets::wt_tab_button_icon(
                     ui,
                     tabs.workspace_tab == WorkspaceTab::TelemetryLog,
                     wt.tab_telemetry_feed,
                     None,
+                    None,
+                    Some(crate::wt_icons::WtFontGlyph::Pulse),
                 ) {
                     tabs.workspace_tab = WorkspaceTab::TelemetryLog;
                 }
@@ -1033,59 +1057,90 @@ fn render_windowed_workspace(
                         ui,
                         &[wt.options, wt.close_options],
                         76.0,
-                    );
-                    if wt_widgets::wt_small_button_fixed(
+                    ) + 18.0;
+                    if wt_widgets::wt_small_button_fixed_icon(
                         ui,
                         opt_w,
                         true,
                         settings_lbl,
                         settings_tone,
+                        None,
+                        Some(crate::wt_icons::WtFontGlyph::Gear),
                     )
                     .clicked()
                     {
                         result.actions.push(UiAction::ToggleEditMode);
                     }
                     if let Some(ver) = &snap.available_update_version {
+                        let busy = snap.update_check_in_progress || snap.update_apply_in_progress;
                         let upd_lbl = if snap.manual_update_required {
                             format!("{} v{ver}", lang.text().settings.open_releases_page)
                         } else if snap.in_battle {
-                            format!("v{ver} {}", wt.update_hangar_suffix)
+                            format!("{} v{ver}", wt.force_update_in_battle_prefix)
                         } else if snap.update_required {
                             format!("{} v{ver}", wt.update_required_prefix)
                         } else {
                             format!("{} v{ver}", wt.update_prefix)
                         };
-                        let tone = if snap.update_required {
+                        let tone = if snap.update_required
+                            || (snap.in_battle && !snap.manual_update_required)
+                        {
                             WtButtonTone::DangerCrimson
                         } else {
                             WtButtonTone::PrimaryBlue
                         };
-                        let can_click = snap.manual_update_required || !snap.in_battle;
-                        if wt_widgets::wt_small_button_enabled(ui, can_click, &upd_lbl, tone)
-                            .clicked()
-                        {
+                        let can_click = snap.manual_update_required || !busy;
+                        let mut resp =
+                            wt_widgets::wt_small_button_enabled(ui, can_click, &upd_lbl, tone);
+                        if snap.in_battle && !snap.manual_update_required {
+                            resp =
+                                resp.on_hover_text(lang.text().settings.force_update_in_battle_tip);
+                        }
+                        if resp.clicked() {
                             if snap.manual_update_required {
                                 result.actions.push(UiAction::OpenReleasesPage);
                             } else {
-                                result.actions.push(UiAction::ApplyUpdate);
+                                result.actions.push(UiAction::ApplyUpdate {
+                                    force_in_battle: snap.in_battle,
+                                });
                             }
                         }
                     }
-                    let (mute_lbl, mute_tone) = if snap.audio_muted {
-                        (wt.audio_muted, WtButtonTone::DangerCrimson)
+                    let (mute_lbl, mute_tone, audio_icon) = if snap.audio_muted {
+                        (
+                            wt.audio_muted,
+                            WtButtonTone::DangerCrimson,
+                            crate::wt_icons::WtAtlasIcon::SoundOff,
+                        )
                     } else if cfg.audio.enabled {
-                        (wt.audio_on, WtButtonTone::Standard)
+                        (
+                            wt.audio_on,
+                            WtButtonTone::Standard,
+                            crate::wt_icons::WtAtlasIcon::SoundOn,
+                        )
                     } else {
-                        (wt.audio_off, WtButtonTone::Standard)
+                        (
+                            wt.audio_off,
+                            WtButtonTone::Standard,
+                            crate::wt_icons::WtAtlasIcon::SoundOff,
+                        )
                     };
                     // Fixed width across Off / On / MUTED prevents top-bar button shifting on click.
                     let audio_w = wt_widgets::wt_measure_small_button_width(
                         ui,
                         &[wt.audio_muted, wt.audio_on, wt.audio_off],
                         76.0,
-                    );
-                    if wt_widgets::wt_small_button_fixed(ui, audio_w, true, mute_lbl, mute_tone)
-                        .clicked()
+                    ) + 18.0;
+                    if wt_widgets::wt_small_button_fixed_icon(
+                        ui,
+                        audio_w,
+                        true,
+                        mute_lbl,
+                        mute_tone,
+                        Some(audio_icon),
+                        None,
+                    )
+                    .clicked()
                     {
                         result.actions.push(UiAction::ToggleAudioMute);
                     }
@@ -2365,8 +2420,16 @@ mod tests {
                 crate::wt_fonts::load_fonts_from_dir_for_test(std::path::Path::new(&font_dir))
         {
             ctx.set_fonts(loaded.build_egui_font_definitions());
+            crate::wt_fonts::publish_fonts(loaded);
         } else {
             ctx.set_fonts(crate::wt_fonts::default_egui_font_definitions());
+        }
+        if let Ok(icons_dir) = std::env::var("WTBOT_OVERLAY_TEST_WT_ICONS_DIR")
+            && let Some(loaded_atlas) =
+                crate::wt_icons::load_icon_atlas_from_dir_for_test(std::path::Path::new(&icons_dir))
+        {
+            crate::wt_icons::publish_icon_atlas(loaded_atlas);
+            crate::wt_icons::sync_egui_texture(&ctx);
         }
 
         let mut cfg = ClientConfig::default();
@@ -2594,8 +2657,16 @@ mod tests {
                 crate::wt_fonts::load_fonts_from_dir_for_test(std::path::Path::new(&font_dir))
         {
             ctx.set_fonts(loaded.build_egui_font_definitions());
+            crate::wt_fonts::publish_fonts(loaded);
         } else {
             ctx.set_fonts(crate::wt_fonts::default_egui_font_definitions());
+        }
+        if let Ok(icons_dir) = std::env::var("WTBOT_OVERLAY_TEST_WT_ICONS_DIR")
+            && let Some(loaded_atlas) =
+                crate::wt_icons::load_icon_atlas_from_dir_for_test(std::path::Path::new(&icons_dir))
+        {
+            crate::wt_icons::publish_icon_atlas(loaded_atlas);
+            crate::wt_icons::sync_egui_texture(&ctx);
         }
 
         let scenarios = [
@@ -3430,5 +3501,74 @@ mod tests {
             (tab_w_before - tab_w_after).abs() <= 0.01,
             "tab button shifted width on select: {tab_w_before} vs {tab_w_after}"
         );
+    }
+
+    #[test]
+    fn force_update_in_battle_renders_in_settings_and_windowed_modes() {
+        let mut snap = rich_battle_snapshot(true, true);
+        snap.available_update_version = Some("9.9.9".to_owned());
+        let mut cfg = ClientConfig::default();
+        let mut ws = HudWorkspace::default();
+        let mut edit_state = EditModeState::default();
+        let mut minimap = MiniMapState::new();
+        let mut commander = CommanderBarState::default();
+        let mut tabs = UiTabState {
+            settings_tab: SettingsTab::Updates,
+            workspace_tab: WorkspaceTab::Battle,
+            layout_editor: false,
+        };
+        for lang in [UiLanguage::En, UiLanguage::Ru] {
+            cfg.overlay.language = overlay_core::i18n::UiLanguageSetting::Fixed(lang);
+            let ctx = egui::Context::default();
+            theme::apply_hud_visuals(&ctx);
+            ctx.set_fonts(crate::wt_fonts::default_egui_font_definitions());
+            let mut actions = Vec::new();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = edit_mode::render_edit_mode(
+                        ctx,
+                        &snap,
+                        &mut cfg,
+                        &mut ws,
+                        lang,
+                        &mut tabs.settings_tab,
+                        &mut tabs.layout_editor,
+                        true,
+                        &mut edit_state,
+                        &mut actions,
+                    );
+                },
+            );
+            let mut res = FrameResult::default();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    render_windowed_workspace(
+                        ctx,
+                        &snap,
+                        &mut cfg,
+                        &mut ws,
+                        &mut tabs,
+                        &mut edit_state,
+                        &mut minimap,
+                        &mut commander,
+                        &mut res,
+                    );
+                },
+            );
+        }
     }
 }

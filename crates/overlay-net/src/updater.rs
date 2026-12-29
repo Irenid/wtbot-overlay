@@ -522,36 +522,126 @@ pub fn replace_binary_bytes(
     }
 }
 
-/// Filters CLI arguments for a clean post-update relaunch (dropping one-shot flags and
-/// ensuring `--cleanup-old`, `--after-update`, and any `extra_flags` are passed once).
+/// Filters CLI arguments for a clean post-update relaunch (dropping one-shot flags,
+/// deduplicating mode/value overrides cleanly without leaving orphaned values, and ensuring
+/// `--cleanup-old`, `--after-update`, and any `extra_flags` are passed once).
 pub fn build_relaunch_args_with_flags<I, S>(original_args: I, extra_flags: &[&str]) -> Vec<String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
     let mut out = vec!["--cleanup-old".to_owned(), "--after-update".to_owned()];
-    for &flag in extra_flags {
-        if !flag.is_empty() && !out.iter().any(|existing| existing == flag) {
+    let mut extra_has_mode = false;
+    let mut extra_has_backend = false;
+    let mut extra_has_watch_game = false;
+    let mut extra_has_managed = false;
+    let mut extra_value_flags: Vec<&str> = Vec::new();
+
+    let mut ei = 0;
+    while ei < extra_flags.len() {
+        let flag = extra_flags[ei];
+        if flag.is_empty() {
+            ei += 1;
+            continue;
+        }
+        match flag {
+            "--overlay" | "--windowed" | "--mode" => extra_has_mode = true,
+            "--no-overlay" | "--backend" => extra_has_backend = true,
+            "--watch-game" => extra_has_watch_game = true,
+            "--managed-by-watcher" => extra_has_managed = true,
+            _ => {}
+        }
+        if matches!(
+            flag,
+            "--config" | "--lang" | "--language" | "--mode" | "--backend" | "--server" | "--token"
+        ) {
+            extra_value_flags.push(flag);
+            out.push(flag.to_owned());
+            if let Some(&val) = extra_flags.get(ei + 1) {
+                out.push(val.to_owned());
+                ei += 2;
+                continue;
+            }
+        } else if !out.iter().any(|existing| existing == flag) {
             out.push(flag.to_owned());
         }
+        ei += 1;
     }
+
     let mut iter = original_args.into_iter().skip(1);
     while let Some(arg) = iter.next() {
         let a = arg.as_ref();
         match a {
-            "--cleanup-old" | "--after-update" | "--edit" => {}
+            // One-shot / lifecycle flags that must never blindly carry over across restarts.
+            "--cleanup-old" | "--after-update" | "--edit" | "--quit" | "--quit-all"
+            | "--toggle" | "--settings" | "--probe-8111" | "--test-capture" => {}
+            "--managed-by-watcher" => {
+                if extra_has_managed && !out.iter().any(|existing| existing == a) {
+                    out.push(a.to_owned());
+                }
+            }
+            "--watch-game" => {
+                if extra_has_watch_game && !out.iter().any(|existing| existing == a) {
+                    out.push(a.to_owned());
+                }
+            }
             "--duration" => {
                 let _ = iter.next();
             }
             s if s.starts_with("--duration=") => {}
-            s if s.starts_with("--") => {
-                if !out.iter().any(|existing| existing == s) {
-                    out.push(s.to_owned());
+            "--overlay" | "--windowed" => {
+                if !extra_has_mode
+                    && !extra_has_backend
+                    && !extra_has_watch_game
+                    && !out.iter().any(|existing| existing == a)
+                {
+                    out.push(a.to_owned());
                 }
             }
+            "--no-overlay" => {
+                if !extra_has_mode
+                    && !extra_has_backend
+                    && !extra_has_watch_game
+                    && !out.iter().any(|existing| existing == a)
+                {
+                    out.push(a.to_owned());
+                }
+            }
+            "--mode" => {
+                let val = iter.next();
+                if !extra_has_mode
+                    && !extra_has_backend
+                    && !extra_has_watch_game
+                    && let Some(v) = val
+                {
+                    out.push("--mode".to_owned());
+                    out.push(v.as_ref().to_owned());
+                }
+            }
+            "--backend" => {
+                let val = iter.next();
+                if !extra_has_mode
+                    && !extra_has_backend
+                    && !extra_has_watch_game
+                    && let Some(v) = val
+                {
+                    out.push("--backend".to_owned());
+                    out.push(v.as_ref().to_owned());
+                }
+            }
+            "--config" | "--lang" | "--language" | "--server" | "--token" => {
+                let val = iter.next();
+                let overridden = extra_value_flags.contains(&a);
+                if !overridden && let Some(v) = val {
+                    out.push(a.to_owned());
+                    out.push(v.as_ref().to_owned());
+                }
+            }
+            s if s.starts_with("--") && !out.iter().any(|existing| existing == s) => {
+                out.push(s.to_owned());
+            }
             _ => {
-                // Preserve non-flag argument values unconditionally (avoid dropping matching values across flags).
-                out.push(a.to_owned());
+                // Drop unexpected orphan positional values so `parse_cli` never fails post-update.
             }
         }
     }
@@ -782,6 +872,52 @@ mod tests {
 
         let with_edit = build_relaunch_args_with_flags(["wtbot-overlay"], &["--edit"]);
         assert_eq!(with_edit, vec!["--cleanup-old", "--after-update", "--edit"]);
+
+        // Replacing mode/backend flags must never leave orphan positional values behind.
+        let replaced_mode = build_relaunch_args_with_flags(
+            [
+                "wtbot-overlay",
+                "--managed-by-watcher",
+                "--mode",
+                "windowed",
+                "--backend",
+                "windowed",
+                "--config",
+                "/tmp/custom.toml",
+            ],
+            &["--overlay", "--edit"],
+        );
+        assert_eq!(
+            replaced_mode,
+            vec![
+                "--cleanup-old",
+                "--after-update",
+                "--overlay",
+                "--edit",
+                "--config",
+                "/tmp/custom.toml",
+            ]
+        );
+
+        let watcher_relaunch = build_relaunch_args_with_flags(
+            [
+                "wtbot-overlay",
+                "--watch-game",
+                "--config",
+                "/tmp/custom.toml",
+            ],
+            &["--watch-game"],
+        );
+        assert_eq!(
+            watcher_relaunch,
+            vec![
+                "--cleanup-old",
+                "--after-update",
+                "--watch-game",
+                "--config",
+                "/tmp/custom.toml",
+            ]
+        );
     }
 
     #[cfg(target_os = "linux")]

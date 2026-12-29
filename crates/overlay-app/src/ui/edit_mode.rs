@@ -14,7 +14,7 @@ use overlay_core::hud_schema::HudWorkspace;
 use overlay_core::i18n::{UiLanguage, UiLanguageSetting};
 use overlay_core::permissions::Capability;
 use overlay_core::protocol::{CommanderActionKind, ScoutState};
-use overlay_core::state::{AppSnapshot, ConnectionState};
+use overlay_core::state::{AppSnapshot, ConnectionState, SettingsTab, WorkspaceTab};
 use overlay_core::wt8111::HudVehiclePreset;
 use overlay_net::updater::current_target_key;
 
@@ -27,22 +27,12 @@ use super::theme::{
 };
 use super::wt_widgets::{
     WtButtonTone, soft_shadow_shape_rounded, wt_close_button, wt_dropdown, wt_flat_row,
-    wt_flat_row_enabled, wt_group_header, wt_measure_small_button_width, wt_nav_tab,
+    wt_flat_row_enabled, wt_group_header, wt_measure_small_button_width, wt_nav_tab_icon,
     wt_segmented_control, wt_slider_f32, wt_small_button, wt_small_button_enabled,
-    wt_small_button_fixed, wt_text_input, wt_toggle_chip, wt_toggle_switch,
+    wt_small_button_fixed, wt_small_button_fixed_icon, wt_small_button_icon, wt_text_input,
+    wt_toggle_chip, wt_toggle_switch,
 };
-
-/// Active section inside the `Alt+O` Options modal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum SettingsTab {
-    #[default]
-    Overview,
-    HudLayout,
-    Hotkeys,
-    BattleAudio,
-    DisplayStartup,
-    Updates,
-}
+use crate::wt_icons::{WtAtlasIcon, WtFontGlyph};
 
 /// Persistent transient UI state for the Settings modal.
 #[derive(Debug, Default)]
@@ -109,7 +99,14 @@ pub(crate) enum UiAction {
     #[allow(dead_code)]
     ResetLayout,
     CheckForUpdates,
-    ApplyUpdate,
+    ApplyUpdate {
+        force_in_battle: bool,
+    },
+    SyncUiMode {
+        hud_studio: bool,
+        settings_tab: SettingsTab,
+        workspace_tab: WorkspaceTab,
+    },
     OpenReleasesPage,
     CloseEditMode,
     SetHotkeyRecording(bool),
@@ -330,10 +327,12 @@ pub(crate) fn render_edit_mode(
                                             actions.push(UiAction::CloseEditMode);
                                         }
                                         if allow_layout_editor
-                                            && wt_small_button(
+                                            && wt_small_button_icon(
                                                 ui,
                                                 st.hud_studio_btn,
                                                 WtButtonTone::PrimaryBlue,
+                                                Some(WtAtlasIcon::BtnEdit),
+                                                Some(WtFontGlyph::CursorLayout),
                                             )
                                             .on_hover_text(st.hud_studio_tip)
                                             .clicked()
@@ -368,51 +367,63 @@ pub(crate) fn render_edit_mode(
                                 ui.spacing_mut().item_spacing.y = 0.0;
 
                                 ui.add_space(6.0);
-                                if wt_nav_tab(
+                                if wt_nav_tab_icon(
                                     ui,
                                     *active_tab == SettingsTab::Overview,
                                     st.tab_general,
                                     None,
+                                    None,
+                                    Some(WtFontGlyph::Gear),
                                 ) {
                                     *active_tab = SettingsTab::Overview;
                                 }
-                                if wt_nav_tab(
+                                if wt_nav_tab_icon(
                                     ui,
                                     *active_tab == SettingsTab::HudLayout,
                                     st.tab_hud_layout,
                                     None,
+                                    Some(WtAtlasIcon::BtnEdit),
+                                    Some(WtFontGlyph::CursorLayout),
                                 ) {
                                     *active_tab = SettingsTab::HudLayout;
                                 }
-                                if wt_nav_tab(
+                                if wt_nav_tab_icon(
                                     ui,
                                     *active_tab == SettingsTab::Hotkeys,
                                     st.tab_hotkeys,
                                     None,
+                                    Some(WtAtlasIcon::PresetMouseKeyboard),
+                                    Some(WtFontGlyph::ControlsWheel),
                                 ) {
                                     *active_tab = SettingsTab::Hotkeys;
                                 }
-                                if wt_nav_tab(
+                                if wt_nav_tab_icon(
                                     ui,
                                     *active_tab == SettingsTab::BattleAudio,
                                     st.tab_battle_audio,
                                     None,
+                                    None,
+                                    Some(WtFontGlyph::CrossedSabers),
                                 ) {
                                     *active_tab = SettingsTab::BattleAudio;
                                 }
-                                if wt_nav_tab(
+                                if wt_nav_tab_icon(
                                     ui,
                                     *active_tab == SettingsTab::DisplayStartup,
                                     st.tab_display,
                                     None,
+                                    None,
+                                    Some(WtFontGlyph::Monitor),
                                 ) {
                                     *active_tab = SettingsTab::DisplayStartup;
                                 }
-                                if wt_nav_tab(
+                                if wt_nav_tab_icon(
                                     ui,
                                     *active_tab == SettingsTab::Updates,
                                     st.tab_updates,
                                     update_badge,
+                                    Some(WtAtlasIcon::Refresh),
+                                    Some(WtFontGlyph::SyncArrows),
                                 ) {
                                     *active_tab = SettingsTab::Updates;
                                 }
@@ -426,12 +437,14 @@ pub(crate) fn render_edit_mode(
                                             ui.set_min_width(sidebar_w - 28.0);
                                             ui.spacing_mut().item_spacing.y = 6.0;
 
-                                            if wt_small_button_fixed(
+                                            if wt_small_button_fixed_icon(
                                                 ui,
                                                 sidebar_w - 28.0,
                                                 true,
                                                 st.quit_overlay,
                                                 WtButtonTone::GhostDanger,
+                                                None,
+                                                Some(WtFontGlyph::ExitDoor),
                                             )
                                             .on_hover_text(st.quit_overlay_tip)
                                             .clicked()
@@ -810,9 +823,15 @@ fn render_general_tab(
     };
     wt_flat_row(ui, st.room_status, Some(st.room_status_tip), 320.0, |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        if wt_small_button(ui, st.reconnect, WtButtonTone::Standard)
-            .on_hover_text(st.reconnect_tip)
-            .clicked()
+        if wt_small_button_icon(
+            ui,
+            st.reconnect,
+            WtButtonTone::Standard,
+            Some(WtAtlasIcon::Refresh),
+            Some(WtFontGlyph::SyncArrows),
+        )
+        .on_hover_text(st.reconnect_tip)
+        .clicked()
         {
             actions.push(UiAction::ReconnectServer);
         }
@@ -976,11 +995,26 @@ fn render_general_tab(
     wt_flat_row(ui, st.actions_label, None, 350.0, |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         if snap.permissions().contains(Capability::ManageRoom)
-            && wt_small_button(ui, st.reset_room, WtButtonTone::GhostDanger).clicked()
+            && wt_small_button_icon(
+                ui,
+                st.reset_room,
+                WtButtonTone::GhostDanger,
+                Some(WtAtlasIcon::Trash),
+                None,
+            )
+            .clicked()
         {
             actions.push(UiAction::ResetRoom);
         }
-        if wt_small_button(ui, st.hide_show, WtButtonTone::Standard).clicked() {
+        if wt_small_button_icon(
+            ui,
+            st.hide_show,
+            WtButtonTone::Standard,
+            None,
+            Some(WtFontGlyph::SlashedEye),
+        )
+        .clicked()
+        {
             actions.push(UiAction::ToggleOverlayVisibility);
         }
         let can_force = snap.scout_state != ScoutState::Needed
@@ -997,13 +1031,15 @@ fn render_general_tab(
             ui,
             &[st.capture_tab_btn, st.refresh_flags_btn, st.capturing],
             88.0,
-        );
-        if wt_small_button_fixed(
+        ) + 16.0;
+        if wt_small_button_fixed_icon(
             ui,
             cap_w,
             !snap.capture_in_progress,
             cap_label,
             WtButtonTone::Standard,
+            Some(WtAtlasIcon::Scouting),
+            Some(WtFontGlyph::Binoculars),
         )
         .clicked()
         {
@@ -1803,32 +1839,35 @@ fn render_updates_tab(
     } else {
         (COLOR_OK, st.state_up_to_date.to_owned())
     };
-    wt_flat_row(ui, st.status_label, None, 290.0, |ui| {
+    wt_flat_row(ui, st.status_label, None, 370.0, |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        if let Some(ver) = &snap.available_update_version {
-            if snap.manual_update_required {
-                if wt_small_button(ui, st.open_releases_page, WtButtonTone::PrimaryBlue)
+        if snap.manual_update_required {
+            if snap.available_update_version.is_some()
+                && wt_small_button(ui, st.open_releases_page, WtButtonTone::PrimaryBlue)
                     .on_hover_text(st.manual_update_note)
                     .clicked()
-                {
-                    actions.push(UiAction::OpenReleasesPage);
-                }
-            } else {
-                let lbl = if snap.in_battle {
-                    st.wait_for_hangar.to_owned()
-                } else {
-                    format!("{} v{ver}", st.install_prefix)
-                };
-                if wt_small_button_enabled(
-                    ui,
-                    !busy && !snap.in_battle,
-                    &lbl,
-                    WtButtonTone::PrimaryBlue,
-                )
+            {
+                actions.push(UiAction::OpenReleasesPage);
+            }
+        } else if snap.in_battle {
+            let lbl = match &snap.available_update_version {
+                Some(ver) => format!("{} v{ver}", st.force_update_in_battle),
+                None => st.force_update_in_battle.to_owned(),
+            };
+            if wt_small_button_enabled(ui, !busy, &lbl, WtButtonTone::DangerCrimson)
+                .on_hover_text(st.force_update_in_battle_tip)
                 .clicked()
-                {
-                    actions.push(UiAction::ApplyUpdate);
-                }
+            {
+                actions.push(UiAction::ApplyUpdate {
+                    force_in_battle: true,
+                });
+            }
+        } else if let Some(ver) = &snap.available_update_version {
+            let lbl = format!("{} v{ver}", st.install_prefix);
+            if wt_small_button_enabled(ui, !busy, &lbl, WtButtonTone::PrimaryBlue).clicked() {
+                actions.push(UiAction::ApplyUpdate {
+                    force_in_battle: false,
+                });
             }
         }
         let now_ms = SystemTime::now()

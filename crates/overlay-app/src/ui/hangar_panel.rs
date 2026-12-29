@@ -16,8 +16,9 @@ use super::theme::{
 };
 use super::wt_widgets::{
     WtButtonTone, paint_panel_chrome, soft_shadow_shape, wt_dotted_row, wt_left_cell, wt_micro_tag,
-    wt_panel_header, wt_section_header, wt_small_button, wt_table_header_bar,
+    wt_panel_header, wt_section_header, wt_small_button, wt_small_button_icon, wt_table_header_bar,
 };
+use crate::wt_icons::{WtAtlasIcon, WtFontGlyph, has_icon_asset, paint_wt_glyph, paint_wt_icon};
 
 /// Renders Hangar Panel contents inside any container (floating overlay area or windowed workspace).
 pub(crate) fn render_hangar_panel_contents(
@@ -34,12 +35,25 @@ pub(crate) fn render_hangar_panel_contents(
     // ── Stat-Card Header Bar (`#283441` -> `#1F2934`) ────────────────────────
     wt_panel_header(ui, h.title, opacity, |ui| {
         if let Some(cl) = &snap.hangar_checklist {
-            let (badge, col) = if cl.ready {
-                (cmn.ready, COLOR_OK)
+            let (badge, col, atlas, glyph) = if cl.ready {
+                (
+                    cmn.ready,
+                    COLOR_OK,
+                    WtAtlasIcon::TaskCheck,
+                    WtFontGlyph::Checkmark,
+                )
             } else {
-                (h.check_lineup, COLOR_DANGER)
+                (
+                    h.check_lineup,
+                    COLOR_DANGER,
+                    WtAtlasIcon::UrgentWarning,
+                    WtFontGlyph::Fire,
+                )
             };
             ui.label(rt_accent(badge, 12.0, col));
+            if has_icon_asset(ui.ctx(), Some(atlas), Some(glyph)) {
+                paint_wt_icon(ui, Some(atlas), Some(glyph), 12.5, col);
+            }
             if let Some(br) = cl.max_br {
                 ui.label(rt_accent(
                     format!("{} {br:.1}", cmn.units.br),
@@ -305,8 +319,14 @@ pub(crate) fn render_hangar_panel_contents(
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if wt_small_button(ui, h.confirm_loadout, WtButtonTone::PrimaryBlue)
-                            .clicked()
+                        if wt_small_button_icon(
+                            ui,
+                            h.confirm_loadout,
+                            WtButtonTone::PrimaryBlue,
+                            Some(WtAtlasIcon::Check),
+                            Some(WtFontGlyph::Checkmark),
+                        )
+                        .clicked()
                         {
                             actions.push(UiAction::ConfirmOwnLoadout {
                                 decision_id: dec_id.clone(),
@@ -331,7 +351,13 @@ pub(crate) fn render_hangar_panel_contents(
             // ── Post-Battle Micro-Debrief & Replay Jump ──────────────────────
             if let Some(debrief) = &snap.post_battle_debrief {
                 wt_section_header(ui, h.last_battle_debrief);
-                ui.label(rt_accent(&debrief.battle_summary, 12.5, COLOR_GOLD));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if has_icon_asset(ui.ctx(), None, Some(WtFontGlyph::CheckeredFlag)) {
+                        paint_wt_glyph(ui, WtFontGlyph::CheckeredFlag, 13.0, COLOR_GOLD, false);
+                    }
+                    ui.label(rt_accent(&debrief.battle_summary, 12.5, COLOR_GOLD));
+                });
                 for line in debrief.highlights.iter().take(4) {
                     ui.add(egui::Label::new(rt_body(format!("— {line}"), 12.0, COLOR_TEXT)).wrap());
                 }
@@ -341,7 +367,15 @@ pub(crate) fn render_hangar_panel_contents(
                         || h.open_replay_wt.to_owned(),
                         |sec| format!("{} ({})", h.jump_replay, format_duration_mmss(sec)),
                     );
-                    if wt_small_button(ui, &jump_label, WtButtonTone::PrimaryBlue).clicked() {
+                    if wt_small_button_icon(
+                        ui,
+                        &jump_label,
+                        WtButtonTone::PrimaryBlue,
+                        Some(WtAtlasIcon::ReplayPlay),
+                        None,
+                    )
+                    .clicked()
+                    {
                         actions.push(UiAction::JumpReplay {
                             session_id: debrief.session_id.clone(),
                             timestamp_sec: debrief.replay_timestamp_sec,

@@ -26,6 +26,7 @@ use super::wt_widgets::{
     WtStatusIcon, paint_class_icon, paint_panel_chrome, paint_right_chevron, paint_status_icon,
     wt_hud_cell, wt_hud_label, wt_left_cell, wt_micro_tag, wt_panel_header, wt_table_header_bar,
 };
+use crate::wt_icons::{WtFontGlyph, has_icon_asset, paint_wt_flag, paint_wt_glyph};
 
 /// Formats the enemy squadron title, preserving native `symbols_skyquake.ttf` clan decorators
 /// (from `raw_tag`) whenever War Thunder's font set is loaded locally.
@@ -380,12 +381,18 @@ fn render_live_battle_scout_view(
                 .air_approach
                 .as_deref()
                 .map_or_else(String::new, |a| format!("  |  {}: {a}", cmn.air));
-            wt_hud_label(
-                ui,
-                &format!("{}  {sectors}{air}", pos.side),
-                font_body(11.0),
-                COLOR_LABEL,
-            );
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if has_icon_asset(ui.ctx(), None, Some(WtFontGlyph::MapPin)) {
+                    paint_wt_glyph(ui, WtFontGlyph::MapPin, 11.0, COLOR_LABEL, true);
+                }
+                wt_hud_label(
+                    ui,
+                    &format!("{}  {sectors}{air}", pos.side),
+                    font_body(11.0),
+                    COLOR_LABEL,
+                );
+            });
         }
     }
 }
@@ -551,7 +558,9 @@ pub(crate) fn render_scout_panel_contents(
                             ));
                             if !view.enemy_flags.is_empty() {
                                 ui.label(rt_micro("|", 11.0, COLOR_DIM));
-                                ui.label(rt_body(view.enemy_flags.join(" · "), 11.5, COLOR_MUTED));
+                                for flag in &view.enemy_flags {
+                                    paint_wt_flag(ui, flag, 12.0, 1.0);
+                                }
                             }
                         });
                         ui.add_space(2.0);
@@ -714,6 +723,22 @@ pub(crate) fn render_scout_panel_contents(
                                             }
                                         }
                                         for badge in player.threat_badges.iter().take(1) {
+                                            if !dimmed
+                                                && badge.eq_ignore_ascii_case("ace")
+                                                && has_icon_asset(
+                                                    ui.ctx(),
+                                                    None,
+                                                    Some(WtFontGlyph::AceWreath),
+                                                )
+                                            {
+                                                paint_wt_glyph(
+                                                    ui,
+                                                    WtFontGlyph::AceWreath,
+                                                    11.0,
+                                                    COLOR_GOLD,
+                                                    false,
+                                                );
+                                            }
                                             wt_micro_tag(
                                                 ui,
                                                 badge,
@@ -775,18 +800,40 @@ pub(crate) fn render_scout_panel_contents(
                                 }
 
                                 if let Some(role) = &player.top_air_role {
-                                    wt_micro_tag(
-                                        ui,
-                                        role,
-                                        if dimmed { COLOR_DIM } else { COLOR_ACCENT },
-                                    );
+                                    let rcol = if dimmed { COLOR_DIM } else { COLOR_ACCENT };
+                                    let rglyph = match role.to_ascii_uppercase().as_str() {
+                                        "CAP" => Some(WtFontGlyph::DogfightCap),
+                                        "CAS" | "SEAD" => Some(WtFontGlyph::Bomb),
+                                        _ => None,
+                                    };
+                                    if let Some(g) = rglyph
+                                        && has_icon_asset(ui.ctx(), None, Some(g))
+                                    {
+                                        paint_wt_glyph(ui, g, 11.0, rcol, false);
+                                    }
+                                    wt_micro_tag(ui, role, rcol);
                                 }
                                 if let Some(ord) = &player.top_ordnance_summary {
-                                    wt_micro_tag(
-                                        ui,
-                                        ord,
-                                        if dimmed { COLOR_DIM } else { COLOR_WARN },
-                                    );
+                                    let ocol = if dimmed { COLOR_DIM } else { COLOR_WARN };
+                                    let ord_up = ord.to_ascii_uppercase();
+                                    let oglyph = if ord_up.contains("AGM")
+                                        || ord_up.contains("ATGM")
+                                        || ord_up.contains("AAM")
+                                    {
+                                        Some(WtFontGlyph::Missile)
+                                    } else if ord_up.contains("GBU") || ord_up.contains("BOMB") {
+                                        Some(WtFontGlyph::GuidedBomb)
+                                    } else if ord_up.contains("ROCK") {
+                                        Some(WtFontGlyph::Rocket)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(g) = oglyph
+                                        && has_icon_asset(ui.ctx(), None, Some(g))
+                                    {
+                                        paint_wt_glyph(ui, g, 11.0, ocol, false);
+                                    }
+                                    wt_micro_tag(ui, ord, ocol);
                                 }
                                 if config.squadron.show_positions
                                     && perms.contains(Capability::ViewPositions)
@@ -840,14 +887,26 @@ pub(crate) fn render_scout_panel_contents(
                                 .air_approach
                                 .as_deref()
                                 .map_or_else(String::new, |a| format!("  |  {}: {a}", cmn.air));
-                            ui.add(
-                                egui::Label::new(rt_micro(
-                                    format!("{} {}  {sectors}{air}", sc.side_prefix, pos.side),
-                                    11.0,
-                                    COLOR_MUTED,
-                                ))
-                                .wrap(),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                if has_icon_asset(ui.ctx(), None, Some(WtFontGlyph::MapPin)) {
+                                    paint_wt_glyph(
+                                        ui,
+                                        WtFontGlyph::MapPin,
+                                        11.0,
+                                        COLOR_MUTED,
+                                        false,
+                                    );
+                                }
+                                ui.add(
+                                    egui::Label::new(rt_micro(
+                                        format!("{} {}  {sectors}{air}", sc.side_prefix, pos.side),
+                                        11.0,
+                                        COLOR_MUTED,
+                                    ))
+                                    .wrap(),
+                                );
+                            });
                         }
                     });
                 let fr = foot.response.rect;

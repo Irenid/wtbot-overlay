@@ -18,6 +18,7 @@ use super::wt_widgets::{
     paint_capture_diamond, paint_class_icon, paint_opposing_ticket_bar, paint_panel_chrome,
     wt_hud_label,
 };
+use crate::wt_icons::{WtAtlasIcon, WtFontGlyph, has_icon_asset, paint_wt_glyph, paint_wt_icon};
 
 /// Renders the live force-bar contents inside any container (frameless overlay strip or windowed bar).
 pub(crate) fn render_force_bar_contents(ui: &mut egui::Ui, snap: &AppSnapshot, lang: UiLanguage) {
@@ -138,6 +139,9 @@ pub(crate) fn render_force_bar_contents(ui: &mut egui::Ui, snap: &AppSnapshot, l
                     paint_opposing_ticket_bar(ui, 108.0, 4.5, ally_frac, enemy_frac);
                 }
 
+                if has_icon_asset(ui.ctx(), None, Some(WtFontGlyph::Stopwatch)) {
+                    paint_wt_glyph(ui, WtFontGlyph::Stopwatch, 12.5, COLOR_MUTED, true);
+                }
                 wt_hud_label(
                     ui,
                     &format_duration_mmss(bs.battle_elapsed_sec),
@@ -178,6 +182,9 @@ pub(crate) fn render_force_bar_contents(ui: &mut egui::Ui, snap: &AppSnapshot, l
                             COLOR_ENEMY,
                         );
                         if dead > 0 {
+                            if has_icon_asset(ui.ctx(), None, Some(WtFontGlyph::Skull)) {
+                                paint_wt_glyph(ui, WtFontGlyph::Skull, 11.5, COLOR_MUTED, true);
+                            }
                             wt_hud_label(
                                 ui,
                                 &format!("{dead} {}", cmn.kia),
@@ -186,6 +193,15 @@ pub(crate) fn render_force_bar_contents(ui: &mut egui::Ui, snap: &AppSnapshot, l
                             );
                         }
                         if crit > 0 {
+                            if has_icon_asset(ui.ctx(), None, Some(WtFontGlyph::CritExplosion)) {
+                                paint_wt_glyph(
+                                    ui,
+                                    WtFontGlyph::CritExplosion,
+                                    11.5,
+                                    COLOR_DANGER,
+                                    true,
+                                );
+                            }
                             wt_hud_label(
                                 ui,
                                 &format!("{crit} {}", cmn.crit),
@@ -197,6 +213,19 @@ pub(crate) fn render_force_bar_contents(ui: &mut egui::Ui, snap: &AppSnapshot, l
                 }
 
                 if bs.wants_flags_refresh && perms.contains(Capability::SubmitScoutImage) {
+                    if has_icon_asset(
+                        ui.ctx(),
+                        Some(WtAtlasIcon::Scouting),
+                        Some(WtFontGlyph::Binoculars),
+                    ) {
+                        paint_wt_icon(
+                            ui,
+                            Some(WtAtlasIcon::Scouting),
+                            Some(WtFontGlyph::Binoculars),
+                            12.0,
+                            COLOR_GOLD,
+                        );
+                    }
                     wt_hud_label(ui, cmn.tab, font_accent(11.5), COLOR_GOLD);
                 }
             } else if snap.edit_mode {

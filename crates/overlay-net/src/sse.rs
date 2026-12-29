@@ -546,6 +546,9 @@ pub async fn run_sse_loop(
                     if me.fonts_version.is_some() {
                         s.server_fonts_version = me.fonts_version;
                     }
+                    if me.icons_version.is_some() {
+                        s.server_icons_version = me.icons_version;
+                    }
                     if !can_connect {
                         s.connection = ConnectionState::Revoked {
                             reason: blocked

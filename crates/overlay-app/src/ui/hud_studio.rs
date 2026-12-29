@@ -63,8 +63,9 @@ use super::wt_widgets::{
     WtButtonTone, soft_shadow_shape_rounded, wt_close_button, wt_dropdown_trigger_button,
     wt_labeled_slider_f32, wt_measure_small_button_width, wt_segmented_control,
     wt_segmented_control_fill, wt_slider_f32, wt_small_button, wt_small_button_fixed,
-    wt_text_input, wt_toggle_chip, wt_toggle_switch,
+    wt_text_input, wt_toggle_chip, wt_toggle_chip_icon, wt_toggle_switch,
 };
+use crate::wt_icons::{WtAtlasIcon, WtFontGlyph};
 
 const MAX_UNDO_HISTORY: usize = 64;
 const DEFAULT_LEFT_SIZE: Vec2 = Vec2::new(280.0, 540.0);
@@ -2625,7 +2626,32 @@ fn render_widget_palette(
         }
         for cat in CatalogCategory::ALL {
             let mut active = studio.widget_category == Some(cat);
-            if wt_toggle_chip(ui, &mut active, lang.catalog_category_short(cat)) {
+            let (cat_atlas, cat_glyph): (Option<WtAtlasIcon>, Option<WtFontGlyph>) = match cat {
+                CatalogCategory::Telemetry => (None, Some(WtFontGlyph::Pulse)),
+                CatalogCategory::Gauges => (None, Some(WtFontGlyph::Stopwatch)),
+                CatalogCategory::Alerts => {
+                    (Some(WtAtlasIcon::FireIndicator), Some(WtFontGlyph::Fire))
+                }
+                CatalogCategory::BattleForce => (None, Some(WtFontGlyph::BarChart)),
+                CatalogCategory::EnemyIntel => {
+                    (Some(WtAtlasIcon::Scouting), Some(WtFontGlyph::Binoculars))
+                }
+                CatalogCategory::Squadron => (None, Some(WtFontGlyph::CrewHelmets)),
+                CatalogCategory::Map => (None, Some(WtFontGlyph::Compass)),
+                CatalogCategory::CalloutsFeed => (None, Some(WtFontGlyph::CrossedSabers)),
+                CatalogCategory::Hangar => (
+                    Some(WtAtlasIcon::SquadShield),
+                    Some(WtFontGlyph::RegimentTower),
+                ),
+                CatalogCategory::CustomDecor => (None, Some(WtFontGlyph::Star)),
+            };
+            if wt_toggle_chip_icon(
+                ui,
+                &mut active,
+                lang.catalog_category_short(cat),
+                cat_atlas,
+                cat_glyph,
+            ) {
                 studio.widget_category = if active { Some(cat) } else { None };
             }
         }

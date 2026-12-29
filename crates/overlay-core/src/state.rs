@@ -3,6 +3,78 @@
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
+use serde::{Deserialize, Serialize};
+
+/// Active section inside the `Alt+O` Options modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsTab {
+    #[default]
+    Overview,
+    HudLayout,
+    Hotkeys,
+    BattleAudio,
+    DisplayStartup,
+    Updates,
+}
+
+impl SettingsTab {
+    /// Stable wire/file identifier used for post-update UI restoration.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::HudLayout => "hud_layout",
+            Self::Hotkeys => "hotkeys",
+            Self::BattleAudio => "battle_audio",
+            Self::DisplayStartup => "display_startup",
+            Self::Updates => "updates",
+        }
+    }
+
+    /// Parses a tab identifier, returning `None` for unknown/corrupt values.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "overview" => Some(Self::Overview),
+            "hud_layout" => Some(Self::HudLayout),
+            "hotkeys" => Some(Self::Hotkeys),
+            "battle_audio" => Some(Self::BattleAudio),
+            "display_startup" => Some(Self::DisplayStartup),
+            "updates" => Some(Self::Updates),
+            _ => None,
+        }
+    }
+}
+
+/// Active tab inside the dark `--windowed` companion workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceTab {
+    #[default]
+    Battle,
+    HangarSetup,
+    TelemetryLog,
+}
+
+impl WorkspaceTab {
+    /// Stable wire/file identifier used for post-update UI restoration.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Battle => "battle",
+            Self::HangarSetup => "hangar_setup",
+            Self::TelemetryLog => "telemetry_log",
+        }
+    }
+
+    /// Parses a workspace tab identifier, returning `None` for unknown/corrupt values.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "battle" => Some(Self::Battle),
+            "hangar_setup" => Some(Self::HangarSetup),
+            "telemetry_log" => Some(Self::TelemetryLog),
+            _ => None,
+        }
+    }
+}
 
 use crate::hotkeys::HotkeyChord;
 use crate::i18n::{AutostartDetail, StatusBanner, UiLanguage};
@@ -98,11 +170,16 @@ pub struct AppSnapshot {
     pub last_update_check_ms: Option<u64>,
     pub server_fonts_version: Option<String>,
     pub wt_fonts_loaded: bool,
+    pub server_icons_version: Option<String>,
+    pub wt_icons_loaded: bool,
     pub evdev_active: bool,
     pub status_banner: Option<StatusBanner>,
     pub active_link_code: Option<String>,
     pub active_wt_verify_code: Option<String>,
     pub edit_mode: bool,
+    pub ui_hud_studio: bool,
+    pub ui_settings_tab: SettingsTab,
+    pub ui_workspace_tab: WorkspaceTab,
     pub overlay_visible: bool,
     pub wt_focused: bool,
     pub capture_hidden: bool,
@@ -177,11 +254,16 @@ impl Default for AppSnapshot {
             last_update_check_ms: None,
             server_fonts_version: None,
             wt_fonts_loaded: false,
+            server_icons_version: None,
+            wt_icons_loaded: false,
             evdev_active: false,
             status_banner: None,
             active_link_code: None,
             active_wt_verify_code: None,
             edit_mode: false,
+            ui_hud_studio: false,
+            ui_settings_tab: SettingsTab::Overview,
+            ui_workspace_tab: WorkspaceTab::Battle,
             overlay_visible: true,
             wt_focused: true,
             capture_hidden: false,

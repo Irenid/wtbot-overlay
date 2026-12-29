@@ -159,6 +159,37 @@ pub struct OverlayFontsManifest {
     pub fonts: Vec<OverlayFontEntry>,
 }
 
+/// One sprite rectangle inside the server-packed War Thunder icon atlas.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayIconSprite {
+    pub id: String,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Versioned War Thunder icon atlas manifest served by `GET /api/overlay/v1/icons/manifest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayIconsManifest {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub icons: Vec<OverlayIconSprite>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeResponse {
@@ -169,6 +200,8 @@ pub struct MeResponse {
     pub min_client_version: String,
     #[serde(default)]
     pub fonts_version: Option<String>,
+    #[serde(default)]
+    pub icons_version: Option<String>,
     #[serde(default)]
     pub oauth_enabled: bool,
     pub member: MemberSessionWire,

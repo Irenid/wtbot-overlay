@@ -832,6 +832,7 @@ pub enum StatusBanner {
     DownloadingUpdate,
     UpdatedRestarting(String),
     UpdatedToVersion(String),
+    UpdatedWithModeFallback(String),
     UpdateAvailable(String),
     UpToDate(String),
     UpdateFailed(String),
@@ -944,6 +945,9 @@ impl StatusBanner {
             Self::DownloadingUpdate => s.downloading_update.to_owned(),
             Self::UpdatedRestarting(ver) => format!("{} v{ver} — {}", s.updated_to, s.restarting),
             Self::UpdatedToVersion(ver) => format!("{} v{ver}!", s.updated_to),
+            Self::UpdatedWithModeFallback(ver) => {
+                format!("{} v{ver} — {}", s.updated_to, s.update_mode_fallback)
+            }
             Self::UpdateAvailable(ver) => format!("{} v{ver}.", s.update_available),
             Self::UpToDate(ver) => format!("{} (v{ver}).", s.up_to_date),
             Self::UpdateFailed(err) => format!("{}: {err}", s.update_failed),
@@ -1254,6 +1258,8 @@ pub struct SettingsText {
     pub state_up_to_date: &'static str,
     pub wait_for_hangar: &'static str,
     pub install_prefix: &'static str,
+    pub force_update_in_battle: &'static str,
+    pub force_update_in_battle_tip: &'static str,
     pub open_releases_page: &'static str,
     pub manual_update_note: &'static str,
     pub grp_auto_update_policy: &'static str,
@@ -1423,6 +1429,7 @@ pub struct WindowedText {
     pub update_hangar_suffix: &'static str,
     pub update_required_prefix: &'static str,
     pub update_prefix: &'static str,
+    pub force_update_in_battle_prefix: &'static str,
     pub audio_muted: &'static str,
     pub audio_on: &'static str,
     pub audio_off: &'static str,
@@ -2032,6 +2039,7 @@ pub struct StatusText {
     pub downloading_update: &'static str,
     pub updated_to: &'static str,
     pub restarting: &'static str,
+    pub update_mode_fallback: &'static str,
     pub update_available: &'static str,
     pub up_to_date: &'static str,
     pub update_failed: &'static str,
