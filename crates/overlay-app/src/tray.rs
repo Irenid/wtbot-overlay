@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use overlay_core::config::ConfigStore;
+use overlay_core::config::{ConfigStore, HotkeysSection};
 use overlay_core::i18n::UiLanguage;
 use overlay_core::permissions::Capability;
 use overlay_core::protocol::ScoutState;
@@ -103,37 +103,58 @@ fn menu_item_node(id: i32, props: HashMap<String, OwnedValue>) -> OwnedValue {
     OwnedValue::try_from(Value::from(tuple)).expect("menu tuple converts to OwnedValue")
 }
 
+fn format_tray_label_with_hotkey(base: &str, chord: Option<&str>) -> String {
+    let stripped = base
+        .rfind(" (")
+        .filter(|_| base.ends_with(')'))
+        .map_or(base, |idx| &base[..idx]);
+    match chord.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(hk) => format!("{stripped} ({hk})"),
+        None => stripped.to_owned(),
+    }
+}
+
 fn build_item_props(
     id: i32,
     edit_mode: bool,
     overlay_visible: bool,
     lang: UiLanguage,
+    hotkeys: &HotkeysSection,
 ) -> HashMap<String, OwnedValue> {
     let t = &lang.text().tray;
     let mut props = HashMap::new();
     match id {
         MENU_ID_SETTINGS => {
             let label = if edit_mode {
-                t.close_settings
+                t.close_settings.to_owned()
             } else {
-                t.open_settings
+                format_tray_label_with_hotkey(
+                    t.open_settings,
+                    hotkeys.display_edit_mode().as_deref(),
+                )
             };
-            props.insert("label".to_owned(), owned_str(label));
+            props.insert("label".to_owned(), owned_str(&label));
             props.insert("enabled".to_owned(), owned_bool(true));
             props.insert("visible".to_owned(), owned_bool(true));
         }
         MENU_ID_TOGGLE_VISIBILITY => {
-            let label = if overlay_visible {
+            let base = if overlay_visible {
                 t.hide_overlay
             } else {
                 t.show_overlay
             };
-            props.insert("label".to_owned(), owned_str(label));
+            let label =
+                format_tray_label_with_hotkey(base, hotkeys.display_toggle_visibility().as_deref());
+            props.insert("label".to_owned(), owned_str(&label));
             props.insert("enabled".to_owned(), owned_bool(true));
             props.insert("visible".to_owned(), owned_bool(true));
         }
         MENU_ID_CAPTURE_TAB => {
-            props.insert("label".to_owned(), owned_str(t.capture_scoreboard));
+            let label = format_tray_label_with_hotkey(
+                t.capture_scoreboard,
+                hotkeys.display_capture_scoreboard().as_deref(),
+            );
+            props.insert("label".to_owned(), owned_str(&label));
             props.insert("enabled".to_owned(), owned_bool(true));
             props.insert("visible".to_owned(), owned_bool(true));
         }
@@ -142,7 +163,11 @@ fn build_item_props(
             props.insert("visible".to_owned(), owned_bool(true));
         }
         MENU_ID_QUIT_OVERLAY => {
-            props.insert("label".to_owned(), owned_str(t.quit_overlay));
+            let label = format_tray_label_with_hotkey(
+                t.quit_overlay,
+                hotkeys.display_quit_overlay().as_deref(),
+            );
+            props.insert("label".to_owned(), owned_str(&label));
             props.insert("enabled".to_owned(), owned_bool(true));
             props.insert("visible".to_owned(), owned_bool(true));
         }
@@ -348,14 +373,17 @@ impl DbusMenu {
     ) -> (u32, MenuNodeTuple) {
         let _ = (recursion_depth, property_names);
         let snap = self.dispatch.store.load();
-        let lang = self
-            .dispatch
-            .config_store
-            .load()
-            .effective_language(snap.system_language);
+        let cfg = self.dispatch.config_store.load();
+        let lang = cfg.effective_language(snap.system_language);
         let rev = self.revision.load(Ordering::Acquire);
         if parent_id != MENU_ID_ROOT {
-            let props = build_item_props(parent_id, snap.edit_mode, snap.overlay_visible, lang);
+            let props = build_item_props(
+                parent_id,
+                snap.edit_mode,
+                snap.overlay_visible,
+                lang,
+                &cfg.hotkeys,
+            );
             return (rev, (parent_id, props, Vec::new()));
         }
 
@@ -374,7 +402,7 @@ impl DbusMenu {
         .map(|id| {
             menu_item_node(
                 id,
-                build_item_props(id, snap.edit_mode, snap.overlay_visible, lang),
+                build_item_props(id, snap.edit_mode, snap.overlay_visible, lang, &cfg.hotkeys),
             )
         })
         .collect();
@@ -389,16 +417,13 @@ impl DbusMenu {
     ) -> Vec<(i32, HashMap<String, OwnedValue>)> {
         let _ = property_names;
         let snap = self.dispatch.store.load();
-        let lang = self
-            .dispatch
-            .config_store
-            .load()
-            .effective_language(snap.system_language);
+        let cfg = self.dispatch.config_store.load();
+        let lang = cfg.effective_language(snap.system_language);
         ids.into_iter()
             .map(|id| {
                 (
                     id,
-                    build_item_props(id, snap.edit_mode, snap.overlay_visible, lang),
+                    build_item_props(id, snap.edit_mode, snap.overlay_visible, lang, &cfg.hotkeys),
                 )
             })
             .collect()
@@ -413,12 +438,9 @@ impl DbusMenu {
             };
         }
         let snap = self.dispatch.store.load();
-        let lang = self
-            .dispatch
-            .config_store
-            .load()
-            .effective_language(snap.system_language);
-        build_item_props(id, snap.edit_mode, snap.overlay_visible, lang)
+        let cfg = self.dispatch.config_store.load();
+        let lang = cfg.effective_language(snap.system_language);
+        build_item_props(id, snap.edit_mode, snap.overlay_visible, lang, &cfg.hotkeys)
             .remove(name)
             .unwrap_or_else(|| owned_str(""))
     }
@@ -536,10 +558,15 @@ pub(crate) async fn run_linux_tray(
 
     let mut registered_owner: Option<String> = None;
     let initial_snap = dispatch.store.load();
+    let initial_cfg = dispatch.config_store.load();
     let mut last_menu_state = (
         initial_snap.edit_mode,
         initial_snap.overlay_visible,
         dispatch.lang(),
+        initial_cfg.hotkeys.display_edit_mode(),
+        initial_cfg.hotkeys.display_toggle_visibility(),
+        initial_cfg.hotkeys.display_capture_scoreboard(),
+        initial_cfg.hotkeys.display_quit_overlay(),
     );
     let mut poll = tokio::time::interval(Duration::from_secs(5));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -561,8 +588,17 @@ pub(crate) async fn run_linux_tray(
             }
             _ = state_poll.tick() => {
                 let snap = dispatch.store.load();
+                let cfg = dispatch.config_store.load();
                 let lang = dispatch.lang();
-                let next_state = (snap.edit_mode, snap.overlay_visible, lang);
+                let next_state = (
+                    snap.edit_mode,
+                    snap.overlay_visible,
+                    lang,
+                    cfg.hotkeys.display_edit_mode(),
+                    cfg.hotkeys.display_toggle_visibility(),
+                    cfg.hotkeys.display_capture_scoreboard(),
+                    cfg.hotkeys.display_quit_overlay(),
+                );
                 if next_state != last_menu_state {
                     let lang_changed = next_state.2 != last_menu_state.2;
                     last_menu_state = next_state;
@@ -615,16 +651,17 @@ mod tests {
 
     #[test]
     fn dbus_menu_builds_dynamic_labels_for_edit_and_visibility_states() {
+        let hk = HotkeysSection::default();
         for &lang in UiLanguage::ALL {
-            let props_closed = build_item_props(MENU_ID_SETTINGS, false, true, lang);
-            let props_open = build_item_props(MENU_ID_SETTINGS, true, false, lang);
+            let props_closed = build_item_props(MENU_ID_SETTINGS, false, true, lang, &hk);
+            let props_open = build_item_props(MENU_ID_SETTINGS, true, false, lang, &hk);
             assert_ne!(
                 format!("{:?}", props_closed.get("label")),
                 format!("{:?}", props_open.get("label"))
             );
 
-            let vis_shown = build_item_props(MENU_ID_TOGGLE_VISIBILITY, false, true, lang);
-            let vis_hidden = build_item_props(MENU_ID_TOGGLE_VISIBILITY, false, false, lang);
+            let vis_shown = build_item_props(MENU_ID_TOGGLE_VISIBILITY, false, true, lang, &hk);
+            let vis_hidden = build_item_props(MENU_ID_TOGGLE_VISIBILITY, false, false, lang, &hk);
             assert_ne!(
                 format!("{:?}", vis_shown.get("label")),
                 format!("{:?}", vis_hidden.get("label"))
@@ -633,11 +670,13 @@ mod tests {
         assert_ne!(
             format!(
                 "{:?}",
-                build_item_props(MENU_ID_QUIT_OVERLAY, false, true, UiLanguage::En).get("label")
+                build_item_props(MENU_ID_QUIT_OVERLAY, false, true, UiLanguage::En, &hk)
+                    .get("label")
             ),
             format!(
                 "{:?}",
-                build_item_props(MENU_ID_QUIT_OVERLAY, false, true, UiLanguage::Ru).get("label")
+                build_item_props(MENU_ID_QUIT_OVERLAY, false, true, UiLanguage::Ru, &hk)
+                    .get("label")
             )
         );
     }

@@ -11,6 +11,12 @@ static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 
+use crate::hotkeys::{
+    CORE_ID_CAPTURE_SCOREBOARD, CORE_ID_EDIT_MODE, CORE_ID_QUIT_OVERLAY, CORE_ID_TOGGLE_VISIBILITY,
+    DEFAULT_CHORD_CAPTURE_SCOREBOARD, DEFAULT_CHORD_EDIT_MODE, DEFAULT_CHORD_QUIT_OVERLAY,
+    DEFAULT_CHORD_TOGGLE_VISIBILITY, HotkeyAction, HotkeyBinding, HotkeyChord,
+    default_core_bindings,
+};
 use crate::hud_schema::{HudWorkspace, HudWorkspaceStore};
 use crate::i18n::{UiLanguage, UiLanguageSetting};
 use crate::wt8111::HudVehiclePreset;
@@ -405,21 +411,156 @@ impl Default for CaptureSection {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HotkeysSection {
     pub edit_mode: String,
     pub manual_scout_capture: String,
     pub toggle_visibility: String,
+    pub quit_overlay: String,
+    /// When `true`, `bindings` is the authoritative binding list (even if empty).
+    /// When `false` (legacy `config.toml` without `[[hotkeys.bindings]]`), core bindings
+    /// are materialized from the four top-level string fields above.
+    pub custom_bindings_configured: bool,
+    #[serde(default)]
+    pub bindings: Vec<HotkeyBinding>,
 }
 
 impl Default for HotkeysSection {
     fn default() -> Self {
+        let bindings = default_core_bindings(
+            DEFAULT_CHORD_EDIT_MODE,
+            DEFAULT_CHORD_TOGGLE_VISIBILITY,
+            DEFAULT_CHORD_CAPTURE_SCOREBOARD,
+            DEFAULT_CHORD_QUIT_OVERLAY,
+        );
         Self {
-            edit_mode: "Alt+O".to_owned(),
-            manual_scout_capture: "F9".to_owned(),
-            toggle_visibility: "Alt+H".to_owned(),
+            edit_mode: DEFAULT_CHORD_EDIT_MODE.to_owned(),
+            manual_scout_capture: DEFAULT_CHORD_CAPTURE_SCOREBOARD.to_owned(),
+            toggle_visibility: DEFAULT_CHORD_TOGGLE_VISIBILITY.to_owned(),
+            quit_overlay: DEFAULT_CHORD_QUIT_OVERLAY.to_owned(),
+            custom_bindings_configured: false,
+            bindings,
         }
+    }
+}
+
+impl HotkeysSection {
+    /// Materializes core bindings for legacy configs, clamps every binding, and syncs
+    /// legacy top-level string mirrors.
+    pub fn normalize(&mut self) {
+        if !self.custom_bindings_configured && self.bindings.is_empty() {
+            self.bindings = default_core_bindings(
+                &self.edit_mode,
+                &self.toggle_visibility,
+                &self.manual_scout_capture,
+                &self.quit_overlay,
+            );
+        } else if !self.bindings.is_empty() {
+            // If legacy config had explicit top-level edits without custom_bindings_configured,
+            // keep `custom_bindings_configured` true whenever custom entries exist.
+            let is_exact_default = !self.custom_bindings_configured
+                && self.bindings.len() == 4
+                && self.bindings.iter().all(HotkeyBinding::is_builtin_core);
+            if is_exact_default {
+                self.bindings = default_core_bindings(
+                    &self.edit_mode,
+                    &self.toggle_visibility,
+                    &self.manual_scout_capture,
+                    &self.quit_overlay,
+                );
+            } else {
+                self.custom_bindings_configured = true;
+            }
+        }
+        for b in &mut self.bindings {
+            b.clamp();
+        }
+        if self.custom_bindings_configured {
+            self.sync_legacy_mirrors();
+        }
+    }
+
+    /// Synchronizes the four legacy top-level shortcut strings from `self.bindings`.
+    pub fn sync_legacy_mirrors(&mut self) {
+        self.edit_mode = self
+            .primary_chord_for_core(CORE_ID_EDIT_MODE, |a| {
+                matches!(a, HotkeyAction::ToggleEditMode)
+            })
+            .unwrap_or_default();
+        self.toggle_visibility = self
+            .primary_chord_for_core(CORE_ID_TOGGLE_VISIBILITY, |a| {
+                matches!(a, HotkeyAction::ToggleVisibility)
+            })
+            .unwrap_or_default();
+        self.manual_scout_capture = self
+            .primary_chord_for_core(CORE_ID_CAPTURE_SCOREBOARD, |a| {
+                matches!(a, HotkeyAction::CaptureScoreboard { .. })
+            })
+            .unwrap_or_default();
+        self.quit_overlay = self
+            .primary_chord_for_core(CORE_ID_QUIT_OVERLAY, |a| {
+                matches!(a, HotkeyAction::QuitOverlay)
+            })
+            .unwrap_or_default();
+    }
+
+    fn primary_chord_for_core(
+        &self,
+        core_id: &str,
+        predicate: impl Fn(&HotkeyAction) -> bool,
+    ) -> Option<String> {
+        if let Some(b) = self
+            .bindings
+            .iter()
+            .find(|b| b.id == core_id && b.enabled && b.parsed_chord().is_some())
+        {
+            return b.parsed_chord().map(HotkeyChord::format_canonical);
+        }
+        self.bindings
+            .iter()
+            .find(|b| b.enabled && predicate(&b.action) && b.parsed_chord().is_some())
+            .and_then(|b| b.parsed_chord().map(HotkeyChord::format_canonical))
+    }
+
+    /// Returns the display label of the primary shortcut bound to a core action (if any).
+    pub fn display_edit_mode(&self) -> Option<String> {
+        self.primary_chord_for_core(CORE_ID_EDIT_MODE, |a| {
+            matches!(a, HotkeyAction::ToggleEditMode)
+        })
+    }
+
+    /// Returns the display label of the primary shortcut bound to toggling visibility (if any).
+    pub fn display_toggle_visibility(&self) -> Option<String> {
+        self.primary_chord_for_core(CORE_ID_TOGGLE_VISIBILITY, |a| {
+            matches!(a, HotkeyAction::ToggleVisibility)
+        })
+    }
+
+    /// Returns the display label of the primary shortcut bound to manual scoreboard capture (if any).
+    pub fn display_capture_scoreboard(&self) -> Option<String> {
+        self.primary_chord_for_core(CORE_ID_CAPTURE_SCOREBOARD, |a| {
+            matches!(a, HotkeyAction::CaptureScoreboard { .. })
+        })
+    }
+
+    /// Returns the display label of the primary shortcut bound to quitting the overlay (if any).
+    pub fn display_quit_overlay(&self) -> Option<String> {
+        self.primary_chord_for_core(CORE_ID_QUIT_OVERLAY, |a| {
+            matches!(a, HotkeyAction::QuitOverlay)
+        })
+    }
+
+    /// Resets all bindings back to the four built-in defaults.
+    pub fn reset_to_defaults(&mut self) {
+        self.custom_bindings_configured = true;
+        self.bindings = default_core_bindings(
+            DEFAULT_CHORD_EDIT_MODE,
+            DEFAULT_CHORD_TOGGLE_VISIBILITY,
+            DEFAULT_CHORD_CAPTURE_SCOREBOARD,
+            DEFAULT_CHORD_QUIT_OVERLAY,
+        );
+        self.sync_legacy_mirrors();
     }
 }
 
@@ -560,6 +701,7 @@ impl ClientConfig {
             AudioSection::default().volume
         };
         self.capture.tab_hold_ms = self.capture.tab_hold_ms.clamp(100, 1_500);
+        self.hotkeys.normalize();
         self.updater.check_interval_minutes = self.updater.check_interval_minutes.clamp(5, 1_440);
     }
 
@@ -848,5 +990,78 @@ mod tests {
             reparsed.overlay.language,
             UiLanguageSetting::Fixed(UiLanguage::Ru)
         );
+    }
+
+    #[test]
+    fn legacy_and_custom_hotkey_configs_migrate_and_roundtrip_cleanly() {
+        use crate::hotkeys::{
+            CORE_ID_EDIT_MODE, HotkeyAction, HotkeyBinding, HotkeyScope, HotkeyTrigger,
+        };
+
+        // 1. Legacy config.toml without `[[hotkeys.bindings]]` materializes the 4 core bindings.
+        let legacy_toml = r#"
+[hotkeys]
+edit_mode = "Ctrl+Shift+O"
+manual_scout_capture = "F10"
+toggle_visibility = "Alt+V"
+"#;
+        let mut legacy_cfg: ClientConfig = toml::from_str(legacy_toml).expect("parse legacy");
+        legacy_cfg.clamp();
+        assert_eq!(legacy_cfg.hotkeys.bindings.len(), 4);
+        assert_eq!(
+            legacy_cfg.hotkeys.display_edit_mode().as_deref(),
+            Some("Ctrl+Shift+O")
+        );
+        assert_eq!(
+            legacy_cfg.hotkeys.display_capture_scoreboard().as_deref(),
+            Some("F10")
+        );
+        assert_eq!(
+            legacy_cfg.hotkeys.display_toggle_visibility().as_deref(),
+            Some("Alt+V")
+        );
+        assert_eq!(
+            legacy_cfg.hotkeys.display_quit_overlay().as_deref(),
+            Some("Alt+Shift+Q")
+        );
+
+        // 2. Custom bindings with triggers, scopes, mouse buttons, and unbound core stay intact.
+        let mut custom = ClientConfig::default();
+        custom.hotkeys.custom_bindings_configured = true;
+        if let Some(edit_b) = custom
+            .hotkeys
+            .bindings
+            .iter_mut()
+            .find(|b| b.id == CORE_ID_EDIT_MODE)
+        {
+            edit_b.chord.clear();
+        }
+        custom.hotkeys.bindings.push(HotkeyBinding {
+            id: "custom_1".to_owned(),
+            enabled: true,
+            chord: "Super+Mouse4".to_owned(),
+            trigger: HotkeyTrigger::WhileHeld,
+            scope: HotkeyScope::InBattle,
+            action: HotkeyAction::SwitchHudProfile {
+                profile_id: "air_rb".to_owned(),
+            },
+            label: "Peek Air HUD".to_owned(),
+        });
+        custom.hotkeys.sync_legacy_mirrors();
+        custom.clamp();
+
+        assert_eq!(custom.hotkeys.display_edit_mode(), None);
+        let serialized = toml::to_string_pretty(&custom).expect("serialize custom hotkeys");
+        let mut reparsed: ClientConfig = toml::from_str(&serialized).expect("reparse custom");
+        reparsed.clamp();
+        assert!(reparsed.hotkeys.custom_bindings_configured);
+        assert_eq!(reparsed.hotkeys.display_edit_mode(), None);
+        assert_eq!(reparsed.hotkeys.bindings.len(), 5);
+        assert_eq!(reparsed.hotkeys.bindings[4].chord, "Super+Mouse4");
+        assert_eq!(
+            reparsed.hotkeys.bindings[4].trigger,
+            HotkeyTrigger::WhileHeld
+        );
+        assert_eq!(reparsed.hotkeys.bindings[4].scope, HotkeyScope::InBattle);
     }
 }

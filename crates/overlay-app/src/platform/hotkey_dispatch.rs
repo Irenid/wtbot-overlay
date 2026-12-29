@@ -1,0 +1,872 @@
+//! Unified cross-platform hotkey execution and `WhileHeld` revert tracking.
+//!
+//! All OS backends (`win32`, `linux_x11`, `linux_evdev`, `linux_wayland`, `windowed`) feed
+//! [`HotkeyDispatch`] events from [`overlay_core::hotkeys::HotkeyEngine`] into
+//! [`dispatch_hotkey_events`] so every action behaves identically on every platform.
+
+use std::collections::HashMap;
+
+use overlay_core::config::ConfigStore;
+use overlay_core::hotkeys::{HotkeyAction, HotkeyChord, HotkeyContext, HotkeyDispatch};
+use overlay_core::hud_schema::{NodeContent, WidgetKind};
+use overlay_core::permissions::Capability;
+use overlay_core::protocol::ScoutState;
+use overlay_core::state::{AppSnapshot, StateStore};
+use tokio::sync::mpsc;
+
+use crate::ui::edit_mode::UiAction;
+
+/// Remembers prior state for active `WhileHeld` bindings so releasing the chord restores
+/// the exact previous overlay/profile/widget state cleanly.
+#[derive(Debug, Default)]
+pub(crate) struct HoldRevertMap {
+    visibility: HashMap<String, bool>,
+    profile_id: HashMap<String, String>,
+    edit_mode: HashMap<String, bool>,
+    audio_muted: HashMap<String, bool>,
+    node_states: HashMap<String, Vec<(String, bool)>>,
+}
+
+/// Builds a [`HotkeyContext`] from the current [`AppSnapshot`].
+pub(crate) const fn hotkey_context_from_snap(snap: &AppSnapshot) -> HotkeyContext {
+    HotkeyContext {
+        wt_focused: snap.wt_focused,
+        in_battle: snap.in_battle,
+        edit_mode: snap.edit_mode,
+        recording_hotkey: snap.hotkey_recording,
+    }
+}
+
+/// Publishes a raw physical chord captured by an OS host while `snap.hotkey_recording == true`.
+pub(crate) fn publish_recorded_chord(
+    store: &StateStore,
+    on_repaint: &(dyn Fn() + Send + Sync),
+    chord: HotkeyChord,
+) {
+    store.update(|s| {
+        if s.hotkey_recording {
+            s.recorded_hotkey_chord = Some(chord);
+            s.recorded_hotkey_cancelled = false;
+        }
+    });
+    on_repaint();
+}
+
+/// Publishes a raw `Escape` cancellation captured while `snap.hotkey_recording == true`.
+pub(crate) fn publish_recorded_cancel(store: &StateStore, on_repaint: &(dyn Fn() + Send + Sync)) {
+    store.update(|s| {
+        if s.hotkey_recording {
+            s.recorded_hotkey_chord = None;
+            s.recorded_hotkey_cancelled = true;
+        }
+    });
+    on_repaint();
+}
+
+/// Executes a batch of [`HotkeyDispatch`] events emitted by [`overlay_core::hotkeys::HotkeyEngine`].
+pub(crate) fn dispatch_hotkey_events(
+    events: Vec<HotkeyDispatch>,
+    config_store: &ConfigStore,
+    store: &StateStore,
+    action_tx: &mpsc::Sender<UiAction>,
+    on_repaint: &(dyn Fn() + Send + Sync),
+    hold_memory: &mut HoldRevertMap,
+) {
+    for ev in events {
+        match ev {
+            HotkeyDispatch::Trigger { action, .. } => {
+                execute_one_shot(&action, config_store, store, action_tx, on_repaint);
+            }
+            HotkeyDispatch::HoldStart { binding_id, action } => {
+                execute_hold_start(
+                    &binding_id,
+                    &action,
+                    config_store,
+                    store,
+                    action_tx,
+                    on_repaint,
+                    hold_memory,
+                );
+            }
+            HotkeyDispatch::HoldEnd { binding_id, action } => {
+                execute_hold_end(
+                    &binding_id,
+                    &action,
+                    config_store,
+                    store,
+                    action_tx,
+                    on_repaint,
+                    hold_memory,
+                );
+            }
+        }
+    }
+}
+
+fn execute_one_shot(
+    action: &HotkeyAction,
+    config_store: &ConfigStore,
+    store: &StateStore,
+    action_tx: &mpsc::Sender<UiAction>,
+    on_repaint: &(dyn Fn() + Send + Sync),
+) {
+    match action {
+        HotkeyAction::ToggleEditMode => {
+            let opening = !store.load().edit_mode;
+            store.update(|s| {
+                s.edit_mode = opening;
+                if opening {
+                    s.overlay_visible = true;
+                }
+            });
+            if !opening {
+                let _ = action_tx.try_send(UiAction::CloseEditMode);
+            }
+            on_repaint();
+        }
+        HotkeyAction::OpenHudStudio => {
+            store.update(|s| {
+                s.edit_mode = true;
+                s.overlay_visible = true;
+                s.hud_studio_toggle_seq = s.hud_studio_toggle_seq.wrapping_add(1);
+            });
+            on_repaint();
+        }
+        HotkeyAction::ToggleVisibility => {
+            store.update(|s| s.overlay_visible = !s.overlay_visible);
+            on_repaint();
+        }
+        HotkeyAction::ShowOverlay => {
+            store.update(|s| s.overlay_visible = true);
+            on_repaint();
+        }
+        HotkeyAction::HideOverlay => {
+            store.update(|s| s.overlay_visible = false);
+            on_repaint();
+        }
+        HotkeyAction::CaptureScoreboard { force_refresh } => {
+            let snap = store.load();
+            let force = *force_refresh
+                || (snap.scout_state != ScoutState::Needed
+                    && snap.permissions().contains(Capability::ForceRescout));
+            let _ = action_tx.try_send(UiAction::ManualTabCapture {
+                force_refresh: force,
+            });
+        }
+        HotkeyAction::QuitOverlay => {
+            let _ = action_tx.try_send(UiAction::ExitOverlay);
+        }
+        HotkeyAction::QuitOverlayAndWatcher => {
+            let _ = action_tx.try_send(UiAction::ExitOverlayAndWatcher);
+        }
+        HotkeyAction::SwitchHudProfile { profile_id } => {
+            if !profile_id.is_empty() {
+                let mut switched = false;
+                config_store.hud_workspace().update(|ws| {
+                    if ws.profiles.iter().any(|p| p.id == *profile_id) {
+                        ws.active_profile_id.clone_from(profile_id);
+                        switched = true;
+                    }
+                });
+                if switched {
+                    let _ = action_tx.try_send(UiAction::SaveHudWorkspaceQuiet);
+                    on_repaint();
+                }
+            }
+        }
+        HotkeyAction::CycleHudProfileNext => {
+            cycle_hud_profile(config_store, 1);
+            let _ = action_tx.try_send(UiAction::SaveHudWorkspaceQuiet);
+            on_repaint();
+        }
+        HotkeyAction::CycleHudProfilePrev => {
+            cycle_hud_profile(config_store, -1);
+            let _ = action_tx.try_send(UiAction::SaveHudWorkspaceQuiet);
+            on_repaint();
+        }
+        HotkeyAction::ToggleAutoSwitchProfiles => {
+            config_store.hud_workspace().update(|ws| {
+                ws.bindings.enabled = !ws.bindings.enabled;
+            });
+            let _ = action_tx.try_send(UiAction::SaveHudWorkspaceQuiet);
+            on_repaint();
+        }
+        HotkeyAction::AdjustHudOpacity { delta_pct } => {
+            let delta = f32::from(*delta_pct) / 100.0;
+            config_store.hud_workspace().update(|ws| {
+                let prof = ws.active_profile_mut();
+                prof.master_opacity = (prof.master_opacity + delta).clamp(0.10, 1.0);
+            });
+            config_store.update(|c| {
+                c.overlay.opacity = (c.overlay.opacity + delta).clamp(0.0, 0.95);
+            });
+            let _ = action_tx.try_send(UiAction::SaveHudWorkspaceQuiet);
+            let _ = action_tx.try_send(UiAction::SaveConfigQuiet);
+            on_repaint();
+        }
+        HotkeyAction::ToggleHideWhenUnfocused => {
+            config_store.update(|c| {
+                c.overlay.hide_when_unfocused = !c.overlay.hide_when_unfocused;
+            });
+            let _ = action_tx.try_send(UiAction::SaveConfigQuiet);
+            on_repaint();
+        }
+        HotkeyAction::ToggleAtomicNode { node_id } => {
+            if !node_id.is_empty() {
+                let mut changed = false;
+                config_store.hud_workspace().update(|ws| {
+                    if let Some(node) = ws
+                        .active_profile_mut()
+                        .nodes
+                        .iter_mut()
+                        .find(|n| n.id == *node_id)
+                    {
+                        node.enabled = !node.enabled;
+                        changed = true;
+                    }
+                });
+                if changed {
+                    let _ = action_tx.try_send(UiAction::SaveHudWorkspaceQuiet);
+                    on_repaint();
+                }
+            }
+        }
+        HotkeyAction::ToggleLocalTelemetryHud => {
+            toggle_module_group(
+                config_store,
+                ModuleGroup::Telemetry,
+                true,
+                action_tx,
+                on_repaint,
+            );
+        }
+        HotkeyAction::ToggleMinimap => {
+            toggle_module_group(
+                config_store,
+                ModuleGroup::Minimap,
+                true,
+                action_tx,
+                on_repaint,
+            );
+        }
+        HotkeyAction::ToggleScoutPanel => {
+            toggle_module_group(
+                config_store,
+                ModuleGroup::Scout,
+                true,
+                action_tx,
+                on_repaint,
+            );
+        }
+        HotkeyAction::ToggleForceBar => {
+            toggle_module_group(
+                config_store,
+                ModuleGroup::ForceBar,
+                true,
+                action_tx,
+                on_repaint,
+            );
+        }
+        HotkeyAction::ToggleAllyBar => {
+            toggle_module_group(
+                config_store,
+                ModuleGroup::AllyBar,
+                true,
+                action_tx,
+                on_repaint,
+            );
+        }
+        HotkeyAction::ToggleTacticalToasts => {
+            toggle_module_group(
+                config_store,
+                ModuleGroup::Toasts,
+                true,
+                action_tx,
+                on_repaint,
+            );
+        }
+        HotkeyAction::ToggleHangarPanel => {
+            toggle_module_group(
+                config_store,
+                ModuleGroup::Hangar,
+                true,
+                action_tx,
+                on_repaint,
+            );
+        }
+        HotkeyAction::ToggleAudioMute => {
+            store.update(|s| s.audio_muted = !s.audio_muted);
+            on_repaint();
+        }
+        HotkeyAction::ToggleAudioEnabled => {
+            config_store.update(|c| c.audio.enabled = !c.audio.enabled);
+            let _ = action_tx.try_send(UiAction::SaveConfigQuiet);
+            on_repaint();
+        }
+        HotkeyAction::ReconnectServer => {
+            let _ = action_tx.try_send(UiAction::ReconnectServer);
+        }
+        HotkeyAction::ResetRoom => {
+            let _ = action_tx.try_send(UiAction::ResetRoom);
+        }
+        HotkeyAction::CommanderPing {
+            action,
+            sector,
+            note,
+        } => {
+            let _ = action_tx.try_send(UiAction::CommanderAction {
+                action: *action,
+                sector: (!sector.trim().is_empty()).then(|| sector.trim().to_owned()),
+                note: (!note.trim().is_empty()).then(|| note.trim().to_owned()),
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_hold_start(
+    binding_id: &str,
+    action: &HotkeyAction,
+    config_store: &ConfigStore,
+    store: &StateStore,
+    action_tx: &mpsc::Sender<UiAction>,
+    on_repaint: &(dyn Fn() + Send + Sync),
+    hold_memory: &mut HoldRevertMap,
+) {
+    match action {
+        HotkeyAction::ToggleEditMode => {
+            let prev = store.load().edit_mode;
+            hold_memory.edit_mode.insert(binding_id.to_owned(), prev);
+            store.update(|s| {
+                s.edit_mode = !prev;
+                if !prev {
+                    s.overlay_visible = true;
+                }
+            });
+            on_repaint();
+        }
+        HotkeyAction::ToggleVisibility => {
+            let prev = store.load().overlay_visible;
+            hold_memory.visibility.insert(binding_id.to_owned(), prev);
+            store.update(|s| s.overlay_visible = !prev);
+            on_repaint();
+        }
+        HotkeyAction::ShowOverlay => {
+            let prev = store.load().overlay_visible;
+            hold_memory.visibility.insert(binding_id.to_owned(), prev);
+            store.update(|s| s.overlay_visible = true);
+            on_repaint();
+        }
+        HotkeyAction::HideOverlay => {
+            let prev = store.load().overlay_visible;
+            hold_memory.visibility.insert(binding_id.to_owned(), prev);
+            store.update(|s| s.overlay_visible = false);
+            on_repaint();
+        }
+        HotkeyAction::SwitchHudProfile { profile_id } => {
+            if !profile_id.is_empty() {
+                let prev_id = config_store
+                    .hud_workspace()
+                    .load()
+                    .active_profile_id
+                    .clone();
+                let mut switched = false;
+                config_store.hud_workspace().update(|ws| {
+                    if ws.profiles.iter().any(|p| p.id == *profile_id) {
+                        ws.active_profile_id.clone_from(profile_id);
+                        switched = true;
+                    }
+                });
+                if switched {
+                    hold_memory
+                        .profile_id
+                        .insert(binding_id.to_owned(), prev_id);
+                    on_repaint();
+                }
+            }
+        }
+        HotkeyAction::ToggleAtomicNode { node_id } => {
+            if !node_id.is_empty() {
+                let mut saved = Vec::new();
+                config_store.hud_workspace().update(|ws| {
+                    if let Some(node) = ws
+                        .active_profile_mut()
+                        .nodes
+                        .iter_mut()
+                        .find(|n| n.id == *node_id)
+                    {
+                        saved.push((node.id.clone(), node.enabled));
+                        node.enabled = !node.enabled;
+                    }
+                });
+                if !saved.is_empty() {
+                    hold_memory.node_states.insert(binding_id.to_owned(), saved);
+                    on_repaint();
+                }
+            }
+        }
+        HotkeyAction::ToggleAudioMute => {
+            let prev = store.load().audio_muted;
+            hold_memory.audio_muted.insert(binding_id.to_owned(), prev);
+            store.update(|s| s.audio_muted = !prev);
+            on_repaint();
+        }
+        HotkeyAction::ToggleLocalTelemetryHud => {
+            let saved = snapshot_and_toggle_module_group(config_store, ModuleGroup::Telemetry);
+            hold_memory.node_states.insert(binding_id.to_owned(), saved);
+            on_repaint();
+        }
+        HotkeyAction::ToggleMinimap => {
+            let saved = snapshot_and_toggle_module_group(config_store, ModuleGroup::Minimap);
+            hold_memory.node_states.insert(binding_id.to_owned(), saved);
+            on_repaint();
+        }
+        HotkeyAction::ToggleScoutPanel => {
+            let saved = snapshot_and_toggle_module_group(config_store, ModuleGroup::Scout);
+            hold_memory.node_states.insert(binding_id.to_owned(), saved);
+            on_repaint();
+        }
+        HotkeyAction::ToggleForceBar => {
+            let saved = snapshot_and_toggle_module_group(config_store, ModuleGroup::ForceBar);
+            hold_memory.node_states.insert(binding_id.to_owned(), saved);
+            on_repaint();
+        }
+        HotkeyAction::ToggleAllyBar => {
+            let saved = snapshot_and_toggle_module_group(config_store, ModuleGroup::AllyBar);
+            hold_memory.node_states.insert(binding_id.to_owned(), saved);
+            on_repaint();
+        }
+        HotkeyAction::ToggleTacticalToasts => {
+            let saved = snapshot_and_toggle_module_group(config_store, ModuleGroup::Toasts);
+            hold_memory.node_states.insert(binding_id.to_owned(), saved);
+            on_repaint();
+        }
+        HotkeyAction::ToggleHangarPanel => {
+            let saved = snapshot_and_toggle_module_group(config_store, ModuleGroup::Hangar);
+            hold_memory.node_states.insert(binding_id.to_owned(), saved);
+            on_repaint();
+        }
+        other => {
+            execute_one_shot(other, config_store, store, action_tx, on_repaint);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_hold_end(
+    binding_id: &str,
+    action: &HotkeyAction,
+    config_store: &ConfigStore,
+    store: &StateStore,
+    action_tx: &mpsc::Sender<UiAction>,
+    on_repaint: &(dyn Fn() + Send + Sync),
+    hold_memory: &mut HoldRevertMap,
+) {
+    match action {
+        HotkeyAction::ToggleEditMode => {
+            if let Some(prev) = hold_memory.edit_mode.remove(binding_id) {
+                store.update(|s| s.edit_mode = prev);
+                if !prev {
+                    let _ = action_tx.try_send(UiAction::CloseEditMode);
+                }
+                on_repaint();
+            }
+        }
+        HotkeyAction::ToggleVisibility | HotkeyAction::ShowOverlay | HotkeyAction::HideOverlay => {
+            if let Some(prev) = hold_memory.visibility.remove(binding_id) {
+                store.update(|s| s.overlay_visible = prev);
+                on_repaint();
+            }
+        }
+        HotkeyAction::SwitchHudProfile { .. } => {
+            if let Some(prev_id) = hold_memory.profile_id.remove(binding_id) {
+                config_store.hud_workspace().update(|ws| {
+                    if ws.profiles.iter().any(|p| p.id == prev_id) {
+                        ws.active_profile_id = prev_id;
+                    }
+                });
+                on_repaint();
+            }
+        }
+        HotkeyAction::ToggleAudioMute => {
+            if let Some(prev) = hold_memory.audio_muted.remove(binding_id) {
+                store.update(|s| s.audio_muted = prev);
+                on_repaint();
+            }
+        }
+        HotkeyAction::ToggleAutoSwitchProfiles => {
+            config_store.hud_workspace().update(|ws| {
+                ws.bindings.enabled = !ws.bindings.enabled;
+            });
+            on_repaint();
+        }
+        HotkeyAction::ToggleHideWhenUnfocused => {
+            config_store.update(|c| {
+                c.overlay.hide_when_unfocused = !c.overlay.hide_when_unfocused;
+            });
+            on_repaint();
+        }
+        HotkeyAction::ToggleAudioEnabled => {
+            config_store.update(|c| c.audio.enabled = !c.audio.enabled);
+            on_repaint();
+        }
+        HotkeyAction::ToggleAtomicNode { .. } => {
+            if let Some(saved) = hold_memory.node_states.remove(binding_id) {
+                restore_node_states(config_store, &saved);
+                on_repaint();
+            }
+        }
+        HotkeyAction::ToggleLocalTelemetryHud => {
+            restore_module_group(
+                config_store,
+                ModuleGroup::Telemetry,
+                binding_id,
+                hold_memory,
+            );
+            on_repaint();
+        }
+        HotkeyAction::ToggleMinimap => {
+            restore_module_group(config_store, ModuleGroup::Minimap, binding_id, hold_memory);
+            on_repaint();
+        }
+        HotkeyAction::ToggleScoutPanel => {
+            restore_module_group(config_store, ModuleGroup::Scout, binding_id, hold_memory);
+            on_repaint();
+        }
+        HotkeyAction::ToggleForceBar => {
+            restore_module_group(config_store, ModuleGroup::ForceBar, binding_id, hold_memory);
+            on_repaint();
+        }
+        HotkeyAction::ToggleAllyBar => {
+            restore_module_group(config_store, ModuleGroup::AllyBar, binding_id, hold_memory);
+            on_repaint();
+        }
+        HotkeyAction::ToggleTacticalToasts => {
+            restore_module_group(config_store, ModuleGroup::Toasts, binding_id, hold_memory);
+            on_repaint();
+        }
+        HotkeyAction::ToggleHangarPanel => {
+            restore_module_group(config_store, ModuleGroup::Hangar, binding_id, hold_memory);
+            on_repaint();
+        }
+        _ => {}
+    }
+}
+
+fn cycle_hud_profile(config_store: &ConfigStore, delta: isize) {
+    config_store.hud_workspace().update(|ws| {
+        if ws.profiles.len() < 2 {
+            return;
+        }
+        let cur = ws
+            .profiles
+            .iter()
+            .position(|p| p.id == ws.active_profile_id)
+            .unwrap_or(0);
+        let len = ws.profiles.len();
+        let next = if delta >= 0 {
+            (cur + 1) % len
+        } else {
+            (cur + len - 1) % len
+        };
+        if let Some(target) = ws.profiles.get(next) {
+            ws.active_profile_id.clone_from(&target.id);
+        }
+    });
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ModuleGroup {
+    Telemetry,
+    Minimap,
+    Scout,
+    ForceBar,
+    AllyBar,
+    Toasts,
+    Hangar,
+}
+
+fn widget_matches_module_group(kind: &WidgetKind, group: ModuleGroup) -> bool {
+    match group {
+        ModuleGroup::Telemetry => matches!(
+            kind,
+            WidgetKind::MetricReadout { .. }
+                | WidgetKind::ProgressBar { .. }
+                | WidgetKind::RadialGauge { .. }
+                | WidgetKind::Sparkline { .. }
+                | WidgetKind::CompassTape { .. }
+                | WidgetKind::AttitudeIndicator { .. }
+                | WidgetKind::StatusBadge { .. }
+                | WidgetKind::DamagedModules { .. }
+                | WidgetKind::CrewPips { .. }
+                | WidgetKind::VehicleIdentity { .. }
+                | WidgetKind::GridSectorBadge { .. }
+        ),
+        ModuleGroup::Minimap => matches!(kind, WidgetKind::TacticalMap(_)),
+        ModuleGroup::Scout => matches!(
+            kind,
+            WidgetKind::EnemySquadronHeader { .. }
+                | WidgetKind::EnemyClassRatioBar { .. }
+                | WidgetKind::EnemyFlagsBar
+                | WidgetKind::EnemyRoster(_)
+                | WidgetKind::OpeningSectorsSummary { .. }
+                | WidgetKind::ScoutStatusHint
+        ),
+        ModuleGroup::ForceBar => matches!(
+            kind,
+            WidgetKind::BattleClock { .. }
+                | WidgetKind::TacticalGateBadge { .. }
+                | WidgetKind::OpposingTicketBar { .. }
+                | WidgetKind::ForceCounter { .. }
+                | WidgetKind::CaptureZoneDiamond { .. }
+        ),
+        ModuleGroup::AllyBar => matches!(
+            kind,
+            WidgetKind::SquadHeader { .. } | WidgetKind::AllyRoster(_)
+        ),
+        ModuleGroup::Toasts => matches!(
+            kind,
+            WidgetKind::CommanderPingCard { .. } | WidgetKind::TacticalCalloutsFeed { .. }
+        ),
+        ModuleGroup::Hangar => matches!(
+            kind,
+            WidgetKind::HangarChecklist { .. }
+                | WidgetKind::HangarQueueRadar { .. }
+                | WidgetKind::PreBattleSetupTable { .. }
+                | WidgetKind::PostBattleDebrief { .. }
+        ),
+    }
+}
+
+fn flip_legacy_module_flag(config_store: &ConfigStore, group: ModuleGroup) {
+    config_store.update(|c| match group {
+        ModuleGroup::Telemetry => c.hud.enabled = !c.hud.enabled,
+        ModuleGroup::Minimap => c.squadron.show_minimap = !c.squadron.show_minimap,
+        ModuleGroup::Scout => c.squadron.show_scout_panel = !c.squadron.show_scout_panel,
+        ModuleGroup::ForceBar => c.squadron.show_force_bar = !c.squadron.show_force_bar,
+        ModuleGroup::AllyBar => c.squadron.show_ally_bar = !c.squadron.show_ally_bar,
+        ModuleGroup::Toasts => c.squadron.show_tactical_toasts = !c.squadron.show_tactical_toasts,
+        ModuleGroup::Hangar => c.squadron.show_hangar_panel = !c.squadron.show_hangar_panel,
+    });
+}
+
+fn snapshot_and_toggle_module_group(
+    config_store: &ConfigStore,
+    group: ModuleGroup,
+) -> Vec<(String, bool)> {
+    flip_legacy_module_flag(config_store, group);
+    let mut saved = Vec::new();
+    config_store.hud_workspace().update(|ws| {
+        let prof = ws.active_profile_mut();
+        let any_enabled = prof.nodes.iter().any(|n| {
+            matches!(&n.content, NodeContent::Widget(w) if widget_matches_module_group(w, group))
+                && n.enabled
+        });
+        let target = !any_enabled;
+        for node in &mut prof.nodes {
+            if matches!(&node.content, NodeContent::Widget(w) if widget_matches_module_group(w, group))
+            {
+                saved.push((node.id.clone(), node.enabled));
+                node.enabled = target;
+            }
+        }
+    });
+    saved
+}
+
+fn toggle_module_group(
+    config_store: &ConfigStore,
+    group: ModuleGroup,
+    persist: bool,
+    action_tx: &mpsc::Sender<UiAction>,
+    on_repaint: &(dyn Fn() + Send + Sync),
+) {
+    let _ = snapshot_and_toggle_module_group(config_store, group);
+    if persist {
+        let _ = action_tx.try_send(UiAction::SaveConfigQuiet);
+        let _ = action_tx.try_send(UiAction::SaveHudWorkspaceQuiet);
+    }
+    on_repaint();
+}
+
+fn restore_node_states(config_store: &ConfigStore, saved: &[(String, bool)]) {
+    config_store.hud_workspace().update(|ws| {
+        let prof = ws.active_profile_mut();
+        for (id, prev_enabled) in saved {
+            if let Some(node) = prof.nodes.iter_mut().find(|n| n.id == *id) {
+                node.enabled = *prev_enabled;
+            }
+        }
+    });
+}
+
+fn restore_module_group(
+    config_store: &ConfigStore,
+    group: ModuleGroup,
+    binding_id: &str,
+    hold_memory: &mut HoldRevertMap,
+) {
+    flip_legacy_module_flag(config_store, group);
+    if let Some(saved) = hold_memory.node_states.remove(binding_id) {
+        restore_node_states(config_store, &saved);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use overlay_core::config::ClientConfig;
+    use overlay_core::hud_schema::HudWorkspace;
+    use overlay_core::protocol::CommanderActionKind;
+    use overlay_core::state::AppSnapshot;
+
+    #[test]
+    fn dispatches_while_held_visibility_profile_node_and_one_shot_actions() {
+        let mut ws = HudWorkspace::default();
+        ws.create_blank_profile("Second");
+        let first_id = ws.profiles[0].id.clone();
+        let second_id = ws.profiles[1].id.clone();
+        ws.active_profile_id.clone_from(&first_id);
+        let first_node_id = ws.active_profile().nodes[0].id.clone();
+        let first_node_orig = ws.active_profile().nodes[0].enabled;
+
+        let cfg_store = ConfigStore::new_with_hud_workspace(ClientConfig::default(), ws);
+        let state_store = StateStore::new(AppSnapshot::default());
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut hold_mem = HoldRevertMap::default();
+        let noop = || {};
+
+        // 1. WhileHeld HideOverlay hides on HoldStart and restores on HoldEnd.
+        assert!(state_store.load().overlay_visible);
+        dispatch_hotkey_events(
+            vec![HotkeyDispatch::HoldStart {
+                binding_id: "h_vis".to_owned(),
+                action: HotkeyAction::HideOverlay,
+            }],
+            &cfg_store,
+            &state_store,
+            &tx,
+            &noop,
+            &mut hold_mem,
+        );
+        assert!(!state_store.load().overlay_visible);
+        dispatch_hotkey_events(
+            vec![HotkeyDispatch::HoldEnd {
+                binding_id: "h_vis".to_owned(),
+                action: HotkeyAction::HideOverlay,
+            }],
+            &cfg_store,
+            &state_store,
+            &tx,
+            &noop,
+            &mut hold_mem,
+        );
+        assert!(state_store.load().overlay_visible);
+
+        // 2. WhileHeld SwitchHudProfile switches temporarily and restores previous profile.
+        dispatch_hotkey_events(
+            vec![HotkeyDispatch::HoldStart {
+                binding_id: "h_prof".to_owned(),
+                action: HotkeyAction::SwitchHudProfile {
+                    profile_id: second_id.clone(),
+                },
+            }],
+            &cfg_store,
+            &state_store,
+            &tx,
+            &noop,
+            &mut hold_mem,
+        );
+        assert_eq!(
+            cfg_store.hud_workspace().load().active_profile_id,
+            second_id
+        );
+        dispatch_hotkey_events(
+            vec![HotkeyDispatch::HoldEnd {
+                binding_id: "h_prof".to_owned(),
+                action: HotkeyAction::SwitchHudProfile {
+                    profile_id: second_id.clone(),
+                },
+            }],
+            &cfg_store,
+            &state_store,
+            &tx,
+            &noop,
+            &mut hold_mem,
+        );
+        assert_eq!(cfg_store.hud_workspace().load().active_profile_id, first_id);
+
+        // 3. WhileHeld ToggleAtomicNode flips and restores cleanly.
+        dispatch_hotkey_events(
+            vec![HotkeyDispatch::HoldStart {
+                binding_id: "h_node".to_owned(),
+                action: HotkeyAction::ToggleAtomicNode {
+                    node_id: first_node_id.clone(),
+                },
+            }],
+            &cfg_store,
+            &state_store,
+            &tx,
+            &noop,
+            &mut hold_mem,
+        );
+        assert_eq!(
+            cfg_store.hud_workspace().load().active_profile().nodes[0].enabled,
+            !first_node_orig
+        );
+        dispatch_hotkey_events(
+            vec![HotkeyDispatch::HoldEnd {
+                binding_id: "h_node".to_owned(),
+                action: HotkeyAction::ToggleAtomicNode {
+                    node_id: first_node_id,
+                },
+            }],
+            &cfg_store,
+            &state_store,
+            &tx,
+            &noop,
+            &mut hold_mem,
+        );
+        assert_eq!(
+            cfg_store.hud_workspace().load().active_profile().nodes[0].enabled,
+            first_node_orig
+        );
+
+        // 4. OpenHudStudio increments sequence and opens edit mode; CommanderPing sends UiAction.
+        dispatch_hotkey_events(
+            vec![
+                HotkeyDispatch::Trigger {
+                    binding_id: "t_studio".to_owned(),
+                    action: HotkeyAction::OpenHudStudio,
+                },
+                HotkeyDispatch::Trigger {
+                    binding_id: "t_cmd".to_owned(),
+                    action: HotkeyAction::CommanderPing {
+                        action: CommanderActionKind::Ping,
+                        sector: "D5".to_owned(),
+                        note: "Push".to_owned(),
+                    },
+                },
+            ],
+            &cfg_store,
+            &state_store,
+            &tx,
+            &noop,
+            &mut hold_mem,
+        );
+        assert!(state_store.load().edit_mode);
+        assert_eq!(state_store.load().hud_studio_toggle_seq, 1);
+        match rx.try_recv().expect("commander action sent") {
+            UiAction::CommanderAction {
+                action,
+                sector,
+                note,
+            } => {
+                assert_eq!(action, CommanderActionKind::Ping);
+                assert_eq!(sector.as_deref(), Some("D5"));
+                assert_eq!(note.as_deref(), Some("Push"));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+}

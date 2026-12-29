@@ -2,6 +2,7 @@
 //!
 //! All OS FFI and `unsafe` calls stay strictly encapsulated inside OS-specific submodules.
 
+pub(crate) mod hotkey_dispatch;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_evdev;
 #[cfg(target_os = "linux")]
@@ -18,6 +19,10 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use overlay_core::config::{ConfigStore, DisplayMode, OverlayBackend};
+#[allow(unused_imports)]
+pub(crate) use overlay_core::hotkeys::{
+    HotkeyChord, HotkeyContext, HotkeyEngine, HotkeyKey, HotkeyModifiers,
+};
 use overlay_core::i18n::UiLanguage;
 use overlay_core::state::StateStore;
 use tokio::sync::mpsc;
@@ -32,102 +37,6 @@ pub(crate) struct InteractiveRect {
     pub(crate) y: f32,
     pub(crate) width: f32,
     pub(crate) height: f32,
-}
-
-/// Cross-platform physical key identifier for `[hotkeys]` bindings (`Alt+O`, `Alt+H`, `F9`, etc.).
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum HotkeyKey {
-    Letter(u8), // b'A'..=b'Z'
-    Digit(u8),  // b'0'..=b'9'
-    Fn(u8),     // 1..=12
-    Insert,
-    Home,
-    End,
-    PageUp,
-    PageDown,
-    Pause,
-}
-
-/// Parsed `[hotkeys]` shortcut chord (layout-independent physical key + modifier flags).
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct HotkeyChord {
-    pub(crate) ctrl: bool,
-    pub(crate) alt: bool,
-    pub(crate) shift: bool,
-    pub(crate) key: HotkeyKey,
-}
-
-impl HotkeyChord {
-    #[allow(dead_code)]
-    pub(crate) const fn new(ctrl: bool, alt: bool, shift: bool, key: HotkeyKey) -> Self {
-        Self {
-            ctrl,
-            alt,
-            shift,
-            key,
-        }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) const fn modifiers_match(self, ctrl: bool, alt: bool, shift: bool) -> bool {
-        self.ctrl == ctrl && self.alt == alt && self.shift == shift
-    }
-}
-
-/// Parses a human-readable hotkey string such as `"Alt+O"`, `"Ctrl+Shift+H"`, or `"F9"`,
-/// falling back to `default` when empty or unrecognized.
-#[allow(dead_code)]
-pub(crate) fn parse_hotkey_chord(raw: &str, default: HotkeyChord) -> HotkeyChord {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return default;
-    }
-    let mut ctrl = false;
-    let mut alt = false;
-    let mut shift = false;
-    let mut key: Option<HotkeyKey> = None;
-
-    for token in trimmed.split('+').map(str::trim).filter(|s| !s.is_empty()) {
-        let lower = token.to_ascii_lowercase();
-        match lower.as_str() {
-            "ctrl" | "control" => ctrl = true,
-            "alt" | "option" => alt = true,
-            "shift" => shift = true,
-            "ins" | "insert" => key = Some(HotkeyKey::Insert),
-            "home" => key = Some(HotkeyKey::Home),
-            "end" => key = Some(HotkeyKey::End),
-            "pgup" | "pageup" => key = Some(HotkeyKey::PageUp),
-            "pgdn" | "pagedown" => key = Some(HotkeyKey::PageDown),
-            "pause" => key = Some(HotkeyKey::Pause),
-            _ => {
-                if let Some(rest) = lower.strip_prefix('f')
-                    && let Ok(n) = rest.parse::<u8>()
-                    && (1..=12).contains(&n)
-                {
-                    key = Some(HotkeyKey::Fn(n));
-                } else if token.len() == 1 {
-                    let b = token.as_bytes()[0].to_ascii_uppercase();
-                    if b.is_ascii_uppercase() {
-                        key = Some(HotkeyKey::Letter(b));
-                    } else if b.is_ascii_digit() {
-                        key = Some(HotkeyKey::Digit(b));
-                    }
-                }
-            }
-        }
-    }
-
-    match key {
-        Some(k) => HotkeyChord {
-            ctrl,
-            alt,
-            shift,
-            key: k,
-        },
-        None => default,
-    }
 }
 
 /// Identifies real War Thunder game windows across native Linux Vulkan (`aces`), Steam Proton
@@ -441,15 +350,15 @@ mod tests {
 
     #[test]
     fn parses_hotkey_chords_with_modifiers_and_fallback() {
-        let def = HotkeyChord::new(false, true, false, HotkeyKey::Letter(b'O'));
+        let def = HotkeyChord::new(false, true, false, false, HotkeyKey::Letter(b'O'));
         assert_eq!(
-            parse_hotkey_chord("Ctrl+Shift+H", def),
-            HotkeyChord::new(true, false, true, HotkeyKey::Letter(b'H'))
+            HotkeyChord::parse_or_default("Ctrl+Shift+H", def),
+            HotkeyChord::new(true, false, true, false, HotkeyKey::Letter(b'H'))
         );
         assert_eq!(
-            parse_hotkey_chord("F9", def),
-            HotkeyChord::new(false, false, false, HotkeyKey::Fn(9))
+            HotkeyChord::parse_or_default("F9", def),
+            HotkeyChord::new(false, false, false, false, HotkeyKey::Fn(9))
         );
-        assert_eq!(parse_hotkey_chord("invalid_key", def), def);
+        assert_eq!(HotkeyChord::parse_or_default("invalid_key", def), def);
     }
 }

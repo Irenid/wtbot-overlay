@@ -4,85 +4,148 @@
 //! (including GNOME Mutter) for 2nd-monitor and commander workstations with full
 //! `TacticalMiniMap`, clickable `CommanderBar`, and `HangarPanel`.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use overlay_core::config::ConfigStore;
+use overlay_core::hotkeys::{HotkeyChord, HotkeyEngine, HotkeyKey, HotkeyModifiers};
 use overlay_core::i18n::UiLanguage;
-use overlay_core::permissions::Capability;
-use overlay_core::protocol::ScoutState;
 use overlay_core::state::StateStore;
 use tokio::sync::mpsc;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
-use crate::platform::{HotkeyChord, HotkeyKey, parse_hotkey_chord};
+use crate::platform::hotkey_dispatch::{
+    HoldRevertMap, dispatch_hotkey_events, hotkey_context_from_snap, publish_recorded_cancel,
+    publish_recorded_chord,
+};
 use crate::ui::OverlayRenderer;
 use crate::ui::edit_mode::UiAction;
 
-const fn hotkey_key_to_winit(key: HotkeyKey) -> Option<KeyCode> {
-    Some(match key {
-        HotkeyKey::Letter(b'A') => KeyCode::KeyA,
-        HotkeyKey::Letter(b'B') => KeyCode::KeyB,
-        HotkeyKey::Letter(b'C') => KeyCode::KeyC,
-        HotkeyKey::Letter(b'D') => KeyCode::KeyD,
-        HotkeyKey::Letter(b'E') => KeyCode::KeyE,
-        HotkeyKey::Letter(b'F') => KeyCode::KeyF,
-        HotkeyKey::Letter(b'G') => KeyCode::KeyG,
-        HotkeyKey::Letter(b'H') => KeyCode::KeyH,
-        HotkeyKey::Letter(b'I') => KeyCode::KeyI,
-        HotkeyKey::Letter(b'J') => KeyCode::KeyJ,
-        HotkeyKey::Letter(b'K') => KeyCode::KeyK,
-        HotkeyKey::Letter(b'L') => KeyCode::KeyL,
-        HotkeyKey::Letter(b'M') => KeyCode::KeyM,
-        HotkeyKey::Letter(b'N') => KeyCode::KeyN,
-        HotkeyKey::Letter(b'O') => KeyCode::KeyO,
-        HotkeyKey::Letter(b'P') => KeyCode::KeyP,
-        HotkeyKey::Letter(b'Q') => KeyCode::KeyQ,
-        HotkeyKey::Letter(b'R') => KeyCode::KeyR,
-        HotkeyKey::Letter(b'S') => KeyCode::KeyS,
-        HotkeyKey::Letter(b'T') => KeyCode::KeyT,
-        HotkeyKey::Letter(b'U') => KeyCode::KeyU,
-        HotkeyKey::Letter(b'V') => KeyCode::KeyV,
-        HotkeyKey::Letter(b'W') => KeyCode::KeyW,
-        HotkeyKey::Letter(b'X') => KeyCode::KeyX,
-        HotkeyKey::Letter(b'Y') => KeyCode::KeyY,
-        HotkeyKey::Letter(b'Z') => KeyCode::KeyZ,
-        HotkeyKey::Digit(b'0') => KeyCode::Digit0,
-        HotkeyKey::Digit(b'1') => KeyCode::Digit1,
-        HotkeyKey::Digit(b'2') => KeyCode::Digit2,
-        HotkeyKey::Digit(b'3') => KeyCode::Digit3,
-        HotkeyKey::Digit(b'4') => KeyCode::Digit4,
-        HotkeyKey::Digit(b'5') => KeyCode::Digit5,
-        HotkeyKey::Digit(b'6') => KeyCode::Digit6,
-        HotkeyKey::Digit(b'7') => KeyCode::Digit7,
-        HotkeyKey::Digit(b'8') => KeyCode::Digit8,
-        HotkeyKey::Digit(b'9') => KeyCode::Digit9,
-        HotkeyKey::Fn(1) => KeyCode::F1,
-        HotkeyKey::Fn(2) => KeyCode::F2,
-        HotkeyKey::Fn(3) => KeyCode::F3,
-        HotkeyKey::Fn(4) => KeyCode::F4,
-        HotkeyKey::Fn(5) => KeyCode::F5,
-        HotkeyKey::Fn(6) => KeyCode::F6,
-        HotkeyKey::Fn(7) => KeyCode::F7,
-        HotkeyKey::Fn(8) => KeyCode::F8,
-        HotkeyKey::Fn(9) => KeyCode::F9,
-        HotkeyKey::Fn(10) => KeyCode::F10,
-        HotkeyKey::Fn(11) => KeyCode::F11,
-        HotkeyKey::Fn(12) => KeyCode::F12,
-        HotkeyKey::Insert => KeyCode::Insert,
-        HotkeyKey::Home => KeyCode::Home,
-        HotkeyKey::End => KeyCode::End,
-        HotkeyKey::PageUp => KeyCode::PageUp,
-        HotkeyKey::PageDown => KeyCode::PageDown,
-        HotkeyKey::Pause => KeyCode::Pause,
+pub(crate) const fn winit_keycode_to_hotkey_key(code: KeyCode) -> Option<HotkeyKey> {
+    Some(match code {
+        KeyCode::KeyA => HotkeyKey::Letter(b'A'),
+        KeyCode::KeyB => HotkeyKey::Letter(b'B'),
+        KeyCode::KeyC => HotkeyKey::Letter(b'C'),
+        KeyCode::KeyD => HotkeyKey::Letter(b'D'),
+        KeyCode::KeyE => HotkeyKey::Letter(b'E'),
+        KeyCode::KeyF => HotkeyKey::Letter(b'F'),
+        KeyCode::KeyG => HotkeyKey::Letter(b'G'),
+        KeyCode::KeyH => HotkeyKey::Letter(b'H'),
+        KeyCode::KeyI => HotkeyKey::Letter(b'I'),
+        KeyCode::KeyJ => HotkeyKey::Letter(b'J'),
+        KeyCode::KeyK => HotkeyKey::Letter(b'K'),
+        KeyCode::KeyL => HotkeyKey::Letter(b'L'),
+        KeyCode::KeyM => HotkeyKey::Letter(b'M'),
+        KeyCode::KeyN => HotkeyKey::Letter(b'N'),
+        KeyCode::KeyO => HotkeyKey::Letter(b'O'),
+        KeyCode::KeyP => HotkeyKey::Letter(b'P'),
+        KeyCode::KeyQ => HotkeyKey::Letter(b'Q'),
+        KeyCode::KeyR => HotkeyKey::Letter(b'R'),
+        KeyCode::KeyS => HotkeyKey::Letter(b'S'),
+        KeyCode::KeyT => HotkeyKey::Letter(b'T'),
+        KeyCode::KeyU => HotkeyKey::Letter(b'U'),
+        KeyCode::KeyV => HotkeyKey::Letter(b'V'),
+        KeyCode::KeyW => HotkeyKey::Letter(b'W'),
+        KeyCode::KeyX => HotkeyKey::Letter(b'X'),
+        KeyCode::KeyY => HotkeyKey::Letter(b'Y'),
+        KeyCode::KeyZ => HotkeyKey::Letter(b'Z'),
+        KeyCode::Digit0 => HotkeyKey::Digit(b'0'),
+        KeyCode::Digit1 => HotkeyKey::Digit(b'1'),
+        KeyCode::Digit2 => HotkeyKey::Digit(b'2'),
+        KeyCode::Digit3 => HotkeyKey::Digit(b'3'),
+        KeyCode::Digit4 => HotkeyKey::Digit(b'4'),
+        KeyCode::Digit5 => HotkeyKey::Digit(b'5'),
+        KeyCode::Digit6 => HotkeyKey::Digit(b'6'),
+        KeyCode::Digit7 => HotkeyKey::Digit(b'7'),
+        KeyCode::Digit8 => HotkeyKey::Digit(b'8'),
+        KeyCode::Digit9 => HotkeyKey::Digit(b'9'),
+        KeyCode::F1 => HotkeyKey::Fn(1),
+        KeyCode::F2 => HotkeyKey::Fn(2),
+        KeyCode::F3 => HotkeyKey::Fn(3),
+        KeyCode::F4 => HotkeyKey::Fn(4),
+        KeyCode::F5 => HotkeyKey::Fn(5),
+        KeyCode::F6 => HotkeyKey::Fn(6),
+        KeyCode::F7 => HotkeyKey::Fn(7),
+        KeyCode::F8 => HotkeyKey::Fn(8),
+        KeyCode::F9 => HotkeyKey::Fn(9),
+        KeyCode::F10 => HotkeyKey::Fn(10),
+        KeyCode::F11 => HotkeyKey::Fn(11),
+        KeyCode::F12 => HotkeyKey::Fn(12),
+        KeyCode::F13 => HotkeyKey::Fn(13),
+        KeyCode::F14 => HotkeyKey::Fn(14),
+        KeyCode::F15 => HotkeyKey::Fn(15),
+        KeyCode::F16 => HotkeyKey::Fn(16),
+        KeyCode::F17 => HotkeyKey::Fn(17),
+        KeyCode::F18 => HotkeyKey::Fn(18),
+        KeyCode::F19 => HotkeyKey::Fn(19),
+        KeyCode::F20 => HotkeyKey::Fn(20),
+        KeyCode::F21 => HotkeyKey::Fn(21),
+        KeyCode::F22 => HotkeyKey::Fn(22),
+        KeyCode::F23 => HotkeyKey::Fn(23),
+        KeyCode::F24 => HotkeyKey::Fn(24),
+        KeyCode::Numpad0 => HotkeyKey::Numpad(0),
+        KeyCode::Numpad1 => HotkeyKey::Numpad(1),
+        KeyCode::Numpad2 => HotkeyKey::Numpad(2),
+        KeyCode::Numpad3 => HotkeyKey::Numpad(3),
+        KeyCode::Numpad4 => HotkeyKey::Numpad(4),
+        KeyCode::Numpad5 => HotkeyKey::Numpad(5),
+        KeyCode::Numpad6 => HotkeyKey::Numpad(6),
+        KeyCode::Numpad7 => HotkeyKey::Numpad(7),
+        KeyCode::Numpad8 => HotkeyKey::Numpad(8),
+        KeyCode::Numpad9 => HotkeyKey::Numpad(9),
+        KeyCode::NumpadAdd => HotkeyKey::NumAdd,
+        KeyCode::NumpadSubtract => HotkeyKey::NumSubtract,
+        KeyCode::NumpadMultiply => HotkeyKey::NumMultiply,
+        KeyCode::NumpadDivide => HotkeyKey::NumDivide,
+        KeyCode::NumpadDecimal => HotkeyKey::NumDecimal,
+        KeyCode::NumpadEnter => HotkeyKey::NumEnter,
+        KeyCode::Insert => HotkeyKey::Insert,
+        KeyCode::Delete => HotkeyKey::Delete,
+        KeyCode::Home => HotkeyKey::Home,
+        KeyCode::End => HotkeyKey::End,
+        KeyCode::PageUp => HotkeyKey::PageUp,
+        KeyCode::PageDown => HotkeyKey::PageDown,
+        KeyCode::ArrowUp => HotkeyKey::Up,
+        KeyCode::ArrowDown => HotkeyKey::Down,
+        KeyCode::ArrowLeft => HotkeyKey::Left,
+        KeyCode::ArrowRight => HotkeyKey::Right,
+        KeyCode::Space => HotkeyKey::Space,
+        KeyCode::Tab => HotkeyKey::Tab,
+        KeyCode::Enter => HotkeyKey::Enter,
+        KeyCode::Backspace => HotkeyKey::Backspace,
+        KeyCode::Pause => HotkeyKey::Pause,
+        KeyCode::PrintScreen => HotkeyKey::PrintScreen,
+        KeyCode::ScrollLock => HotkeyKey::ScrollLock,
+        KeyCode::CapsLock => HotkeyKey::CapsLock,
+        KeyCode::Backquote => HotkeyKey::Backquote,
+        KeyCode::Minus => HotkeyKey::Minus,
+        KeyCode::Equal => HotkeyKey::Equal,
+        KeyCode::BracketLeft => HotkeyKey::BracketLeft,
+        KeyCode::BracketRight => HotkeyKey::BracketRight,
+        KeyCode::Backslash => HotkeyKey::Backslash,
+        KeyCode::Semicolon => HotkeyKey::Semicolon,
+        KeyCode::Quote => HotkeyKey::Quote,
+        KeyCode::Comma => HotkeyKey::Comma,
+        KeyCode::Period => HotkeyKey::Period,
+        KeyCode::Slash => HotkeyKey::Slash,
         _ => return None,
     })
+}
+
+pub(crate) const fn winit_mouse_to_hotkey_key(button: MouseButton) -> Option<HotkeyKey> {
+    match button {
+        MouseButton::Middle => Some(HotkeyKey::MouseMiddle),
+        MouseButton::Back => Some(HotkeyKey::MouseBack),
+        MouseButton::Forward => Some(HotkeyKey::MouseForward),
+        _ => None,
+    }
 }
 
 struct WindowedHostApp {
@@ -98,9 +161,48 @@ struct WindowedHostApp {
     egui_winit: Option<egui_winit::State>,
     window: Option<Arc<Window>>,
     modifiers: winit::keyboard::ModifiersState,
+    pressed_keys: HashSet<HotkeyKey>,
+    hotkey_engine: HotkeyEngine,
+    hold_memory: HoldRevertMap,
     next_egui_repaint: Option<Instant>,
     last_title_lang: Option<UiLanguage>,
     init_error: Option<String>,
+}
+
+impl WindowedHostApp {
+    fn current_mods(&self) -> HotkeyModifiers {
+        HotkeyModifiers {
+            ctrl: self.modifiers.control_key(),
+            alt: self.modifiers.alt_key(),
+            shift: self.modifiers.shift_key(),
+            super_key: self.modifiers.super_key(),
+        }
+    }
+
+    fn poll_hotkeys(&mut self) {
+        let cfg = self.config_store.load();
+        let snap = self.store.load();
+        let now_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let events = self.hotkey_engine.poll(
+            &cfg.hotkeys.bindings,
+            hotkey_context_from_snap(&snap),
+            self.current_mods(),
+            |k| self.pressed_keys.contains(&k),
+            now_ms,
+        );
+        if !events.is_empty() {
+            let rf = self.repaint_flag.clone();
+            let repaint_cb = move || rf.store(true, Ordering::Release);
+            dispatch_hotkey_events(
+                events,
+                &self.config_store,
+                &self.store,
+                &self.action_tx,
+                &repaint_cb,
+                &mut self.hold_memory,
+            );
+        }
+    }
 }
 
 impl ApplicationHandler for WindowedHostApp {
@@ -169,58 +271,92 @@ impl ApplicationHandler for WindowedHostApp {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        if let WindowEvent::ModifiersChanged(mods) = &event {
-            self.modifiers = mods.state();
-        }
-        if let WindowEvent::KeyboardInput { event: key_ev, .. } = &event
-            && key_ev.state == ElementState::Pressed
-            && !key_ev.repeat
-        {
-            let cfg = self.config_store.load();
-            let hk_edit = parse_hotkey_chord(
-                &cfg.hotkeys.edit_mode,
-                HotkeyChord::new(false, true, false, HotkeyKey::Letter(b'O')),
-            );
-            let hk_cap = parse_hotkey_chord(
-                &cfg.hotkeys.manual_scout_capture,
-                HotkeyChord::new(false, false, false, HotkeyKey::Fn(9)),
-            );
-            let ctrl = self.modifiers.control_key();
-            let alt = self.modifiers.alt_key();
-            let shift = self.modifiers.shift_key();
-            let phys_code = match key_ev.physical_key {
-                PhysicalKey::Code(c) => Some(c),
-                PhysicalKey::Unidentified(_) => None,
-            };
-            let matched_edit = phys_code.is_some()
-                && phys_code == hotkey_key_to_winit(hk_edit.key)
-                && hk_edit.modifiers_match(ctrl, alt, shift);
-            let matched_cap = (phys_code.is_some()
-                && phys_code == hotkey_key_to_winit(hk_cap.key)
-                && hk_cap.modifiers_match(ctrl, alt, shift))
-                || (matches!(&key_ev.logical_key, Key::Named(NamedKey::F9))
-                    && hk_cap.key == HotkeyKey::Fn(9)
-                    && hk_cap.modifiers_match(ctrl, alt, shift));
-            if matched_edit {
-                let opening = !self.store.load().edit_mode;
-                self.store.update(|s| s.edit_mode = opening);
-                if !opening {
-                    let _ = self.action_tx.try_send(UiAction::CloseEditMode);
-                }
-                self.repaint_flag.store(true, Ordering::Release);
-            } else if matched_cap {
-                let snap = self.store.load();
-                let force = snap.scout_state != ScoutState::Needed
-                    && snap.permissions().contains(Capability::ForceRescout);
-                let _ = self.action_tx.try_send(UiAction::ManualTabCapture {
-                    force_refresh: force,
-                });
+        let mut consumed_by_recorder = false;
+        match &event {
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods.state();
+                self.poll_hotkeys();
             }
-            // Note: `Escape` intentionally passes through to `egui` so HUD Studio's 5-level
-            // Escape handler and modals work cleanly, exiting only via `UiAction::CloseEditMode`.
+            WindowEvent::Focused(false) => {
+                self.pressed_keys.clear();
+                self.modifiers = winit::keyboard::ModifiersState::empty();
+                self.poll_hotkeys();
+            }
+            WindowEvent::KeyboardInput { event: key_ev, .. } => {
+                let recording = self.store.load().hotkey_recording;
+                if let PhysicalKey::Code(code) = key_ev.physical_key {
+                    if code == KeyCode::Escape
+                        && key_ev.state == ElementState::Pressed
+                        && !key_ev.repeat
+                        && recording
+                    {
+                        let rf = self.repaint_flag.clone();
+                        publish_recorded_cancel(&self.store, &move || {
+                            rf.store(true, Ordering::Release);
+                        });
+                        consumed_by_recorder = true;
+                    } else if let Some(hk) = winit_keycode_to_hotkey_key(code) {
+                        match key_ev.state {
+                            ElementState::Pressed if !key_ev.repeat => {
+                                self.pressed_keys.insert(hk);
+                                if recording {
+                                    let m = self.current_mods();
+                                    let chord =
+                                        HotkeyChord::new(m.ctrl, m.alt, m.shift, m.super_key, hk);
+                                    let rf = self.repaint_flag.clone();
+                                    publish_recorded_chord(
+                                        &self.store,
+                                        &move || rf.store(true, Ordering::Release),
+                                        chord,
+                                    );
+                                    consumed_by_recorder = true;
+                                } else {
+                                    self.poll_hotkeys();
+                                }
+                            }
+                            ElementState::Released => {
+                                self.pressed_keys.remove(&hk);
+                                self.poll_hotkeys();
+                            }
+                            ElementState::Pressed => {}
+                        }
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if let Some(hk) = winit_mouse_to_hotkey_key(*button) {
+                    let recording = self.store.load().hotkey_recording;
+                    match state {
+                        ElementState::Pressed => {
+                            self.pressed_keys.insert(hk);
+                            if recording {
+                                let m = self.current_mods();
+                                let chord =
+                                    HotkeyChord::new(m.ctrl, m.alt, m.shift, m.super_key, hk);
+                                let rf = self.repaint_flag.clone();
+                                publish_recorded_chord(
+                                    &self.store,
+                                    &move || rf.store(true, Ordering::Release),
+                                    chord,
+                                );
+                                consumed_by_recorder = true;
+                            } else {
+                                self.poll_hotkeys();
+                            }
+                        }
+                        ElementState::Released => {
+                            self.pressed_keys.remove(&hk);
+                            self.poll_hotkeys();
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
 
-        if let (Some(win), Some(egui_state)) = (self.window.as_ref(), self.egui_winit.as_mut()) {
+        if !consumed_by_recorder
+            && let (Some(win), Some(egui_state)) = (self.window.as_ref(), self.egui_winit.as_mut())
+        {
             let resp = egui_state.on_window_event(win, &event);
             if resp.repaint {
                 win.request_redraw();
@@ -318,6 +454,9 @@ impl ApplicationHandler for WindowedHostApp {
             event_loop.exit();
             return;
         }
+        if !self.pressed_keys.is_empty() {
+            self.poll_hotkeys();
+        }
         let due = self.next_egui_repaint.is_some_and(|t| Instant::now() >= t);
         if (self.repaint_flag.swap(false, Ordering::AcqRel) || due)
             && let Some(win) = self.window.as_ref()
@@ -361,6 +500,9 @@ pub(crate) fn run_windowed_host(
         renderer: None,
         egui_winit: None,
         modifiers: winit::keyboard::ModifiersState::empty(),
+        pressed_keys: HashSet::new(),
+        hotkey_engine: HotkeyEngine::new(),
+        hold_memory: HoldRevertMap::default(),
         next_egui_repaint: None,
         last_title_lang: None,
         init_error: None,

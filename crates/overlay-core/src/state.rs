@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 
+use crate::hotkeys::HotkeyChord;
 use crate::i18n::{AutostartDetail, StatusBanner, UiLanguage};
 use crate::permissions::Permissions;
 use crate::protocol::{
@@ -102,6 +103,16 @@ pub struct AppSnapshot {
     pub auth_in_progress: bool,
     pub capture_in_progress: bool,
     pub audio_muted: bool,
+    /// Monotonic counter incremented by the Open/Toggle HUD Studio hotkey so `OverlayRenderer`
+    /// toggles `layout_editor` cleanly across all OS hosts.
+    pub hud_studio_toggle_seq: u64,
+    /// True while the user is actively recording a keybind in Settings -> Hotkeys.
+    /// Global hotkey dispatchers pause while recording so existing shortcuts can be re-captured.
+    pub hotkey_recording: bool,
+    /// Raw chord captured by the active OS input backend while `hotkey_recording` is active.
+    pub recorded_hotkey_chord: Option<HotkeyChord>,
+    /// True when the user pressed `Escape` during raw key recording to cancel capture.
+    pub recorded_hotkey_cancelled: bool,
 }
 
 impl Default for AppSnapshot {
@@ -167,6 +178,10 @@ impl Default for AppSnapshot {
             auth_in_progress: false,
             capture_in_progress: false,
             audio_muted: false,
+            hud_studio_toggle_seq: 0,
+            hotkey_recording: false,
+            recorded_hotkey_chord: None,
+            recorded_hotkey_cancelled: false,
         }
     }
 }

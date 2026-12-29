@@ -6,6 +6,7 @@ pub(crate) mod commander_bar;
 pub(crate) mod edit_mode;
 pub(crate) mod force_bar;
 pub(crate) mod hangar_panel;
+pub(crate) mod hotkeys_tab;
 pub(crate) mod hud_studio;
 pub(crate) mod hud_wtrti;
 pub(crate) mod minimap_panel;
@@ -119,6 +120,7 @@ pub(crate) struct OverlayRenderer {
     pending_reset_layout: bool,
     last_active_layout_preset: Option<HudVehiclePreset>,
     edit_state: EditModeState,
+    last_studio_toggle_seq: u64,
     pending_autosave_at: Option<Instant>,
     pending_hud_autosave_at: Option<Instant>,
     applied_font_generation: u64,
@@ -243,6 +245,7 @@ impl OverlayRenderer {
             pending_reset_layout: false,
             last_active_layout_preset: None,
             edit_state: EditModeState::default(),
+            last_studio_toggle_seq: 0,
             pending_autosave_at: None,
             pending_hud_autosave_at: None,
             applied_font_generation,
@@ -367,9 +370,19 @@ impl OverlayRenderer {
         };
         self.last_active_layout_preset = active_preset;
         self.pending_reset_layout = false;
+        if snap.hud_studio_toggle_seq != self.last_studio_toggle_seq {
+            self.last_studio_toggle_seq = snap.hud_studio_toggle_seq;
+            if !self.windowed_mode && snap.edit_mode {
+                self.tabs.layout_editor = !self.tabs.layout_editor;
+            }
+        }
         if !snap.edit_mode {
             self.edit_state.draft_ui_scale = None;
             self.tabs.layout_editor = false;
+            if self.edit_state.hotkeys.recording_binding_id.is_some() {
+                self.edit_state.hotkeys.recording_binding_id = None;
+                result.actions.push(UiAction::SetHotkeyRecording(false));
+            }
         }
 
         let windowed_mode = self.windowed_mode;
@@ -1047,7 +1060,11 @@ fn render_transparent_overlay_inner(
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     ui.label(rt_accent(text, 12.0, color));
-                                    wt_keycap_badge(ui, "Alt+O", true, color);
+                                    let edit_hk = cfg_ref
+                                        .hotkeys
+                                        .display_edit_mode()
+                                        .unwrap_or_else(|| "Alt+O".to_owned());
+                                    wt_keycap_badge(ui, &edit_hk, true, color);
                                     wt_widgets::paint_right_chevron(ui, COLOR_MUTED);
                                     ui.label(rt_body(st.tab_updates, 11.5, COLOR_MUTED));
                                 });
@@ -1160,9 +1177,7 @@ fn ui_non_url_config_changed(a: &ClientConfig, b: &ClientConfig) -> bool {
         || a.audio.alert_critical != b.audio.alert_critical
         || a.audio.alert_action != b.audio.alert_action
         || a.audio.alert_commander_ping != b.audio.alert_commander_ping
-        || a.hotkeys.edit_mode != b.hotkeys.edit_mode
-        || a.hotkeys.toggle_visibility != b.hotkeys.toggle_visibility
-        || a.hotkeys.manual_scout_capture != b.hotkeys.manual_scout_capture
+        || a.hotkeys != b.hotkeys
         || a.capture.auto_capture_tab != b.capture.auto_capture_tab
         || a.capture.tab_hold_ms != b.capture.tab_hold_ms
         || a.capture.wayland_evdev_tab != b.capture.wayland_evdev_tab
@@ -2712,15 +2727,20 @@ mod tests {
                 ..egui::RawInput::default()
             };
 
-            // 1. Settings modal across all 5 tabs
+            // 1. Settings modal across all 6 tabs (including Hotkeys with expanded drawer & recording)
             let snap_edit = rich_battle_snapshot(true, true);
             for tab in [
                 SettingsTab::Overview,
                 SettingsTab::HudLayout,
+                SettingsTab::Hotkeys,
                 SettingsTab::BattleAudio,
                 SettingsTab::DisplayStartup,
                 SettingsTab::Updates,
             ] {
+                if tab == SettingsTab::Hotkeys {
+                    edit_state.hotkeys.expanded_binding_id =
+                        Some(overlay_core::hotkeys::CORE_ID_EDIT_MODE.to_owned());
+                }
                 let mut tabs = UiTabState {
                     settings_tab: tab,
                     workspace_tab: WorkspaceTab::Battle,

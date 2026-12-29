@@ -14,8 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use overlay_core::config::ConfigStore;
-use overlay_core::permissions::Capability;
-use overlay_core::protocol::ScoutState;
+use overlay_core::hotkeys::{HotkeyAction, HotkeyChord, HotkeyEngine, HotkeyKey, HotkeyModifiers};
 use overlay_core::state::{MonitorChoice, StateStore};
 use tokio::sync::mpsc;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
@@ -24,9 +23,15 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_END, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8,
-    VK_F9, VK_F10, VK_F11, VK_F12, VK_HOME, VK_INSERT, VK_LWIN, VK_MENU, VK_NEXT, VK_PAUSE,
-    VK_PRIOR, VK_Q, VK_RWIN, VK_SHIFT, VK_TAB,
+    GetAsyncKeyState, VK_ADD, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DECIMAL, VK_DELETE, VK_DIVIDE,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9,
+    VK_F10, VK_F11, VK_F12, VK_F13, VK_F14, VK_F15, VK_F16, VK_F17, VK_F18, VK_F19, VK_F20, VK_F21,
+    VK_F22, VK_F23, VK_F24, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MBUTTON, VK_MENU, VK_MULTIPLY,
+    VK_NEXT, VK_NUMPAD0, VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4, VK_NUMPAD5, VK_NUMPAD6,
+    VK_NUMPAD7, VK_NUMPAD8, VK_NUMPAD9, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6,
+    VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PAUSE, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_RWIN, VK_SCROLL, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_SUBTRACT, VK_TAB,
+    VK_UP, VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetClassNameW, GetClientRect, GetForegroundWindow, GetWindowLongPtrW,
@@ -36,12 +41,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::WindowEvent;
+use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
 
-use crate::platform::{HotkeyChord, HotkeyKey, parse_hotkey_chord, wt_detect};
+use crate::platform::hotkey_dispatch::{
+    HoldRevertMap, dispatch_hotkey_events, hotkey_context_from_snap, publish_recorded_cancel,
+    publish_recorded_chord,
+};
+use crate::platform::windowed::{winit_keycode_to_hotkey_key, winit_mouse_to_hotkey_key};
+use crate::platform::wt_detect;
 use crate::ui::OverlayRenderer;
 use crate::ui::edit_mode::UiAction;
 
@@ -61,12 +72,65 @@ fn hotkey_key_to_vk(key: HotkeyKey) -> Option<u16> {
         HotkeyKey::Fn(10) => VK_F10.0,
         HotkeyKey::Fn(11) => VK_F11.0,
         HotkeyKey::Fn(12) => VK_F12.0,
+        HotkeyKey::Fn(13) => VK_F13.0,
+        HotkeyKey::Fn(14) => VK_F14.0,
+        HotkeyKey::Fn(15) => VK_F15.0,
+        HotkeyKey::Fn(16) => VK_F16.0,
+        HotkeyKey::Fn(17) => VK_F17.0,
+        HotkeyKey::Fn(18) => VK_F18.0,
+        HotkeyKey::Fn(19) => VK_F19.0,
+        HotkeyKey::Fn(20) => VK_F20.0,
+        HotkeyKey::Fn(21) => VK_F21.0,
+        HotkeyKey::Fn(22) => VK_F22.0,
+        HotkeyKey::Fn(23) => VK_F23.0,
+        HotkeyKey::Fn(24) => VK_F24.0,
+        HotkeyKey::Numpad(0) => VK_NUMPAD0.0,
+        HotkeyKey::Numpad(1) => VK_NUMPAD1.0,
+        HotkeyKey::Numpad(2) => VK_NUMPAD2.0,
+        HotkeyKey::Numpad(3) => VK_NUMPAD3.0,
+        HotkeyKey::Numpad(4) => VK_NUMPAD4.0,
+        HotkeyKey::Numpad(5) => VK_NUMPAD5.0,
+        HotkeyKey::Numpad(6) => VK_NUMPAD6.0,
+        HotkeyKey::Numpad(7) => VK_NUMPAD7.0,
+        HotkeyKey::Numpad(8) => VK_NUMPAD8.0,
+        HotkeyKey::Numpad(9) => VK_NUMPAD9.0,
+        HotkeyKey::NumAdd => VK_ADD.0,
+        HotkeyKey::NumSubtract => VK_SUBTRACT.0,
+        HotkeyKey::NumMultiply => VK_MULTIPLY.0,
+        HotkeyKey::NumDivide => VK_DIVIDE.0,
+        HotkeyKey::NumDecimal => VK_DECIMAL.0,
+        HotkeyKey::NumEnter | HotkeyKey::Enter => VK_RETURN.0,
         HotkeyKey::Insert => VK_INSERT.0,
+        HotkeyKey::Delete => VK_DELETE.0,
         HotkeyKey::Home => VK_HOME.0,
         HotkeyKey::End => VK_END.0,
         HotkeyKey::PageUp => VK_PRIOR.0,
         HotkeyKey::PageDown => VK_NEXT.0,
+        HotkeyKey::Up => VK_UP.0,
+        HotkeyKey::Down => VK_DOWN.0,
+        HotkeyKey::Left => VK_LEFT.0,
+        HotkeyKey::Right => VK_RIGHT.0,
+        HotkeyKey::Space => VK_SPACE.0,
+        HotkeyKey::Tab => VK_TAB.0,
+        HotkeyKey::Backspace => VK_BACK.0,
         HotkeyKey::Pause => VK_PAUSE.0,
+        HotkeyKey::PrintScreen => VK_SNAPSHOT.0,
+        HotkeyKey::ScrollLock => VK_SCROLL.0,
+        HotkeyKey::CapsLock => VK_CAPITAL.0,
+        HotkeyKey::Backquote => VK_OEM_3.0,
+        HotkeyKey::Minus => VK_OEM_MINUS.0,
+        HotkeyKey::Equal => VK_OEM_PLUS.0,
+        HotkeyKey::BracketLeft => VK_OEM_4.0,
+        HotkeyKey::BracketRight => VK_OEM_6.0,
+        HotkeyKey::Backslash => VK_OEM_5.0,
+        HotkeyKey::Semicolon => VK_OEM_1.0,
+        HotkeyKey::Quote => VK_OEM_7.0,
+        HotkeyKey::Comma => VK_OEM_COMMA.0,
+        HotkeyKey::Period => VK_OEM_PERIOD.0,
+        HotkeyKey::Slash => VK_OEM_2.0,
+        HotkeyKey::MouseMiddle => VK_MBUTTON.0,
+        HotkeyKey::MouseBack => VK_XBUTTON1.0,
+        HotkeyKey::MouseForward => VK_XBUTTON2.0,
         _ => return None,
     })
 }
@@ -407,8 +471,9 @@ fn resolve_desired_win32_target(
     }
 }
 
-/// Spawns a passive read-only Win32 `GetAsyncKeyState` watcher for `Alt+O`, `Alt+H`, `F9`, `Esc`,
-/// and `Tab` hold (only when War Thunder is foreground and Alt/Ctrl/Win are NOT held).
+/// Spawns a passive read-only Win32 `GetAsyncKeyState` watcher for all configured global
+/// shortcuts (`HotkeyEngine`) and `Tab` hold (only when War Thunder is foreground and
+/// Alt/Ctrl/Win are NOT held).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_win32_input_watcher(
     config_store: Arc<ConfigStore>,
@@ -420,84 +485,82 @@ pub(crate) fn spawn_win32_input_watcher(
     handle_overlay_hotkeys: bool,
 ) {
     std::thread::spawn(move || {
-        let mut prev_alt_o = false;
-        let mut prev_alt_h = false;
-        let mut prev_alt_shift_q = false;
-        let mut prev_f9 = false;
+        let started = Instant::now();
+        let mut engine = HotkeyEngine::new();
+        let mut hold_memory = HoldRevertMap::default();
         let mut held_since: Option<Instant> = None;
         let mut fired = false;
+        let mut prev_esc_rec = false;
 
         while !exit_flag.load(Ordering::Acquire) {
             let alt = is_vk_down(VK_MENU.0);
             let shift = is_vk_down(VK_SHIFT.0);
             let ctrl = is_vk_down(VK_CONTROL.0);
             let win_key = is_vk_down(VK_LWIN.0) || is_vk_down(VK_RWIN.0);
+            let mods = HotkeyModifiers {
+                ctrl,
+                alt,
+                shift,
+                super_key: win_key,
+            };
 
             let cfg = config_store.load();
+            let snap = store.load();
+            let esc_down = is_vk_down(VK_ESCAPE.0);
+            if snap.hotkey_recording && esc_down && !prev_esc_rec {
+                publish_recorded_cancel(&store, on_repaint.as_ref());
+            }
+            prev_esc_rec = esc_down;
+
+            let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             if handle_overlay_hotkeys {
-                let hk_edit = parse_hotkey_chord(
-                    &cfg.hotkeys.edit_mode,
-                    HotkeyChord::new(false, true, false, HotkeyKey::Letter(b'O')),
+                let dispatches = engine.poll(
+                    &cfg.hotkeys.bindings,
+                    hotkey_context_from_snap(&snap),
+                    mods,
+                    |k| hotkey_key_to_vk(k).is_some_and(is_vk_down),
+                    now_ms,
                 );
-                let hk_vis = parse_hotkey_chord(
-                    &cfg.hotkeys.toggle_visibility,
-                    HotkeyChord::new(false, true, false, HotkeyKey::Letter(b'H')),
+                if !dispatches.is_empty() {
+                    dispatch_hotkey_events(
+                        dispatches,
+                        &config_store,
+                        &store,
+                        &action_tx,
+                        on_repaint.as_ref(),
+                        &mut hold_memory,
+                    );
+                }
+            } else if is_war_thunder_foreground() {
+                let cap_only: Vec<_> = cfg
+                    .hotkeys
+                    .bindings
+                    .iter()
+                    .filter(|b| matches!(b.action, HotkeyAction::CaptureScoreboard { .. }))
+                    .cloned()
+                    .collect();
+                let dispatches = engine.poll(
+                    &cap_only,
+                    hotkey_context_from_snap(&snap),
+                    mods,
+                    |k| hotkey_key_to_vk(k).is_some_and(is_vk_down),
+                    now_ms,
                 );
-                let edit_down = !win_key
-                    && hk_edit.modifiers_match(ctrl, alt, shift)
-                    && hotkey_key_to_vk(hk_edit.key).is_some_and(is_vk_down);
-                if edit_down && !prev_alt_o {
-                    let opening = !store.load().edit_mode;
-                    store.update(|s| {
-                        s.edit_mode = opening;
-                        if opening {
-                            s.overlay_visible = true;
-                        }
-                    });
-                    if !opening {
-                        let _ = action_tx.try_send(UiAction::CloseEditMode);
-                    }
-                    on_repaint();
+                if !dispatches.is_empty() {
+                    dispatch_hotkey_events(
+                        dispatches,
+                        &config_store,
+                        &store,
+                        &action_tx,
+                        on_repaint.as_ref(),
+                        &mut hold_memory,
+                    );
                 }
-                prev_alt_o = edit_down;
-
-                let vis_down = !win_key
-                    && hk_vis.modifiers_match(ctrl, alt, shift)
-                    && hotkey_key_to_vk(hk_vis.key).is_some_and(is_vk_down);
-                if vis_down && !prev_alt_h {
-                    store.update(|s| s.overlay_visible = !s.overlay_visible);
-                    on_repaint();
-                }
-                prev_alt_h = vis_down;
-
-                let alt_shift_q = !win_key && alt && shift && !ctrl && is_vk_down(VK_Q.0);
-                if alt_shift_q && !prev_alt_shift_q {
-                    let _ = action_tx.try_send(UiAction::ExitOverlay);
-                }
-                prev_alt_shift_q = alt_shift_q;
-                // `Escape` is intentionally NOT intercepted globally here so HUD Studio's
-                // layered Escape handler and other OS applications are never disrupted.
             }
-
-            let hk_cap = parse_hotkey_chord(
-                &cfg.hotkeys.manual_scout_capture,
-                HotkeyChord::new(false, false, false, HotkeyKey::Fn(9)),
-            );
-            let f9 = !win_key
-                && hk_cap.modifiers_match(ctrl, alt, shift)
-                && hotkey_key_to_vk(hk_cap.key).is_some_and(is_vk_down);
-            if f9 && !prev_f9 && (handle_overlay_hotkeys || is_war_thunder_foreground()) {
-                let snap = store.load();
-                let force = snap.scout_state != ScoutState::Needed
-                    && snap.permissions().contains(Capability::ForceRescout);
-                let _ = action_tx.try_send(UiAction::ManualTabCapture {
-                    force_refresh: force,
-                });
-            }
-            prev_f9 = f9;
 
             if cfg.capture.auto_capture_tab
-                && store.load().in_battle
+                && snap.in_battle
+                && !snap.hotkey_recording
                 && !alt
                 && !ctrl
                 && !win_key
@@ -538,6 +601,7 @@ struct Win32OverlayApp {
     last_interactive: Option<bool>,
     last_applied_rect: Option<(i32, i32, i32, i32)>,
     next_egui_repaint: Option<Instant>,
+    winit_modifiers: winit::keyboard::ModifiersState,
     init_error: Option<String>,
 }
 
@@ -696,7 +760,68 @@ impl ApplicationHandler for Win32OverlayApp {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        if let (Some(win), Some(egui_state)) = (self.window.as_ref(), self.egui_winit.as_mut()) {
+        let mut consumed_by_recorder = false;
+        match &event {
+            WindowEvent::ModifiersChanged(mods) => {
+                self.winit_modifiers = mods.state();
+            }
+            WindowEvent::KeyboardInput { event: key_ev, .. }
+                if key_ev.state == ElementState::Pressed
+                    && !key_ev.repeat
+                    && self.store.load().hotkey_recording =>
+            {
+                if let PhysicalKey::Code(code) = key_ev.physical_key {
+                    let rf = self.repaint_flag.clone();
+                    if code == KeyCode::Escape {
+                        publish_recorded_cancel(&self.store, &move || {
+                            rf.store(true, Ordering::Release);
+                        });
+                        consumed_by_recorder = true;
+                    } else if let Some(hk) = winit_keycode_to_hotkey_key(code) {
+                        let chord = HotkeyChord::new(
+                            self.winit_modifiers.control_key(),
+                            self.winit_modifiers.alt_key(),
+                            self.winit_modifiers.shift_key(),
+                            self.winit_modifiers.super_key(),
+                            hk,
+                        );
+                        publish_recorded_chord(
+                            &self.store,
+                            &move || rf.store(true, Ordering::Release),
+                            chord,
+                        );
+                        consumed_by_recorder = true;
+                    }
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button,
+                ..
+            } if self.store.load().hotkey_recording => {
+                if let Some(hk) = winit_mouse_to_hotkey_key(*button) {
+                    let rf = self.repaint_flag.clone();
+                    let chord = HotkeyChord::new(
+                        self.winit_modifiers.control_key(),
+                        self.winit_modifiers.alt_key(),
+                        self.winit_modifiers.shift_key(),
+                        self.winit_modifiers.super_key(),
+                        hk,
+                    );
+                    publish_recorded_chord(
+                        &self.store,
+                        &move || rf.store(true, Ordering::Release),
+                        chord,
+                    );
+                    consumed_by_recorder = true;
+                }
+            }
+            _ => {}
+        }
+
+        if !consumed_by_recorder
+            && let (Some(win), Some(egui_state)) = (self.window.as_ref(), self.egui_winit.as_mut())
+        {
             let resp = egui_state.on_window_event(win, &event);
             if resp.repaint {
                 win.request_redraw();
@@ -835,6 +960,7 @@ pub(crate) fn run_win32_overlay(
         last_interactive: None,
         last_applied_rect: None,
         next_egui_repaint: None,
+        winit_modifiers: winit::keyboard::ModifiersState::empty(),
         init_error: None,
     };
     event_loop

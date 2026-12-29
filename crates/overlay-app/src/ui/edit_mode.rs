@@ -18,6 +18,7 @@ use overlay_core::state::{AppSnapshot, ConnectionState};
 use overlay_core::wt8111::HudVehiclePreset;
 use overlay_net::updater::current_target_key;
 
+use super::hotkeys_tab::{HotkeysTabState, render_hotkeys_tab};
 use super::theme::{
     BG_FOOTER, BG_MODAL_CANVAS, BG_MODAL_HEADER, BG_SIDEBAR, BG_WELL, BORDER_MODAL_RIM,
     BORDER_RULE, BORDER_WELL_SUBTLE, COLOR_DANGER, COLOR_DIM, COLOR_GOLD, COLOR_LABEL, COLOR_MUTED,
@@ -36,6 +37,7 @@ pub(crate) enum SettingsTab {
     #[default]
     Overview,
     HudLayout,
+    Hotkeys,
     BattleAudio,
     DisplayStartup,
     Updates,
@@ -49,6 +51,7 @@ pub(crate) struct EditModeState {
     pub(crate) last_saved_at: Option<Instant>,
     pub(crate) new_template_name: String,
     pub(crate) new_profile_name: String,
+    pub(crate) hotkeys: HotkeysTabState,
 }
 
 /// Interactive rectangles emitted by the Options modal or Layout Editor dock (including open popups).
@@ -107,6 +110,8 @@ pub(crate) enum UiAction {
     ApplyUpdate,
     OpenReleasesPage,
     CloseEditMode,
+    SetHotkeyRecording(bool),
+    ClearRecordedHotkey,
     ExitOverlay,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     ExitOverlayAndWatcher,
@@ -178,8 +183,8 @@ pub(crate) fn render_edit_mode(
     let screen = ctx.screen_rect();
     let max_w = (screen.width() - 24.0).max(460.0);
     let max_h = (screen.height() - 32.0).max(320.0);
-    let modal_w = (screen.width() - 64.0).clamp(560.0_f32.min(max_w), 640.0_f32.min(max_w));
-    let modal_h = (screen.height() - 72.0).clamp(420.0_f32.min(max_h), 516.0_f32.min(max_h));
+    let modal_w = (screen.width() - 64.0).clamp(560.0_f32.min(max_w), 700.0_f32.min(max_w));
+    let modal_h = (screen.height() - 72.0).clamp(420.0_f32.min(max_h), 548.0_f32.min(max_h));
     let sidebar_w = 136.0_f32;
     let hdr_h = 36.0_f32;
     let foot_h = 34.0_f32;
@@ -323,6 +328,14 @@ pub(crate) fn render_edit_mode(
                                 }
                                 if wt_nav_tab(
                                     ui,
+                                    *active_tab == SettingsTab::Hotkeys,
+                                    st.tab_hotkeys,
+                                    None,
+                                ) {
+                                    *active_tab = SettingsTab::Hotkeys;
+                                }
+                                if wt_nav_tab(
+                                    ui,
                                     *active_tab == SettingsTab::BattleAudio,
                                     st.tab_battle_audio,
                                     None,
@@ -460,6 +473,7 @@ pub(crate) fn render_edit_mode(
                                                             snap,
                                                             config,
                                                             lang,
+                                                            active_tab,
                                                             actions,
                                                             &mut output.interactive_rects,
                                                         );
@@ -473,6 +487,18 @@ pub(crate) fn render_edit_mode(
                                                             layout_editor,
                                                             allow_layout_editor,
                                                             state,
+                                                            actions,
+                                                            &mut output.interactive_rects,
+                                                        );
+                                                    }
+                                                    SettingsTab::Hotkeys => {
+                                                        render_hotkeys_tab(
+                                                            ui,
+                                                            snap,
+                                                            config,
+                                                            workspace,
+                                                            lang,
+                                                            &mut state.hotkeys,
                                                             actions,
                                                             &mut output.interactive_rects,
                                                         );
@@ -537,14 +563,27 @@ pub(crate) fn render_edit_mode(
                                             );
                                         } else {
                                             ui.spacing_mut().item_spacing.x = 5.0;
-                                            ui.label(rt_mono("Alt+O", 10.5, COLOR_LABEL));
-                                            ui.label(rt_ui(st.footer_settings, 11.0, COLOR_DIM));
-                                            ui.label(rt_ui("·", 11.0, COLOR_DIM));
-                                            ui.label(rt_mono("Alt+H", 10.5, COLOR_LABEL));
-                                            ui.label(rt_ui(st.footer_hide, 11.0, COLOR_DIM));
-                                            ui.label(rt_ui("·", 11.0, COLOR_DIM));
-                                            ui.label(rt_mono("F9", 10.5, COLOR_LABEL));
-                                            ui.label(rt_ui(st.footer_capture, 11.0, COLOR_DIM));
+                                            let mut items: Vec<(String, &str)> = Vec::new();
+                                            if let Some(hk) = config.hotkeys.display_edit_mode() {
+                                                items.push((hk, st.footer_settings));
+                                            }
+                                            if let Some(hk) =
+                                                config.hotkeys.display_toggle_visibility()
+                                            {
+                                                items.push((hk, st.footer_hide));
+                                            }
+                                            if let Some(hk) =
+                                                config.hotkeys.display_capture_scoreboard()
+                                            {
+                                                items.push((hk, st.footer_capture));
+                                            }
+                                            for (i, (hk, lbl)) in items.iter().enumerate() {
+                                                if i > 0 {
+                                                    ui.label(rt_ui("·", 11.0, COLOR_DIM));
+                                                }
+                                                ui.label(rt_mono(hk, 10.5, COLOR_LABEL));
+                                                ui.label(rt_ui(*lbl, 11.0, COLOR_DIM));
+                                            }
                                         }
                                     },
                                 );
@@ -655,6 +694,12 @@ pub(crate) fn render_edit_mode(
             );
         });
 
+    // If the user switched away from the Hotkeys tab while recording, stop recording cleanly.
+    if *active_tab != SettingsTab::Hotkeys && state.hotkeys.recording_binding_id.is_some() {
+        state.hotkeys.recording_binding_id = None;
+        actions.push(UiAction::SetHotkeyRecording(false));
+    }
+
     output.interactive_rects.push(area.response.rect);
     output
 }
@@ -664,6 +709,7 @@ fn render_general_tab(
     snap: &AppSnapshot,
     config: &mut ClientConfig,
     lang: UiLanguage,
+    active_tab: &mut SettingsTab,
     actions: &mut Vec<UiAction>,
     interactive_rects: &mut Vec<Rect>,
 ) {
@@ -915,30 +961,32 @@ fn render_general_tab(
     });
 
     wt_group_header(ui, st.grp_shortcuts, 14.0);
+    let unbound = lang.text().hotkeys.unbound;
+    let hk_edit = config
+        .hotkeys
+        .display_edit_mode()
+        .unwrap_or_else(|| unbound.to_owned());
+    let hk_hide = config
+        .hotkeys
+        .display_toggle_visibility()
+        .unwrap_or_else(|| unbound.to_owned());
+    let hk_cap = config
+        .hotkeys
+        .display_capture_scoreboard()
+        .unwrap_or_else(|| unbound.to_owned());
+    let hk_quit = config
+        .hotkeys
+        .display_quit_overlay()
+        .unwrap_or_else(|| unbound.to_owned());
     egui::Frame::new()
         .fill(Color32::TRANSPARENT)
         .inner_margin(egui::Margin::symmetric(4, 2))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
-            let hk_edit = if config.hotkeys.edit_mode.trim().is_empty() {
-                "Alt+O"
-            } else {
-                config.hotkeys.edit_mode.trim()
-            };
-            let hk_hide = if config.hotkeys.toggle_visibility.trim().is_empty() {
-                "Alt+H"
-            } else {
-                config.hotkeys.toggle_visibility.trim()
-            };
-            let hk_cap = if config.hotkeys.manual_scout_capture.trim().is_empty() {
-                "F9"
-            } else {
-                config.hotkeys.manual_scout_capture.trim()
-            };
             wt_dotted_row(
                 ui,
                 st.shortcut_settings,
-                hk_edit,
+                &hk_edit,
                 COLOR_LABEL,
                 COLOR_TEXT_BRIGHT,
                 false,
@@ -946,7 +994,7 @@ fn render_general_tab(
             wt_dotted_row(
                 ui,
                 st.shortcut_hide,
-                hk_hide,
+                &hk_hide,
                 COLOR_LABEL,
                 COLOR_TEXT_BRIGHT,
                 false,
@@ -954,7 +1002,7 @@ fn render_general_tab(
             wt_dotted_row(
                 ui,
                 st.shortcut_capture,
-                hk_cap,
+                &hk_cap,
                 COLOR_LABEL,
                 COLOR_TEXT_BRIGHT,
                 false,
@@ -962,11 +1010,17 @@ fn render_general_tab(
             wt_dotted_row(
                 ui,
                 st.shortcut_quit,
-                "Alt+Shift+Q",
+                &hk_quit,
                 COLOR_LABEL,
                 COLOR_TEXT_BRIGHT,
                 false,
             );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if wt_small_button(ui, st.configure_hotkeys_btn, WtButtonTone::Standard).clicked() {
+                    *active_tab = SettingsTab::Hotkeys;
+                }
+            });
         });
 }
 

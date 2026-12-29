@@ -85,12 +85,14 @@ wayland_evdev_tab = true
 wayland_restore_token = ""
 
 [hotkeys]
-# Toggle interactive layout/settings edit mode.
+# Primary shortcuts (also fully customizable with extra actions, triggers, scopes & mouse buttons in Settings -> Hotkeys).
 edit_mode = "Alt+O"
 # Manual screenshot trigger while holding Tab (also used as primary Wayland portal shortcut).
 manual_scout_capture = "F9"
 # Toggle visibility of the entire overlay.
 toggle_visibility = "Alt+H"
+# Quit overlay cleanly.
+quit_overlay = "Alt+Shift+Q"
 
 [startup]
 # Automatically launch the overlay whenever any War Thunder client starts (Steam, Gaijin Launcher, Proton, Gamescope, direct aces).

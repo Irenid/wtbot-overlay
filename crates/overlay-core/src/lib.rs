@@ -10,6 +10,7 @@ pub mod capture_verify;
 pub mod color_engine;
 pub mod config;
 pub mod formula;
+pub mod hotkeys;
 pub mod hud_presets;
 pub mod hud_schema;
 pub mod i18n;

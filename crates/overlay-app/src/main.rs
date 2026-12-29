@@ -2169,7 +2169,12 @@ async fn run_coordinator(
                         on_repaint();
                     }
                     UiAction::CloseEditMode => {
-                        store.update(|s| s.edit_mode = false);
+                        store.update(|s| {
+                            s.edit_mode = false;
+                            s.hotkey_recording = false;
+                            s.recorded_hotkey_chord = None;
+                            s.recorded_hotkey_cancelled = false;
+                        });
                         let _ = config_store.load().save(&config_path);
                         let hud_path = HudWorkspace::path_for_config(&config_path);
                         let _ = config_store.hud_workspace().load().save(&hud_path);
@@ -2177,6 +2182,22 @@ async fn run_coordinator(
                             exit_flag.store(true, Ordering::Release);
                         }
                         on_repaint();
+                    }
+                    UiAction::SetHotkeyRecording(active) => {
+                        store.update(|s| {
+                            s.hotkey_recording = active;
+                            if !active {
+                                s.recorded_hotkey_chord = None;
+                                s.recorded_hotkey_cancelled = false;
+                            }
+                        });
+                        on_repaint();
+                    }
+                    UiAction::ClearRecordedHotkey => {
+                        store.update(|s| {
+                            s.recorded_hotkey_chord = None;
+                            s.recorded_hotkey_cancelled = false;
+                        });
                     }
                     UiAction::ExitOverlay => {
                         let _ = config_store.load().save(&config_path);
