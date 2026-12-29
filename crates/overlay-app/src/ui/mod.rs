@@ -380,7 +380,6 @@ impl OverlayRenderer {
             self.edit_state.draft_ui_scale = None;
             self.tabs.layout_editor = false;
             if self.edit_state.hotkeys.recording_binding_id.is_some()
-                || self.edit_state.hotkeys.picker.is_some()
                 || self.edit_state.hotkeys.renaming.is_some()
             {
                 let was_rec = self.edit_state.hotkeys.recording_binding_id.is_some();
@@ -2754,14 +2753,6 @@ mod tests {
                         "Custom Visibility".to_owned(),
                         false,
                     ));
-                    edit_state.hotkeys.picker = Some(hotkeys_tab::KeyPickerState {
-                        binding_id: overlay_core::hotkeys::CORE_ID_EDIT_MODE.to_owned(),
-                        slot: 1,
-                        manual_draft: "J+K".to_owned(),
-                        tab: hotkeys_tab::PickerKeyTab::Letters,
-                        anchor_pos: egui::pos2(600.0, 260.0),
-                        just_opened: true,
-                    });
                 }
                 let mut tabs = UiTabState {
                     settings_tab: tab,

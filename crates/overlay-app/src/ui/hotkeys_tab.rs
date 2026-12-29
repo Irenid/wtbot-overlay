@@ -5,11 +5,10 @@
 //!   `×` to remove any individual trigger chord);
 //! - Arbitrary multi-key combinations of ANY number of ANY keys (1, 2, 3, 4+ keys — modifiers
 //!   alone, multiple letters/digits/F1-F24/Numpad/navigation/symbols, and mouse buttons
-//!   `Mouse1`..`Mouse5` in any combination), strictly keeping key names in English;
-//! - Live press-to-record (hold any combination of keys, release to save, `Esc` cancels) AND an
-//!   interactive Key Combination Picker + manual text composer popover;
+//!   `Mouse3`..`Mouse5` in any combination), strictly keeping key names in English;
+//! - Live press-to-record (hold any combination of keys, release to save, `Esc` cancels);
 //! - Single-line binding rows with all trigger chords in one place (no duplicate key rows) and
-//!   inline double-click renaming right on the binding title;
+//!   inline single-click renaming right on the binding title;
 //! - Full trigger modes (`Press`, `Release`, `Hold`, `2x Tap`, `While Held`), context scopes
 //!   (`Global`, `WT Focus`, `In Battle`, `In Hangar`), non-blocking conflict detection, search,
 //!   and category filtering.
@@ -29,15 +28,14 @@ use overlay_core::state::AppSnapshot;
 
 use super::edit_mode::UiAction;
 use super::theme::{
-    BG_BADGE_SUBTLE, BG_CHIP_ACTIVE, BG_DANGER_HOVER_SOFT, BG_ROW_HOVER, BG_SETTINGS_CARD, BG_WELL,
-    BORDER_CARD, BORDER_RULE, BORDER_WELL_SUBTLE, BTN_BORDER_HOVER, BTN_BORDER_REST, BTN_FILL,
-    BTN_FILL_HOVER, COLOR_DANGER, COLOR_DIM, COLOR_GOLD, COLOR_LABEL, COLOR_MUTED, COLOR_OK,
-    COLOR_SHADOW, COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_UI_ACCENT, COLOR_UI_ACCENT_BRIGHT,
-    COLOR_WARN, font_mono, font_ui, rt_mono, rt_ui, with_alpha,
+    BG_BADGE_SUBTLE, BG_DANGER_HOVER_SOFT, BG_ROW_HOVER, BG_WELL, BORDER_RULE, BORDER_WELL_SUBTLE,
+    BTN_BORDER_HOVER, BTN_BORDER_REST, BTN_FILL, BTN_FILL_HOVER, COLOR_DANGER, COLOR_DIM,
+    COLOR_GOLD, COLOR_LABEL, COLOR_MUTED, COLOR_OK, COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_UI_ACCENT,
+    COLOR_UI_ACCENT_BRIGHT, COLOR_WARN, font_mono, font_ui, rt_ui, with_alpha,
 };
 use super::wt_widgets::{
-    WtButtonTone, wt_close_button, wt_dropdown, wt_flat_row, wt_segmented_control, wt_slider_f32,
-    wt_small_button, wt_text_input, wt_toggle_chip, wt_toggle_switch,
+    WtButtonTone, wt_dropdown, wt_flat_row, wt_segmented_control, wt_slider_f32, wt_small_button,
+    wt_text_input, wt_toggle_chip, wt_toggle_switch,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -64,27 +62,6 @@ impl CategoryFilter {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum PickerKeyTab {
-    #[default]
-    Letters,
-    DigitsSym,
-    FnKeys,
-    Numpad,
-    NavSpec,
-    Mouse,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct KeyPickerState {
-    pub(crate) binding_id: String,
-    pub(crate) slot: usize,
-    pub(crate) manual_draft: String,
-    pub(crate) tab: PickerKeyTab,
-    pub(crate) anchor_pos: Pos2,
-    pub(crate) just_opened: bool,
-}
-
 /// Persistent transient UI state for the Hotkeys tab.
 #[derive(Debug, Default)]
 pub(crate) struct HotkeysTabState {
@@ -94,10 +71,8 @@ pub(crate) struct HotkeysTabState {
     pub(crate) recording_slot: usize,
     pub(crate) recording_slot_added: bool,
     pub(crate) expanded_binding_id: Option<String>,
-    /// Inline double-click rename state `(binding_id, draft_text, needs_focus_select)`.
+    /// Inline click-to-rename state `(binding_id, draft_text, needs_focus_select)`.
     pub(crate) renaming: Option<(String, String, bool)>,
-    /// Floating interactive Key Combination Picker / Composer popover.
-    pub(crate) picker: Option<KeyPickerState>,
     /// Fallback egui-level recorder for headless tests / hosts without raw OS capture.
     pub(crate) fallback_recorder: HotkeyRecorder,
     pub(crate) fallback_down: HashSet<HotkeyKey>,
@@ -105,13 +80,12 @@ pub(crate) struct HotkeysTabState {
 }
 
 impl HotkeysTabState {
-    /// Cancels active recording, inline rename, and key picker popover cleanly.
+    /// Cancels active recording and inline rename cleanly.
     pub(crate) fn cancel_transient_modes(&mut self) {
         self.recording_binding_id = None;
         self.recording_slot = 0;
         self.recording_slot_added = false;
         self.renaming = None;
-        self.picker = None;
         self.fallback_recorder.reset();
         self.fallback_down.clear();
         self.fallback_preview = None;
@@ -367,9 +341,7 @@ fn paint_micro_pill(ui: &mut egui::Ui, text: &str, text_color: Color32, fill: Co
 #[derive(Debug, Clone, Copy)]
 struct ChordPillAction {
     clicked_body: bool,
-    right_clicked_body: bool,
     clicked_remove: bool,
-    rect: Rect,
 }
 
 /// Auto-sized tactile keycap pill showing a chord (with optional inline `×` remove button).
@@ -500,61 +472,8 @@ fn chord_keycap_pill(
 
     ChordPillAction {
         clicked_body: body_resp.clicked(),
-        right_clicked_body: body_resp.secondary_clicked(),
         clicked_remove: remove_resp.is_some_and(|r| r.clicked()),
-        rect: full_rect,
     }
-}
-
-/// Crisp vector mini-keyboard button (never relies on missing Unicode icon glyphs).
-fn keyboard_picker_icon_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(22.0, 21.0), Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    if ui.is_rect_visible(rect) {
-        let (fill, border, fg) = if active {
-            (BG_CHIP_ACTIVE, COLOR_UI_ACCENT, COLOR_TEXT_BRIGHT)
-        } else if resp.hovered() {
-            (BTN_FILL_HOVER, BTN_BORDER_HOVER, COLOR_TEXT_BRIGHT)
-        } else {
-            (BTN_FILL, BTN_BORDER_REST, COLOR_LABEL)
-        };
-        ui.painter().rect_filled(rect, CornerRadius::same(2), fill);
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(2),
-            Stroke::new(1.0_f32, border),
-            egui::StrokeKind::Inside,
-        );
-        // Paint tiny geometric keyboard silhouette (frame + 2 rows of keys + spacebar).
-        let kb = Rect::from_center_size(rect.center(), Vec2::new(13.0, 9.0));
-        ui.painter().rect_stroke(
-            kb,
-            CornerRadius::same(1),
-            Stroke::new(1.0_f32, fg),
-            egui::StrokeKind::Inside,
-        );
-        for row in 0_u8..2 {
-            let y = kb.min.y + 2.5 + f32::from(row) * 2.2;
-            for col in 0_u8..4 {
-                let x = kb.min.x + 2.2 + f32::from(col) * 2.5;
-                ui.painter().rect_filled(
-                    Rect::from_min_size(Pos2::new(x, y), Vec2::new(1.4, 1.2)),
-                    CornerRadius::ZERO,
-                    fg,
-                );
-            }
-        }
-        ui.painter().line_segment(
-            [
-                Pos2::new(kb.min.x + 3.0, kb.max.y - 2.0),
-                Pos2::new(kb.max.x - 3.0, kb.max.y - 2.0),
-            ],
-            Stroke::new(1.1_f32, fg),
-        );
-    }
-    resp
 }
 
 /// Captures a live multi-key chord either from the OS host (`snap.recorded_hotkey_chord`) or via
@@ -586,7 +505,7 @@ fn poll_live_recorder(
     }
     if let Some(chord) = snap.recorded_hotkey_chord.clone() {
         let slot = state.recording_slot;
-        apply_recorded_chord(config, state, &target_id, slot, &chord);
+        apply_recorded_chord(config, &target_id, slot, &chord);
         state.stop_recording(config, false);
         actions.push(UiAction::SetHotkeyRecording(false));
         actions.push(UiAction::ClearRecordedHotkey);
@@ -671,7 +590,7 @@ fn poll_live_recorder(
         }
         RecorderStep::Committed(chord) => {
             let slot = state.recording_slot;
-            apply_recorded_chord(config, state, &target_id, slot, &chord);
+            apply_recorded_chord(config, &target_id, slot, &chord);
             state.stop_recording(config, false);
             actions.push(UiAction::SetHotkeyRecording(false));
             actions.push(UiAction::ClearRecordedHotkey);
@@ -681,7 +600,6 @@ fn poll_live_recorder(
 
 fn apply_recorded_chord(
     config: &mut ClientConfig,
-    state: &mut HotkeysTabState,
     binding_id: &str,
     slot: usize,
     chord: &HotkeyChord,
@@ -701,11 +619,6 @@ fn apply_recorded_chord(
         }
         b.enabled = true;
         b.clamp();
-    }
-    if let Some(picker) = state.picker.as_mut()
-        && picker.binding_id == binding_id
-    {
-        picker.manual_draft = canonical;
     }
     config.hotkeys.sync_legacy_mirrors();
 }
@@ -905,10 +818,6 @@ pub(crate) fn render_hotkeys_tab(
         let is_recording_binding =
             state.recording_binding_id.as_deref() == Some(binding_id.as_str());
         let is_expanded = state.expanded_binding_id.as_deref() == Some(binding_id.as_str());
-        let is_picker_open = state
-            .picker
-            .as_ref()
-            .is_some_and(|p| p.binding_id == binding_id);
         let peer_conflicts = conflict_map.get(&idx);
         let has_conflict = peer_conflicts.is_some();
 
@@ -957,7 +866,7 @@ pub(crate) fn render_hotkeys_tab(
                     let left_w = (inner_w * 0.39).clamp(136.0, 206.0);
                     let right_w = (inner_w - left_w - 44.0).max(150.0);
 
-                    // Left: Name (double-click to rename inline) + trigger/scope/conflict pills
+                    // Left: Name (single-click to rename inline) + trigger/scope/conflict pills
                     ui.allocate_ui_with_layout(
                         Vec2::new(left_w, 21.0),
                         egui::Layout::left_to_right(egui::Align::Center),
@@ -1035,11 +944,11 @@ pub(crate) fn render_hotkeys_tab(
                                             .truncate()
                                             .sense(Sense::click()),
                                     )
-                                    .on_hover_text(ht.rename_double_click_tip);
+                                    .on_hover_text(ht.rename_click_tip);
                                 if lbl_resp.hovered() {
                                     ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
                                 }
-                                if lbl_resp.double_clicked() {
+                                if lbl_resp.clicked() {
                                     let initial =
                                         if config.hotkeys.bindings[idx].label.trim().is_empty() {
                                             names[idx].clone()
@@ -1098,7 +1007,7 @@ pub(crate) fn render_hotkeys_tab(
                         },
                     );
 
-                    // Right: ONE unified area holding ALL trigger chords + Add (+) + Key Picker + Expand (>)
+                    // Right: ONE unified area holding ALL trigger chords + Add (+) + Expand (>)
                     ui.allocate_ui_with_layout(
                         Vec2::new(right_w, 21.0),
                         egui::Layout::right_to_left(egui::Align::Min),
@@ -1106,7 +1015,7 @@ pub(crate) fn render_hotkeys_tab(
                             ui.set_max_width(right_w);
                             ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
 
-                            // Fixed right-edge controls: [>] [⌨] [+]
+                            // Fixed right-edge controls: [>] [+]
                             let expand_lbl = if is_expanded { "v" } else { ">" };
                             let expand_tone = if is_expanded {
                                 WtButtonTone::PrimaryBlue
@@ -1124,31 +1033,6 @@ pub(crate) fn render_hotkeys_tab(
                                 };
                             }
 
-                            let picker_btn_resp = keyboard_picker_icon_button(ui, is_picker_open)
-                                .on_hover_text(ht.key_picker_tip);
-                            if picker_btn_resp.clicked() {
-                                if is_picker_open {
-                                    state.picker = None;
-                                } else {
-                                    if state.recording_binding_id.is_some() {
-                                        state.stop_recording(config, true);
-                                        actions.push(UiAction::SetHotkeyRecording(false));
-                                    }
-                                    let initial_draft = config.hotkeys.bindings[idx]
-                                        .chord_at(0)
-                                        .unwrap_or("")
-                                        .to_owned();
-                                    state.picker = Some(KeyPickerState {
-                                        binding_id: binding_id.clone(),
-                                        slot: 0,
-                                        manual_draft: initial_draft,
-                                        tab: PickerKeyTab::Letters,
-                                        anchor_pos: picker_btn_resp.rect.left_bottom(),
-                                        just_opened: true,
-                                    });
-                                }
-                            }
-
                             if wt_small_button(ui, "+", WtButtonTone::Standard)
                                 .on_hover_text(ht.add_chord_tip)
                                 .clicked()
@@ -1160,7 +1044,7 @@ pub(crate) fn render_hotkeys_tab(
                             }
 
                             // Inline wrapping cluster of ALL trigger chord pills for this binding
-                            let pills_w = (right_w - 82.0).max(80.0);
+                            let pills_w = (right_w - 56.0).max(96.0);
                             let raw_slots = config.hotkeys.bindings[idx].all_chords_raw();
                             let mut remove_slot: Option<usize> = None;
 
@@ -1199,15 +1083,6 @@ pub(crate) fn render_hotkeys_tab(
                                                 state.start_recording(binding_id.clone(), 0, false);
                                                 actions.push(UiAction::SetHotkeyRecording(true));
                                             }
-                                        } else if act.right_clicked_body {
-                                            state.picker = Some(KeyPickerState {
-                                                binding_id: binding_id.clone(),
-                                                slot: 0,
-                                                manual_draft: String::new(),
-                                                tab: PickerKeyTab::Letters,
-                                                anchor_pos: act.rect.left_bottom(),
-                                                just_opened: true,
-                                            });
                                         }
                                     } else {
                                         // Render in reverse inside right_to_left so visual order is slot 0, 1, 2...
@@ -1252,15 +1127,6 @@ pub(crate) fn render_hotkeys_tab(
                                                     actions
                                                         .push(UiAction::SetHotkeyRecording(true));
                                                 }
-                                            } else if act.right_clicked_body {
-                                                state.picker = Some(KeyPickerState {
-                                                    binding_id: binding_id.clone(),
-                                                    slot,
-                                                    manual_draft: raw.clone(),
-                                                    tab: PickerKeyTab::Letters,
-                                                    anchor_pos: act.rect.left_bottom(),
-                                                    just_opened: true,
-                                                });
                                             }
                                         }
                                     }
@@ -1273,16 +1139,6 @@ pub(crate) fn render_hotkeys_tab(
                                     actions.push(UiAction::SetHotkeyRecording(false));
                                 }
                                 config.hotkeys.bindings[idx].remove_chord_at(slot);
-                                if let Some(picker) = state.picker.as_mut()
-                                    && picker.binding_id == binding_id
-                                {
-                                    let count = config.hotkeys.bindings[idx].chord_count();
-                                    picker.slot = picker.slot.min(count.saturating_sub(1));
-                                    config.hotkeys.bindings[idx]
-                                        .chord_at(picker.slot)
-                                        .unwrap_or("")
-                                        .clone_into(&mut picker.manual_draft);
-                                }
                                 mut_dirty = true;
                             }
                         },
@@ -1291,7 +1147,7 @@ pub(crate) fn render_hotkeys_tab(
             });
 
         let r = row_resp.response.rect;
-        if ui.rect_contains_pointer(r) || is_expanded || is_recording_binding || is_picker_open {
+        if ui.rect_contains_pointer(r) || is_expanded || is_recording_binding {
             ui.painter().set(
                 bg_slot,
                 egui::Shape::rect_filled(r, CornerRadius::ZERO, BG_ROW_HOVER),
@@ -1349,28 +1205,7 @@ pub(crate) fn render_hotkeys_tab(
         {
             state.renaming = None;
         }
-        if state
-            .picker
-            .as_ref()
-            .is_some_and(|p| p.binding_id == del_id)
-        {
-            state.picker = None;
-        }
         config.hotkeys.bindings.retain(|b| b.id != del_id);
-        mut_dirty = true;
-    }
-
-    // ── Floating Interactive Key Combination Picker / Composer Popover ──
-    if render_key_picker_popover(
-        ui.ctx(),
-        config,
-        workspace,
-        lang,
-        state,
-        &live_preview_text,
-        actions,
-        interactive_rects,
-    ) {
         mut_dirty = true;
     }
 
@@ -1387,491 +1222,6 @@ pub(crate) fn render_hotkeys_tab(
     if rec_invalid {
         state.stop_recording(config, false);
         actions.push(UiAction::SetHotkeyRecording(false));
-    }
-    let picker_invalid = state.picker.as_ref().is_some_and(|picker| {
-        !config
-            .hotkeys
-            .bindings
-            .iter()
-            .any(|b| b.id == picker.binding_id)
-    });
-    if picker_invalid {
-        state.picker = None;
-    }
-}
-
-/// Renders the floating Key Combination Picker popover where users can toggle ANY number of ANY
-/// keys into a chord, type chord syntax directly, or manage multiple trigger chords for a binding.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn render_key_picker_popover(
-    ctx: &egui::Context,
-    config: &mut ClientConfig,
-    workspace: &HudWorkspace,
-    lang: UiLanguage,
-    state: &mut HotkeysTabState,
-    live_preview_text: &str,
-    actions: &mut Vec<UiAction>,
-    interactive_rects: &mut Vec<Rect>,
-) -> bool {
-    let Some(mut picker) = state.picker.clone() else {
-        return false;
-    };
-    let Some(binding_idx) = config
-        .hotkeys
-        .bindings
-        .iter()
-        .position(|b| b.id == picker.binding_id)
-    else {
-        state.picker = None;
-        return false;
-    };
-
-    let ht = &lang.text().hotkeys;
-    let cmn = &lang.text().common;
-    let mut dirty = false;
-    let mut close_picker = false;
-
-    let screen = ctx.screen_rect();
-    let pop_w = 418.0_f32.min((screen.width() - 24.0).max(300.0));
-    let desired_x = (picker.anchor_pos.x - pop_w + 26.0)
-        .clamp(screen.min.x + 12.0, (screen.max.x - pop_w - 12.0).max(12.0));
-    let desired_y = (picker.anchor_pos.y + 4.0).clamp(
-        screen.min.y + 12.0,
-        (screen.max.y - 310.0).max(screen.min.y + 12.0),
-    );
-
-    let binding_title =
-        format_binding_display_name(&config.hotkeys.bindings[binding_idx], workspace, lang);
-    let is_recording_this = state.recording_binding_id.as_deref()
-        == Some(picker.binding_id.as_str())
-        && state.recording_slot == picker.slot;
-
-    let area_resp = egui::Area::new(egui::Id::new("hk_key_picker_popover"))
-        .fixed_pos(Pos2::new(desired_x, desired_y))
-        .order(egui::Order::Tooltip)
-        .constrain(true)
-        .show(ctx, |ui| {
-            let shadow_slot = ui.painter().add(egui::Shape::Noop);
-            let frame_resp = egui::Frame::new()
-                .fill(BG_SETTINGS_CARD)
-                .stroke(Stroke::new(1.0_f32, BORDER_CARD))
-                .corner_radius(CornerRadius::same(3))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
-                    ui.set_min_width(pop_w - 20.0);
-                    ui.set_max_width(pop_w - 20.0);
-                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 6.0);
-
-                    // 1. Header: Title + binding name + close button
-                    ui.horizontal(|ui| {
-                        ui.label(rt_ui(ht.picker_title, 12.0, COLOR_TEXT_BRIGHT));
-                        ui.label(rt_ui("·", 11.0, COLOR_DIM));
-                        ui.add(
-                            egui::Label::new(rt_ui(&binding_title, 11.0, COLOR_LABEL)).truncate(),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if wt_close_button(ui).clicked() {
-                                close_picker = true;
-                            }
-                        });
-                    });
-
-                    // 2. Trigger Chord Slot Strip (select between / add / remove trigger chords)
-                    let raw_slots = config.hotkeys.bindings[binding_idx].all_chords_raw();
-                    let mut remove_slot: Option<usize> = None;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                        if raw_slots.is_empty() {
-                            let mut active = true;
-                            let _ = wt_toggle_chip(ui, &mut active, "#1");
-                        } else {
-                            for (slot, raw) in raw_slots.iter().enumerate() {
-                                let mut selected = picker.slot == slot;
-                                let display = HotkeyChord::parse(raw).map_or_else(
-                                    || {
-                                        if raw.trim().is_empty() {
-                                            format!("#{} {}", slot + 1, ht.unbound)
-                                        } else {
-                                            format!("#{} {}", slot + 1, raw.trim())
-                                        }
-                                    },
-                                    |c| format!("#{} {}", slot + 1, c.format_canonical()),
-                                );
-                                if wt_toggle_chip(ui, &mut selected, &display) {
-                                    picker.slot = slot;
-                                    picker.manual_draft.clone_from(raw);
-                                }
-                                if raw_slots.len() > 1
-                                    && picker.slot == slot
-                                    && wt_small_button(ui, "×", WtButtonTone::GhostDanger)
-                                        .on_hover_text(ht.remove_chord_tip)
-                                        .clicked()
-                                {
-                                    remove_slot = Some(slot);
-                                }
-                            }
-                        }
-                        if wt_small_button(ui, ht.picker_add_chord_btn, WtButtonTone::Standard)
-                            .on_hover_text(ht.add_chord_tip)
-                            .clicked()
-                        {
-                            let new_slot = config.hotkeys.bindings[binding_idx].add_chord("");
-                            picker.slot = new_slot;
-                            picker.manual_draft.clear();
-                            dirty = true;
-                        }
-                    });
-                    if let Some(slot) = remove_slot {
-                        config.hotkeys.bindings[binding_idx].remove_chord_at(slot);
-                        let count = config.hotkeys.bindings[binding_idx].chord_count();
-                        picker.slot = picker.slot.min(count.saturating_sub(1));
-                        config.hotkeys.bindings[binding_idx]
-                            .chord_at(picker.slot)
-                            .unwrap_or("")
-                            .clone_into(&mut picker.manual_draft);
-                        dirty = true;
-                    }
-
-                    // 3. Direct Text Input + Apply + Record + Clear
-                    let draft_valid = picker.manual_draft.trim().is_empty()
-                        || HotkeyChord::parse(&picker.manual_draft).is_some();
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let input_w = (pop_w - 208.0).max(120.0);
-                        let te_resp = wt_text_input(
-                            ui,
-                            &mut picker.manual_draft,
-                            ht.manual_chord_placeholder,
-                            input_w,
-                        );
-                        let apply_now = (te_resp.lost_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                            || wt_small_button(ui, cmn.apply, WtButtonTone::Standard).clicked();
-                        if apply_now && draft_valid {
-                            if let Some(parsed) = HotkeyChord::parse(&picker.manual_draft) {
-                                let canonical = parsed.format_canonical();
-                                if config.hotkeys.bindings[binding_idx].chord_count() == 0 {
-                                    config.hotkeys.bindings[binding_idx].add_chord(&canonical);
-                                    picker.slot = 0;
-                                } else {
-                                    config.hotkeys.bindings[binding_idx]
-                                        .set_chord_at(picker.slot, &canonical);
-                                }
-                                picker.manual_draft = canonical;
-                            } else {
-                                config.hotkeys.bindings[binding_idx].remove_chord_at(picker.slot);
-                                let count = config.hotkeys.bindings[binding_idx].chord_count();
-                                picker.slot = picker.slot.min(count.saturating_sub(1));
-                                config.hotkeys.bindings[binding_idx]
-                                    .chord_at(picker.slot)
-                                    .unwrap_or("")
-                                    .clone_into(&mut picker.manual_draft);
-                            }
-                            dirty = true;
-                        }
-                        let rec_tone = if is_recording_this {
-                            WtButtonTone::PrimaryBlue
-                        } else {
-                            WtButtonTone::Standard
-                        };
-                        if wt_small_button(ui, ht.picker_record_btn, rec_tone)
-                            .on_hover_text(ht.press_keys_tip)
-                            .clicked()
-                        {
-                            if is_recording_this {
-                                state.stop_recording(config, true);
-                                actions.push(UiAction::SetHotkeyRecording(false));
-                            } else {
-                                state.start_recording(
-                                    picker.binding_id.clone(),
-                                    picker.slot,
-                                    false,
-                                );
-                                actions.push(UiAction::SetHotkeyRecording(true));
-                            }
-                        }
-                        if wt_small_button(ui, ht.picker_clear_btn, WtButtonTone::GhostDanger)
-                            .clicked()
-                        {
-                            config.hotkeys.bindings[binding_idx].remove_chord_at(picker.slot);
-                            let count = config.hotkeys.bindings[binding_idx].chord_count();
-                            picker.slot = picker.slot.min(count.saturating_sub(1));
-                            config.hotkeys.bindings[binding_idx]
-                                .chord_at(picker.slot)
-                                .unwrap_or("")
-                                .clone_into(&mut picker.manual_draft);
-                            dirty = true;
-                        }
-                    });
-                    if !draft_valid {
-                        ui.label(rt_mono("Invalid key syntax", 10.0, COLOR_DANGER));
-                    }
-                    if is_recording_this {
-                        ui.label(rt_mono(live_preview_text, 11.0, COLOR_GOLD));
-                    }
-
-                    // 4. Active keys in current chord as clickable removable tags
-                    let current_chord = config.hotkeys.bindings[binding_idx]
-                        .chord_at(picker.slot)
-                        .and_then(HotkeyChord::parse);
-                    let mut toggle_key_req: Option<HotkeyKey> = None;
-
-                    if let Some(ref chord) = current_chord {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
-                            for (i, &k) in chord.keys().iter().enumerate() {
-                                if i > 0 {
-                                    ui.label(rt_mono("+", 10.0, COLOR_DIM));
-                                }
-                                let lbl = format!("{} ×", k.canonical_name());
-                                if wt_small_button(ui, &lbl, WtButtonTone::PrimaryBlue).clicked() {
-                                    toggle_key_req = Some(k);
-                                }
-                            }
-                        });
-                    }
-
-                    // 5. Pinned Modifier Toggle Row (Ctrl / Alt / Shift / Super)
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        for m in HotkeyKey::ALL_MODIFIERS {
-                            let mut active = current_chord.as_ref().is_some_and(|c| c.contains(m));
-                            let name = m.canonical_name();
-                            if wt_toggle_chip(ui, &mut active, &name) {
-                                toggle_key_req = Some(m);
-                            }
-                        }
-                    });
-
-                    // 6. Category Palette Tabs for EVERY other key family
-                    let tabs = [
-                        (PickerKeyTab::Letters, ht.picker_tab_letters, false),
-                        (PickerKeyTab::DigitsSym, ht.picker_tab_digits_sym, false),
-                        (PickerKeyTab::FnKeys, ht.picker_tab_fn, false),
-                        (PickerKeyTab::Numpad, ht.picker_tab_numpad, false),
-                        (PickerKeyTab::NavSpec, ht.picker_tab_nav, false),
-                        (PickerKeyTab::Mouse, ht.picker_tab_mouse, false),
-                    ];
-                    let _ = wt_segmented_control(ui, &mut picker.tab, &tabs);
-
-                    // 7. Click-to-Toggle Key Grid for selected category (ANY number of keys!)
-                    let palette_keys = keys_for_picker_tab(picker.tab);
-                    egui::Frame::new()
-                        .fill(BG_WELL)
-                        .stroke(Stroke::new(1.0_f32, BORDER_WELL_SUBTLE))
-                        .corner_radius(CornerRadius::same(2))
-                        .inner_margin(egui::Margin::same(6))
-                        .show(ui, |ui| {
-                            ui.set_min_width(pop_w - 34.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                                for &k in palette_keys {
-                                    let active =
-                                        current_chord.as_ref().is_some_and(|c| c.contains(k));
-                                    let name = k.canonical_name();
-                                    let mut on = active;
-                                    if wt_toggle_chip(ui, &mut on, &name) {
-                                        toggle_key_req = Some(k);
-                                    }
-                                }
-                            });
-                        });
-
-                    if let Some(k) = toggle_key_req {
-                        let next_chord = match current_chord {
-                            Some(c) => c.toggle_key(k),
-                            None => Some(HotkeyChord::single(k)),
-                        };
-                        if let Some(next) = next_chord {
-                            let canonical = next.format_canonical();
-                            if config.hotkeys.bindings[binding_idx].chord_count() == 0 {
-                                config.hotkeys.bindings[binding_idx].add_chord(&canonical);
-                                picker.slot = 0;
-                            } else {
-                                config.hotkeys.bindings[binding_idx]
-                                    .set_chord_at(picker.slot, &canonical);
-                            }
-                            config.hotkeys.bindings[binding_idx].enabled = true;
-                            picker.manual_draft = canonical;
-                        } else {
-                            config.hotkeys.bindings[binding_idx].remove_chord_at(picker.slot);
-                            let count = config.hotkeys.bindings[binding_idx].chord_count();
-                            picker.slot = picker.slot.min(count.saturating_sub(1));
-                            config.hotkeys.bindings[binding_idx]
-                                .chord_at(picker.slot)
-                                .unwrap_or("")
-                                .clone_into(&mut picker.manual_draft);
-                        }
-                        dirty = true;
-                    }
-
-                    // 8. Hint footer
-                    ui.label(rt_ui(ht.picker_hint, 10.0, COLOR_MUTED));
-                });
-
-            let r = frame_resp.response.rect;
-            ui.painter().set(
-                shadow_slot,
-                egui::Shape::rect_filled(
-                    r.translate(Vec2::new(2.0, 4.0)),
-                    CornerRadius::same(4),
-                    COLOR_SHADOW,
-                ),
-            );
-        });
-
-    let pop_rect = area_resp.response.rect;
-    interactive_rects.push(pop_rect);
-
-    if !picker.just_opened && !is_recording_this {
-        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        let outside_click = ctx.input(|i| {
-            i.pointer.primary_pressed()
-                && i.pointer
-                    .interact_pos()
-                    .is_some_and(|p| !pop_rect.contains(p))
-        });
-        if esc || outside_click {
-            close_picker = true;
-        }
-    }
-    picker.just_opened = false;
-
-    if close_picker {
-        state.picker = None;
-    } else {
-        state.picker = Some(picker);
-    }
-
-    dirty
-}
-
-fn keys_for_picker_tab(tab: PickerKeyTab) -> &'static [HotkeyKey] {
-    match tab {
-        PickerKeyTab::Letters => &[
-            HotkeyKey::Letter(b'A'),
-            HotkeyKey::Letter(b'B'),
-            HotkeyKey::Letter(b'C'),
-            HotkeyKey::Letter(b'D'),
-            HotkeyKey::Letter(b'E'),
-            HotkeyKey::Letter(b'F'),
-            HotkeyKey::Letter(b'G'),
-            HotkeyKey::Letter(b'H'),
-            HotkeyKey::Letter(b'I'),
-            HotkeyKey::Letter(b'J'),
-            HotkeyKey::Letter(b'K'),
-            HotkeyKey::Letter(b'L'),
-            HotkeyKey::Letter(b'M'),
-            HotkeyKey::Letter(b'N'),
-            HotkeyKey::Letter(b'O'),
-            HotkeyKey::Letter(b'P'),
-            HotkeyKey::Letter(b'Q'),
-            HotkeyKey::Letter(b'R'),
-            HotkeyKey::Letter(b'S'),
-            HotkeyKey::Letter(b'T'),
-            HotkeyKey::Letter(b'U'),
-            HotkeyKey::Letter(b'V'),
-            HotkeyKey::Letter(b'W'),
-            HotkeyKey::Letter(b'X'),
-            HotkeyKey::Letter(b'Y'),
-            HotkeyKey::Letter(b'Z'),
-        ],
-        PickerKeyTab::DigitsSym => &[
-            HotkeyKey::Digit(b'1'),
-            HotkeyKey::Digit(b'2'),
-            HotkeyKey::Digit(b'3'),
-            HotkeyKey::Digit(b'4'),
-            HotkeyKey::Digit(b'5'),
-            HotkeyKey::Digit(b'6'),
-            HotkeyKey::Digit(b'7'),
-            HotkeyKey::Digit(b'8'),
-            HotkeyKey::Digit(b'9'),
-            HotkeyKey::Digit(b'0'),
-            HotkeyKey::Backquote,
-            HotkeyKey::Minus,
-            HotkeyKey::Equal,
-            HotkeyKey::BracketLeft,
-            HotkeyKey::BracketRight,
-            HotkeyKey::Backslash,
-            HotkeyKey::Semicolon,
-            HotkeyKey::Quote,
-            HotkeyKey::Comma,
-            HotkeyKey::Period,
-            HotkeyKey::Slash,
-        ],
-        PickerKeyTab::FnKeys => &[
-            HotkeyKey::Fn(1),
-            HotkeyKey::Fn(2),
-            HotkeyKey::Fn(3),
-            HotkeyKey::Fn(4),
-            HotkeyKey::Fn(5),
-            HotkeyKey::Fn(6),
-            HotkeyKey::Fn(7),
-            HotkeyKey::Fn(8),
-            HotkeyKey::Fn(9),
-            HotkeyKey::Fn(10),
-            HotkeyKey::Fn(11),
-            HotkeyKey::Fn(12),
-            HotkeyKey::Fn(13),
-            HotkeyKey::Fn(14),
-            HotkeyKey::Fn(15),
-            HotkeyKey::Fn(16),
-            HotkeyKey::Fn(17),
-            HotkeyKey::Fn(18),
-            HotkeyKey::Fn(19),
-            HotkeyKey::Fn(20),
-            HotkeyKey::Fn(21),
-            HotkeyKey::Fn(22),
-            HotkeyKey::Fn(23),
-            HotkeyKey::Fn(24),
-        ],
-        PickerKeyTab::Numpad => &[
-            HotkeyKey::Numpad(0),
-            HotkeyKey::Numpad(1),
-            HotkeyKey::Numpad(2),
-            HotkeyKey::Numpad(3),
-            HotkeyKey::Numpad(4),
-            HotkeyKey::Numpad(5),
-            HotkeyKey::Numpad(6),
-            HotkeyKey::Numpad(7),
-            HotkeyKey::Numpad(8),
-            HotkeyKey::Numpad(9),
-            HotkeyKey::NumAdd,
-            HotkeyKey::NumSubtract,
-            HotkeyKey::NumMultiply,
-            HotkeyKey::NumDivide,
-            HotkeyKey::NumDecimal,
-            HotkeyKey::NumEnter,
-            HotkeyKey::NumLock,
-        ],
-        PickerKeyTab::NavSpec => &[
-            HotkeyKey::Space,
-            HotkeyKey::Tab,
-            HotkeyKey::Enter,
-            HotkeyKey::Backspace,
-            HotkeyKey::Insert,
-            HotkeyKey::Delete,
-            HotkeyKey::Home,
-            HotkeyKey::End,
-            HotkeyKey::PageUp,
-            HotkeyKey::PageDown,
-            HotkeyKey::Up,
-            HotkeyKey::Down,
-            HotkeyKey::Left,
-            HotkeyKey::Right,
-            HotkeyKey::CapsLock,
-            HotkeyKey::ScrollLock,
-            HotkeyKey::Pause,
-            HotkeyKey::PrintScreen,
-            HotkeyKey::Menu,
-        ],
-        PickerKeyTab::Mouse => &[
-            HotkeyKey::MouseLeft,
-            HotkeyKey::MouseRight,
-            HotkeyKey::MouseMiddle,
-            HotkeyKey::MouseBack,
-            HotkeyKey::MouseForward,
-        ],
     }
 }
 

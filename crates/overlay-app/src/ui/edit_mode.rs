@@ -696,9 +696,7 @@ pub(crate) fn render_edit_mode(
 
     // If the user switched away from the Hotkeys tab while recording/editing, stop cleanly.
     if *active_tab != SettingsTab::Hotkeys
-        && (state.hotkeys.recording_binding_id.is_some()
-            || state.hotkeys.picker.is_some()
-            || state.hotkeys.renaming.is_some())
+        && (state.hotkeys.recording_binding_id.is_some() || state.hotkeys.renaming.is_some())
     {
         let was_rec = state.hotkeys.recording_binding_id.is_some();
         state.hotkeys.cancel_transient_modes();
