@@ -13,6 +13,7 @@ use crate::hotkeys::{
     CORE_ID_CAPTURE_SCOREBOARD, CORE_ID_EDIT_MODE, CORE_ID_QUIT_OVERLAY, CORE_ID_TOGGLE_VISIBILITY,
     DEFAULT_CHORD_CAPTURE_SCOREBOARD, DEFAULT_CHORD_EDIT_MODE, DEFAULT_CHORD_QUIT_OVERLAY,
     DEFAULT_CHORD_TOGGLE_VISIBILITY, HotkeyAction, HotkeyBinding, default_core_bindings,
+    default_standard_bindings,
 };
 use crate::hud_schema::{HudWorkspace, HudWorkspaceStore};
 use crate::i18n::{UiLanguage, UiLanguageSetting};
@@ -39,6 +40,13 @@ pub const DEFAULT_UPDATE_CHECK_INTERVAL_MINUTES: u64 = 15;
 
 /// Default public GitHub repository slug (`owner/repo`) hosting signed releases.
 pub const DEFAULT_UPDATE_GITHUB_REPO: &str = "Irenid/wtbot-overlay";
+
+/// Default total disk budget for automatic backups inside `backups/auto/` (in MiB).
+pub const DEFAULT_AUTO_BACKUP_MAX_MB: u32 = 10;
+/// Minimum configurable auto-backup size limit in MiB.
+pub const MIN_AUTO_BACKUP_MAX_MB: u32 = 1;
+/// Maximum configurable auto-backup size limit in MiB.
+pub const MAX_AUTO_BACKUP_MAX_MB: u32 = 512;
 
 /// Default companion `/api/overlay/v1/*` server URL (empty = local-only WTRTI mode until configured).
 pub const DEFAULT_SERVER_URL: &str = "";
@@ -459,7 +467,7 @@ pub struct HotkeysSection {
 
 impl Default for HotkeysSection {
     fn default() -> Self {
-        let bindings = default_core_bindings(
+        let bindings = default_standard_bindings(
             DEFAULT_CHORD_EDIT_MODE,
             DEFAULT_CHORD_TOGGLE_VISIBILITY,
             DEFAULT_CHORD_CAPTURE_SCOREBOARD,
@@ -477,29 +485,35 @@ impl Default for HotkeysSection {
 }
 
 impl HotkeysSection {
-    /// Materializes core bindings for legacy configs, clamps every binding, and syncs
+    /// Materializes standard bindings for legacy configs, clamps every binding, and syncs
     /// legacy top-level string mirrors.
     pub fn normalize(&mut self) {
         if !self.custom_bindings_configured && self.bindings.is_empty() {
-            self.bindings = default_core_bindings(
+            self.bindings = default_standard_bindings(
                 &self.edit_mode,
                 &self.toggle_visibility,
                 &self.manual_scout_capture,
                 &self.quit_overlay,
             );
         } else if !self.bindings.is_empty() {
-            // Only rebuild from legacy top-level shortcut strings when the 4 core bindings still
-            // equal stock defaults verbatim — never overwrite manual edits to `[[hotkeys.bindings]]`.
-            let stock_defaults = default_core_bindings(
+            // Only rebuild from legacy top-level shortcut strings when the bindings still equal
+            // untouched stock defaults verbatim — never overwrite manual edits.
+            let stock_std = default_standard_bindings(
                 DEFAULT_CHORD_EDIT_MODE,
                 DEFAULT_CHORD_TOGGLE_VISIBILITY,
                 DEFAULT_CHORD_CAPTURE_SCOREBOARD,
                 DEFAULT_CHORD_QUIT_OVERLAY,
             );
-            let is_exact_default =
-                !self.custom_bindings_configured && self.bindings == stock_defaults;
+            let stock_legacy_core = default_core_bindings(
+                DEFAULT_CHORD_EDIT_MODE,
+                DEFAULT_CHORD_TOGGLE_VISIBILITY,
+                DEFAULT_CHORD_CAPTURE_SCOREBOARD,
+                DEFAULT_CHORD_QUIT_OVERLAY,
+            );
+            let is_exact_default = !self.custom_bindings_configured
+                && (self.bindings == stock_std || self.bindings == stock_legacy_core);
             if is_exact_default {
-                self.bindings = default_core_bindings(
+                self.bindings = default_standard_bindings(
                     &self.edit_mode,
                     &self.toggle_visibility,
                     &self.manual_scout_capture,
@@ -590,10 +604,10 @@ impl HotkeysSection {
         })
     }
 
-    /// Resets all bindings back to the four built-in defaults.
+    /// Resets all bindings back to the full standard overlay & preset default bindings.
     pub fn reset_to_defaults(&mut self) {
         self.custom_bindings_configured = true;
-        self.bindings = default_core_bindings(
+        self.bindings = default_standard_bindings(
             DEFAULT_CHORD_EDIT_MODE,
             DEFAULT_CHORD_TOGGLE_VISIBILITY,
             DEFAULT_CHORD_CAPTURE_SCOREBOARD,
@@ -645,6 +659,38 @@ impl Default for UpdaterSection {
     }
 }
 
+/// Local backup retention preferences (`local.json`, never overwritten by imported bundles).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackupSection {
+    /// Automatically create deduplicated snapshots in `backups/auto/` after overlay changes.
+    pub auto_backup_enabled: bool,
+    /// Maximum combined size of automatic backups in MiB (`1..=512`, default `10`).
+    /// User-created manual backups in `backups/manual/` are stored separately and never auto-pruned.
+    pub auto_backup_max_mb: u32,
+}
+
+impl Default for BackupSection {
+    fn default() -> Self {
+        Self {
+            auto_backup_enabled: true,
+            auto_backup_max_mb: DEFAULT_AUTO_BACKUP_MAX_MB,
+        }
+    }
+}
+
+impl BackupSection {
+    pub fn clamp(&mut self) {
+        self.auto_backup_max_mb = self
+            .auto_backup_max_mb
+            .clamp(MIN_AUTO_BACKUP_MAX_MB, MAX_AUTO_BACKUP_MAX_MB);
+    }
+
+    pub const fn auto_backup_max_bytes(&self) -> u64 {
+        (self.auto_backup_max_mb as u64) * 1024 * 1024
+    }
+}
+
 /// Full client configuration loaded from `config.toml` and CLI overrides.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -659,6 +705,7 @@ pub struct ClientConfig {
     pub hotkeys: HotkeysSection,
     pub startup: StartupSection,
     pub updater: UpdaterSection,
+    pub backup: BackupSection,
 }
 
 fn sanitize_pos(pos: &mut [f32; 2], fallback: [f32; 2]) {
@@ -805,6 +852,7 @@ impl ClientConfig {
         self.capture.tab_hold_ms = self.capture.tab_hold_ms.clamp(100, 1_500);
         self.hotkeys.normalize();
         self.updater.check_interval_minutes = self.updater.check_interval_minutes.clamp(5, 1_440);
+        self.backup.clamp();
     }
 
     pub fn server_url(&self) -> Option<&str> {
@@ -1091,7 +1139,14 @@ toggle_visibility = "Alt+V"
 "#;
         let mut legacy_cfg: ClientConfig = toml::from_str(legacy_toml).expect("parse legacy");
         legacy_cfg.clamp();
-        assert_eq!(legacy_cfg.hotkeys.bindings.len(), 4);
+        let default_count = default_standard_bindings(
+            DEFAULT_CHORD_EDIT_MODE,
+            DEFAULT_CHORD_TOGGLE_VISIBILITY,
+            DEFAULT_CHORD_CAPTURE_SCOREBOARD,
+            DEFAULT_CHORD_QUIT_OVERLAY,
+        )
+        .len();
+        assert_eq!(legacy_cfg.hotkeys.bindings.len(), default_count);
         assert_eq!(
             legacy_cfg.hotkeys.display_edit_mode().as_deref(),
             Some("Ctrl+Shift+O")
@@ -1141,16 +1196,18 @@ toggle_visibility = "Alt+V"
         reparsed.clamp();
         assert!(reparsed.hotkeys.custom_bindings_configured);
         assert_eq!(reparsed.hotkeys.display_edit_mode(), None);
-        assert_eq!(reparsed.hotkeys.bindings.len(), 5);
-        assert_eq!(reparsed.hotkeys.bindings[4].chord, "Super+Mouse4");
+        assert_eq!(reparsed.hotkeys.bindings.len(), default_count + 1);
+        let custom_binding = reparsed
+            .hotkeys
+            .bindings
+            .last()
+            .expect("custom binding present");
+        assert_eq!(custom_binding.chord, "Super+Mouse4");
         assert_eq!(
-            reparsed.hotkeys.bindings[4].extra_chords,
+            custom_binding.extra_chords,
             vec!["J+K".to_owned(), "Ctrl+Shift+A+S".to_owned()]
         );
-        assert_eq!(
-            reparsed.hotkeys.bindings[4].trigger,
-            HotkeyTrigger::WhileHeld
-        );
-        assert_eq!(reparsed.hotkeys.bindings[4].scope, HotkeyScope::InBattle);
+        assert_eq!(custom_binding.trigger, HotkeyTrigger::WhileHeld);
+        assert_eq!(custom_binding.scope, HotkeyScope::InBattle);
     }
 }

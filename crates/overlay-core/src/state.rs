@@ -204,12 +204,15 @@ pub struct AppSnapshot {
     pub settings_read_only: bool,
     /// True when launched with `--safe-mode` (default HUD in memory; disk `settings.json` untouched).
     pub safe_mode: bool,
-    /// Rolling automatic pre-import snapshots currently available inside `backups/`.
+    /// Rolling automatic and user-created manual snapshots currently available inside `backups/`.
     pub available_backups: Vec<BackupEntry>,
     /// File contents loaded off-thread via native Open dialog or Drag & Drop: `(seq, label, content)`.
     pub pending_import_payload: Option<(u64, String, String)>,
     /// True when the user pressed `Escape` during raw key recording to cancel capture.
     pub recorded_hotkey_cancelled: bool,
+    /// Brief in-overlay OSD feedback triggered by global hotkeys (e.g. preset switch, mute, opacity):
+    /// `(message, expires_unix_ms)`. Zero repaint overhead when `None`.
+    pub hotkey_osd: Option<(String, u64)>,
 }
 
 impl Default for AppSnapshot {
@@ -291,6 +294,7 @@ impl Default for AppSnapshot {
             available_backups: Vec::new(),
             pending_import_payload: None,
             recorded_hotkey_cancelled: false,
+            hotkey_osd: None,
         }
     }
 }

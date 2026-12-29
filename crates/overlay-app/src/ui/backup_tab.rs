@@ -1,26 +1,33 @@
-//! Settings -> Backup & Share tab: single-file full backup, granular partial exports,
-//! auto-detecting import (File / Drag & Drop / Clipboard `wtov1:...` / JSON / legacy v1),
-//! interactive security preview with hotkey quarantine, and 1-click rollback snapshots.
+//! Settings -> Backup & Share tab: clear contents summary, single-file full export, granular
+//! partial exports, auto-detecting import (File / Drag & Drop / Clipboard `wtov1:...` / JSON /
+//! legacy v1), interactive security preview with hotkey quarantine, protected manual backups
+//! (`backups/manual/`), and size-limited auto-backups (`backups/auto/`) with 1-click delete & restore.
+
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use egui::{Color32, CornerRadius, Stroke, Vec2};
 use overlay_core::bundle::{
     DecodedPackage, ExportSelection, ImportMergeMode, ImportOptions, ImportPreview,
     OverlayFragment, OverlayPackage, PackageMeta, ProfileImportMode, analyze_import, apply_import,
 };
-use overlay_core::config::ClientConfig;
+use overlay_core::config::{ClientConfig, MAX_AUTO_BACKUP_MAX_MB, MIN_AUTO_BACKUP_MAX_MB};
 use overlay_core::hud_schema::HudWorkspace;
-use overlay_core::i18n::UiLanguage;
+use overlay_core::i18n::{BackupText, UiLanguage};
 use overlay_core::state::AppSnapshot;
-use overlay_core::storage::PortableSettings;
+use overlay_core::storage::{
+    BackupContentsSummary, BackupEntry, BackupKind, BackupReason, PortableSettings,
+    format_bytes_compact, format_unix_ms_utc,
+};
 
 use super::edit_mode::UiAction;
 use super::theme::{
     BG_WELL, BORDER_WELL_SUBTLE, COLOR_DANGER, COLOR_DIM, COLOR_GOLD, COLOR_MUTED, COLOR_OK,
-    COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_WARN, font_mono, rt_accent, rt_micro, rt_mono, rt_ui,
+    COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_UI_ACCENT, COLOR_WARN, font_mono, rt_accent, rt_micro,
+    rt_mono, rt_ui, with_alpha,
 };
 use super::wt_widgets::{
-    WtButtonTone, wt_flat_row, wt_group_header, wt_segmented_control, wt_small_button,
-    wt_small_button_enabled, wt_toggle_chip,
+    WtButtonTone, wt_flat_row, wt_group_header, wt_segmented_control, wt_slider_f32,
+    wt_small_button, wt_small_button_enabled, wt_text_input, wt_toggle_chip, wt_toggle_switch,
 };
 
 /// Transient UI state for the Backup & Share Settings tab.
@@ -29,6 +36,7 @@ pub(crate) struct BackupTabState {
     pub(crate) full_include_server_url: bool,
     pub(crate) full_include_display_mode: bool,
     pub(crate) partial: ExportSelection,
+    pub(crate) manual_backup_label: String,
     pub(crate) import_input: String,
     pub(crate) last_consumed_import_seq: u64,
     pub(crate) decoded: Option<DecodedPackage>,
@@ -46,6 +54,7 @@ impl Default for BackupTabState {
             full_include_server_url: false,
             full_include_display_mode: false,
             partial,
+            manual_backup_label: String::new(),
             import_input: String::new(),
             last_consumed_import_seq: 0,
             decoded: None,
@@ -93,6 +102,108 @@ impl BackupTabState {
     }
 }
 
+fn format_contents_summary(summary: BackupContentsSummary, bt: &BackupText) -> String {
+    let mut parts = vec![
+        format!("{} {}", summary.profile_count, bt.profiles_short),
+        format!("{} {}", summary.node_count, bt.widgets_short),
+        format!("{} {}", summary.hotkey_count, bt.hotkeys_short),
+    ];
+    if summary.template_count > 0 {
+        parts.push(format!("{} {}", summary.template_count, bt.templates_short));
+    }
+    if summary.style_count > 0 {
+        parts.push(format!("{} {}", summary.style_count, bt.styles_short));
+    }
+    parts.join(" · ")
+}
+
+const fn backup_reason_label(reason: BackupReason, bt: &BackupText) -> &'static str {
+    match reason {
+        BackupReason::Manual => bt.reason_manual,
+        BackupReason::AutoEdit => bt.reason_edit,
+        BackupReason::PreImport => bt.reason_import,
+        BackupReason::PreRestore => bt.reason_restore,
+        BackupReason::PreReset => bt.reason_reset,
+        BackupReason::Legacy => bt.reason_legacy,
+    }
+}
+
+fn render_backup_entry_row(
+    ui: &mut egui::Ui,
+    entry: &BackupEntry,
+    now_ms: u64,
+    lang: UiLanguage,
+    bt: &BackupText,
+    actions: &mut Vec<UiAction>,
+) {
+    let date_txt = format_unix_ms_utc(entry.created_unix_ms);
+    let age_txt = lang.format_elapsed_since(
+        now_ms,
+        (entry.created_unix_ms > 0).then_some(entry.created_unix_ms),
+    );
+    let size_txt = format_bytes_compact(entry.size_bytes);
+    let contents_txt = format_contents_summary(entry.summary, bt);
+    let reason_txt = backup_reason_label(entry.reason, bt);
+
+    egui::Frame::new()
+        .fill(BG_WELL)
+        .stroke(Stroke::new(1.0_f32, BORDER_WELL_SUBTLE))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
+                        if let Some(label) = &entry.label {
+                            ui.label(rt_accent(label, 11.5, COLOR_TEXT_BRIGHT));
+                            ui.label(rt_mono(&date_txt, 10.0, COLOR_MUTED));
+                        } else {
+                            ui.label(rt_mono(&date_txt, 10.5, COLOR_TEXT_BRIGHT));
+                        }
+                        let badge_col = match entry.kind {
+                            BackupKind::Manual => COLOR_OK,
+                            BackupKind::Auto => match entry.reason {
+                                BackupReason::PreImport
+                                | BackupReason::PreRestore
+                                | BackupReason::PreReset => COLOR_GOLD,
+                                _ => COLOR_UI_ACCENT,
+                            },
+                        };
+                        ui.label(rt_micro(format!("[{reason_txt}]"), 9.5, badge_col));
+                        ui.label(rt_mono(&size_txt, 10.0, COLOR_DIM));
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 1.0);
+                        ui.label(rt_micro(&contents_txt, 9.5, COLOR_MUTED));
+                        ui.label(rt_micro(format!("· {age_txt}"), 9.5, COLOR_DIM));
+                    });
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if wt_small_button(ui, bt.delete_btn, WtButtonTone::GhostDanger)
+                        .on_hover_text(bt.delete_tip)
+                        .clicked()
+                    {
+                        actions.push(UiAction::DeleteSettingsBackup {
+                            kind: entry.kind,
+                            file_name: entry.file_name.clone(),
+                        });
+                    }
+                    if wt_small_button(ui, bt.restore_btn, WtButtonTone::Standard).clicked() {
+                        actions.push(UiAction::RestoreSettingsBackup {
+                            kind: entry.kind,
+                            file_name: entry.file_name.clone(),
+                        });
+                    }
+                });
+            });
+        });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_backup_share_tab(
     ui: &mut egui::Ui,
@@ -105,6 +216,10 @@ pub(crate) fn render_backup_share_tab(
     actions: &mut Vec<UiAction>,
 ) {
     let bt = &lang.text().backup;
+    let live_summary = BackupContentsSummary::from_runtime(config, workspace);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
 
     // Pick up any file loaded off-thread via native Open dialog or Drag & Drop.
     if let Some((seq, label, content)) = &snap.pending_import_payload
@@ -145,8 +260,209 @@ pub(crate) fn render_backup_share_tab(
         ui.add_space(6.0);
     }
 
-    // ── 1. Full Setup Export (Single Portable File) ──
-    wt_group_header(ui, bt.grp_full_backup, 0.0);
+    // ── 0. Live Summary: What Gets Copied vs Excluded ──
+    egui::Frame::new()
+        .fill(BG_WELL)
+        .stroke(Stroke::new(1.0_f32, BORDER_WELL_SUBTLE))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.label(rt_accent(bt.contents_title, 11.0, COLOR_TEXT_BRIGHT));
+            let included_line = format!(
+                "{} {} · {}",
+                bt.contents_included_prefix,
+                format_contents_summary(live_summary, bt),
+                bt.contents_summary_settings
+            );
+            ui.add(egui::Label::new(rt_micro(included_line, 10.0, COLOR_OK)).wrap());
+            let excluded_line = format!(
+                "{} {}",
+                bt.contents_excluded_prefix, bt.contents_excluded_body
+            );
+            ui.add(egui::Label::new(rt_micro(excluded_line, 10.0, COLOR_MUTED)).wrap());
+        });
+    ui.add_space(8.0);
+
+    // ── 1. Your Personal Backups (`backups/manual/`) — Protected from auto-cleanup ──
+    let manual_backups: Vec<&BackupEntry> = snap
+        .available_backups
+        .iter()
+        .filter(|e| e.kind == BackupKind::Manual)
+        .collect();
+    let manual_total_bytes: u64 = manual_backups.iter().map(|e| e.size_bytes).sum();
+
+    wt_group_header(ui, bt.grp_manual_backups, 0.0);
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let input_w = (ui.available_width() - 140.0).clamp(140.0, 260.0);
+        wt_text_input(
+            ui,
+            &mut state.manual_backup_label,
+            bt.manual_label_placeholder,
+            input_w,
+        );
+        if wt_small_button(ui, bt.save_manual_btn, WtButtonTone::PrimaryBlue)
+            .on_hover_text(bt.save_manual_tip)
+            .clicked()
+        {
+            let label = std::mem::take(&mut state.manual_backup_label);
+            actions.push(UiAction::CreateManualBackup { label });
+        }
+        ui.label(rt_mono(
+            format!(
+                "{} · {}",
+                manual_backups.len(),
+                format_bytes_compact(manual_total_bytes)
+            ),
+            10.0,
+            COLOR_OK,
+        ));
+    });
+    ui.add_space(4.0);
+    if manual_backups.is_empty() {
+        ui.add(egui::Label::new(rt_micro(bt.no_manual_backups, 10.0, COLOR_MUTED)).wrap());
+    } else {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for entry in &manual_backups {
+            render_backup_entry_row(ui, entry, now_ms, lang, bt, actions);
+        }
+    }
+
+    // ── 2. Automatic Backups (`backups/auto/`) — Configurable Size Limit ──
+    let auto_backups: Vec<&BackupEntry> = snap
+        .available_backups
+        .iter()
+        .filter(|e| e.kind == BackupKind::Auto)
+        .collect();
+    let auto_total_bytes: u64 = auto_backups.iter().map(|e| e.size_bytes).sum();
+    let auto_limit_bytes = config.backup.auto_backup_max_bytes();
+
+    wt_group_header(ui, bt.grp_auto_backups, 14.0);
+    wt_flat_row(
+        ui,
+        bt.auto_backup_toggle,
+        Some(bt.auto_backup_toggle_tip),
+        60.0,
+        |ui| {
+            let _ = wt_toggle_switch(ui, &mut config.backup.auto_backup_enabled);
+        },
+    );
+
+    let prev_limit_mb = config.backup.auto_backup_max_mb;
+    wt_flat_row(
+        ui,
+        bt.auto_backup_limit_label,
+        Some(bt.auto_backup_limit_tip),
+        220.0,
+        |ui| {
+            #[allow(clippy::cast_precision_loss)]
+            let min_mb_f = MIN_AUTO_BACKUP_MAX_MB as f32;
+            #[allow(clippy::cast_precision_loss)]
+            let max_mb_f = MAX_AUTO_BACKUP_MAX_MB as f32;
+            #[allow(clippy::cast_precision_loss)]
+            let mut mb_f = config.backup.auto_backup_max_mb as f32;
+            let lbl = format!("{} MB", config.backup.auto_backup_max_mb);
+            if wt_slider_f32(ui, &mut mb_f, min_mb_f..=max_mb_f, Some(1.0), &lbl, 220.0).changed() {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    config.backup.auto_backup_max_mb =
+                        mb_f.round().clamp(min_mb_f, max_mb_f) as u32;
+                }
+            }
+        },
+    );
+    ui.add_space(3.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+        for preset_mb in [2_u32, 5, 10, 25, 50, 100] {
+            let tone = if config.backup.auto_backup_max_mb == preset_mb {
+                WtButtonTone::PrimaryBlue
+            } else {
+                WtButtonTone::Standard
+            };
+            if wt_small_button(ui, &format!("{preset_mb} MB"), tone).clicked() {
+                config.backup.auto_backup_max_mb = preset_mb;
+            }
+        }
+    });
+    if config.backup.auto_backup_max_mb < prev_limit_mb {
+        actions.push(UiAction::PruneAutoBackups);
+    }
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let usage_col = if auto_total_bytes >= auto_limit_bytes {
+            COLOR_WARN
+        } else {
+            COLOR_TEXT
+        };
+        ui.label(rt_mono(
+            format!(
+                "{} {} / {} MB ({})",
+                bt.auto_usage_prefix,
+                format_bytes_compact(auto_total_bytes),
+                config.backup.auto_backup_max_mb,
+                auto_backups.len()
+            ),
+            10.0,
+            usage_col,
+        ));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if wt_small_button_enabled(
+                ui,
+                !auto_backups.is_empty(),
+                bt.clear_auto_btn,
+                WtButtonTone::GhostDanger,
+            )
+            .on_hover_text(bt.clear_auto_tip)
+            .clicked()
+            {
+                actions.push(UiAction::ClearAutoBackups);
+            }
+        });
+    });
+
+    // Subtle visual storage quota bar.
+    #[allow(clippy::cast_precision_loss)]
+    let fill_frac = if auto_limit_bytes == 0 {
+        0.0
+    } else {
+        (auto_total_bytes as f32 / auto_limit_bytes as f32).clamp(0.0, 1.0)
+    };
+    let bar_w = ui.available_width().max(120.0);
+    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 4.0), egui::Sense::hover());
+    if ui.is_rect_visible(bar_rect) {
+        ui.painter()
+            .rect_filled(bar_rect, CornerRadius::same(1), BG_WELL);
+        let used_rect = egui::Rect::from_min_size(
+            bar_rect.min,
+            Vec2::new((bar_rect.width() * fill_frac).round(), bar_rect.height()),
+        );
+        let fill_col = if fill_frac > 0.85 {
+            COLOR_WARN
+        } else {
+            with_alpha(COLOR_UI_ACCENT, 0.85)
+        };
+        ui.painter()
+            .rect_filled(used_rect, CornerRadius::same(1), fill_col);
+    }
+
+    ui.add_space(4.0);
+    if auto_backups.is_empty() {
+        ui.add(egui::Label::new(rt_micro(bt.no_auto_backups, 10.0, COLOR_MUTED)).wrap());
+    } else {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for entry in &auto_backups {
+            render_backup_entry_row(ui, entry, now_ms, lang, bt, actions);
+        }
+    }
+
+    // ── 3. Full Setup Export (Single Portable File) ──
+    wt_group_header(ui, bt.grp_full_backup, 14.0);
 
     wt_flat_row(
         ui,
@@ -213,24 +529,29 @@ pub(crate) fn render_backup_share_tab(
             bt.personal_display_opt,
         );
     });
-    ui.add_space(3.0);
-    ui.add(egui::Label::new(rt_micro(bt.zero_secrets_hint, 10.0, COLOR_MUTED)).wrap());
 
-    // ── 2. Save Individual Parts (Modular Export) ──
+    // ── 4. Save Individual Parts (Modular Export) ──
     wt_group_header(ui, bt.grp_partial_export, 14.0);
 
     ui.add_space(4.0);
+    let hk_chip = format!("{} ({})", bt.part_hotkeys, live_summary.hotkey_count);
+    let prof_chip = format!(
+        "{} ({} · {})",
+        bt.part_hud_profiles, live_summary.profile_count, live_summary.node_count
+    );
+    let tpl_chip = format!("{} ({})", bt.part_templates, live_summary.template_count);
+    let style_chip = format!("{} ({})", bt.part_styles, live_summary.style_count);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
         wt_toggle_chip(ui, &mut state.partial.general, bt.part_general);
         wt_toggle_chip(ui, &mut state.partial.audio, bt.part_audio);
         wt_toggle_chip(ui, &mut state.partial.capture, bt.part_capture);
         wt_toggle_chip(ui, &mut state.partial.updater_policy, bt.part_updater);
-        wt_toggle_chip(ui, &mut state.partial.hotkeys, bt.part_hotkeys);
-        wt_toggle_chip(ui, &mut state.partial.hud_profiles, bt.part_hud_profiles);
+        wt_toggle_chip(ui, &mut state.partial.hotkeys, &hk_chip);
+        wt_toggle_chip(ui, &mut state.partial.hud_profiles, &prof_chip);
         wt_toggle_chip(ui, &mut state.partial.hud_auto_switch, bt.part_auto_switch);
-        wt_toggle_chip(ui, &mut state.partial.hud_templates, bt.part_templates);
-        wt_toggle_chip(ui, &mut state.partial.hud_saved_styles, bt.part_styles);
+        wt_toggle_chip(ui, &mut state.partial.hud_templates, &tpl_chip);
+        wt_toggle_chip(ui, &mut state.partial.hud_saved_styles, &style_chip);
     });
 
     // Optional per-profile picker when exporting HUD Profiles and multiple profiles exist.
@@ -246,7 +567,6 @@ pub(crate) fn render_backup_share_tab(
                     .map_or(prof.name.as_str(), |(n, _)| n);
                 if wt_toggle_chip(ui, &mut selected, disp) {
                     if state.partial.selected_profile_ids.is_empty() {
-                        // Switching from "all" -> explicit subset excluding this profile.
                         state.partial.selected_profile_ids = workspace
                             .profiles
                             .iter()
@@ -271,8 +591,60 @@ pub(crate) fn render_backup_share_tab(
         });
     }
 
+    // Explicit human-readable summary of what will be copied by the current partial selection.
+    let mut selected_labels: Vec<String> = Vec::new();
+    if state.partial.general {
+        selected_labels.push(bt.part_general.to_owned());
+    }
+    if state.partial.audio {
+        selected_labels.push(bt.part_audio.to_owned());
+    }
+    if state.partial.capture {
+        selected_labels.push(bt.part_capture.to_owned());
+    }
+    if state.partial.updater_policy {
+        selected_labels.push(bt.part_updater.to_owned());
+    }
+    if state.partial.hotkeys {
+        selected_labels.push(hk_chip);
+    }
+    if state.partial.hud_profiles {
+        let count = if state.partial.selected_profile_ids.is_empty() {
+            workspace.profiles.len()
+        } else {
+            state.partial.selected_profile_ids.len()
+        };
+        selected_labels.push(format!("{} ({count})", bt.part_hud_profiles));
+    }
+    if state.partial.hud_auto_switch {
+        selected_labels.push(bt.part_auto_switch.to_owned());
+    }
+    if state.partial.hud_templates {
+        selected_labels.push(tpl_chip);
+    }
+    if state.partial.hud_saved_styles {
+        selected_labels.push(style_chip);
+    }
+    ui.add_space(3.0);
+    if selected_labels.is_empty() {
+        ui.add(egui::Label::new(rt_micro(bt.nothing_selected_hint, 10.0, COLOR_DIM)).wrap());
+    } else {
+        ui.add(
+            egui::Label::new(rt_micro(
+                format!(
+                    "{} {}",
+                    bt.selected_parts_summary_prefix,
+                    selected_labels.join(", ")
+                ),
+                10.0,
+                COLOR_MUTED,
+            ))
+            .wrap(),
+        );
+    }
+
     let can_export_parts = state.partial.any_selected();
-    ui.add_space(6.0);
+    ui.add_space(5.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         if wt_small_button_enabled(
@@ -324,7 +696,7 @@ pub(crate) fn render_backup_share_tab(
         }
     });
 
-    // ── 3. Import / Paste (File, Drag & Drop, Clipboard) ──
+    // ── 5. Import / Paste (File, Drag & Drop, Clipboard) ──
     wt_group_header(ui, bt.grp_import_paste, 14.0);
 
     wt_flat_row(
@@ -417,8 +789,11 @@ pub(crate) fn render_backup_share_tab(
                     }
                     if preview.has_hud_profiles {
                         let lbl = format!(
-                            "{} ({}, {} items)",
-                            bt.part_hud_profiles, preview.profile_count, preview.node_count
+                            "{} ({}, {} {})",
+                            bt.part_hud_profiles,
+                            preview.profile_count,
+                            preview.node_count,
+                            bt.widgets_short
                         );
                         wt_toggle_chip(ui, &mut state.import_opts.hud_profiles, &lbl);
                     }
@@ -439,7 +814,7 @@ pub(crate) fn render_backup_share_tab(
                     }
                     if matches!(decoded.package.fragment, OverlayFragment::HudNodes { .. }) {
                         ui.label(rt_mono(
-                            format!("{} widgets/nodes", preview.node_count),
+                            format!("{} {}", preview.node_count, bt.widgets_short),
                             10.5,
                             COLOR_GOLD,
                         ));
@@ -613,34 +988,5 @@ pub(crate) fn render_backup_share_tab(
         }
     }
 
-    // ── 4. Automatic Rollback Snapshots (`backups/`) ──
-    wt_group_header(ui, bt.grp_rollback, 14.0);
-
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        if wt_small_button(ui, bt.snapshot_now_btn, WtButtonTone::Standard)
-            .on_hover_text(bt.snapshot_now_tip)
-            .clicked()
-        {
-            actions.push(UiAction::CreateSettingsBackup);
-        }
-    });
-
-    ui.add_space(4.0);
-    if snap.available_backups.is_empty() {
-        ui.label(rt_micro(bt.no_backups_yet, 10.0, COLOR_MUTED));
-    } else {
-        for entry in &snap.available_backups {
-            let kb = (entry.size_bytes + 512) / 1024;
-            let row_label = format!("{} ({kb} KB)", entry.file_name);
-            wt_flat_row(ui, &row_label, None, 96.0, |ui| {
-                if wt_small_button(ui, bt.restore_btn, WtButtonTone::Standard).clicked() {
-                    actions.push(UiAction::RestoreSettingsBackup {
-                        file_name: entry.file_name.clone(),
-                    });
-                }
-            });
-        }
-    }
     let _ = Color32::TRANSPARENT;
 }

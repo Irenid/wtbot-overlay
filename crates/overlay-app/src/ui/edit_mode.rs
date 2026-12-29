@@ -15,6 +15,7 @@ use overlay_core::i18n::{UiLanguage, UiLanguageSetting};
 use overlay_core::permissions::Capability;
 use overlay_core::protocol::{CommanderActionKind, ScoutState};
 use overlay_core::state::{AppSnapshot, ConnectionState, SettingsTab, WorkspaceTab};
+use overlay_core::storage::PortableSettings;
 use overlay_core::wt8111::HudVehiclePreset;
 use overlay_net::updater::current_target_key;
 
@@ -35,6 +36,8 @@ use super::wt_widgets::{
 };
 use crate::wt_icons::{WtAtlasIcon, WtFontGlyph};
 
+const MAX_SETTINGS_UNDO_HISTORY: usize = 32;
+
 /// Persistent transient UI state for the Settings modal.
 #[derive(Debug, Default)]
 pub(crate) struct EditModeState {
@@ -45,6 +48,92 @@ pub(crate) struct EditModeState {
     pub(crate) new_profile_name: String,
     pub(crate) hotkeys: HotkeysTabState,
     pub(crate) backup: BackupTabState,
+    pub(crate) settings_undo: Vec<PortableSettings>,
+    pub(crate) settings_redo: Vec<PortableSettings>,
+    pub(crate) last_committed_settings: Option<PortableSettings>,
+    pub(crate) last_settings_undo_at: Option<Instant>,
+}
+
+impl EditModeState {
+    pub(crate) fn sync_settings_baseline(
+        &mut self,
+        config: &ClientConfig,
+        workspace: &HudWorkspace,
+    ) {
+        if self.last_committed_settings.is_none() {
+            self.last_committed_settings = Some(PortableSettings::from_runtime(config, workspace));
+        }
+    }
+
+    pub(crate) fn clear_settings_baseline(&mut self) {
+        self.last_committed_settings = None;
+        self.last_settings_undo_at = None;
+    }
+
+    pub(crate) fn commit_settings_history(
+        &mut self,
+        config: &ClientConfig,
+        workspace: &HudWorkspace,
+    ) {
+        let current = PortableSettings::from_runtime(config, workspace);
+        let Some(prev) = &self.last_committed_settings else {
+            self.last_committed_settings = Some(current);
+            return;
+        };
+        if *prev == current {
+            return;
+        }
+        let now = Instant::now();
+        let coalesce = self
+            .last_settings_undo_at
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(650))
+            && !self.settings_undo.is_empty();
+        if !coalesce {
+            if self.settings_undo.last().is_none_or(|last| last != prev) {
+                if self.settings_undo.len() >= MAX_SETTINGS_UNDO_HISTORY {
+                    self.settings_undo.remove(0);
+                }
+                self.settings_undo.push(prev.clone());
+            }
+            self.settings_redo.clear();
+        }
+        self.last_committed_settings = Some(current);
+        self.last_settings_undo_at = Some(now);
+    }
+
+    pub(crate) fn undo_settings(
+        &mut self,
+        config: &mut ClientConfig,
+        workspace: &mut HudWorkspace,
+    ) -> bool {
+        let Some(prev) = self.settings_undo.pop() else {
+            return false;
+        };
+        let cur = PortableSettings::from_runtime(config, workspace);
+        self.settings_redo.push(cur);
+        prev.apply_to_runtime(config, workspace);
+        self.last_committed_settings = Some(PortableSettings::from_runtime(config, workspace));
+        self.last_settings_undo_at = None;
+        self.draft_ui_scale = None;
+        true
+    }
+
+    pub(crate) fn redo_settings(
+        &mut self,
+        config: &mut ClientConfig,
+        workspace: &mut HudWorkspace,
+    ) -> bool {
+        let Some(next) = self.settings_redo.pop() else {
+            return false;
+        };
+        let cur = PortableSettings::from_runtime(config, workspace);
+        self.settings_undo.push(cur);
+        next.apply_to_runtime(config, workspace);
+        self.last_committed_settings = Some(PortableSettings::from_runtime(config, workspace));
+        self.last_settings_undo_at = None;
+        self.draft_ui_scale = None;
+        true
+    }
 }
 
 /// Interactive rectangles emitted by the Options modal or Layout Editor dock (including open popups).
@@ -122,10 +211,19 @@ pub(crate) enum UiAction {
         path: std::path::PathBuf,
     },
     SavePreImportBackup(Box<overlay_core::storage::PortableSettings>),
-    CreateSettingsBackup,
+    CreateManualBackup {
+        label: String,
+    },
     RestoreSettingsBackup {
+        kind: overlay_core::storage::BackupKind,
         file_name: String,
     },
+    DeleteSettingsBackup {
+        kind: overlay_core::storage::BackupKind,
+        file_name: String,
+    },
+    ClearAutoBackups,
+    PruneAutoBackups,
     ClearPendingImportPayload,
     ExitOverlay,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -191,6 +289,9 @@ pub(crate) fn render_edit_mode(
     if *layout_editor && allow_layout_editor {
         return output;
     }
+
+    state.sync_settings_baseline(config, workspace);
+    let mut undo_redo_acted = false;
 
     // Support dragging and dropping a `.wtov.json` / `settings.json` file directly onto Settings.
     let dropped_path = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
@@ -653,7 +754,7 @@ pub(crate) fn render_edit_mode(
                         .inner_margin(egui::Margin::symmetric(16, 8))
                         .show(ui, |ui| {
                             let inner_w = (modal_w - 32.0).max(220.0);
-                            let right_w = 160.0_f32;
+                            let right_w = 276.0_f32;
                             let left_w = (inner_w - right_w - 12.0).max(100.0);
                             ui.set_min_size(Vec2::new(inner_w, foot_h - 16.0));
                             ui.set_max_size(Vec2::new(inner_w, foot_h - 16.0));
@@ -711,9 +812,9 @@ pub(crate) fn render_edit_mode(
                                     |ui| {
                                         ui.set_min_width(right_w);
                                         ui.set_max_width(right_w);
-                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                        ui.spacing_mut().item_spacing.x = 6.0;
                                         let done_w =
-                                            wt_measure_small_button_width(ui, &[cmn.done], 72.0);
+                                            wt_measure_small_button_width(ui, &[cmn.done], 68.0);
                                         if wt_small_button_fixed(
                                             ui,
                                             done_w,
@@ -725,6 +826,47 @@ pub(crate) fn render_edit_mode(
                                         .clicked()
                                         {
                                             actions.push(UiAction::CloseEditMode);
+                                        }
+                                        let st_studio = &lang.text().studio;
+                                        let redo_w = wt_measure_small_button_width(
+                                            ui,
+                                            &[st_studio.redo_btn],
+                                            46.0,
+                                        );
+                                        let undo_w = wt_measure_small_button_width(
+                                            ui,
+                                            &[st_studio.undo_btn],
+                                            46.0,
+                                        );
+                                        if wt_small_button_fixed(
+                                            ui,
+                                            redo_w,
+                                            !state.settings_redo.is_empty(),
+                                            st_studio.redo_btn,
+                                            WtButtonTone::Standard,
+                                        )
+                                        .on_hover_text(st.redo_tip)
+                                        .clicked()
+                                            && state.redo_settings(config, workspace)
+                                        {
+                                            undo_redo_acted = true;
+                                            actions.push(UiAction::SaveConfigQuiet);
+                                            actions.push(UiAction::SaveHudWorkspaceQuiet);
+                                        }
+                                        if wt_small_button_fixed(
+                                            ui,
+                                            undo_w,
+                                            !state.settings_undo.is_empty(),
+                                            st_studio.undo_btn,
+                                            WtButtonTone::Standard,
+                                        )
+                                        .on_hover_text(st.undo_tip)
+                                        .clicked()
+                                            && state.undo_settings(config, workspace)
+                                        {
+                                            undo_redo_acted = true;
+                                            actions.push(UiAction::SaveConfigQuiet);
+                                            actions.push(UiAction::SaveHudWorkspaceQuiet);
                                         }
                                         // Schedule a single expiration repaint instead of periodic 500ms polling.
                                         if let Some(saved_at) = state.last_saved_at {
@@ -781,16 +923,86 @@ pub(crate) fn render_edit_mode(
         }
     }
 
-    // Pressing `Escape` inside the Settings modal closes it cleanly when no text input,
-    // hotkey recorder, or inline rename is actively consuming keyboard events.
-    let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-    if esc_pressed
-        && !ctx.wants_keyboard_input()
+    // Standard Settings modal keyboard shortcuts when no text input or hotkey recorder is active.
+    let shortcuts_enabled = !ctx.wants_keyboard_input()
         && state.hotkeys.recording_binding_id.is_none()
         && state.hotkeys.renaming.is_none()
-        && !snap.hotkey_recording
-    {
-        actions.push(UiAction::CloseEditMode);
+        && !snap.hotkey_recording;
+    if shortcuts_enabled {
+        let (esc_k, undo_k, redo_k, save_k, backup_k, studio_k, tab_next, tab_prev, tab_num) = ctx
+            .input(|i| {
+                let ctrl = i.modifiers.ctrl || i.modifiers.command;
+                let shift = i.modifiers.shift;
+                let alt = i.modifiers.alt;
+                let tab_num = if ctrl && !alt && !shift {
+                    [
+                        (egui::Key::Num1, SettingsTab::Overview),
+                        (egui::Key::Num2, SettingsTab::HudLayout),
+                        (egui::Key::Num3, SettingsTab::Hotkeys),
+                        (egui::Key::Num4, SettingsTab::BattleAudio),
+                        (egui::Key::Num5, SettingsTab::DisplayStartup),
+                        (egui::Key::Num6, SettingsTab::BackupShare),
+                        (egui::Key::Num7, SettingsTab::Updates),
+                    ]
+                    .into_iter()
+                    .find_map(|(k, tab)| i.key_pressed(k).then_some(tab))
+                } else {
+                    None
+                };
+                (
+                    i.key_pressed(egui::Key::Escape),
+                    ctrl && !shift && !alt && i.key_pressed(egui::Key::Z),
+                    (ctrl && !alt && i.key_pressed(egui::Key::Y))
+                        || (ctrl && shift && !alt && i.key_pressed(egui::Key::Z)),
+                    ctrl && !shift && !alt && i.key_pressed(egui::Key::S),
+                    ctrl && shift && !alt && i.key_pressed(egui::Key::S),
+                    ctrl && !shift && !alt && i.key_pressed(egui::Key::E),
+                    ctrl && !shift && !alt && i.key_pressed(egui::Key::Tab),
+                    ctrl && shift && !alt && i.key_pressed(egui::Key::Tab),
+                    tab_num,
+                )
+            });
+
+        if esc_k {
+            actions.push(UiAction::CloseEditMode);
+        } else if (undo_k && state.undo_settings(config, workspace))
+            || (redo_k && state.redo_settings(config, workspace))
+        {
+            undo_redo_acted = true;
+            actions.push(UiAction::SaveConfigQuiet);
+            actions.push(UiAction::SaveHudWorkspaceQuiet);
+        } else if save_k {
+            actions.push(UiAction::SaveConfig);
+        } else if backup_k {
+            actions.push(UiAction::CreateManualBackup {
+                label: String::new(),
+            });
+        } else if studio_k && allow_layout_editor {
+            *layout_editor = true;
+        } else if let Some(tab) = tab_num {
+            *active_tab = tab;
+        } else if tab_next || tab_prev {
+            const TABS: [SettingsTab; 7] = [
+                SettingsTab::Overview,
+                SettingsTab::HudLayout,
+                SettingsTab::Hotkeys,
+                SettingsTab::BattleAudio,
+                SettingsTab::DisplayStartup,
+                SettingsTab::BackupShare,
+                SettingsTab::Updates,
+            ];
+            let cur = TABS.iter().position(|t| t == active_tab).unwrap_or(0);
+            let next = if tab_next {
+                (cur + 1) % TABS.len()
+            } else {
+                (cur + TABS.len() - 1) % TABS.len()
+            };
+            *active_tab = TABS[next];
+        }
+    }
+
+    if !undo_redo_acted {
+        state.commit_settings_history(config, workspace);
     }
 
     output.interactive_rects.push(area.response.rect);
@@ -1886,33 +2098,31 @@ fn render_updates_tab(
     };
     wt_flat_row(ui, st.status_label, None, 370.0, |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        if snap.manual_update_required {
-            if snap.available_update_version.is_some()
-                && wt_small_button(ui, st.open_releases_page, WtButtonTone::PrimaryBlue)
+        if let Some(ver) = &snap.available_update_version {
+            if snap.manual_update_required {
+                if wt_small_button(ui, st.open_releases_page, WtButtonTone::PrimaryBlue)
                     .on_hover_text(st.manual_update_note)
                     .clicked()
-            {
-                actions.push(UiAction::OpenReleasesPage);
-            }
-        } else if snap.in_battle {
-            let lbl = match &snap.available_update_version {
-                Some(ver) => format!("{} v{ver}", st.force_update_in_battle),
-                None => st.force_update_in_battle.to_owned(),
-            };
-            if wt_small_button_enabled(ui, !busy, &lbl, WtButtonTone::DangerCrimson)
-                .on_hover_text(st.force_update_in_battle_tip)
-                .clicked()
-            {
-                actions.push(UiAction::ApplyUpdate {
-                    force_in_battle: true,
-                });
-            }
-        } else if let Some(ver) = &snap.available_update_version {
-            let lbl = format!("{} v{ver}", st.install_prefix);
-            if wt_small_button_enabled(ui, !busy, &lbl, WtButtonTone::PrimaryBlue).clicked() {
-                actions.push(UiAction::ApplyUpdate {
-                    force_in_battle: false,
-                });
+                {
+                    actions.push(UiAction::OpenReleasesPage);
+                }
+            } else if snap.in_battle {
+                let lbl = format!("{} v{ver}", st.force_update_in_battle);
+                if wt_small_button_enabled(ui, !busy, &lbl, WtButtonTone::DangerCrimson)
+                    .on_hover_text(st.force_update_in_battle_tip)
+                    .clicked()
+                {
+                    actions.push(UiAction::ApplyUpdate {
+                        force_in_battle: true,
+                    });
+                }
+            } else {
+                let lbl = format!("{} v{ver}", st.install_prefix);
+                if wt_small_button_enabled(ui, !busy, &lbl, WtButtonTone::PrimaryBlue).clicked() {
+                    actions.push(UiAction::ApplyUpdate {
+                        force_in_battle: false,
+                    });
+                }
             }
         }
         let now_ms = SystemTime::now()

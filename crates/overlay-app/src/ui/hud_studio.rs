@@ -116,8 +116,13 @@ enum StudioDragState {
 /// Persistent UI state for the interactive HUD Studio constructor.
 pub(crate) struct HudStudioState {
     pub(crate) selected_ids: Vec<String>,
-    pub(crate) undo_stack: Vec<HudProfile>,
-    pub(crate) redo_stack: Vec<HudProfile>,
+    pub(crate) undo_stack: Vec<HudWorkspace>,
+    pub(crate) redo_stack: Vec<HudWorkspace>,
+    last_committed_workspace: Option<HudWorkspace>,
+    last_undo_at: Option<Instant>,
+    discrete_edit_pending: bool,
+    undo_redo_this_frame: bool,
+    pub(crate) shortcuts_modal_open: bool,
     pub(crate) clipboard_style: Option<StyleSpec>,
     pub(crate) clipboard_nodes: Vec<HudNode>,
     pub(crate) show_left_drawer: bool,
@@ -173,6 +178,11 @@ impl Default for HudStudioState {
             selected_ids: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            last_committed_workspace: None,
+            last_undo_at: None,
+            discrete_edit_pending: false,
+            undo_redo_this_frame: false,
+            shortcuts_modal_open: false,
             clipboard_style: None,
             clipboard_nodes: Vec::new(),
             show_left_drawer: true,
@@ -348,8 +358,6 @@ impl HudStudioState {
 
     fn reset_profile_session(&mut self) {
         self.selected_ids.clear();
-        self.undo_stack.clear();
-        self.redo_stack.clear();
         self.hex_drafts.clear();
         self.drag_state = None;
         self.active_guides.clear();
@@ -357,56 +365,87 @@ impl HudStudioState {
         self.last_undo_coalesce = None;
     }
 
-    fn push_undo(&mut self, snapshot: &HudProfile) {
+    /// Marks the current frame's mutation as a discrete edit step (button click, add/delete/
+    /// duplicate/group, profile/template op) so it gets its own undo entry instead of coalescing
+    /// with a preceding slider or nudge gesture.
+    fn push_undo(&mut self, _snapshot: &HudProfile) {
         self.last_undo_coalesce = None;
-        if self.undo_stack.last().is_some_and(|last| last == snapshot) {
-            return;
-        }
-        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
-            self.undo_stack.remove(0);
-        }
-        self.undo_stack.push(snapshot.clone());
-        self.redo_stack.clear();
+        self.discrete_edit_pending = true;
     }
 
-    /// Pushes an undo snapshot only when starting a new continuous edit gesture (e.g. slider
-    /// drag or arrow-key nudge burst), coalescing rapid per-frame edits with the same `tag`
-    /// within 650 ms so 64 undo slots are never flushed during a single slider drag.
-    fn push_undo_coalesced(&mut self, snapshot: &HudProfile, tag: &str) {
+    /// Marks a continuous gesture (slider drag, text input, arrow nudge) whose rapid per-frame
+    /// deltas coalesce into a single workspace undo entry within a 650 ms window.
+    fn push_undo_coalesced(&mut self, _snapshot: &HudProfile, _tag: &str) {
+        self.discrete_edit_pending = false;
+    }
+
+    fn commit_workspace_history(&mut self, workspace: &HudWorkspace) {
+        let Some(prev) = &self.last_committed_workspace else {
+            self.last_committed_workspace = Some(workspace.clone());
+            self.discrete_edit_pending = false;
+            return;
+        };
+        if prev == workspace {
+            self.discrete_edit_pending = false;
+            return;
+        }
         let now = Instant::now();
-        if let Some((prev_tag, prev_at)) = &mut self.last_undo_coalesce
-            && prev_tag == tag
-            && now.saturating_duration_since(*prev_at) < Duration::from_millis(650)
-        {
-            *prev_at = now;
-            return;
+        let coalesce = !self.discrete_edit_pending
+            && self
+                .last_undo_at
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(650))
+            && !self.undo_stack.is_empty();
+        if !coalesce {
+            if self.undo_stack.last().is_none_or(|last| last != prev) {
+                if self.undo_stack.len() >= MAX_UNDO_HISTORY {
+                    self.undo_stack.remove(0);
+                }
+                self.undo_stack.push(prev.clone());
+            }
+            self.redo_stack.clear();
         }
-        self.push_undo(snapshot);
-        self.last_undo_coalesce = Some((tag.to_owned(), now));
+        self.last_committed_workspace = Some(workspace.clone());
+        self.last_undo_at = if self.discrete_edit_pending {
+            None
+        } else {
+            Some(now)
+        };
+        self.discrete_edit_pending = false;
+        self.dirty_workspace = true;
     }
 
-    fn undo(&mut self, profile: &mut HudProfile) -> bool {
+    pub(crate) fn undo_workspace(&mut self, workspace: &mut HudWorkspace) -> bool {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
         };
-        self.redo_stack.push(profile.clone());
-        *profile = prev;
+        self.redo_stack.push(workspace.clone());
+        *workspace = prev;
+        self.last_committed_workspace = Some(workspace.clone());
+        self.last_active_profile_id = Some(workspace.active_profile_id.clone());
         self.hex_drafts.clear();
         self.last_undo_coalesce = None;
-        self.prune_selection(profile);
+        self.last_undo_at = None;
+        self.discrete_edit_pending = false;
+        self.undo_redo_this_frame = true;
+        self.prune_selection(workspace.active_profile());
         self.dirty_workspace = true;
         true
     }
 
-    fn redo(&mut self, profile: &mut HudProfile) -> bool {
+    pub(crate) fn redo_workspace(&mut self, workspace: &mut HudWorkspace) -> bool {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
-        self.undo_stack.push(profile.clone());
-        *profile = next;
+        self.undo_stack.push(workspace.clone());
+        *workspace = next;
+        self.last_committed_workspace = Some(workspace.clone());
+        self.last_active_profile_id = Some(workspace.active_profile_id.clone());
         self.hex_drafts.clear();
         self.last_undo_coalesce = None;
-        self.prune_selection(profile);
+        self.last_undo_at = None;
+        self.discrete_edit_pending = false;
+        self.undo_redo_this_frame = true;
+        self.prune_selection(workspace.active_profile());
         self.dirty_workspace = true;
         true
     }
@@ -649,6 +688,11 @@ pub(crate) fn render_hud_studio(
 ) -> StudioOutput {
     let mut output = StudioOutput::default();
     studio.dirty_workspace = false;
+    studio.undo_redo_this_frame = false;
+    studio.discrete_edit_pending = false;
+    if studio.last_committed_workspace.is_none() {
+        studio.last_committed_workspace = Some(workspace.clone());
+    }
     let screen = ctx.screen_rect();
     let viewport = [screen.width().max(1.0), screen.height().max(1.0)];
 
@@ -670,11 +714,12 @@ pub(crate) fn render_hud_studio(
     handle_studio_keyboard(
         ctx,
         screen,
-        workspace.active_profile_mut(),
+        workspace,
         hit_map,
         viewport,
         layout_editor,
         studio,
+        actions,
     );
 
     // 2. Render 100% full-screen transparent canvas interaction layer (every edge & corner active!).
@@ -806,6 +851,18 @@ pub(crate) fn render_hud_studio(
             frame_chrome_rects.push(jr);
             output.interactive_rects.push(jr);
         }
+
+        // 8. Keyboard shortcuts reference modal (`F1`).
+        if !active_drag_dim && studio.shortcuts_modal_open {
+            let sr = render_shortcuts_modal(ctx, screen, lang, studio);
+            frame_chrome_rects.push(sr);
+            output.interactive_rects.push(sr);
+        }
+    }
+
+    // Commit workspace-wide undo history cleanly once any canvas drag completes.
+    if !studio.is_canvas_dragging() && !studio.undo_redo_this_frame {
+        studio.commit_workspace_history(workspace);
     }
 
     studio.last_chrome_rects = frame_chrome_rects;
@@ -816,6 +873,92 @@ pub(crate) fn render_hud_studio(
     output
 }
 
+fn cycle_workspace_profile(
+    workspace: &mut HudWorkspace,
+    delta: isize,
+    studio: &mut HudStudioState,
+) {
+    if workspace.profiles.len() < 2 {
+        return;
+    }
+    let cur = workspace
+        .profiles
+        .iter()
+        .position(|p| p.id == workspace.active_profile_id)
+        .unwrap_or(0);
+    let len = workspace.profiles.len();
+    let next = if delta >= 0 {
+        (cur + 1) % len
+    } else {
+        (cur + len - 1) % len
+    };
+    if let Some(target) = workspace.profiles.get(next) {
+        workspace.active_profile_id.clone_from(&target.id);
+        studio.reset_profile_session();
+        studio.last_active_profile_id = Some(workspace.active_profile_id.clone());
+        studio.discrete_edit_pending = true;
+        studio.dirty_workspace = true;
+    }
+}
+
+fn select_workspace_profile_slot(
+    workspace: &mut HudWorkspace,
+    slot_zero_based: usize,
+    studio: &mut HudStudioState,
+) {
+    if let Some(target) = workspace.profiles.get(slot_zero_based)
+        && target.id != workspace.active_profile_id
+    {
+        workspace.active_profile_id.clone_from(&target.id);
+        studio.reset_profile_session();
+        studio.last_active_profile_id = Some(workspace.active_profile_id.clone());
+        studio.discrete_edit_pending = true;
+        studio.dirty_workspace = true;
+    }
+}
+
+fn render_shortcuts_modal(
+    ctx: &egui::Context,
+    screen: Rect,
+    lang: UiLanguage,
+    studio: &mut HudStudioState,
+) -> Rect {
+    let st = &lang.text().studio;
+    let cmn = &lang.text().common;
+    let w = 470.0_f32.min((screen.width() - 32.0).max(300.0));
+    let pos = Pos2::new(
+        (screen.center().x - w * 0.5).round(),
+        (screen.center().y - 165.0).max(screen.min.y + 48.0).round(),
+    );
+    let area = egui::Area::new(egui::Id::new("studio_shortcuts_modal"))
+        .fixed_pos(pos)
+        .constrain(true)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(BG_SETTINGS_CARD)
+                .stroke(Stroke::new(1.0_f32, BORDER_PANEL))
+                .corner_radius(CornerRadius::same(2))
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_min_width(w - 24.0);
+                    ui.set_max_width(w - 24.0);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal(|ui| {
+                        ui.label(rt_accent(st.shortcuts_title, 12.5, COLOR_TEXT_BRIGHT));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if wt_small_button(ui, cmn.close, WtButtonTone::Standard).clicked() {
+                                studio.shortcuts_modal_open = false;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    ui.add(egui::Label::new(rt_mono(st.shortcuts_body, 10.5, COLOR_TEXT)).wrap());
+                });
+        });
+    area.response.rect
+}
+
 // ===========================================================================
 // Keyboard Shortcuts
 // ===========================================================================
@@ -824,21 +967,22 @@ pub(crate) fn render_hud_studio(
 fn handle_studio_keyboard(
     ctx: &egui::Context,
     screen: Rect,
-    profile: &mut HudProfile,
+    workspace: &mut HudWorkspace,
     hit_map: &FrameHitMap,
     viewport: [f32; 2],
     layout_editor: &mut bool,
     studio: &mut HudStudioState,
+    actions: &mut Vec<UiAction>,
 ) {
     if ctx.wants_keyboard_input() || studio.json_modal_open {
         return;
     }
 
     let (
-        ctrl,
-        shift,
         undo,
         redo,
+        save_k,
+        backup_k,
         group_k,
         ungroup_k,
         copy_k,
@@ -852,16 +996,27 @@ fn handle_studio_keyboard(
         key_1,
         key_2,
         key_3,
+        prev_prof_k,
+        next_prof_k,
+        ctrl_slot,
+        picker_k,
+        snap_k,
+        grid_k,
+        hide_sel_k,
+        lock_sel_k,
+        help_k,
         nudge,
     ) = ctx.input(|i| {
         let ctrl = i.modifiers.ctrl || i.modifiers.command;
         let shift = i.modifiers.shift;
         let alt = i.modifiers.alt;
-        let undo = ctrl && !shift && i.key_pressed(egui::Key::Z);
-        let redo =
-            (ctrl && i.key_pressed(egui::Key::Y)) || (ctrl && shift && i.key_pressed(egui::Key::Z));
-        let group_k = ctrl && !shift && i.key_pressed(egui::Key::G);
-        let ungroup_k = ctrl && shift && i.key_pressed(egui::Key::G);
+        let undo = ctrl && !shift && !alt && i.key_pressed(egui::Key::Z);
+        let redo = (ctrl && !alt && i.key_pressed(egui::Key::Y))
+            || (ctrl && shift && !alt && i.key_pressed(egui::Key::Z));
+        let save_k = ctrl && !shift && !alt && i.key_pressed(egui::Key::S);
+        let backup_k = ctrl && shift && !alt && i.key_pressed(egui::Key::S);
+        let group_k = ctrl && !shift && !alt && i.key_pressed(egui::Key::G);
+        let ungroup_k = ctrl && shift && !alt && i.key_pressed(egui::Key::G);
         let copy_k = (ctrl && !shift && i.key_pressed(egui::Key::C))
             || i.events.iter().any(|ev| matches!(ev, egui::Event::Copy));
         let paste_ev = i.events.iter().find_map(|ev| match ev {
@@ -869,14 +1024,43 @@ fn handle_studio_keyboard(
             _ => None,
         });
         let paste_k = paste_ev.is_some() || (ctrl && !shift && i.key_pressed(egui::Key::V));
-        let dup_k = ctrl && i.key_pressed(egui::Key::D);
-        let sel_all_k = ctrl && i.key_pressed(egui::Key::A);
+        let dup_k = ctrl && !alt && i.key_pressed(egui::Key::D);
+        let sel_all_k = ctrl && !alt && i.key_pressed(egui::Key::A);
         let del_k = i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace);
         let esc_k = i.key_pressed(egui::Key::Escape);
         let tab_k = !ctrl && !alt && i.key_pressed(egui::Key::Tab);
         let key_1 = !ctrl && !alt && i.key_pressed(egui::Key::Num1);
         let key_2 = !ctrl && !alt && i.key_pressed(egui::Key::Num2);
         let key_3 = !ctrl && !alt && i.key_pressed(egui::Key::Num3);
+        let prev_prof_k = !ctrl
+            && !alt
+            && (i.key_pressed(egui::Key::OpenBracket) || i.key_pressed(egui::Key::PageUp));
+        let next_prof_k = !ctrl
+            && !alt
+            && (i.key_pressed(egui::Key::CloseBracket) || i.key_pressed(egui::Key::PageDown));
+        let ctrl_slot = if ctrl && !alt && !shift {
+            [
+                (egui::Key::Num1, 0_usize),
+                (egui::Key::Num2, 1),
+                (egui::Key::Num3, 2),
+                (egui::Key::Num4, 3),
+                (egui::Key::Num5, 4),
+                (egui::Key::Num6, 5),
+                (egui::Key::Num7, 6),
+                (egui::Key::Num8, 7),
+                (egui::Key::Num9, 8),
+            ]
+            .into_iter()
+            .find_map(|(k, idx)| i.key_pressed(k).then_some(idx))
+        } else {
+            None
+        };
+        let picker_k = !ctrl && !alt && !shift && i.key_pressed(egui::Key::P);
+        let snap_k = !ctrl && !alt && !shift && i.key_pressed(egui::Key::S);
+        let grid_k = !ctrl && !alt && !shift && i.key_pressed(egui::Key::G);
+        let hide_sel_k = !ctrl && !alt && !shift && i.key_pressed(egui::Key::H);
+        let lock_sel_k = !ctrl && !alt && !shift && i.key_pressed(egui::Key::L);
+        let help_k = i.key_pressed(egui::Key::F1);
         let step = if shift { 8.0 } else { 1.0 };
         let mut dx = 0.0_f32;
         let mut dy = 0.0_f32;
@@ -893,10 +1077,10 @@ fn handle_studio_keyboard(
             dy += step;
         }
         (
-            ctrl,
-            shift,
             undo,
             redo,
+            save_k,
+            backup_k,
             group_k,
             ungroup_k,
             copy_k,
@@ -910,11 +1094,33 @@ fn handle_studio_keyboard(
             key_1,
             key_2,
             key_3,
+            prev_prof_k,
+            next_prof_k,
+            ctrl_slot,
+            picker_k,
+            snap_k,
+            grid_k,
+            hide_sel_k,
+            lock_sel_k,
+            help_k,
             [dx, dy],
         )
     });
-    let _ = (ctrl, shift);
 
+    if help_k {
+        studio.shortcuts_modal_open = !studio.shortcuts_modal_open;
+        return;
+    }
+    if save_k {
+        actions.push(UiAction::SaveHudWorkspace);
+        return;
+    }
+    if backup_k {
+        actions.push(UiAction::CreateManualBackup {
+            label: String::new(),
+        });
+        return;
+    }
     if tab_k {
         studio.zen_mode = !studio.zen_mode;
         studio.profile_picker_open = false;
@@ -938,12 +1144,70 @@ fn handle_studio_keyboard(
         flip_floating_panel_side(screen, &mut studio.right_pos, right_sz, true);
         return;
     }
+    if prev_prof_k {
+        cycle_workspace_profile(workspace, -1, studio);
+        return;
+    }
+    if next_prof_k {
+        cycle_workspace_profile(workspace, 1, studio);
+        return;
+    }
+    if let Some(slot) = ctrl_slot {
+        select_workspace_profile_slot(workspace, slot, studio);
+        return;
+    }
+    if picker_k {
+        studio.zen_mode = false;
+        studio.profile_picker_open = !studio.profile_picker_open;
+        return;
+    }
     if undo {
-        let _ = studio.undo(profile);
+        let _ = studio.undo_workspace(workspace);
         return;
     }
     if redo {
-        let _ = studio.redo(profile);
+        let _ = studio.redo_workspace(workspace);
+        return;
+    }
+    let profile = workspace.active_profile_mut();
+    if snap_k {
+        studio.push_undo(profile);
+        profile.snap.magnetic_enabled = !profile.snap.magnetic_enabled;
+        studio.dirty_workspace = true;
+        return;
+    }
+    if grid_k {
+        studio.push_undo(profile);
+        profile.snap.grid_enabled = !profile.snap.grid_enabled;
+        studio.dirty_workspace = true;
+        return;
+    }
+    if hide_sel_k && !studio.selected_ids.is_empty() {
+        studio.push_undo(profile);
+        let any_enabled = studio
+            .selected_ids
+            .iter()
+            .any(|id| profile.node(id).is_some_and(|n| n.enabled));
+        for id in &studio.selected_ids {
+            if let Some(node) = profile.node_mut(id) {
+                node.enabled = !any_enabled;
+            }
+        }
+        studio.dirty_workspace = true;
+        return;
+    }
+    if lock_sel_k && !studio.selected_ids.is_empty() {
+        studio.push_undo(profile);
+        let any_unlocked = studio
+            .selected_ids
+            .iter()
+            .any(|id| profile.node(id).is_some_and(|n| !n.locked));
+        for id in &studio.selected_ids {
+            if let Some(node) = profile.node_mut(id) {
+                node.locked = any_unlocked;
+            }
+        }
+        studio.dirty_workspace = true;
         return;
     }
     if sel_all_k {
@@ -955,7 +1219,9 @@ fn handle_studio_keyboard(
         return;
     }
     if esc_k {
-        if studio.context_menu.is_some() {
+        if studio.shortcuts_modal_open {
+            studio.shortcuts_modal_open = false;
+        } else if studio.context_menu.is_some() {
             studio.context_menu = None;
         } else if studio.profile_picker_open {
             studio.profile_picker_open = false;
@@ -2172,18 +2438,23 @@ fn render_studio_toolbar(
                         paint_toolbar_sep(ui);
 
                         // Canvas quick toggles (Snap / Grid / All)
-                        let profile = workspace.active_profile_mut();
-                        if wt_toggle_chip(ui, &mut profile.snap.magnetic_enabled, st.snap_chip) {
-                            studio.dirty_workspace = true;
-                        }
-                        if wt_toggle_chip(ui, &mut profile.snap.grid_enabled, st.grid_chip) {
-                            studio.dirty_workspace = true;
+                        {
+                            let profile = workspace.active_profile_mut();
+                            if wt_toggle_chip(ui, &mut profile.snap.magnetic_enabled, st.snap_chip)
+                            {
+                                studio.discrete_edit_pending = true;
+                                studio.dirty_workspace = true;
+                            }
+                            if wt_toggle_chip(ui, &mut profile.snap.grid_enabled, st.grid_chip) {
+                                studio.discrete_edit_pending = true;
+                                studio.dirty_workspace = true;
+                            }
                         }
                         wt_toggle_chip(ui, &mut studio.show_hidden_widgets, st.all_chip);
 
                         paint_toolbar_sep(ui);
 
-                        // History controls (fixed width, always present)
+                        // History controls (fixed width, always present — workspace-wide Undo/Redo)
                         let undo_w = wt_measure_small_button_width(ui, &[st.undo_btn], 46.0);
                         let redo_w = wt_measure_small_button_width(ui, &[st.redo_btn], 46.0);
                         if wt_small_button_fixed(
@@ -2196,7 +2467,7 @@ fn render_studio_toolbar(
                         .on_hover_text(st.undo_tip)
                         .clicked()
                         {
-                            let _ = studio.undo(profile);
+                            let _ = studio.undo_workspace(workspace);
                         }
                         if wt_small_button_fixed(
                             ui,
@@ -2208,12 +2479,12 @@ fn render_studio_toolbar(
                         .on_hover_text(st.redo_tip)
                         .clicked()
                         {
-                            let _ = studio.redo(profile);
+                            let _ = studio.redo_workspace(workspace);
                         }
 
                         paint_toolbar_sep(ui);
 
-                        // Panel visibility & Zen / Settings / Done
+                        // Panel visibility & Zen / Keys / Settings / Done
                         wt_toggle_chip(ui, &mut studio.show_left_drawer, st.lib_chip);
                         wt_toggle_chip(ui, &mut studio.show_right_drawer, st.insp_chip);
 
@@ -2223,6 +2494,20 @@ fn render_studio_toolbar(
                         {
                             studio.zen_mode = true;
                             studio.profile_picker_open = false;
+                        }
+                        if wt_small_button(
+                            ui,
+                            st.shortcuts_btn,
+                            if studio.shortcuts_modal_open {
+                                WtButtonTone::PrimaryBlue
+                            } else {
+                                WtButtonTone::Standard
+                            },
+                        )
+                        .on_hover_text(st.shortcuts_tip)
+                        .clicked()
+                        {
+                            studio.shortcuts_modal_open = !studio.shortcuts_modal_open;
                         }
                         if wt_small_button(ui, st.cfg_btn, WtButtonTone::Standard)
                             .on_hover_text(st.cfg_tip)
@@ -2349,6 +2634,7 @@ fn render_profile_popover(
                         studio.reset_profile_session();
                         studio.last_active_profile_id = Some(workspace.active_profile_id.clone());
                         studio.profile_picker_open = false;
+                        studio.discrete_edit_pending = true;
                         studio.dirty_workspace = true;
                     }
                     if let Some(id) = delete_id {
@@ -2356,6 +2642,7 @@ fn render_profile_popover(
                         workspace.sanitize();
                         studio.reset_profile_session();
                         studio.last_active_profile_id = Some(workspace.active_profile_id.clone());
+                        studio.discrete_edit_pending = true;
                         studio.dirty_workspace = true;
                     }
                     ui.separator();
@@ -2375,6 +2662,7 @@ fn render_profile_popover(
                             studio.last_active_profile_id =
                                 Some(workspace.active_profile_id.clone());
                             studio.profile_picker_open = false;
+                            studio.discrete_edit_pending = true;
                             studio.dirty_workspace = true;
                         }
                         if wt_small_button(ui, st.clone_active_btn, WtButtonTone::Standard)
@@ -2385,6 +2673,7 @@ fn render_profile_popover(
                             studio.last_active_profile_id =
                                 Some(workspace.active_profile_id.clone());
                             studio.profile_picker_open = false;
+                            studio.discrete_edit_pending = true;
                             studio.dirty_workspace = true;
                         }
                         if wt_small_button(ui, cmn.close, WtButtonTone::Standard).clicked() {
@@ -3150,28 +3439,32 @@ fn render_templates_tab(
         studio.selected_ids.clear();
         studio.hex_drafts.clear();
         studio.expanded_color_key = None;
-        studio.undo_stack.clear();
-        studio.redo_stack.clear();
+        studio.last_active_profile_id = Some(workspace.active_profile_id.clone());
+        studio.discrete_edit_pending = true;
         studio.dirty_workspace = true;
     }
     if let Some(id) = action_overwrite_id
         && workspace.overwrite_user_template_from_active(&id)
     {
+        studio.discrete_edit_pending = true;
         studio.dirty_workspace = true;
     }
     if let Some(id) = action_clone_id
         && workspace.duplicate_user_template(&id).is_some()
     {
+        studio.discrete_edit_pending = true;
         studio.dirty_workspace = true;
     }
     if let Some((id, name, desc)) = action_commit_rename {
         if workspace.rename_user_template(&id, &name, &desc) {
+            studio.discrete_edit_pending = true;
             studio.dirty_workspace = true;
         }
         studio.editing_template_id = None;
     }
     if let Some(tmpl) = action_copy_factory {
         workspace.save_profile_as_template(&tmpl, None, None);
+        studio.discrete_edit_pending = true;
         studio.dirty_workspace = true;
     }
     if let Some(tmpl) = action_export_json {

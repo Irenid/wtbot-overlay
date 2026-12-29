@@ -32,6 +32,27 @@ pub const CORE_ID_CAPTURE_SCOREBOARD: &str = "core_capture_scoreboard";
 /// Stable ID for the built-in "Quit Overlay" binding.
 pub const CORE_ID_QUIT_OVERLAY: &str = "core_quit_overlay";
 
+/// Standard ID for "Open / Toggle HUD Studio" layout editor.
+pub const STD_ID_OPEN_HUD_STUDIO: &str = "std_open_hud_studio";
+/// Standard ID for "Previous HUD Preset".
+pub const STD_ID_CYCLE_PROFILE_PREV: &str = "std_cycle_profile_prev";
+/// Standard ID for "Next HUD Preset".
+pub const STD_ID_CYCLE_PROFILE_NEXT: &str = "std_cycle_profile_next";
+/// Standard ID for direct HUD Preset Slot #1.
+pub const STD_ID_PROFILE_SLOT_1: &str = "std_profile_slot_1";
+/// Standard ID for direct HUD Preset Slot #2.
+pub const STD_ID_PROFILE_SLOT_2: &str = "std_profile_slot_2";
+/// Standard ID for direct HUD Preset Slot #3.
+pub const STD_ID_PROFILE_SLOT_3: &str = "std_profile_slot_3";
+/// Standard ID for toggling vehicle auto-switch presets.
+pub const STD_ID_TOGGLE_AUTO_SWITCH: &str = "std_toggle_auto_switch";
+/// Standard ID for muting/unmuting audio alerts.
+pub const STD_ID_TOGGLE_AUDIO_MUTE: &str = "std_toggle_audio_mute";
+/// Standard ID for decreasing HUD opacity.
+pub const STD_ID_OPACITY_DOWN: &str = "std_opacity_down";
+/// Standard ID for increasing HUD opacity.
+pub const STD_ID_OPACITY_UP: &str = "std_opacity_up";
+
 /// Default chord string for toggling Settings / Edit Mode.
 pub const DEFAULT_CHORD_EDIT_MODE: &str = "Alt+O";
 /// Default chord string for toggling overlay visibility.
@@ -40,6 +61,26 @@ pub const DEFAULT_CHORD_TOGGLE_VISIBILITY: &str = "Alt+H";
 pub const DEFAULT_CHORD_CAPTURE_SCOREBOARD: &str = "F9";
 /// Default chord string for quitting the overlay cleanly.
 pub const DEFAULT_CHORD_QUIT_OVERLAY: &str = "Alt+Shift+Q";
+/// Default chord string for opening / toggling HUD Studio.
+pub const DEFAULT_CHORD_OPEN_HUD_STUDIO: &str = "Alt+E";
+/// Default chord string for selecting the previous HUD preset.
+pub const DEFAULT_CHORD_CYCLE_PROFILE_PREV: &str = "Alt+[";
+/// Default chord string for selecting the next HUD preset.
+pub const DEFAULT_CHORD_CYCLE_PROFILE_NEXT: &str = "Alt+]";
+/// Default chord string for direct HUD Preset #1.
+pub const DEFAULT_CHORD_PROFILE_SLOT_1: &str = "Alt+Shift+1";
+/// Default chord string for direct HUD Preset #2.
+pub const DEFAULT_CHORD_PROFILE_SLOT_2: &str = "Alt+Shift+2";
+/// Default chord string for direct HUD Preset #3.
+pub const DEFAULT_CHORD_PROFILE_SLOT_3: &str = "Alt+Shift+3";
+/// Default chord string for toggling auto-switch presets by vehicle.
+pub const DEFAULT_CHORD_TOGGLE_AUTO_SWITCH: &str = "Alt+Shift+A";
+/// Default chord string for toggling audio alerts mute.
+pub const DEFAULT_CHORD_TOGGLE_AUDIO_MUTE: &str = "Alt+M";
+/// Default chord string for decreasing HUD opacity (-10%).
+pub const DEFAULT_CHORD_OPACITY_DOWN: &str = "Alt+-";
+/// Default chord string for increasing HUD opacity (+10%).
+pub const DEFAULT_CHORD_OPACITY_UP: &str = "Alt+=";
 
 /// Cross-platform layout-independent physical key, modifier, or mouse button identifier.
 ///
@@ -930,6 +971,11 @@ pub enum HotkeyAction {
         #[serde(default)]
         profile_id: String,
     },
+    /// Directly activates the 1-based HUD preset slot (`1..=9`) in workspace order.
+    SwitchHudProfileSlot {
+        #[serde(default = "default_profile_slot")]
+        slot: u8,
+    },
     CycleHudProfileNext,
     CycleHudProfilePrev,
     ToggleAutoSwitchProfiles,
@@ -969,6 +1015,10 @@ pub enum HotkeyAction {
     },
 }
 
+const fn default_profile_slot() -> u8 {
+    1
+}
+
 const fn default_opacity_delta_pct() -> i8 {
     10
 }
@@ -989,6 +1039,7 @@ impl HotkeyAction {
             | Self::QuitOverlay
             | Self::QuitOverlayAndWatcher => HotkeyCategory::Core,
             Self::SwitchHudProfile { .. }
+            | Self::SwitchHudProfileSlot { .. }
             | Self::CycleHudProfileNext
             | Self::CycleHudProfilePrev
             | Self::ToggleAutoSwitchProfiles
@@ -1022,6 +1073,7 @@ impl HotkeyAction {
             Self::QuitOverlay => "quit_overlay",
             Self::QuitOverlayAndWatcher => "quit_overlay_and_watcher",
             Self::SwitchHudProfile { .. } => "switch_hud_profile",
+            Self::SwitchHudProfileSlot { .. } => "switch_hud_profile_slot",
             Self::CycleHudProfileNext => "cycle_hud_profile_next",
             Self::CycleHudProfilePrev => "cycle_hud_profile_prev",
             Self::ToggleAutoSwitchProfiles => "toggle_auto_switch_profiles",
@@ -1058,6 +1110,7 @@ impl HotkeyAction {
             "switch_hud_profile" => Self::SwitchHudProfile {
                 profile_id: String::new(),
             },
+            "switch_hud_profile_slot" => Self::SwitchHudProfileSlot { slot: 1 },
             "cycle_hud_profile_next" => Self::CycleHudProfileNext,
             "cycle_hud_profile_prev" => Self::CycleHudProfilePrev,
             "toggle_auto_switch_profiles" => Self::ToggleAutoSwitchProfiles,
@@ -1097,6 +1150,7 @@ impl HotkeyAction {
         "quit_overlay",
         "quit_overlay_and_watcher",
         "switch_hud_profile",
+        "switch_hud_profile_slot",
         "cycle_hud_profile_next",
         "cycle_hud_profile_prev",
         "toggle_auto_switch_profiles",
@@ -1126,6 +1180,7 @@ impl HotkeyAction {
                 | Self::ShowOverlay
                 | Self::HideOverlay
                 | Self::SwitchHudProfile { .. }
+                | Self::SwitchHudProfileSlot { .. }
                 | Self::ToggleAutoSwitchProfiles
                 | Self::ToggleHideWhenUnfocused
                 | Self::ToggleAtomicNode { .. }
@@ -1151,6 +1206,9 @@ impl HotkeyAction {
             }
             Self::SwitchHudProfile { profile_id } => {
                 *profile_id = sanitize_identifier(profile_id, 64);
+            }
+            Self::SwitchHudProfileSlot { slot } => {
+                *slot = (*slot).clamp(1, 9);
             }
             Self::ToggleAtomicNode { node_id } => {
                 *node_id = sanitize_identifier(node_id, 64);
@@ -1337,6 +1395,16 @@ impl HotkeyBinding {
             CORE_ID_TOGGLE_VISIBILITY => Some(DEFAULT_CHORD_TOGGLE_VISIBILITY),
             CORE_ID_CAPTURE_SCOREBOARD => Some(DEFAULT_CHORD_CAPTURE_SCOREBOARD),
             CORE_ID_QUIT_OVERLAY => Some(DEFAULT_CHORD_QUIT_OVERLAY),
+            STD_ID_OPEN_HUD_STUDIO => Some(DEFAULT_CHORD_OPEN_HUD_STUDIO),
+            STD_ID_CYCLE_PROFILE_PREV => Some(DEFAULT_CHORD_CYCLE_PROFILE_PREV),
+            STD_ID_CYCLE_PROFILE_NEXT => Some(DEFAULT_CHORD_CYCLE_PROFILE_NEXT),
+            STD_ID_PROFILE_SLOT_1 => Some(DEFAULT_CHORD_PROFILE_SLOT_1),
+            STD_ID_PROFILE_SLOT_2 => Some(DEFAULT_CHORD_PROFILE_SLOT_2),
+            STD_ID_PROFILE_SLOT_3 => Some(DEFAULT_CHORD_PROFILE_SLOT_3),
+            STD_ID_TOGGLE_AUTO_SWITCH => Some(DEFAULT_CHORD_TOGGLE_AUTO_SWITCH),
+            STD_ID_TOGGLE_AUDIO_MUTE => Some(DEFAULT_CHORD_TOGGLE_AUDIO_MUTE),
+            STD_ID_OPACITY_DOWN => Some(DEFAULT_CHORD_OPACITY_DOWN),
+            STD_ID_OPACITY_UP => Some(DEFAULT_CHORD_OPACITY_UP),
             _ => None,
         }
     }
@@ -1349,6 +1417,16 @@ impl HotkeyBinding {
                 force_refresh: false,
             }),
             CORE_ID_QUIT_OVERLAY => Some(HotkeyAction::QuitOverlay),
+            STD_ID_OPEN_HUD_STUDIO => Some(HotkeyAction::OpenHudStudio),
+            STD_ID_CYCLE_PROFILE_PREV => Some(HotkeyAction::CycleHudProfilePrev),
+            STD_ID_CYCLE_PROFILE_NEXT => Some(HotkeyAction::CycleHudProfileNext),
+            STD_ID_PROFILE_SLOT_1 => Some(HotkeyAction::SwitchHudProfileSlot { slot: 1 }),
+            STD_ID_PROFILE_SLOT_2 => Some(HotkeyAction::SwitchHudProfileSlot { slot: 2 }),
+            STD_ID_PROFILE_SLOT_3 => Some(HotkeyAction::SwitchHudProfileSlot { slot: 3 }),
+            STD_ID_TOGGLE_AUTO_SWITCH => Some(HotkeyAction::ToggleAutoSwitchProfiles),
+            STD_ID_TOGGLE_AUDIO_MUTE => Some(HotkeyAction::ToggleAudioMute),
+            STD_ID_OPACITY_DOWN => Some(HotkeyAction::AdjustHudOpacity { delta_pct: -10 }),
+            STD_ID_OPACITY_UP => Some(HotkeyAction::AdjustHudOpacity { delta_pct: 10 }),
             _ => None,
         }
     }
@@ -1482,6 +1560,146 @@ pub fn default_core_bindings(
             label: String::new(),
         },
     ]
+}
+
+/// Builds the full standard hotkey set: the 4 core bindings plus convenient defaults for
+/// HUD Studio editing, preset cycling & direct slot selection, auto-switch, mute, and opacity.
+pub fn default_standard_bindings(
+    edit_mode: &str,
+    toggle_visibility: &str,
+    manual_scout_capture: &str,
+    quit_overlay: &str,
+) -> Vec<HotkeyBinding> {
+    let mut list = default_core_bindings(
+        edit_mode,
+        toggle_visibility,
+        manual_scout_capture,
+        quit_overlay,
+    );
+    let extras = [
+        (
+            STD_ID_OPEN_HUD_STUDIO,
+            DEFAULT_CHORD_OPEN_HUD_STUDIO,
+            HotkeyAction::OpenHudStudio,
+        ),
+        (
+            STD_ID_CYCLE_PROFILE_PREV,
+            DEFAULT_CHORD_CYCLE_PROFILE_PREV,
+            HotkeyAction::CycleHudProfilePrev,
+        ),
+        (
+            STD_ID_CYCLE_PROFILE_NEXT,
+            DEFAULT_CHORD_CYCLE_PROFILE_NEXT,
+            HotkeyAction::CycleHudProfileNext,
+        ),
+        (
+            STD_ID_PROFILE_SLOT_1,
+            DEFAULT_CHORD_PROFILE_SLOT_1,
+            HotkeyAction::SwitchHudProfileSlot { slot: 1 },
+        ),
+        (
+            STD_ID_PROFILE_SLOT_2,
+            DEFAULT_CHORD_PROFILE_SLOT_2,
+            HotkeyAction::SwitchHudProfileSlot { slot: 2 },
+        ),
+        (
+            STD_ID_PROFILE_SLOT_3,
+            DEFAULT_CHORD_PROFILE_SLOT_3,
+            HotkeyAction::SwitchHudProfileSlot { slot: 3 },
+        ),
+        (
+            STD_ID_TOGGLE_AUTO_SWITCH,
+            DEFAULT_CHORD_TOGGLE_AUTO_SWITCH,
+            HotkeyAction::ToggleAutoSwitchProfiles,
+        ),
+        (
+            STD_ID_TOGGLE_AUDIO_MUTE,
+            DEFAULT_CHORD_TOGGLE_AUDIO_MUTE,
+            HotkeyAction::ToggleAudioMute,
+        ),
+        (
+            STD_ID_OPACITY_DOWN,
+            DEFAULT_CHORD_OPACITY_DOWN,
+            HotkeyAction::AdjustHudOpacity { delta_pct: -10 },
+        ),
+        (
+            STD_ID_OPACITY_UP,
+            DEFAULT_CHORD_OPACITY_UP,
+            HotkeyAction::AdjustHudOpacity { delta_pct: 10 },
+        ),
+    ];
+    for (id, chord, action) in extras {
+        list.push(HotkeyBinding {
+            id: id.to_owned(),
+            enabled: true,
+            chord: chord.to_owned(),
+            extra_chords: Vec::new(),
+            trigger: HotkeyTrigger::OnPress,
+            scope: HotkeyScope::Global,
+            action,
+            label: String::new(),
+        });
+    }
+    list
+}
+
+/// Counts how many standard overlay/preset bindings are missing from `bindings`.
+pub fn missing_standard_bindings_count(bindings: &[HotkeyBinding]) -> usize {
+    let standards = default_standard_bindings(
+        DEFAULT_CHORD_EDIT_MODE,
+        DEFAULT_CHORD_TOGGLE_VISIBILITY,
+        DEFAULT_CHORD_CAPTURE_SCOREBOARD,
+        DEFAULT_CHORD_QUIT_OVERLAY,
+    );
+    standards
+        .into_iter()
+        .filter(|std_b| {
+            !bindings
+                .iter()
+                .any(|cur| cur.id == std_b.id || cur.action == std_b.action)
+        })
+        .count()
+}
+
+/// Appends any missing standard overlay/preset bindings into `bindings` without overwriting
+/// existing user entries. If a standard default chord is already occupied by a user binding,
+/// the added binding is created unbound so it never causes a surprise conflict.
+pub fn merge_missing_standard_bindings(
+    bindings: &mut Vec<HotkeyBinding>,
+    max_bindings: usize,
+) -> usize {
+    let standards = default_standard_bindings(
+        DEFAULT_CHORD_EDIT_MODE,
+        DEFAULT_CHORD_TOGGLE_VISIBILITY,
+        DEFAULT_CHORD_CAPTURE_SCOREBOARD,
+        DEFAULT_CHORD_QUIT_OVERLAY,
+    );
+    let mut existing_chords: HashSet<HotkeyChord> = bindings
+        .iter()
+        .flat_map(HotkeyBinding::parsed_chords)
+        .collect();
+    let mut added = 0;
+    for mut std_b in standards {
+        if bindings.len() >= max_bindings {
+            break;
+        }
+        let already_has = bindings
+            .iter()
+            .any(|cur| cur.id == std_b.id || cur.action == std_b.action);
+        if already_has {
+            continue;
+        }
+        if let Some(parsed) = std_b.parsed_chord() {
+            if existing_chords.contains(&parsed) {
+                std_b.chord.clear();
+            } else {
+                existing_chords.insert(parsed);
+            }
+        }
+        bindings.push(std_b);
+        added += 1;
+    }
+    added
 }
 
 /// Generates a unique ID for a newly added custom binding.
@@ -2417,5 +2635,59 @@ mod tests {
         // a vs c, b vs c: F5 overlaps with Global -> conflicts!
         // a vs d: extra chord J+K overlaps with Global J+K -> conflict!
         assert_eq!(find_conflicts(&bindings), vec![(0, 2), (0, 3), (1, 2)]);
+    }
+
+    #[test]
+    fn default_standard_bindings_have_zero_conflicts_and_merge_safely() {
+        let std_list = default_standard_bindings(
+            DEFAULT_CHORD_EDIT_MODE,
+            DEFAULT_CHORD_TOGGLE_VISIBILITY,
+            DEFAULT_CHORD_CAPTURE_SCOREBOARD,
+            DEFAULT_CHORD_QUIT_OVERLAY,
+        );
+        assert_eq!(std_list.len(), 14);
+        for b in &std_list {
+            assert!(
+                b.parsed_chord().is_some(),
+                "standard binding {} has invalid chord '{}'",
+                b.id,
+                b.chord
+            );
+        }
+        assert!(
+            find_conflicts(&std_list).is_empty(),
+            "standard default hotkeys must have zero conflicts"
+        );
+        assert_eq!(missing_standard_bindings_count(&std_list), 0);
+
+        // Start from legacy 4 core bindings plus a custom user binding occupying Alt+E:
+        let mut legacy = default_core_bindings(
+            DEFAULT_CHORD_EDIT_MODE,
+            DEFAULT_CHORD_TOGGLE_VISIBILITY,
+            DEFAULT_CHORD_CAPTURE_SCOREBOARD,
+            DEFAULT_CHORD_QUIT_OVERLAY,
+        );
+        legacy.push(HotkeyBinding {
+            id: "custom_1".to_owned(),
+            enabled: true,
+            chord: "Alt+E".to_owned(),
+            extra_chords: Vec::new(),
+            trigger: HotkeyTrigger::OnPress,
+            scope: HotkeyScope::Global,
+            action: HotkeyAction::ToggleMinimap,
+            label: "My Minimap".to_owned(),
+        });
+        assert_eq!(missing_standard_bindings_count(&legacy), 10);
+        let added = merge_missing_standard_bindings(&mut legacy, 128);
+        assert_eq!(added, 10);
+        assert_eq!(missing_standard_bindings_count(&legacy), 0);
+        // Existing Alt+E user binding must stay intact; newly added OpenHudStudio is left unbound
+        // so merging standard bindings never introduces a surprise key conflict!
+        assert_eq!(find_conflicts(&legacy).len(), 0);
+        let studio = legacy
+            .iter()
+            .find(|b| b.id == STD_ID_OPEN_HUD_STUDIO)
+            .expect("studio binding added");
+        assert_eq!(studio.chord, "");
     }
 }

@@ -21,7 +21,7 @@ pub(crate) mod wt_widgets;
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use egui::{Stroke, ViewportId};
 use egui_wgpu::ScreenDescriptor;
@@ -507,6 +507,7 @@ impl OverlayRenderer {
         self.prev_edit_mode = snap.edit_mode;
         if !snap.edit_mode {
             self.edit_state.draft_ui_scale = None;
+            self.edit_state.clear_settings_baseline();
             self.tabs.layout_editor = false;
         }
         if (!snap.edit_mode || !snap.overlay_visible)
@@ -713,6 +714,7 @@ impl OverlayRenderer {
                     live.updater.check_on_startup = cfg.updater.check_on_startup;
                     live.updater.check_interval_minutes = cfg.updater.check_interval_minutes;
                     live.updater.auto_apply_in_hangar = cfg.updater.auto_apply_in_hangar;
+                    live.backup = cfg.backup.clone();
                 });
                 if non_url_changed {
                     self.pending_autosave_at = Some(Instant::now() + Duration::from_millis(350));
@@ -1370,7 +1372,7 @@ fn render_transparent_overlay_inner(
         simulator: studio_active.then_some(&studio.simulator),
     };
 
-    let hit_map = render_atomic_profile(
+    let mut hit_map = render_atomic_profile(
         ctx,
         render_profile,
         effective_snap,
@@ -1418,6 +1420,42 @@ fn render_transparent_overlay_inner(
             }
         }
     } else {
+        if let Some((msg, expires_ms)) = &snap.hotkey_osd {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            if *expires_ms > now_ms {
+                let rem_ms = expires_ms.saturating_sub(now_ms).max(50);
+                hit_map.next_ttl_repaint_ms = Some(
+                    hit_map
+                        .next_ttl_repaint_ms
+                        .map_or(rem_ms, |prev| prev.min(rem_ms)),
+                );
+                egui::Area::new(egui::Id::new("hotkey_osd_pill"))
+                    .anchor(egui::Align2::CENTER_TOP, [0.0, 48.0])
+                    .order(egui::Order::Tooltip)
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        let r = panel_frame(cfg_ref.overlay.opacity.max(0.88)).show(ui, |ui| {
+                            egui::Frame::new()
+                                .fill(egui::Color32::TRANSPARENT)
+                                .inner_margin(egui::Margin::symmetric(12, 5))
+                                .show(ui, |ui| {
+                                    ui.label(rt_accent(msg, 12.0, COLOR_GOLD));
+                                });
+                        });
+                        let rect = r.response.rect;
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_max(
+                                rect.min,
+                                egui::Pos2::new(rect.max.x, rect.min.y + 2.0),
+                            ),
+                            egui::CornerRadius::ZERO,
+                            COLOR_GOLD,
+                        );
+                    });
+            }
+        }
         if !snap.edit_mode
             && !snap.in_battle
             && let Some(ver) = &snap.available_update_version
@@ -1572,6 +1610,7 @@ fn ui_non_url_config_changed(a: &ClientConfig, b: &ClientConfig) -> bool {
         || a.updater.check_on_startup != b.updater.check_on_startup
         || a.updater.check_interval_minutes != b.updater.check_interval_minutes
         || a.updater.auto_apply_in_hangar != b.updater.auto_apply_in_hangar
+        || a.backup != b.backup
 }
 
 fn to_logical_rect(r: egui::Rect, ui_scale: f32) -> InteractiveRect {
@@ -3573,6 +3612,210 @@ mod tests {
                         &mut minimap,
                         &mut commander,
                         &mut res,
+                    );
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn force_update_in_battle_hidden_when_already_up_to_date() {
+        let mut snap = rich_battle_snapshot(true, true);
+        snap.in_battle = true;
+        snap.available_update_version = None;
+        snap.manual_update_required = false;
+        let mut cfg = ClientConfig::default();
+        let mut ws = HudWorkspace::default();
+        let mut edit_state = EditModeState::default();
+        let mut tabs = UiTabState {
+            settings_tab: SettingsTab::Updates,
+            workspace_tab: WorkspaceTab::Battle,
+            layout_editor: false,
+        };
+        for lang in [UiLanguage::En, UiLanguage::Ru] {
+            cfg.overlay.language = overlay_core::i18n::UiLanguageSetting::Fixed(lang);
+            let ctx = egui::Context::default();
+            theme::apply_hud_visuals(&ctx);
+            ctx.set_fonts(crate::wt_fonts::default_egui_font_definitions());
+            let mut actions = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = edit_mode::render_edit_mode(
+                        ctx,
+                        &snap,
+                        &mut cfg,
+                        &mut ws,
+                        lang,
+                        &mut tabs.settings_tab,
+                        &mut tabs.layout_editor,
+                        true,
+                        &mut edit_state,
+                        &mut actions,
+                    );
+                },
+            );
+            let rendered_texts: Vec<String> = out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            let forbidden = lang.text().settings.force_update_in_battle;
+            assert!(
+                !rendered_texts.iter().any(|t| t.contains(forbidden)),
+                "force update button '{forbidden}' must NOT render in battle when up to date (lang={lang:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn studio_workspace_undo_redo_and_settings_undo_redo_and_backup_ui_work() {
+        // 1. Settings modal undo/redo reverts config & workspace edits cleanly.
+        let mut cfg = ClientConfig::default();
+        let mut ws = HudWorkspace::default();
+        let mut edit_state = EditModeState::default();
+        edit_state.sync_settings_baseline(&cfg, &ws);
+        let orig_scale = cfg.overlay.ui_scale;
+        cfg.overlay.ui_scale = 1.35;
+        edit_state.commit_settings_history(&cfg, &ws);
+        assert_eq!(edit_state.settings_undo.len(), 1);
+        assert!(edit_state.undo_settings(&mut cfg, &mut ws));
+        assert!((cfg.overlay.ui_scale - orig_scale).abs() < f32::EPSILON);
+        assert!(edit_state.redo_settings(&mut cfg, &mut ws));
+        assert!((cfg.overlay.ui_scale - 1.35).abs() < f32::EPSILON);
+
+        // 2. HUD Studio workspace-wide undo/redo even recovers a deleted profile!
+        let mut studio = HudStudioState::default();
+        let mut ws_studio = HudWorkspace::default();
+        let initial_profiles = ws_studio.profiles.len();
+        ws_studio.create_blank_profile("Custom Preset");
+        assert_eq!(ws_studio.profiles.len(), initial_profiles + 1);
+        let snap = rich_battle_snapshot(true, true);
+        let hit_map = atomic_renderer::FrameHitMap::default();
+        let mut formula_cache = telemetry_ctx::FormulaCache::default();
+        let mut layout_editor = true;
+        let ctx = egui::Context::default();
+        theme::apply_hud_visuals(&ctx);
+        ctx.set_fonts(crate::wt_fonts::default_egui_font_definitions());
+        let mut actions = Vec::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = render_hud_studio(
+                    ctx,
+                    &snap,
+                    &mut ws_studio,
+                    UiLanguage::Ru,
+                    &hit_map,
+                    &mut formula_cache,
+                    0.0,
+                    &mut layout_editor,
+                    &mut studio,
+                    &mut actions,
+                );
+            },
+        );
+        // Simulate deleting the newly created profile on the next frame, then undoing with workspace undo.
+        ws_studio.profiles.pop();
+        ws_studio.sanitize();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = render_hud_studio(
+                    ctx,
+                    &snap,
+                    &mut ws_studio,
+                    UiLanguage::Ru,
+                    &hit_map,
+                    &mut formula_cache,
+                    1.0,
+                    &mut layout_editor,
+                    &mut studio,
+                    &mut actions,
+                );
+            },
+        );
+        assert_eq!(ws_studio.profiles.len(), initial_profiles);
+        assert!(studio.undo_workspace(&mut ws_studio));
+        assert_eq!(ws_studio.profiles.len(), initial_profiles + 1);
+        assert!(studio.redo_workspace(&mut ws_studio));
+        assert_eq!(ws_studio.profiles.len(), initial_profiles);
+
+        // 3. Backup & Share tab renders both Manual and Auto sections cleanly in EN and RU.
+        let mut backup_snap = rich_battle_snapshot(true, true);
+        backup_snap.available_backups = vec![
+            overlay_core::storage::BackupEntry {
+                kind: overlay_core::storage::BackupKind::Manual,
+                reason: overlay_core::storage::BackupReason::Manual,
+                label: Some("Tournament".to_owned()),
+                file_name: "manual-1735512345678-001.json".to_owned(),
+                path: std::path::PathBuf::from("backups/manual/manual-1735512345678-001.json"),
+                size_bytes: 24_576,
+                created_unix_ms: 1_735_512_345_678,
+                summary: overlay_core::storage::BackupContentsSummary::from_runtime(&cfg, &ws),
+                content_sha256: None,
+                legacy_root: false,
+            },
+            overlay_core::storage::BackupEntry {
+                kind: overlay_core::storage::BackupKind::Auto,
+                reason: overlay_core::storage::BackupReason::AutoEdit,
+                label: None,
+                file_name: "auto-1735512399999-002-edit.json".to_owned(),
+                path: std::path::PathBuf::from("backups/auto/auto-1735512399999-002-edit.json"),
+                size_bytes: 24_576,
+                created_unix_ms: 1_735_512_399_999,
+                summary: overlay_core::storage::BackupContentsSummary::from_runtime(&cfg, &ws),
+                content_sha256: None,
+                legacy_root: false,
+            },
+        ];
+        let mut tabs = UiTabState {
+            settings_tab: SettingsTab::BackupShare,
+            workspace_tab: WorkspaceTab::Battle,
+            layout_editor: false,
+        };
+        for lang in [UiLanguage::En, UiLanguage::Ru] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = edit_mode::render_edit_mode(
+                        ctx,
+                        &backup_snap,
+                        &mut cfg,
+                        &mut ws,
+                        lang,
+                        &mut tabs.settings_tab,
+                        &mut tabs.layout_editor,
+                        true,
+                        &mut edit_state,
+                        &mut actions,
                     );
                 },
             );

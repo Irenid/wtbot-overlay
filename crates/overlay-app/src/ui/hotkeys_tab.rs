@@ -16,10 +16,11 @@
 use std::collections::{HashMap, HashSet};
 
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
-use overlay_core::config::{ClientConfig, DisplayMode};
+use overlay_core::config::{ClientConfig, DisplayMode, MAX_HOTKEY_BINDINGS};
 use overlay_core::hotkeys::{
     HotkeyAction, HotkeyBinding, HotkeyCategory, HotkeyChord, HotkeyKey, HotkeyRecorder,
-    HotkeyScope, HotkeyTrigger, RecorderStep, find_conflicts, next_custom_binding_id,
+    HotkeyScope, HotkeyTrigger, RecorderStep, find_conflicts, merge_missing_standard_bindings,
+    missing_standard_bindings_count, next_custom_binding_id,
 };
 use overlay_core::hud_schema::{HudWorkspace, NodeContent};
 use overlay_core::i18n::UiLanguage;
@@ -227,6 +228,17 @@ fn format_default_action_name(
                         .map_or(p.name.as_str(), |(n, _)| n)
                 });
             format!("{base} · {pname}")
+        }
+        HotkeyAction::SwitchHudProfileSlot { slot } => {
+            let idx = usize::from((*slot).saturating_sub(1));
+            if let Some(p) = workspace.profiles.get(idx) {
+                let pname = lang
+                    .template_meta(&p.id)
+                    .map_or(p.name.as_str(), |(n, _)| n);
+                format!("{base} #{slot} · {pname}")
+            } else {
+                format!("{base} #{slot}")
+            }
         }
         HotkeyAction::ToggleAtomicNode { node_id } if !node_id.is_empty() => {
             let nname = workspace
@@ -646,12 +658,14 @@ pub(crate) fn render_hotkeys_tab(
 
     poll_live_recorder(ui.ctx(), snap, config, state, actions);
 
-    // ── Top Toolbar: Search + Add Binding + Reset Defaults ──
+    // ── Top Toolbar: Search + Add Binding + Add Missing Standards + Reset Defaults ──
     let full_w = ui.available_width().max(260.0);
+    let missing_std = missing_standard_bindings_count(&config.hotkeys.bindings);
     ui.horizontal(|ui| {
         ui.set_min_width(full_w);
         ui.spacing_mut().item_spacing.x = 6.0;
-        let search_w = (full_w - 208.0).clamp(110.0, 240.0);
+        let btn_reserve = if missing_std > 0 { 304.0 } else { 208.0 };
+        let search_w = (full_w - btn_reserve).clamp(96.0, 220.0);
         wt_text_input(ui, &mut state.search, ht.search_placeholder, search_w);
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -663,6 +677,18 @@ pub(crate) fn render_hotkeys_tab(
                 config.hotkeys.reset_to_defaults();
                 state.cancel_transient_modes();
                 actions.push(UiAction::SetHotkeyRecording(false));
+            }
+            if missing_std > 0
+                && wt_small_button(ui, ht.add_standard_btn, WtButtonTone::Standard)
+                    .on_hover_text(ht.add_standard_tip)
+                    .clicked()
+            {
+                config.hotkeys.custom_bindings_configured = true;
+                let _ = merge_missing_standard_bindings(
+                    &mut config.hotkeys.bindings,
+                    MAX_HOTKEY_BINDINGS,
+                );
+                config.hotkeys.sync_legacy_mirrors();
             }
             if wt_small_button(ui, ht.add_binding_btn, WtButtonTone::PrimaryBlue)
                 .on_hover_text(ht.add_binding_tip)
@@ -1349,6 +1375,30 @@ fn render_binding_drawer(
                             interactive_rects.push(r);
                         }
                         if ch {
+                            changed = true;
+                        }
+                    });
+                }
+                HotkeyAction::SwitchHudProfileSlot { slot } => {
+                    wt_flat_row(ui, ht.profile_slot_label, None, 220.0, |ui| {
+                        let mut val = f32::from(*slot);
+                        let target_name = workspace
+                            .profiles
+                            .get(usize::from((*slot).saturating_sub(1)))
+                            .map(|p| {
+                                lang.template_meta(&p.id)
+                                    .map_or(p.name.as_str(), |(n, _)| n)
+                            });
+                        let lbl = match target_name {
+                            Some(name) => format!("#{slot} ({name})"),
+                            None => format!("#{slot}"),
+                        };
+                        if wt_slider_f32(ui, &mut val, 1.0..=9.0, Some(1.0), &lbl, 220.0).changed()
+                        {
+                            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                            {
+                                *slot = val.round().clamp(1.0, 9.0) as u8;
+                            }
                             changed = true;
                         }
                     });

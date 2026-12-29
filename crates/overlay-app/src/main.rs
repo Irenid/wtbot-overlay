@@ -58,10 +58,11 @@ use overlay_core::protocol::{
 };
 use overlay_core::state::{AppSnapshot, ConnectionState, StateStore};
 use overlay_core::storage::{
-    ConfigPaths, ConfigWriteError, LocalConfig, MAX_CONFIG_FILE_BYTES, PortableSettings,
-    SecretCodec, SecretsConfig, atomic_write_private, create_settings_backup,
-    list_settings_backups, load_settings_backup, load_storage, read_bounded_file,
-    save_local_config, save_portable_settings, save_secrets_config,
+    BackupReason, ConfigPaths, ConfigWriteError, LocalConfig, MAX_CONFIG_FILE_BYTES,
+    PortableSettings, SecretCodec, SecretsConfig, atomic_write_private, clear_auto_backups,
+    create_auto_backup, create_manual_backup, create_settings_backup, delete_settings_backup,
+    list_settings_backups, load_settings_backup_by_kind, load_storage, prune_auto_backups,
+    read_bounded_file, save_local_config, save_portable_settings, save_secrets_config,
 };
 use overlay_net::auth::{login_via_discord_oauth, poll_discord_link_code, start_discord_link_code};
 use overlay_net::client::{OpenAuthRequest, OverlayApiClient};
@@ -1193,6 +1194,7 @@ fn spawn_apply_verified_update(
                         s.update_apply_in_progress = false;
                         s.available_update_version = None;
                         s.available_update_notes = None;
+                        s.update_required = false;
                         s.manual_update_required = false;
                         s.status_banner = Some(StatusBanner::UpToDate(CURRENT_VERSION.to_owned()));
                     });
@@ -1425,6 +1427,7 @@ async fn check_for_updates_once(
                         s.last_update_check_ms = Some(checked_ms);
                         s.available_update_version = None;
                         s.available_update_notes = None;
+                        s.update_required = false;
                         s.manual_update_required = false;
                         if manual_feedback {
                             s.status_banner =
@@ -1952,6 +1955,61 @@ async fn run_coordinator(
     let hud_save_notify = Arc::new(Notify::new());
     let hud_save_announce = Arc::new(AtomicBool::new(false));
     let save_local_flag = Arc::new(AtomicBool::new(false));
+    // Debounced auto-backup state: edits arm a 15s idle settle window (reset on each new edit)
+    // and flush immediately when closing Edit Mode / exiting so each editing burst yields one
+    // clean, content-deduplicated auto-backup inside `backups/auto/`.
+    let auto_backup_dirty = Arc::new(AtomicBool::new(false));
+    let auto_backup_armed = Arc::new(Notify::new());
+    {
+        let ab_cfg = config_store.clone();
+        let ab_config_path = config_path.clone();
+        let ab_store = store.clone();
+        let ab_repaint = on_repaint.clone();
+        let ab_dirty = auto_backup_dirty.clone();
+        let ab_armed = auto_backup_armed.clone();
+        let mut ab_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = ab_shutdown.changed() => return,
+                    () = ab_armed.notified() => {}
+                }
+                // Wait for 15 seconds of quiet after the latest overlay edit.
+                loop {
+                    tokio::select! {
+                        _ = ab_shutdown.changed() => return,
+                        () = ab_armed.notified() => {}
+                        () = tokio::time::sleep(Duration::from_secs(15)) => break,
+                    }
+                }
+                if !ab_dirty.swap(false, Ordering::AcqRel) {
+                    continue;
+                }
+                let safe_mode_now = ab_store.load().safe_mode;
+                let cfg_now = ab_cfg.load();
+                if safe_mode_now || !cfg_now.backup.auto_backup_enabled {
+                    continue;
+                }
+                let ws_now = ab_cfg.hud_workspace().load();
+                let portable = PortableSettings::from_runtime(&cfg_now, &ws_now);
+                let max_bytes = cfg_now.backup.auto_backup_max_bytes();
+                let paths = ConfigPaths::from_config_path(&ab_config_path);
+                let res = tokio::task::spawn_blocking(move || {
+                    let created =
+                        create_auto_backup(&paths, &portable, BackupReason::AutoEdit, max_bytes);
+                    match created {
+                        Ok(Some(_)) => Some(list_settings_backups(&paths)),
+                        _ => None,
+                    }
+                })
+                .await;
+                if let Ok(Some(list)) = res {
+                    ab_store.update(|s| s.available_backups = list);
+                    ab_repaint();
+                }
+            }
+        });
+    }
     {
         let hs_cfg = config_store.clone();
         let hs_config_path = config_path.clone();
@@ -1961,6 +2019,8 @@ async fn run_coordinator(
         let hs_notify = hud_save_notify.clone();
         let hs_announce = hud_save_announce.clone();
         let hs_local = save_local_flag.clone();
+        let hs_ab_dirty = auto_backup_dirty.clone();
+        let hs_ab_armed = auto_backup_armed.clone();
         let mut hs_shutdown = shutdown.clone();
         tokio::spawn(async move {
             loop {
@@ -1990,6 +2050,10 @@ async fn run_coordinator(
                         .await;
                         match res {
                             Ok(Ok(read_only_hit)) => {
+                                if !safe_mode_now && hs_cfg.load().backup.auto_backup_enabled {
+                                    hs_ab_dirty.store(true, Ordering::Release);
+                                    hs_ab_armed.notify_one();
+                                }
                                 if read_only_hit {
                                     hs_store.update(|s| {
                                         s.settings_read_only = true;
@@ -2842,6 +2906,12 @@ async fn run_coordinator(
                                 },
                             ) {
                                 Ok(read_only_hit) => {
+                                    if !safe_mode_now
+                                        && config_store.load().backup.auto_backup_enabled
+                                    {
+                                        auto_backup_dirty.store(true, Ordering::Release);
+                                        auto_backup_armed.notify_one();
+                                    }
                                     if needs_restart {
                                         reconnect_notify.notify_one();
                                     }
@@ -2937,6 +3007,31 @@ async fn run_coordinator(
                         let _ = open::that_detached(&url);
                     }
                     UiAction::ResetLayout => {
+                        let pre_cfg = config_store.load();
+                        let pre_ws = config_store.hud_workspace().load();
+                        if !store.load().safe_mode && pre_cfg.backup.auto_backup_enabled {
+                            let pre_portable = PortableSettings::from_runtime(&pre_cfg, &pre_ws);
+                            let max_bytes = pre_cfg.backup.auto_backup_max_bytes();
+                            let paths = ConfigPaths::from_config_path(&config_path);
+                            let t_store = store.clone();
+                            let t_repaint = on_repaint.clone();
+                            tokio::spawn(async move {
+                                let res = tokio::task::spawn_blocking(move || {
+                                    let _ = create_auto_backup(
+                                        &paths,
+                                        &pre_portable,
+                                        BackupReason::PreReset,
+                                        max_bytes,
+                                    );
+                                    list_settings_backups(&paths)
+                                })
+                                .await;
+                                if let Ok(list) = res {
+                                    t_store.update(|s| s.available_backups = list);
+                                    t_repaint();
+                                }
+                            });
+                        }
                         let hud_ws = config_store.hud_workspace();
                         hud_ws.update(|ws| {
                             let active = ws.active_profile().clone();
@@ -2988,6 +3083,35 @@ async fn run_coordinator(
                         });
                         save_local_flag.store(true, Ordering::Release);
                         hud_save_notify.notify_one();
+                        if auto_backup_dirty.swap(false, Ordering::AcqRel)
+                            && !store.load().safe_mode
+                        {
+                            let cfg_now = config_store.load();
+                            if cfg_now.backup.auto_backup_enabled {
+                                let ws_now = config_store.hud_workspace().load();
+                                let portable = PortableSettings::from_runtime(&cfg_now, &ws_now);
+                                let max_bytes = cfg_now.backup.auto_backup_max_bytes();
+                                let paths = ConfigPaths::from_config_path(&config_path);
+                                let t_store = store.clone();
+                                let t_repaint = on_repaint.clone();
+                                tokio::spawn(async move {
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        let _ = create_auto_backup(
+                                            &paths,
+                                            &portable,
+                                            BackupReason::AutoEdit,
+                                            max_bytes,
+                                        );
+                                        list_settings_backups(&paths)
+                                    })
+                                    .await;
+                                    if let Ok(list) = res {
+                                        t_store.update(|s| s.available_backups = list);
+                                        t_repaint();
+                                    }
+                                });
+                            }
+                        }
                         if pending_idle_close.swap(false, Ordering::AcqRel) {
                             let snap_now = store.load();
                             let local_url = config_store.load().war_thunder.local_api_url.clone();
@@ -3179,11 +3303,17 @@ async fn run_coordinator(
                     }
                     UiAction::SavePreImportBackup(portable) => {
                         let paths = ConfigPaths::from_config_path(&config_path);
+                        let max_bytes = config_store.load().backup.auto_backup_max_bytes();
                         let t_store = store.clone();
                         let t_repaint = on_repaint.clone();
                         tokio::spawn(async move {
                             let res = tokio::task::spawn_blocking(move || {
-                                let _ = create_settings_backup(&paths, &portable);
+                                let _ = create_auto_backup(
+                                    &paths,
+                                    &portable,
+                                    BackupReason::PreImport,
+                                    max_bytes,
+                                );
                                 list_settings_backups(&paths)
                             })
                             .await;
@@ -3193,7 +3323,7 @@ async fn run_coordinator(
                             }
                         });
                     }
-                    UiAction::CreateSettingsBackup => {
+                    UiAction::CreateManualBackup { label } => {
                         let paths = ConfigPaths::from_config_path(&config_path);
                         let cfg_now = config_store.load();
                         let ws_now = config_store.hud_workspace().load();
@@ -3202,7 +3332,8 @@ async fn run_coordinator(
                         let t_repaint = on_repaint.clone();
                         tokio::spawn(async move {
                             let res = tokio::task::spawn_blocking(move || {
-                                let entry = create_settings_backup(&paths, &portable)?;
+                                let lbl_opt = (!label.trim().is_empty()).then_some(label.as_str());
+                                let entry = create_manual_backup(&paths, &portable, lbl_opt)?;
                                 let list = list_settings_backups(&paths);
                                 Ok::<_, String>((entry, list))
                             })
@@ -3232,7 +3363,7 @@ async fn run_coordinator(
                             t_repaint();
                         });
                     }
-                    UiAction::RestoreSettingsBackup { file_name } => {
+                    UiAction::RestoreSettingsBackup { kind, file_name } => {
                         let paths = ConfigPaths::from_config_path(&config_path);
                         let cfg_store_bg = config_store.clone();
                         let codec_bg = secret_codec.clone();
@@ -3242,12 +3373,18 @@ async fn run_coordinator(
                         tokio::spawn(async move {
                             let safe_mode_now = t_store.load().safe_mode;
                             let res = tokio::task::spawn_blocking(move || {
-                                let restored = load_settings_backup(&paths, &file_name)?;
-                                // Save safety snapshot of current state before restoring.
+                                let restored =
+                                    load_settings_backup_by_kind(&paths, kind, &file_name)?;
+                                // Save safety auto-snapshot of current state before restoring.
                                 let cur_cfg = cfg_store_bg.load();
                                 let cur_ws = cfg_store_bg.hud_workspace().load();
                                 let pre = PortableSettings::from_runtime(&cur_cfg, &cur_ws);
-                                let _ = create_settings_backup(&paths, &pre);
+                                let _ = create_auto_backup(
+                                    &paths,
+                                    &pre,
+                                    BackupReason::PreRestore,
+                                    cur_cfg.backup.auto_backup_max_bytes(),
+                                );
 
                                 let mut next_ws = HudWorkspace::default();
                                 cfg_store_bg.update(|c| {
@@ -3290,6 +3427,89 @@ async fn run_coordinator(
                             t_repaint();
                         });
                     }
+                    UiAction::DeleteSettingsBackup { kind, file_name } => {
+                        let paths = ConfigPaths::from_config_path(&config_path);
+                        let t_store = store.clone();
+                        let t_repaint = on_repaint.clone();
+                        tokio::spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                delete_settings_backup(&paths, kind, &file_name)?;
+                                Ok::<_, String>(list_settings_backups(&paths))
+                            })
+                            .await;
+                            match res {
+                                Ok(Ok(list)) => {
+                                    t_store.update(|s| {
+                                        s.available_backups = list;
+                                    });
+                                }
+                                Ok(Err(err)) => {
+                                    t_store.update(|s| {
+                                        s.status_banner =
+                                            Some(StatusBanner::ConfigSaveFailed(err));
+                                    });
+                                }
+                                Err(err) => {
+                                    t_store.update(|s| {
+                                        s.status_banner = Some(StatusBanner::ConfigSaveFailed(
+                                            err.to_string(),
+                                        ));
+                                    });
+                                }
+                            }
+                            t_repaint();
+                        });
+                    }
+                    UiAction::ClearAutoBackups => {
+                        let paths = ConfigPaths::from_config_path(&config_path);
+                        let t_store = store.clone();
+                        let t_repaint = on_repaint.clone();
+                        tokio::spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                let _ = clear_auto_backups(&paths)?;
+                                Ok::<_, String>(list_settings_backups(&paths))
+                            })
+                            .await;
+                            match res {
+                                Ok(Ok(list)) => {
+                                    t_store.update(|s| {
+                                        s.available_backups = list;
+                                    });
+                                }
+                                Ok(Err(err)) => {
+                                    t_store.update(|s| {
+                                        s.status_banner =
+                                            Some(StatusBanner::ConfigSaveFailed(err));
+                                    });
+                                }
+                                Err(err) => {
+                                    t_store.update(|s| {
+                                        s.status_banner = Some(StatusBanner::ConfigSaveFailed(
+                                            err.to_string(),
+                                        ));
+                                    });
+                                }
+                            }
+                            t_repaint();
+                        });
+                    }
+                    UiAction::PruneAutoBackups => {
+                        let paths = ConfigPaths::from_config_path(&config_path);
+                        let max_bytes = config_store.load().backup.auto_backup_max_bytes();
+                        let t_store = store.clone();
+                        let t_repaint = on_repaint.clone();
+                        tokio::spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                let _ = prune_auto_backups(&paths, max_bytes, false);
+                                list_settings_backups(&paths)
+                            })
+                            .await;
+                            if let Ok(list) = res {
+                                t_store.update(|s| s.available_backups = list);
+                                t_repaint();
+                            }
+                        });
+                    }
                     UiAction::ClearPendingImportPayload => {
                         store.update(|s| s.pending_import_payload = None);
                     }
@@ -3302,6 +3522,20 @@ async fn run_coordinator(
                             safe_mode_now,
                             PersistScope::ALL,
                         );
+                        if auto_backup_dirty.swap(false, Ordering::AcqRel) && !safe_mode_now {
+                            let cfg_now = config_store.load();
+                            if cfg_now.backup.auto_backup_enabled {
+                                let ws_now = config_store.hud_workspace().load();
+                                let portable = PortableSettings::from_runtime(&cfg_now, &ws_now);
+                                let paths = ConfigPaths::from_config_path(&config_path);
+                                let _ = create_auto_backup(
+                                    &paths,
+                                    &portable,
+                                    BackupReason::AutoEdit,
+                                    cfg_now.backup.auto_backup_max_bytes(),
+                                );
+                            }
+                        }
                         exit_flag.store(true, Ordering::Release);
                         on_repaint();
                     }

@@ -5,16 +5,39 @@
 //! [`dispatch_hotkey_events`] so every action behaves identically on every platform.
 
 use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use overlay_core::config::ConfigStore;
 use overlay_core::hotkeys::{HotkeyAction, HotkeyContext, HotkeyDispatch, RecorderStep};
 use overlay_core::hud_schema::{NodeContent, WidgetKind};
+use overlay_core::i18n::UiLanguage;
 use overlay_core::permissions::Capability;
 use overlay_core::protocol::ScoutState;
 use overlay_core::state::{AppSnapshot, StateStore};
 use tokio::sync::mpsc;
 
 use crate::ui::edit_mode::UiAction;
+
+const HOTKEY_OSD_TTL_MS: u64 = 1_800;
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn active_lang(config_store: &ConfigStore, store: &StateStore) -> UiLanguage {
+    config_store
+        .load()
+        .effective_language(store.load().system_language)
+}
+
+fn show_hotkey_osd(store: &StateStore, message: String) {
+    let expires = now_unix_ms().saturating_add(HOTKEY_OSD_TTL_MS);
+    store.update(|s| {
+        s.hotkey_osd = Some((message, expires));
+    });
+}
 
 /// Remembers prior state for active `WhileHeld` bindings so releasing the chord restores
 /// the exact previous overlay/profile/widget state cleanly.
@@ -202,33 +225,115 @@ fn execute_one_shot(
         }
         HotkeyAction::SwitchHudProfile { profile_id } => {
             if !profile_id.is_empty() {
-                let mut switched = false;
+                let snap = store.load();
+                let veh = live_vehicle_preset(&snap);
+                let lang = active_lang(config_store, store);
+                let mut switched: Option<(String, usize, usize)> = None;
                 config_store.hud_workspace().update(|ws| {
-                    if ws.profiles.iter().any(|p| p.id == *profile_id) {
+                    if let Some(pos) = ws.profiles.iter().position(|p| p.id == *profile_id) {
+                        if ws.bindings.enabled
+                            && ws.resolve_profile_id(snap.in_battle, veh) != *profile_id
+                        {
+                            ws.bindings.enabled = false;
+                        }
                         ws.active_profile_id.clone_from(profile_id);
-                        switched = true;
+                        let p = &ws.profiles[pos];
+                        let name = lang
+                            .template_meta(&p.id)
+                            .map_or_else(|| p.name.clone(), |(n, _)| n.to_owned());
+                        switched = Some((name, pos + 1, ws.profiles.len()));
                     }
                 });
-                if switched {
+                if let Some((name, idx, total)) = switched {
+                    show_hotkey_osd(
+                        store,
+                        format!(
+                            "{}: {name} ({idx}/{total})",
+                            lang.text().hotkeys.osd_preset_prefix
+                        ),
+                    );
                     let _ = action_tx.try_send(UiAction::SaveHudWorkspaceQuiet);
                     on_repaint();
                 }
             }
         }
+        HotkeyAction::SwitchHudProfileSlot { slot } => {
+            let zero_idx = usize::from((*slot).saturating_sub(1));
+            let snap = store.load();
+            let veh = live_vehicle_preset(&snap);
+            let lang = active_lang(config_store, store);
+            let mut switched: Option<(String, usize, usize)> = None;
+            config_store.hud_workspace().update(|ws| {
+                if let Some(target) = ws.profiles.get(zero_idx) {
+                    let target_id = target.id.clone();
+                    let name = lang
+                        .template_meta(&target.id)
+                        .map_or_else(|| target.name.clone(), |(n, _)| n.to_owned());
+                    if ws.bindings.enabled
+                        && ws.resolve_profile_id(snap.in_battle, veh) != target_id
+                    {
+                        ws.bindings.enabled = false;
+                    }
+                    ws.active_profile_id = target_id;
+                    switched = Some((name, zero_idx + 1, ws.profiles.len()));
+                }
+            });
+            if let Some((name, idx, total)) = switched {
+                show_hotkey_osd(
+                    store,
+                    format!(
+                        "{}: {name} ({idx}/{total})",
+                        lang.text().hotkeys.osd_preset_prefix
+                    ),
+                );
+                let _ = action_tx.try_send(UiAction::SaveHudWorkspaceQuiet);
+                on_repaint();
+            }
+        }
         HotkeyAction::CycleHudProfileNext => {
-            cycle_hud_profile(config_store, 1);
+            let lang = active_lang(config_store, store);
+            if let Some((name, idx, total)) = cycle_hud_profile(config_store, store, 1, lang) {
+                show_hotkey_osd(
+                    store,
+                    format!(
+                        "{}: {name} ({idx}/{total})",
+                        lang.text().hotkeys.osd_preset_prefix
+                    ),
+                );
+            }
             let _ = action_tx.try_send(UiAction::SaveHudWorkspaceQuiet);
             on_repaint();
         }
         HotkeyAction::CycleHudProfilePrev => {
-            cycle_hud_profile(config_store, -1);
+            let lang = active_lang(config_store, store);
+            if let Some((name, idx, total)) = cycle_hud_profile(config_store, store, -1, lang) {
+                show_hotkey_osd(
+                    store,
+                    format!(
+                        "{}: {name} ({idx}/{total})",
+                        lang.text().hotkeys.osd_preset_prefix
+                    ),
+                );
+            }
             let _ = action_tx.try_send(UiAction::SaveHudWorkspaceQuiet);
             on_repaint();
         }
         HotkeyAction::ToggleAutoSwitchProfiles => {
+            let mut now_enabled = false;
             config_store.hud_workspace().update(|ws| {
                 ws.bindings.enabled = !ws.bindings.enabled;
+                now_enabled = ws.bindings.enabled;
             });
+            let ht = &active_lang(config_store, store).text().hotkeys;
+            show_hotkey_osd(
+                store,
+                if now_enabled {
+                    ht.osd_auto_switch_on
+                } else {
+                    ht.osd_auto_switch_off
+                }
+                .to_owned(),
+            );
             let _ = action_tx.try_send(UiAction::SaveHudWorkspaceQuiet);
             on_repaint();
         }
@@ -236,13 +341,19 @@ fn execute_one_shot(
             let delta = f32::from(*delta_pct) / 100.0;
             let snap = store.load();
             let veh = live_vehicle_preset(&snap);
+            let mut new_opacity = 1.0_f32;
             config_store.hud_workspace().update(|ws| {
                 let prof = ws.resolve_profile_mut(snap.in_battle, veh);
                 prof.master_opacity = (prof.master_opacity + delta).clamp(0.10, 1.0);
+                new_opacity = prof.master_opacity;
             });
             config_store.update(|c| {
                 c.overlay.opacity = (c.overlay.opacity + delta).clamp(0.0, 0.95);
             });
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let pct = (new_opacity * 100.0).round() as u32;
+            let ht = &active_lang(config_store, store).text().hotkeys;
+            show_hotkey_osd(store, format!("{}: {pct}%", ht.osd_opacity_prefix));
             let _ = action_tx.try_send(UiAction::SaveHudWorkspaceQuiet);
             let _ = action_tx.try_send(UiAction::SaveConfigQuiet);
             on_repaint();
@@ -347,7 +458,21 @@ fn execute_one_shot(
             );
         }
         HotkeyAction::ToggleAudioMute => {
-            store.update(|s| s.audio_muted = !s.audio_muted);
+            let mut muted_now = false;
+            store.update(|s| {
+                s.audio_muted = !s.audio_muted;
+                muted_now = s.audio_muted;
+            });
+            let ht = &active_lang(config_store, store).text().hotkeys;
+            show_hotkey_osd(
+                store,
+                if muted_now {
+                    ht.osd_audio_muted
+                } else {
+                    ht.osd_audio_unmuted
+                }
+                .to_owned(),
+            );
             on_repaint();
         }
         HotkeyAction::ToggleAudioEnabled => {
@@ -471,6 +596,27 @@ fn execute_hold_start(
                 }
             }
         }
+        HotkeyAction::SwitchHudProfileSlot { slot } => {
+            let zero_idx = usize::from((*slot).saturating_sub(1));
+            let prev_id = config_store
+                .hud_workspace()
+                .load()
+                .active_profile_id
+                .clone();
+            let mut switched = false;
+            config_store.hud_workspace().update(|ws| {
+                if let Some(target) = ws.profiles.get(zero_idx) {
+                    ws.active_profile_id = target.id.clone();
+                    switched = true;
+                }
+            });
+            if switched {
+                hold_memory
+                    .profile_id
+                    .insert(binding_id.to_owned(), prev_id);
+                on_repaint();
+            }
+        }
         HotkeyAction::ToggleAtomicNode { node_id } => {
             if !node_id.is_empty() {
                 let snap = store.load();
@@ -565,7 +711,7 @@ fn execute_hold_end(
                 on_repaint();
             }
         }
-        HotkeyAction::SwitchHudProfile { .. } => {
+        HotkeyAction::SwitchHudProfile { .. } | HotkeyAction::SwitchHudProfileSlot { .. } => {
             if let Some(prev_id) = hold_memory.profile_id.remove(binding_id) {
                 config_store.hud_workspace().update(|ws| {
                     if ws.profiles.iter().any(|p| p.id == prev_id) {
@@ -646,26 +792,46 @@ fn execute_hold_end(
     }
 }
 
-fn cycle_hud_profile(config_store: &ConfigStore, delta: isize) {
+fn cycle_hud_profile(
+    config_store: &ConfigStore,
+    store: &StateStore,
+    delta: isize,
+    lang: UiLanguage,
+) -> Option<(String, usize, usize)> {
+    let snap = store.load();
+    let veh = live_vehicle_preset(&snap);
+    let mut switched = None;
     config_store.hud_workspace().update(|ws| {
-        if ws.profiles.len() < 2 {
+        if ws.profiles.is_empty() {
             return;
         }
+        let resolved_id = ws.resolve_profile_id(snap.in_battle, veh);
         let cur = ws
             .profiles
             .iter()
-            .position(|p| p.id == ws.active_profile_id)
+            .position(|p| p.id == resolved_id)
             .unwrap_or(0);
         let len = ws.profiles.len();
-        let next = if delta >= 0 {
+        let next = if len < 2 {
+            cur
+        } else if delta >= 0 {
             (cur + 1) % len
         } else {
             (cur + len - 1) % len
         };
         if let Some(target) = ws.profiles.get(next) {
-            ws.active_profile_id.clone_from(&target.id);
+            let target_id = target.id.clone();
+            let name = lang
+                .template_meta(&target.id)
+                .map_or_else(|| target.name.clone(), |(n, _)| n.to_owned());
+            if ws.bindings.enabled && ws.resolve_profile_id(snap.in_battle, veh) != target_id {
+                ws.bindings.enabled = false;
+            }
+            ws.active_profile_id = target_id;
+            switched = Some((name, next + 1, len));
         }
     });
+    switched
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -967,5 +1133,61 @@ mod tests {
             }
             other => panic!("unexpected action: {other:?}"),
         }
+    }
+
+    #[test]
+    fn switch_hud_profile_slot_and_cycle_override_auto_switch_and_emit_osd() {
+        let mut ws = overlay_core::hud_schema::HudWorkspace::default();
+        ws.profiles.truncate(1);
+        ws.create_blank_profile("Air Preset");
+        ws.create_blank_profile("Ground Preset");
+        let air_id = ws.profiles[1].id.clone();
+        let ground_id = ws.profiles[2].id.clone();
+        ws.bindings.enabled = true;
+        ws.bindings.hangar_profile_id = Some(air_id.clone());
+
+        let cfg_store = ConfigStore::new_with_hud_workspace(ClientConfig::default(), ws);
+        let state_store = StateStore::new(AppSnapshot::default());
+        let (tx, _rx) = mpsc::channel(16);
+        let noop = || {};
+        let mut hold_mem = HoldRevertMap::default();
+
+        // Direct slot #3 activates Ground Preset, pauses conflicting auto-switch, and shows OSD.
+        dispatch_hotkey_events(
+            vec![HotkeyDispatch::Trigger {
+                binding_id: "std_profile_slot_3".to_owned(),
+                action: HotkeyAction::SwitchHudProfileSlot { slot: 3 },
+            }],
+            &cfg_store,
+            &state_store,
+            &tx,
+            &noop,
+            &mut hold_mem,
+        );
+        let ws_after = cfg_store.hud_workspace().load();
+        assert_eq!(ws_after.active_profile_id, ground_id);
+        assert!(!ws_after.bindings.enabled);
+        let (osd_txt, exp) = state_store
+            .load()
+            .hotkey_osd
+            .clone()
+            .expect("OSD emitted on preset slot switch");
+        assert!(osd_txt.contains("Ground Preset"));
+        assert!(osd_txt.contains("(3/3)"));
+        assert!(exp > 0);
+
+        // Cycle previous wraps cleanly back to Air Preset (#2).
+        dispatch_hotkey_events(
+            vec![HotkeyDispatch::Trigger {
+                binding_id: "std_cycle_profile_prev".to_owned(),
+                action: HotkeyAction::CycleHudProfilePrev,
+            }],
+            &cfg_store,
+            &state_store,
+            &tx,
+            &noop,
+            &mut hold_mem,
+        );
+        assert_eq!(cfg_store.hud_workspace().load().active_profile_id, air_id);
     }
 }

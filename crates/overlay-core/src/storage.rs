@@ -34,10 +34,10 @@ use sha2::{Digest as _, Sha256};
 use zeroize::Zeroize;
 
 use crate::config::{
-    AudioSection, ClientConfig, DEFAULT_LOCAL_API_URL, DEFAULT_SERVER_URL,
-    DEFAULT_UPDATE_GITHUB_REPO, DisplayMode, GameLocale, HudLayoutPreset, HudSection,
-    MAX_HOTKEY_BINDINGS, OverlayBackend, SquadronSection, StartupSection, normalize_local_api_url,
-    normalize_server_url,
+    AudioSection, BackupSection, ClientConfig, DEFAULT_AUTO_BACKUP_MAX_MB, DEFAULT_LOCAL_API_URL,
+    DEFAULT_SERVER_URL, DEFAULT_UPDATE_GITHUB_REPO, DisplayMode, GameLocale, HudLayoutPreset,
+    HudSection, MAX_HOTKEY_BINDINGS, OverlayBackend, SquadronSection, StartupSection,
+    normalize_local_api_url, normalize_server_url,
 };
 use crate::hotkeys::HotkeyBinding;
 use crate::hud_schema::HudWorkspace;
@@ -55,7 +55,10 @@ pub const STORAGE_SCHEMA_URL: &str = "https://raw.githubusercontent.com/Irenid/w
 /// Hard upper bound on any configuration or import file read from disk (4 MiB).
 pub const MAX_CONFIG_FILE_BYTES: usize = 4 * 1024 * 1024;
 
-/// Maximum automatic pre-import rollback snapshots retained in `backups/`.
+/// Default automatic backup size budget in bytes (used by legacy `create_settings_backup`).
+pub const DEFAULT_AUTO_BACKUP_MAX_BYTES: u64 = (DEFAULT_AUTO_BACKUP_MAX_MB as u64) * 1024 * 1024;
+
+/// Legacy count constant kept for backwards compatibility; size-budget pruning governs `backups/auto/`.
 pub const MAX_BACKUPS: usize = 5;
 
 const SECRETS_WARNING_BANNER: &str = "PRIVATE CREDENTIALS - NEVER SHARE OR COMMIT THIS FILE";
@@ -471,6 +474,8 @@ pub struct ConfigPaths {
     pub local_json: PathBuf,
     pub secrets_json: PathBuf,
     pub backups_dir: PathBuf,
+    pub manual_backups_dir: PathBuf,
+    pub auto_backups_dir: PathBuf,
     pub legacy_config_toml: PathBuf,
     pub legacy_hud_json: PathBuf,
 }
@@ -503,10 +508,13 @@ impl ConfigPaths {
                 .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
             (d.clone(), d.join("settings.json"), path.to_path_buf())
         };
+        let backups_dir = dir.join("backups");
         Self {
             local_json: dir.join("local.json"),
             secrets_json: dir.join("secrets.json"),
-            backups_dir: dir.join("backups"),
+            manual_backups_dir: backups_dir.join("manual"),
+            auto_backups_dir: backups_dir.join("auto"),
+            backups_dir,
             legacy_hud_json: dir.join("hud_layout.json"),
             dir,
             settings_json,
@@ -624,7 +632,7 @@ pub struct PortableHotkeysSettings {
 impl Default for PortableHotkeysSettings {
     fn default() -> Self {
         Self {
-            bindings: crate::hotkeys::default_core_bindings(
+            bindings: crate::hotkeys::default_standard_bindings(
                 crate::hotkeys::DEFAULT_CHORD_EDIT_MODE,
                 crate::hotkeys::DEFAULT_CHORD_TOGGLE_VISIBILITY,
                 crate::hotkeys::DEFAULT_CHORD_CAPTURE_SCOREBOARD,
@@ -937,6 +945,8 @@ pub struct LocalConfig {
     pub wayland_evdev_tab: bool,
     pub startup: StartupSection,
     pub updater_github_repo: String,
+    #[serde(default)]
+    pub backup: BackupSection,
 }
 
 impl Default for LocalConfig {
@@ -952,6 +962,7 @@ impl Default for LocalConfig {
             wayland_evdev_tab: true,
             startup: StartupSection::default(),
             updater_github_repo: DEFAULT_UPDATE_GITHUB_REPO.to_owned(),
+            backup: BackupSection::default(),
         }
     }
 }
@@ -969,6 +980,7 @@ impl LocalConfig {
             wayland_evdev_tab: cfg.capture.wayland_evdev_tab,
             startup: cfg.startup.clone(),
             updater_github_repo: cfg.updater.github_repo.clone(),
+            backup: cfg.backup.clone(),
         };
         out.sanitize();
         out
@@ -992,6 +1004,7 @@ impl LocalConfig {
         if self.updater_github_repo.is_empty() {
             DEFAULT_UPDATE_GITHUB_REPO.clone_into(&mut self.updater_github_repo);
         }
+        self.backup.clamp();
     }
 
     pub fn apply_to_runtime(&self, cfg: &mut ClientConfig) {
@@ -1007,6 +1020,7 @@ impl LocalConfig {
         cfg.updater
             .github_repo
             .clone_from(&self.updater_github_repo);
+        cfg.backup = self.backup.clone();
         cfg.clamp();
     }
 
@@ -1474,21 +1488,156 @@ pub fn load_storage(paths: &ConfigPaths, codec: &dyn SecretCodec) -> Result<Load
     })
 }
 
-/// Metadata descriptor for one rolling rollback snapshot inside `backups/`.
+/// Ownership tier of a stored rollback backup snapshot.
+///
+/// - [`BackupKind::Manual`] lives in `backups/manual/` and is **never** auto-deleted.
+/// - [`BackupKind::Auto`] lives in `backups/auto/` (plus legacy root `backups/settings-*.json`)
+///   and is automatically pruned oldest-first to stay within the user-configured size limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupKind {
+    Manual,
+    Auto,
+}
+
+/// Event that triggered creation of a backup snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupReason {
+    Manual,
+    AutoEdit,
+    PreImport,
+    PreRestore,
+    PreReset,
+    Legacy,
+}
+
+impl BackupReason {
+    const fn filename_tag(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::AutoEdit => "edit",
+            Self::PreImport => "import",
+            Self::PreRestore => "restore",
+            Self::PreReset => "reset",
+            Self::Legacy => "legacy",
+        }
+    }
+
+    fn from_filename(name: &str) -> Self {
+        let stem = name.strip_suffix(".json").unwrap_or(name);
+        if stem.starts_with("manual-") {
+            return Self::Manual;
+        }
+        if stem.starts_with("settings-") {
+            return Self::Legacy;
+        }
+        if let Some(tag) = stem.rsplit('-').next() {
+            return match tag {
+                "import" => Self::PreImport,
+                "restore" => Self::PreRestore,
+                "reset" => Self::PreReset,
+                _ => Self::AutoEdit,
+            };
+        }
+        Self::AutoEdit
+    }
+}
+
+/// Compact item-count summary describing what is stored inside a backup snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackupContentsSummary {
+    pub profile_count: usize,
+    pub node_count: usize,
+    pub hotkey_count: usize,
+    pub template_count: usize,
+    pub style_count: usize,
+}
+
+impl BackupContentsSummary {
+    pub fn from_portable(portable: &PortableSettings) -> Self {
+        Self {
+            profile_count: portable.hud.profiles.len(),
+            node_count: portable.hud.profiles.iter().map(|p| p.nodes.len()).sum(),
+            hotkey_count: portable.hotkeys.bindings.len(),
+            template_count: portable.hud.user_templates.len(),
+            style_count: portable.hud.saved_styles.len(),
+        }
+    }
+
+    pub fn from_runtime(cfg: &ClientConfig, workspace: &HudWorkspace) -> Self {
+        Self {
+            profile_count: workspace.profiles.len(),
+            node_count: workspace.profiles.iter().map(|p| p.nodes.len()).sum(),
+            hotkey_count: cfg.hotkeys.bindings.len(),
+            template_count: workspace.user_templates.len(),
+            style_count: workspace.saved_styles.len(),
+        }
+    }
+}
+
+/// Metadata descriptor for one rollback snapshot inside `backups/manual/` or `backups/auto/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupEntry {
+    pub kind: BackupKind,
+    pub reason: BackupReason,
+    pub label: Option<String>,
     pub file_name: String,
     pub path: PathBuf,
     pub size_bytes: u64,
     pub created_unix_ms: u64,
+    pub summary: BackupContentsSummary,
+    pub content_sha256: Option<String>,
+    pub legacy_root: bool,
 }
 
-fn is_valid_backup_filename(name: &str) -> bool {
-    name.starts_with("settings-")
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct BackupFileMeta {
+    kind: BackupKind,
+    reason: BackupReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    created_unix_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_sha256: Option<String>,
+    summary: BackupContentsSummary,
+}
+
+impl Default for BackupFileMeta {
+    fn default() -> Self {
+        Self {
+            kind: BackupKind::Auto,
+            reason: BackupReason::Legacy,
+            label: None,
+            created_unix_ms: 0,
+            content_sha256: None,
+            summary: BackupContentsSummary::default(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct BackupWriteEnvelope<'a> {
+    #[serde(rename = "_backup_meta")]
+    backup_meta: &'a BackupFileMeta,
+    #[serde(flatten)]
+    settings: &'a PortableSettings,
+}
+
+#[derive(Deserialize)]
+struct BackupMetaHeaderOnly {
+    #[serde(rename = "_backup_meta", default)]
+    backup_meta: Option<BackupFileMeta>,
+}
+
+fn is_safe_backup_filename_chars(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 96
         && Path::new(name)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-        && name.len() <= 64
         && !name.contains('/')
         && !name.contains('\\')
         && !name.contains("..")
@@ -1497,62 +1646,278 @@ fn is_valid_backup_filename(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
 }
 
-/// Creates a secret-free rollback snapshot of `portable` inside `paths.backups_dir` and prunes
-/// older snapshots beyond [`MAX_BACKUPS`].
-pub fn create_settings_backup(
-    paths: &ConfigPaths,
-    portable: &PortableSettings,
-) -> Result<BackupEntry, String> {
-    ensure_private_dir(&paths.backups_dir)?;
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed) % 1_000;
-    let file_name = format!("settings-{now_ms:013}-{seq:03}.json");
-    let target = paths.backups_dir.join(&file_name);
+fn is_valid_manual_backup_filename(name: &str) -> bool {
+    name.starts_with("manual-") && is_safe_backup_filename_chars(name)
+}
 
+fn is_valid_auto_backup_filename(name: &str) -> bool {
+    (name.starts_with("auto-") || name.starts_with("settings-"))
+        && is_safe_backup_filename_chars(name)
+}
+
+fn is_valid_backup_filename_for_kind(kind: BackupKind, name: &str) -> bool {
+    match kind {
+        BackupKind::Manual => is_valid_manual_backup_filename(name),
+        BackupKind::Auto => is_valid_auto_backup_filename(name),
+    }
+}
+
+/// Computes a deterministic SHA-256 hex digest of sanitized `PortableSettings` for auto-backup
+/// content deduplication (strictly excluding transient backup metadata).
+pub fn portable_settings_sha256(portable: &PortableSettings) -> String {
     let mut clean = portable.clone();
     clean.sanitize();
-    let encoded = serde_json::to_string_pretty(&clean)
+    let compact = serde_json::to_vec(&clean).unwrap_or_default();
+    let digest = Sha256::digest(&compact);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn write_backup_file(
+    dir: &Path,
+    file_name: String,
+    kind: BackupKind,
+    reason: BackupReason,
+    label: Option<String>,
+    portable: &PortableSettings,
+    now_ms: u64,
+    content_sha256: String,
+) -> Result<BackupEntry, String> {
+    ensure_private_dir(dir)?;
+    let target = dir.join(&file_name);
+    let mut clean = portable.clone();
+    clean.sanitize();
+    let summary = BackupContentsSummary::from_portable(&clean);
+    let meta = BackupFileMeta {
+        kind,
+        reason,
+        label: label.clone(),
+        created_unix_ms: now_ms,
+        content_sha256: Some(content_sha256.clone()),
+        summary,
+    };
+    let envelope = BackupWriteEnvelope {
+        backup_meta: &meta,
+        settings: &clean,
+    };
+    let encoded = serde_json::to_string_pretty(&envelope)
         .map_err(|err| format!("failed to serialize backup snapshot: {err}"))?;
     let mut bytes = encoded.into_bytes();
     bytes.push(b'\n');
     let size_bytes = bytes.len() as u64;
 
     atomic_write_private(&target, &bytes).map_err(|err| err.to_string())?;
-    prune_old_backups(&paths.backups_dir);
-
     Ok(BackupEntry {
+        kind,
+        reason,
+        label,
         file_name,
         path: target,
         size_bytes,
         created_unix_ms: now_ms,
+        summary,
+        content_sha256: Some(content_sha256),
+        legacy_root: false,
     })
 }
 
-fn prune_old_backups(backups_dir: &Path) {
-    let Ok(mut entries) = list_settings_backups_in_dir(backups_dir) else {
-        return;
-    };
-    if entries.len() <= MAX_BACKUPS {
-        return;
-    }
-    // `entries` is newest-first; remove older tail beyond MAX_BACKUPS.
-    for old in entries.drain(MAX_BACKUPS..) {
-        let _ = fs::remove_file(old.path);
-    }
+/// Creates a user-owned manual backup snapshot inside `backups/manual/`.
+///
+/// Manual backups are stored separately from automatic backups and are **never** deleted by
+/// size-based auto-pruning.
+pub fn create_manual_backup(
+    paths: &ConfigPaths,
+    portable: &PortableSettings,
+    label: Option<&str>,
+) -> Result<BackupEntry, String> {
+    let now_ms = now_unix_ms();
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed) % 1_000;
+    let clean_label = label
+        .map(|raw| sanitize_single_line(raw, 48))
+        .filter(|s| !s.is_empty());
+    let file_name = format!("manual-{now_ms:013}-{seq:03}.json");
+    let sha = portable_settings_sha256(portable);
+    write_backup_file(
+        &paths.manual_backups_dir,
+        file_name,
+        BackupKind::Manual,
+        BackupReason::Manual,
+        clean_label,
+        portable,
+        now_ms,
+        sha,
+    )
 }
 
-fn list_settings_backups_in_dir(backups_dir: &Path) -> Result<Vec<BackupEntry>, String> {
-    if !backups_dir.exists() {
+/// Creates a deduplicated automatic backup snapshot inside `backups/auto/` and prunes oldest
+/// auto-backups to stay within `max_bytes`.
+///
+/// Returns `Ok(None)` without writing a file when the newest existing auto-backup already has
+/// identical portable settings content. Never touches `backups/manual/`.
+pub fn create_auto_backup(
+    paths: &ConfigPaths,
+    portable: &PortableSettings,
+    reason: BackupReason,
+    max_bytes: u64,
+) -> Result<Option<BackupEntry>, String> {
+    let sha = portable_settings_sha256(portable);
+    let existing = list_auto_backups(paths);
+    if existing
+        .first()
+        .and_then(|e| e.content_sha256.as_deref())
+        .is_some_and(|prev| prev == sha)
+    {
+        return Ok(None);
+    }
+
+    let now_ms = now_unix_ms();
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed) % 1_000;
+    let tag = reason.filename_tag();
+    let file_name = format!("auto-{now_ms:013}-{seq:03}-{tag}.json");
+    let entry = write_backup_file(
+        &paths.auto_backups_dir,
+        file_name,
+        BackupKind::Auto,
+        reason,
+        None,
+        portable,
+        now_ms,
+        sha,
+    )?;
+    let _ = prune_auto_backups(paths, max_bytes, true);
+    Ok(Some(entry))
+}
+
+/// Legacy compatibility helper: creates an automatic pre-import backup inside `backups/auto/`
+/// using [`DEFAULT_AUTO_BACKUP_MAX_BYTES`] budget (always writing a fresh snapshot if changed, or
+/// returning the latest matching snapshot if unchanged).
+pub fn create_settings_backup(
+    paths: &ConfigPaths,
+    portable: &PortableSettings,
+) -> Result<BackupEntry, String> {
+    if let Some(entry) = create_auto_backup(
+        paths,
+        portable,
+        BackupReason::PreImport,
+        DEFAULT_AUTO_BACKUP_MAX_BYTES,
+    )? {
+        return Ok(entry);
+    }
+    list_auto_backups(paths)
+        .into_iter()
+        .next()
+        .ok_or_else(|| "failed to locate latest auto-backup".to_owned())
+}
+
+/// Prunes oldest automatic backups (in `backups/auto/` and legacy root `backups/settings-*.json`)
+/// until total size fits within `max_bytes`.
+///
+/// Strictly **never** deletes user-created manual backups inside `backups/manual/`.
+pub fn prune_auto_backups(
+    paths: &ConfigPaths,
+    max_bytes: u64,
+    keep_newest_if_oversized: bool,
+) -> usize {
+    let entries = list_auto_backups(paths);
+    let mut kept_bytes: u64 = 0;
+    let mut kept_count: usize = 0;
+    let mut removed: usize = 0;
+    for entry in entries {
+        let next_total = kept_bytes.saturating_add(entry.size_bytes);
+        let keep = next_total <= max_bytes || (kept_count == 0 && keep_newest_if_oversized);
+        if keep {
+            kept_bytes = next_total;
+            kept_count += 1;
+        } else if !is_symlink_path(&entry.path) && fs::remove_file(&entry.path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn inspect_backup_file_metadata(
+    path: &Path,
+    default_kind: BackupKind,
+    file_name: &str,
+    fallback_ts_ms: u64,
+) -> (
+    BackupReason,
+    Option<String>,
+    u64,
+    BackupContentsSummary,
+    Option<String>,
+) {
+    let default_reason = if default_kind == BackupKind::Manual {
+        BackupReason::Manual
+    } else {
+        BackupReason::from_filename(file_name)
+    };
+    let Ok(bytes) = read_bounded_file(path, MAX_CONFIG_FILE_BYTES) else {
+        return (
+            default_reason,
+            None,
+            fallback_ts_ms,
+            BackupContentsSummary::default(),
+            None,
+        );
+    };
+    if let Ok(header) = serde_json::from_slice::<BackupMetaHeaderOnly>(&bytes)
+        && let Some(meta) = header.backup_meta
+    {
+        let ts = if meta.created_unix_ms > 0 {
+            meta.created_unix_ms
+        } else {
+            fallback_ts_ms
+        };
+        let label = meta
+            .label
+            .map(|l| sanitize_single_line(&l, 48))
+            .filter(|l| !l.is_empty());
+        return (meta.reason, label, ts, meta.summary, meta.content_sha256);
+    }
+    if let Ok(mut portable) = serde_json::from_slice::<PortableSettings>(&bytes) {
+        portable.sanitize();
+        let summary = BackupContentsSummary::from_portable(&portable);
+        let sha = portable_settings_sha256(&portable);
+        return (default_reason, None, fallback_ts_ms, summary, Some(sha));
+    }
+    (
+        default_reason,
+        None,
+        fallback_ts_ms,
+        BackupContentsSummary::default(),
+        None,
+    )
+}
+
+fn list_backups_in_dir(
+    dir: &Path,
+    kind: BackupKind,
+    legacy_root: bool,
+) -> Result<Vec<BackupEntry>, String> {
+    if !dir.exists() {
         return Ok(Vec::new());
     }
-    let rd = fs::read_dir(backups_dir)
-        .map_err(|err| format!("failed to read {}: {err}", backups_dir.display()))?;
+    let rd = fs::read_dir(dir).map_err(|err| format!("failed to read {}: {err}", dir.display()))?;
     let mut out = Vec::new();
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !is_valid_backup_filename(&name) {
+        let valid = if legacy_root {
+            name.starts_with("settings-") && is_safe_backup_filename_chars(&name)
+        } else {
+            is_valid_backup_filename_for_kind(kind, &name)
+        };
+        if !valid {
             continue;
         }
         let path = entry.path();
@@ -1562,20 +1927,27 @@ fn list_settings_backups_in_dir(backups_dir: &Path) -> Result<Vec<BackupEntry>, 
         if !meta.file_type().is_file() {
             continue;
         }
-        let created_unix_ms = parse_backup_timestamp_ms(&name).unwrap_or_else(|| {
+        let fallback_ts = parse_backup_timestamp_ms(&name).unwrap_or_else(|| {
             meta.modified()
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         });
+        let (reason, label, created_unix_ms, summary, content_sha256) =
+            inspect_backup_file_metadata(&path, kind, &name, fallback_ts);
         out.push(BackupEntry {
+            kind,
+            reason,
+            label,
             file_name: name,
             path,
             size_bytes: meta.len(),
             created_unix_ms,
+            summary,
+            content_sha256,
+            legacy_root,
         });
     }
-    // Newest first (deterministic tie-break by filename descending).
     out.sort_by(|a, b| {
         b.created_unix_ms
             .cmp(&a.created_unix_ms)
@@ -1585,33 +1957,163 @@ fn list_settings_backups_in_dir(backups_dir: &Path) -> Result<Vec<BackupEntry>, 
 }
 
 fn parse_backup_timestamp_ms(file_name: &str) -> Option<u64> {
-    let rest = file_name.strip_prefix("settings-")?;
+    let rest = file_name
+        .strip_prefix("manual-")
+        .or_else(|| file_name.strip_prefix("auto-"))
+        .or_else(|| file_name.strip_prefix("settings-"))?;
     let ts_part = rest.split('-').next()?;
     ts_part.parse::<u64>().ok()
 }
 
-/// Lists available automatic rollback snapshots (newest first).
-pub fn list_settings_backups(paths: &ConfigPaths) -> Vec<BackupEntry> {
-    list_settings_backups_in_dir(&paths.backups_dir).unwrap_or_default()
+/// Lists all user-created manual backups inside `backups/manual/` (newest first).
+pub fn list_manual_backups(paths: &ConfigPaths) -> Vec<BackupEntry> {
+    list_backups_in_dir(&paths.manual_backups_dir, BackupKind::Manual, false).unwrap_or_default()
 }
 
-/// Loads and validates a specific rollback snapshot by filename (strictly rejecting traversal).
-pub fn load_settings_backup(
+/// Lists all automatic backups inside `backups/auto/` plus legacy root `backups/settings-*.json`
+/// (newest first).
+pub fn list_auto_backups(paths: &ConfigPaths) -> Vec<BackupEntry> {
+    let mut out =
+        list_backups_in_dir(&paths.auto_backups_dir, BackupKind::Auto, false).unwrap_or_default();
+    if let Ok(legacy) = list_backups_in_dir(&paths.backups_dir, BackupKind::Auto, true) {
+        out.extend(legacy);
+    }
+    out.sort_by(|a, b| {
+        b.created_unix_ms
+            .cmp(&a.created_unix_ms)
+            .then_with(|| b.file_name.cmp(&a.file_name))
+    });
+    out
+}
+
+/// Lists all available manual and automatic rollback snapshots (newest first within each tier;
+/// combined newest-first overall).
+pub fn list_settings_backups(paths: &ConfigPaths) -> Vec<BackupEntry> {
+    let mut out = list_manual_backups(paths);
+    out.extend(list_auto_backups(paths));
+    out.sort_by(|a, b| {
+        b.created_unix_ms
+            .cmp(&a.created_unix_ms)
+            .then_with(|| b.file_name.cmp(&a.file_name))
+    });
+    out
+}
+
+fn resolve_backup_file_path(
     paths: &ConfigPaths,
+    kind: BackupKind,
     file_name: &str,
-) -> Result<PortableSettings, String> {
-    if !is_valid_backup_filename(file_name) {
+) -> Result<PathBuf, String> {
+    if !is_valid_backup_filename_for_kind(kind, file_name) {
         return Err("invalid backup filename".to_owned());
     }
-    let path = paths.backups_dir.join(file_name);
+    let dir = match kind {
+        BackupKind::Manual => &paths.manual_backups_dir,
+        BackupKind::Auto if file_name.starts_with("settings-") => &paths.backups_dir,
+        BackupKind::Auto => &paths.auto_backups_dir,
+    };
+    let path = dir.join(file_name);
     if is_symlink_path(&path) {
-        return Err("refusing to load backup through a symlink".to_owned());
+        return Err("refusing to access backup through a symlink".to_owned());
     }
+    Ok(path)
+}
+
+/// Loads and validates a specific rollback snapshot by tier and filename (rejecting traversal).
+pub fn load_settings_backup_by_kind(
+    paths: &ConfigPaths,
+    kind: BackupKind,
+    file_name: &str,
+) -> Result<PortableSettings, String> {
+    let path = resolve_backup_file_path(paths, kind, file_name)?;
     let bytes = read_bounded_file(&path, MAX_CONFIG_FILE_BYTES)?;
     let mut portable: PortableSettings =
         serde_json::from_slice(&bytes).map_err(|err| format!("corrupt backup snapshot: {err}"))?;
     portable.sanitize();
     Ok(portable)
+}
+
+/// Loads and validates a specific rollback snapshot by filename, inferring its tier from prefix.
+pub fn load_settings_backup(
+    paths: &ConfigPaths,
+    file_name: &str,
+) -> Result<PortableSettings, String> {
+    let kind = if file_name.starts_with("manual-") {
+        BackupKind::Manual
+    } else {
+        BackupKind::Auto
+    };
+    load_settings_backup_by_kind(paths, kind, file_name)
+}
+
+/// Permanently deletes a single backup file (manual or automatic), rejecting symlinks and path
+/// traversal attempts.
+pub fn delete_settings_backup(
+    paths: &ConfigPaths,
+    kind: BackupKind,
+    file_name: &str,
+) -> Result<(), String> {
+    let path = resolve_backup_file_path(paths, kind, file_name)?;
+    if !path.exists() {
+        return Ok(());
+    }
+    fs::remove_file(&path).map_err(|err| format!("failed to delete backup {file_name}: {err}"))
+}
+
+/// Deletes all automatic backups inside `backups/auto/` (and legacy root `settings-*.json`).
+/// Never touches user-created manual backups inside `backups/manual/`.
+pub fn clear_auto_backups(paths: &ConfigPaths) -> Result<usize, String> {
+    let entries = list_auto_backups(paths);
+    let mut removed = 0;
+    for entry in entries {
+        if !is_symlink_path(&entry.path) {
+            fs::remove_file(&entry.path)
+                .map_err(|err| format!("failed to delete {}: {err}", entry.file_name))?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Formats a Unix timestamp in milliseconds as compact UTC `YYYY-MM-DD HH:MM` using pure integer
+/// calendar math (Howard Hinnant's `civil_from_days`, zero external dependencies).
+pub fn format_unix_ms_utc(unix_ms: u64) -> String {
+    if unix_ms == 0 {
+        return "—".to_owned();
+    }
+    let total_secs = unix_ms / 1_000;
+    let secs_of_day = total_secs % 86_400;
+    let days = (total_secs / 86_400).cast_signed();
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097).cast_unsigned();
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe.cast_signed() + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02} UTC")
+}
+
+/// Formats a byte count cleanly (`B`, `KB`, or `MB`).
+pub fn format_bytes_compact(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    const KIB: u64 = 1024;
+    if bytes >= MIB {
+        #[allow(clippy::cast_precision_loss)]
+        let mb = bytes as f64 / MIB as f64;
+        format!("{mb:.2} MB")
+    } else if bytes >= KIB {
+        let kb = (bytes + KIB / 2) / KIB;
+        format!("{kb} KB")
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 #[cfg(test)]
@@ -1817,24 +2319,104 @@ mod tests {
     }
 
     #[test]
-    fn rolling_backups_prune_and_reject_path_traversal() {
+    fn separated_manual_and_auto_backups_dedup_size_prune_delete_and_reject_traversal() {
         let dir = make_temp_dir("backups");
         let paths = ConfigPaths::from_config_path(&dir.join("settings.json"));
-        let portable = PortableSettings::default();
+        let mut portable = PortableSettings::default();
 
-        for _ in 0..8 {
-            create_settings_backup(&paths, &portable).expect("create backup");
+        // 1. User-created manual backups live in `backups/manual/` with custom labels & metadata.
+        let manual_1 = create_manual_backup(&paths, &portable, Some("Before tournament"))
+            .expect("create manual backup 1");
+        assert_eq!(manual_1.kind, BackupKind::Manual);
+        assert_eq!(manual_1.reason, BackupReason::Manual);
+        assert_eq!(manual_1.label.as_deref(), Some("Before tournament"));
+        assert!(manual_1.path.starts_with(&paths.manual_backups_dir));
+        assert!(manual_1.summary.profile_count >= 1);
+
+        // 2. Identical consecutive auto-backups are deduplicated.
+        let auto_first = create_auto_backup(
+            &paths,
+            &portable,
+            BackupReason::AutoEdit,
+            DEFAULT_AUTO_BACKUP_MAX_BYTES,
+        )
+        .expect("create auto 1")
+        .expect("first auto snapshot written");
+        assert_eq!(auto_first.kind, BackupKind::Auto);
+        assert_eq!(auto_first.reason, BackupReason::AutoEdit);
+        assert!(auto_first.path.starts_with(&paths.auto_backups_dir));
+        let auto_dup = create_auto_backup(
+            &paths,
+            &portable,
+            BackupReason::AutoEdit,
+            DEFAULT_AUTO_BACKUP_MAX_BYTES,
+        )
+        .expect("dedup auto");
+        assert!(
+            auto_dup.is_none(),
+            "identical state must not create duplicate auto-backup"
+        );
+
+        // 3. Create 5 distinct auto-backups, then enforce a byte limit fitting only ~2 snapshots.
+        let single_size = auto_first.size_bytes;
+        for step in 1..=5_u32 {
+            portable.general.battle_poll_ms = 50 + u64::from(step) * 10;
+            let created = create_auto_backup(
+                &paths,
+                &portable,
+                BackupReason::AutoEdit,
+                DEFAULT_AUTO_BACKUP_MAX_BYTES,
+            )
+            .expect("create distinct auto");
+            assert!(created.is_some());
         }
-        let listed = list_settings_backups(&paths);
-        assert_eq!(listed.len(), MAX_BACKUPS);
+        assert_eq!(list_auto_backups(&paths).len(), 6);
 
-        let restored = load_settings_backup(&paths, &listed[0].file_name).expect("load backup");
-        assert_eq!(restored.schema_version, STORAGE_SCHEMA_VERSION);
+        let budget = single_size * 2 + 512;
+        let removed = prune_auto_backups(&paths, budget, true);
+        assert!(
+            removed >= 3,
+            "expected oldest auto-backups pruned, removed={removed}"
+        );
+        let remaining_auto = list_auto_backups(&paths);
+        let auto_total: u64 = remaining_auto.iter().map(|e| e.size_bytes).sum();
+        assert!(auto_total <= budget);
+        // Newest auto-backup retains the latest battle_poll_ms = 100.
+        let restored_auto =
+            load_settings_backup_by_kind(&paths, BackupKind::Auto, &remaining_auto[0].file_name)
+                .expect("load newest auto");
+        assert_eq!(restored_auto.general.battle_poll_ms, 100);
 
-        // Traversal & invalid names are strictly rejected.
+        // 4. Manual backup MUST remain completely untouched by auto-pruning and clear_auto_backups!
+        assert_eq!(list_manual_backups(&paths).len(), 1);
+        let cleared = clear_auto_backups(&paths).expect("clear auto");
+        assert_eq!(cleared, remaining_auto.len());
+        assert_eq!(list_auto_backups(&paths).len(), 0);
+        assert_eq!(list_manual_backups(&paths).len(), 1);
+
+        // 5. Manual backups can be restored and deleted explicitly by user action.
+        let restored_manual = load_settings_backup(&paths, &manual_1.file_name)
+            .expect("load manual via compatibility helper");
+        assert_eq!(restored_manual.schema_version, STORAGE_SCHEMA_VERSION);
+        delete_settings_backup(&paths, BackupKind::Manual, &manual_1.file_name)
+            .expect("delete manual backup");
+        assert_eq!(list_manual_backups(&paths).len(), 0);
+
+        // 6. Traversal & cross-kind names are strictly rejected.
         assert!(load_settings_backup(&paths, "../secrets.json").is_err());
         assert!(load_settings_backup(&paths, "settings-../evil.json").is_err());
         assert!(load_settings_backup(&paths, "arbitrary.json").is_err());
+        assert!(delete_settings_backup(&paths, BackupKind::Auto, &manual_1.file_name).is_err());
+        assert!(delete_settings_backup(&paths, BackupKind::Manual, "../local.json").is_err());
+
+        // 7. Formatting helpers produce deterministic human-readable strings.
+        assert_eq!(
+            format_unix_ms_utc(1_704_067_200_000),
+            "2024-01-01 00:00 UTC"
+        );
+        assert_eq!(format_bytes_compact(512), "512 B");
+        assert_eq!(format_bytes_compact(4096), "4 KB");
+        assert_eq!(format_bytes_compact(2 * 1024 * 1024), "2.00 MB");
 
         let _ = fs::remove_dir_all(&dir);
     }
