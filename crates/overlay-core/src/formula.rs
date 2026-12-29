@@ -3,12 +3,18 @@
 //! custom metrics, text templates, and visibility conditions from any combination of
 //! telemetry, battle, squadron, zone, hangar, or cross-widget variables.
 
+use std::collections::HashMap;
 use std::fmt;
+use std::hash::BuildHasher;
 
 /// Maximum tokens accepted in a single user expression (guards against malformed input).
 const MAX_TOKENS: usize = 256;
 /// Maximum AST nesting depth accepted by the recursive-descent parser.
 const MAX_DEPTH: usize = 32;
+/// Maximum `{expr}` placeholders evaluated inside a single `CustomText` template (anti-DoS).
+pub const MAX_TEMPLATE_PLACEHOLDERS: usize = 16;
+/// Maximum rendered output characters emitted by `format_template_with` (anti-DoS).
+pub const MAX_TEMPLATE_OUTPUT_CHARS: usize = 512;
 
 /// Variable provider evaluated on the render thread without heap allocations.
 pub trait FormulaVars {
@@ -1196,19 +1202,224 @@ pub fn format_hud_number(val: f64, spec: &str) -> String {
 /// Interpolates `{expr}` or `{expr:fmt}` placeholders inside custom HUD text templates
 /// using caller-provided expression evaluation and number formatting hooks (e.g. an AST cache
 /// + localized compass formatter). Supports escaped `{{` and `}}`.
+///
+/// Enforces [`MAX_TEMPLATE_PLACEHOLDERS`] and [`MAX_TEMPLATE_OUTPUT_CHARS`] so hostile imported
+/// templates cannot stall the render thread.
 pub fn format_template_with<E, F>(template: &str, mut eval_expr_fn: E, mut fmt_num_fn: F) -> String
 where
     E: FnMut(&str) -> Result<Option<f64>, ()>,
     F: FnMut(f64, &str) -> String,
 {
-    let mut out = String::with_capacity(template.len() + 16);
-    let chars: Vec<char> = template.chars().collect();
+    let mut out = String::with_capacity(template.len().min(MAX_TEMPLATE_OUTPUT_CHARS) + 16);
+    let mut out_chars = 0_usize;
+    let mut placeholders = 0_usize;
+    let chars: Vec<char> = template
+        .chars()
+        .take(MAX_TEMPLATE_OUTPUT_CHARS * 2)
+        .collect();
     let mut i = 0;
 
-    while i < chars.len() {
+    let push_capped = |dst: &mut String, count: &mut usize, s: &str| {
+        for ch in s.chars() {
+            if *count >= MAX_TEMPLATE_OUTPUT_CHARS {
+                break;
+            }
+            dst.push(ch);
+            *count += 1;
+        }
+    };
+
+    while i < chars.len() && out_chars < MAX_TEMPLATE_OUTPUT_CHARS {
         if chars[i] == '{' {
             if chars.get(i + 1) == Some(&'{') {
                 out.push('{');
+                out_chars += 1;
+                i += 2;
+                continue;
+            }
+            let start = i + 1;
+            let mut end = start;
+            let mut depth = 0_usize;
+            while end < chars.len() {
+                match chars[end] {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    '}' if depth == 0 => break,
+                    _ => {}
+                }
+                end += 1;
+            }
+            if end < chars.len() {
+                if placeholders < MAX_TEMPLATE_PLACEHOLDERS {
+                    placeholders += 1;
+                    let inner: String = chars[start..end].iter().collect();
+                    // Split last ':' outside parentheses/ternary only when suffix is a known format spec.
+                    let (expr_str, fmt_spec) = split_template_format(&inner);
+                    match eval_expr_fn(expr_str) {
+                        Ok(Some(val)) => {
+                            push_capped(&mut out, &mut out_chars, &fmt_num_fn(val, fmt_spec));
+                        }
+                        Ok(None) => {
+                            push_capped(&mut out, &mut out_chars, "—");
+                        }
+                        Err(()) => {
+                            push_capped(&mut out, &mut out_chars, "?");
+                        }
+                    }
+                } else {
+                    push_capped(&mut out, &mut out_chars, "…");
+                }
+                i = end + 1;
+                continue;
+            }
+        } else if chars[i] == '}' && chars.get(i + 1) == Some(&'}') {
+            out.push('}');
+            out_chars += 1;
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        out_chars += 1;
+        i += 1;
+    }
+
+    out
+}
+
+/// Rewrites cross-widget references (`@id`, `w("id")`, `val("id")`) inside a formula expression
+/// according to `id_map` (used when pasting or duplicating HUD widget subtrees with remapped IDs).
+#[must_use]
+pub fn rewrite_widget_refs<S: BuildHasher>(
+    expr: &str,
+    id_map: &HashMap<String, String, S>,
+) -> String {
+    if id_map.is_empty() || expr.is_empty() {
+        return expr.to_owned();
+    }
+    let bytes = expr.as_bytes();
+    let mut out = String::with_capacity(expr.len());
+    let mut i = 0_usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Handle string literals cleanly (preserve unless immediately inside w("...") / val("...")).
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&expr[start..i]);
+            continue;
+        }
+        // Handle `@widget_id` shorthand.
+        if b == b'@' {
+            let id_start = i + 1;
+            let mut id_end = id_start;
+            while id_end < bytes.len()
+                && (bytes[id_end].is_ascii_alphanumeric()
+                    || bytes[id_end] == b'_'
+                    || bytes[id_end] == b'-')
+            {
+                id_end += 1;
+            }
+            let raw_id = &expr[id_start..id_end];
+            if !raw_id.is_empty() {
+                let mapped = id_map
+                    .get(raw_id)
+                    .or_else(|| id_map.get(&raw_id.to_ascii_lowercase()));
+                if let Some(new_id) = mapped {
+                    out.push('@');
+                    out.push_str(new_id);
+                    i = id_end;
+                    continue;
+                }
+            }
+            out.push('@');
+            i += 1;
+            continue;
+        }
+        // Handle `w("widget_id")` / `val("widget_id")` calls.
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let ident_start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &expr[ident_start..i];
+            if ident.eq_ignore_ascii_case("w") || ident.eq_ignore_ascii_case("val") {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'(' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                        let quote = bytes[j];
+                        let str_start = j + 1;
+                        let mut k = str_start;
+                        while k < bytes.len() && bytes[k] != quote {
+                            if bytes[k] == b'\\' && k + 1 < bytes.len() {
+                                k += 2;
+                                continue;
+                            }
+                            k += 1;
+                        }
+                        if k < bytes.len() && bytes[k] == quote {
+                            let raw_id = &expr[str_start..k];
+                            let mapped = id_map
+                                .get(raw_id)
+                                .or_else(|| id_map.get(&raw_id.to_ascii_lowercase()));
+                            if let Some(new_id) = mapped {
+                                out.push_str(&expr[ident_start..str_start]);
+                                out.push_str(new_id);
+                                out.push(quote as char);
+                                i = k + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            out.push_str(ident);
+            continue;
+        }
+        // Advance one UTF-8 scalar value.
+        let ch = expr[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Rewrites cross-widget references inside `{expr}` placeholders of a `CustomText` template.
+#[must_use]
+pub fn rewrite_template_widget_refs<S: BuildHasher>(
+    template: &str,
+    id_map: &HashMap<String, String, S>,
+) -> String {
+    if id_map.is_empty() || template.is_empty() {
+        return template.to_owned();
+    }
+    let chars: Vec<char> = template.chars().collect();
+    let mut out = String::with_capacity(template.len());
+    let mut i = 0_usize;
+    while i < chars.len() {
+        if chars[i] == '{' {
+            if chars.get(i + 1) == Some(&'{') {
+                out.push_str("{{");
                 i += 2;
                 continue;
             }
@@ -1226,31 +1437,22 @@ where
             }
             if end < chars.len() {
                 let inner: String = chars[start..end].iter().collect();
-                // Split last ':' outside parentheses/ternary only when suffix is a known format spec.
                 let (expr_str, fmt_spec) = split_template_format(&inner);
-                match eval_expr_fn(expr_str) {
-                    Ok(Some(val)) => {
-                        out.push_str(&fmt_num_fn(val, fmt_spec));
-                    }
-                    Ok(None) => {
-                        out.push('—');
-                    }
-                    Err(()) => {
-                        out.push('?');
-                    }
+                let rewritten = rewrite_widget_refs(expr_str, id_map);
+                out.push('{');
+                out.push_str(&rewritten);
+                if !fmt_spec.is_empty() {
+                    out.push(':');
+                    out.push_str(fmt_spec);
                 }
+                out.push('}');
                 i = end + 1;
                 continue;
             }
-        } else if chars[i] == '}' && chars.get(i + 1) == Some(&'}') {
-            out.push('}');
-            i += 2;
-            continue;
         }
         out.push(chars[i]);
         i += 1;
     }
-
     out
 }
 

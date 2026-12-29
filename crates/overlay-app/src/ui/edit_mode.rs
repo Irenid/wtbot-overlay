@@ -18,6 +18,7 @@ use overlay_core::state::{AppSnapshot, ConnectionState, SettingsTab, WorkspaceTa
 use overlay_core::wt8111::HudVehiclePreset;
 use overlay_net::updater::current_target_key;
 
+use super::backup_tab::{BackupTabState, render_backup_share_tab};
 use super::hotkeys_tab::{HotkeysTabState, render_hotkeys_tab};
 use super::theme::{
     BG_FOOTER, BG_MODAL_CANVAS, BG_MODAL_HEADER, BG_SIDEBAR, BG_WELL, BORDER_MODAL_RIM,
@@ -43,6 +44,7 @@ pub(crate) struct EditModeState {
     pub(crate) new_template_name: String,
     pub(crate) new_profile_name: String,
     pub(crate) hotkeys: HotkeysTabState,
+    pub(crate) backup: BackupTabState,
 }
 
 /// Interactive rectangles emitted by the Options modal or Layout Editor dock (including open popups).
@@ -111,6 +113,20 @@ pub(crate) enum UiAction {
     CloseEditMode,
     SetHotkeyRecording(bool),
     ClearRecordedHotkey,
+    OpenExportFileDialog {
+        suggested_name: String,
+        content: String,
+    },
+    OpenImportFileDialog,
+    LoadImportFilePath {
+        path: std::path::PathBuf,
+    },
+    SavePreImportBackup(Box<overlay_core::storage::PortableSettings>),
+    CreateSettingsBackup,
+    RestoreSettingsBackup {
+        file_name: String,
+    },
+    ClearPendingImportPayload,
     ExitOverlay,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     ExitOverlayAndWatcher,
@@ -174,6 +190,13 @@ pub(crate) fn render_edit_mode(
 
     if *layout_editor && allow_layout_editor {
         return output;
+    }
+
+    // Support dragging and dropping a `.wtov.json` / `settings.json` file directly onto Settings.
+    let dropped_path = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
+    if let Some(path) = dropped_path {
+        *active_tab = SettingsTab::BackupShare;
+        actions.push(UiAction::LoadImportFilePath { path });
     }
 
     let st = &lang.text().settings;
@@ -419,6 +442,16 @@ pub(crate) fn render_edit_mode(
                                 }
                                 if wt_nav_tab_icon(
                                     ui,
+                                    *active_tab == SettingsTab::BackupShare,
+                                    st.tab_backup_share,
+                                    None,
+                                    None,
+                                    Some(WtFontGlyph::SyncArrows),
+                                ) {
+                                    *active_tab = SettingsTab::BackupShare;
+                                }
+                                if wt_nav_tab_icon(
+                                    ui,
                                     *active_tab == SettingsTab::Updates,
                                     st.tab_updates,
                                     update_badge,
@@ -587,6 +620,18 @@ pub(crate) fn render_edit_mode(
                                                             lang,
                                                             actions,
                                                             &mut output.interactive_rects,
+                                                        );
+                                                    }
+                                                    SettingsTab::BackupShare => {
+                                                        render_backup_share_tab(
+                                                            ui,
+                                                            ctx,
+                                                            snap,
+                                                            config,
+                                                            workspace,
+                                                            lang,
+                                                            &mut state.backup,
+                                                            actions,
                                                         );
                                                     }
                                                     SettingsTab::Updates => {

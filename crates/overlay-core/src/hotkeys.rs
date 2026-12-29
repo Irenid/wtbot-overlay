@@ -9,6 +9,19 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::CommanderActionKind;
+use crate::storage::{sanitize_identifier, sanitize_single_line};
+
+/// Maximum alternative chords permitted on a single hotkey binding (anti-DoS bound).
+pub const MAX_EXTRA_CHORDS: usize = 8;
+
+/// Security reason why an imported hotkey binding should be quarantined until explicitly approved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyRiskReason {
+    /// Privileged or disruptive action (`QuitOverlay`, `ResetRoom`, `CommanderPing`, `ReconnectServer`).
+    PrivilegedAction,
+    /// Bare gameplay key without modifiers (e.g. `W`, `Space`, `Tab`, `Mouse1`) that could hijack play.
+    BareGameplayKey,
+}
 
 /// Stable ID for the built-in "Toggle Settings / Edit Mode" binding.
 pub const CORE_ID_EDIT_MODE: &str = "core_edit_mode";
@@ -1129,12 +1142,37 @@ impl HotkeyAction {
     }
 
     pub fn clamp(&mut self) {
-        if let Self::AdjustHudOpacity { delta_pct } = self {
-            *delta_pct = (*delta_pct).clamp(-50, 50);
-            if *delta_pct == 0 {
-                *delta_pct = 10;
+        match self {
+            Self::AdjustHudOpacity { delta_pct } => {
+                *delta_pct = (*delta_pct).clamp(-50, 50);
+                if *delta_pct == 0 {
+                    *delta_pct = 10;
+                }
             }
+            Self::SwitchHudProfile { profile_id } => {
+                *profile_id = sanitize_identifier(profile_id, 64);
+            }
+            Self::ToggleAtomicNode { node_id } => {
+                *node_id = sanitize_identifier(node_id, 64);
+            }
+            Self::CommanderPing { sector, note, .. } => {
+                *sector = sanitize_single_line(sector, 16);
+                *note = sanitize_single_line(note, 160);
+            }
+            _ => {}
         }
+    }
+
+    /// Returns `true` when this action is destructive, session-altering, or emits squad-wide pings.
+    pub const fn is_privileged_for_import(&self) -> bool {
+        matches!(
+            self,
+            Self::QuitOverlay
+                | Self::QuitOverlayAndWatcher
+                | Self::ResetRoom
+                | Self::ReconnectServer
+                | Self::CommanderPing { .. }
+        )
     }
 }
 
@@ -1316,36 +1354,70 @@ impl HotkeyBinding {
     }
 
     pub fn clamp(&mut self) {
+        self.id = sanitize_identifier(&self.id, 64);
+        self.label = sanitize_single_line(&self.label, 96);
         self.trigger = self.trigger.clamp();
         self.action.clamp();
         if matches!(self.trigger, HotkeyTrigger::WhileHeld) && !self.action.supports_while_held() {
             self.trigger = HotkeyTrigger::OnPress;
         }
 
-        let mut normalized: Vec<String> = Vec::with_capacity(1 + self.extra_chords.len());
+        let mut normalized: Vec<String> =
+            Vec::with_capacity((1 + self.extra_chords.len()).min(1 + MAX_EXTRA_CHORDS));
         let mut seen_parsed: HashSet<HotkeyChord> = HashSet::new();
-        for raw in
-            std::iter::once(self.chord.as_str()).chain(self.extra_chords.iter().map(String::as_str))
+        for raw in std::iter::once(self.chord.as_str())
+            .chain(self.extra_chords.iter().map(String::as_str))
+            .take(1 + MAX_EXTRA_CHORDS)
         {
-            let trimmed = raw.trim();
+            let trimmed = sanitize_single_line(raw, 64);
             if trimmed.is_empty() {
                 continue;
             }
-            if let Some(parsed) = HotkeyChord::parse(trimmed) {
+            if let Some(parsed) = HotkeyChord::parse(&trimmed) {
                 if seen_parsed.insert(parsed.clone()) {
                     normalized.push(parsed.format_canonical());
                 }
             } else {
-                normalized.push(trimmed.to_owned());
+                normalized.push(trimmed);
             }
         }
         if let Some(first) = normalized.first() {
             self.chord.clone_from(first);
-            self.extra_chords = normalized.into_iter().skip(1).collect();
+            self.extra_chords = normalized
+                .into_iter()
+                .skip(1)
+                .take(MAX_EXTRA_CHORDS)
+                .collect();
         } else {
             self.chord.clear();
             self.extra_chords.clear();
         }
+    }
+
+    /// Evaluates whether this imported hotkey binding carries griefing or lockout risk.
+    ///
+    /// Built-in default core quit (`Alt+Shift+Q`) is not flagged unless rebound to a bare key.
+    pub fn import_risk(&self) -> Option<HotkeyRiskReason> {
+        if !self.enabled {
+            return None;
+        }
+        for chord in self.parsed_chords() {
+            let has_mod = chord.keys().iter().any(|k| k.is_modifier());
+            if !has_mod && chord.keys().iter().any(|k| k.is_common_gameplay_key()) {
+                return Some(HotkeyRiskReason::BareGameplayKey);
+            }
+        }
+        if self.action.is_privileged_for_import() {
+            // Allow stock `core_quit_overlay` with its standard Alt+Shift+Q chord unmodified.
+            let is_stock_quit = self.id == CORE_ID_QUIT_OVERLAY
+                && matches!(self.action, HotkeyAction::QuitOverlay)
+                && self.chord.eq_ignore_ascii_case(DEFAULT_CHORD_QUIT_OVERLAY)
+                && self.extra_chords.is_empty();
+            if !is_stock_quit {
+                return Some(HotkeyRiskReason::PrivilegedAction);
+            }
+        }
+        None
     }
 }
 

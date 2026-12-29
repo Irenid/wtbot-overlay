@@ -15,6 +15,7 @@ pub enum SettingsTab {
     Hotkeys,
     BattleAudio,
     DisplayStartup,
+    BackupShare,
     Updates,
 }
 
@@ -27,6 +28,7 @@ impl SettingsTab {
             Self::Hotkeys => "hotkeys",
             Self::BattleAudio => "battle_audio",
             Self::DisplayStartup => "display_startup",
+            Self::BackupShare => "backup_share",
             Self::Updates => "updates",
         }
     }
@@ -39,6 +41,7 @@ impl SettingsTab {
             "hotkeys" => Some(Self::Hotkeys),
             "battle_audio" => Some(Self::BattleAudio),
             "display_startup" => Some(Self::DisplayStartup),
+            "backup_share" | "backup" | "import_export" => Some(Self::BackupShare),
             "updates" => Some(Self::Updates),
             _ => None,
         }
@@ -84,6 +87,7 @@ use crate::protocol::{
     OverlayCommanderPingView, OverlayPostBattleDebriefView, OverlayScoutView,
     OverlaySetupHintsView, ScoutState, TacticalAdviceView,
 };
+use crate::storage::BackupEntry;
 use crate::wt_identity::LocalWtIdentity;
 use crate::wt8111::{
     HudVehiclePreset, LocalAirfield, LocalCaptureZone, LocalMapInfo, LocalSquadmateDot,
@@ -196,6 +200,14 @@ pub struct AppSnapshot {
     pub recording_hotkey_preview: Option<HotkeyChord>,
     /// Raw chord captured by the active OS input backend while `hotkey_recording` is active.
     pub recorded_hotkey_chord: Option<HotkeyChord>,
+    /// True when `settings.json` is externally managed / read-only (e.g. NixOS `/nix/store` symlink).
+    pub settings_read_only: bool,
+    /// True when launched with `--safe-mode` (default HUD in memory; disk `settings.json` untouched).
+    pub safe_mode: bool,
+    /// Rolling automatic pre-import snapshots currently available inside `backups/`.
+    pub available_backups: Vec<BackupEntry>,
+    /// File contents loaded off-thread via native Open dialog or Drag & Drop: `(seq, label, content)`.
+    pub pending_import_payload: Option<(u64, String, String)>,
     /// True when the user pressed `Escape` during raw key recording to cancel capture.
     pub recorded_hotkey_cancelled: bool,
 }
@@ -274,6 +286,10 @@ impl Default for AppSnapshot {
             hotkey_recording: false,
             recording_hotkey_preview: None,
             recorded_hotkey_chord: None,
+            settings_read_only: false,
+            safe_mode: false,
+            available_backups: Vec::new(),
+            pending_import_payload: None,
             recorded_hotkey_cancelled: false,
         }
     }

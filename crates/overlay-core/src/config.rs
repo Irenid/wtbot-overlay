@@ -1,12 +1,10 @@
 //! Client runtime configuration model (`config.toml`) with TOML load/save.
 
+use std::fmt;
 use std::fs;
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-
-static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
@@ -18,7 +16,11 @@ use crate::hotkeys::{
 };
 use crate::hud_schema::{HudWorkspace, HudWorkspaceStore};
 use crate::i18n::{UiLanguage, UiLanguageSetting};
+use crate::storage::{atomic_write_private, generate_device_id};
 use crate::wt8111::HudVehiclePreset;
+
+/// Maximum hotkey bindings permitted in a single configuration (anti-DoS bound).
+pub const MAX_HOTKEY_BINDINGS: usize = 128;
 
 /// Default War Thunder official local HTTP telemetry endpoint.
 pub const DEFAULT_LOCAL_API_URL: &str = "http://127.0.0.1:8111";
@@ -116,11 +118,25 @@ impl GameLocale {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerSection {
     pub url: String,
     pub session_token: String,
+}
+
+impl fmt::Debug for ServerSection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let token_dbg = if self.session_token.trim().is_empty() {
+            "<empty>"
+        } else {
+            "[REDACTED]"
+        };
+        f.debug_struct("ServerSection")
+            .field("url", &self.url)
+            .field("session_token", &token_dbg)
+            .finish()
+    }
 }
 
 impl Default for ServerSection {
@@ -300,7 +316,7 @@ impl OverlaySection {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HudSection {
     pub enabled: bool,
@@ -368,7 +384,7 @@ impl Default for SquadronSection {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioSection {
     pub enabled: bool,
@@ -390,13 +406,29 @@ impl Default for AudioSection {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CaptureSection {
     pub auto_capture_tab: bool,
     pub tab_hold_ms: u64,
     pub wayland_evdev_tab: bool,
     pub wayland_restore_token: String,
+}
+
+impl fmt::Debug for CaptureSection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let restore_dbg = if self.wayland_restore_token.trim().is_empty() {
+            "<empty>"
+        } else {
+            "[REDACTED]"
+        };
+        f.debug_struct("CaptureSection")
+            .field("auto_capture_tab", &self.auto_capture_tab)
+            .field("tab_hold_ms", &self.tab_hold_ms)
+            .field("wayland_evdev_tab", &self.wayland_evdev_tab)
+            .field("wayland_restore_token", &restore_dbg)
+            .finish()
+    }
 }
 
 impl Default for CaptureSection {
@@ -476,6 +508,9 @@ impl HotkeysSection {
             } else {
                 self.custom_bindings_configured = true;
             }
+        }
+        if self.bindings.len() > MAX_HOTKEY_BINDINGS {
+            self.bindings.truncate(MAX_HOTKEY_BINDINGS);
         }
         for b in &mut self.bindings {
             b.clamp();
@@ -569,7 +604,7 @@ impl HotkeysSection {
 }
 
 /// Automatic game-launch watcher & OS login autostart configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StartupSection {
     /// Register a lightweight zero-GPU background watcher at OS login that launches the
@@ -639,33 +674,96 @@ fn sanitize_pos(pos: &mut [f32; 2], fallback: [f32; 2]) {
     };
 }
 
+fn is_loopback_authority(authority: &str) -> bool {
+    let lower = authority.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("[::1]") {
+        return rest.is_empty()
+            || rest
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok_and(|n| n > 0));
+    }
+    let (host, port_opt) = match lower.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (lower.as_str(), None),
+    };
+    if let Some(port) = port_opt
+        && (port.is_empty() || !port.parse::<u16>().is_ok_and(|n| n > 0))
+    {
+        return false;
+    }
+    host == "127.0.0.1" || host == "localhost"
+}
+
 /// Validates and normalizes an `/api/overlay/v1/*` server base URL.
+///
+/// Enforces `https://` for all remote hosts so Bearer session tokens are never transmitted
+/// in cleartext over the internet; `http://` is permitted strictly for loopback development
+/// (`127.0.0.1`, `localhost`, `[::1]`).
 pub fn normalize_server_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Err("Enter Server URL first.".to_owned());
     }
-    let Some(rest) = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-    else {
-        return Err("Server URL must start with https:// or http://".to_owned());
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty()
-        || authority.contains(char::is_whitespace)
-        || authority.contains('@')
-        || trimmed.chars().any(char::is_control)
+    if trimmed.chars().any(char::is_control)
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.len() > 256
     {
         return Err("Server URL is malformed.".to_owned());
     }
+    let (is_http, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (false, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (true, r)
+    } else {
+        return Err("Server URL must start with https:// (or http://localhost).".to_owned());
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains(char::is_whitespace) || authority.contains('@') {
+        return Err("Server URL is malformed.".to_owned());
+    }
+    if is_http && !is_loopback_authority(authority) {
+        return Err(
+            "Plain http:// is only permitted for localhost/127.0.0.1; use https:// for remote servers."
+                .to_owned(),
+        );
+    }
     Ok(trimmed.to_owned())
+}
+
+/// Validates that War Thunder's local telemetry URL is strictly loopback (`127.0.0.1`, `localhost`,
+/// or `[::1]` over `http://`) so local `8111` flight/ground telemetry can never leave localhost.
+pub fn normalize_local_api_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_LOCAL_API_URL.to_owned());
+    }
+    if trimmed.chars().any(char::is_control)
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+        || trimmed.len() > 128
+    {
+        return Err("War Thunder local API URL is malformed.".to_owned());
+    }
+    let Some(authority) = trimmed.strip_prefix("http://") else {
+        return Err("War Thunder local API URL must use http:// on loopback.".to_owned());
+    };
+    if authority.contains('/') || !is_loopback_authority(authority) {
+        return Err(
+            "War Thunder local API URL must target loopback (127.0.0.1, localhost, or [::1])."
+                .to_owned(),
+        );
+    }
+    Ok(format!("http://{authority}"))
 }
 
 impl ClientConfig {
     /// Clamps numeric fields to safe operating bounds (replacing `NaN`/infinite values with defaults).
     pub fn clamp(&mut self) {
         let defaults = OverlaySection::default();
+        self.war_thunder.local_api_url = normalize_local_api_url(&self.war_thunder.local_api_url)
+            .unwrap_or_else(|_| DEFAULT_LOCAL_API_URL.to_owned());
         self.war_thunder.battle_poll_ms = self.war_thunder.battle_poll_ms.clamp(33, 500);
         self.war_thunder.hangar_poll_ms = self.war_thunder.hangar_poll_ms.clamp(500, 5_000);
         self.overlay.ui_scale = if self.overlay.ui_scale.is_finite() {
@@ -747,65 +845,24 @@ impl ClientConfig {
         Ok(cfg)
     }
 
-    /// Persists `config.toml` atomically with `0o600` permissions from creation on Unix.
+    /// Persists legacy `config.toml` atomically with `0o600` permissions from creation on Unix.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let encoded = toml::to_string_pretty(self)
             .map_err(|err| format!("failed to serialize config: {err}"))?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
-        }
-        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut tmp_name = path
-            .file_name()
-            .map_or_else(|| "config.toml".into(), std::ffi::OsStr::to_os_string);
-        tmp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
-        let tmp: PathBuf = path
-            .parent()
-            .map_or_else(|| PathBuf::from(&tmp_name), |p| p.join(&tmp_name));
-        let write_res: std::io::Result<()> = (|| {
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut f = opts.open(&tmp)?;
-            f.write_all(encoded.as_bytes())?;
-            f.flush()
-        })();
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("failed to write {}: {err}", tmp.display()));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        }
-        if let Err(err) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!(
-                "failed to rename {} -> {}: {err}",
-                tmp.display(),
-                path.display()
-            ));
-        }
-        Ok(())
+        atomic_write_private(path, encoded.as_bytes()).map_err(|err| err.to_string())
     }
 }
 
 /// Shared live configuration holder so UI, coordinator, `8111` poller, and sync
 /// loop stay synchronized without overwriting session tokens across copies.
-/// Also holds the shared `HudWorkspaceStore` (`hud_layout.json`) so all OS renderer hosts
-/// access the atomic HUD workspace without signature churn.
+/// Also holds the shared `HudWorkspaceStore` (`settings.json` / legacy `hud_layout.json`) so all
+/// OS renderer hosts access the atomic HUD workspace without signature churn.
 #[derive(Debug)]
 pub struct ConfigStore {
     inner: ArcSwap<ClientConfig>,
     hud_workspace: Arc<HudWorkspaceStore>,
+    device_id: String,
+    read_only_settings: AtomicBool,
     write_lock: Mutex<()>,
 }
 
@@ -814,11 +871,22 @@ impl ConfigStore {
         Self::new_with_hud_workspace(initial, HudWorkspace::default())
     }
 
-    pub fn new_with_hud_workspace(mut initial: ClientConfig, workspace: HudWorkspace) -> Self {
+    pub fn new_with_hud_workspace(initial: ClientConfig, workspace: HudWorkspace) -> Self {
+        Self::new_with_metadata(initial, workspace, generate_device_id(), false)
+    }
+
+    pub fn new_with_metadata(
+        mut initial: ClientConfig,
+        workspace: HudWorkspace,
+        device_id: String,
+        read_only_settings: bool,
+    ) -> Self {
         initial.clamp();
         Self {
             inner: ArcSwap::from_pointee(initial),
             hud_workspace: Arc::new(HudWorkspaceStore::new(workspace)),
+            device_id,
+            read_only_settings: AtomicBool::new(read_only_settings),
             write_lock: Mutex::new(()),
         }
     }
@@ -829,6 +897,18 @@ impl ConfigStore {
 
     pub const fn hud_workspace(&self) -> &Arc<HudWorkspaceStore> {
         &self.hud_workspace
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    pub fn is_read_only_settings(&self) -> bool {
+        self.read_only_settings.load(Ordering::Acquire)
+    }
+
+    pub fn set_read_only_settings(&self, value: bool) {
+        self.read_only_settings.store(value, Ordering::Release);
     }
 
     pub fn update(&self, mutate: impl FnOnce(&mut ClientConfig)) -> Arc<ClientConfig> {

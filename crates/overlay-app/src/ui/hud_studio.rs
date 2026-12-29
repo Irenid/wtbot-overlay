@@ -20,6 +20,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
+use overlay_core::bundle::{
+    OverlayFragment, OverlayPackage, extract_nodes_subtree, paste_nodes_into_profile,
+};
 use overlay_core::color_engine::{
     ColorGradient, ColorSource, FillStyle, FontChoice, GradientSpace, GradientStop, OpacitySource,
     OutlineMode, RgbaColor, SpatialGradientStop, StyleSpec, TextAlign, builtin_gradient_presets,
@@ -116,6 +119,7 @@ pub(crate) struct HudStudioState {
     pub(crate) undo_stack: Vec<HudProfile>,
     pub(crate) redo_stack: Vec<HudProfile>,
     pub(crate) clipboard_style: Option<StyleSpec>,
+    pub(crate) clipboard_nodes: Vec<HudNode>,
     pub(crate) show_left_drawer: bool,
     pub(crate) show_right_drawer: bool,
     pub(crate) left_tab: StudioLeftTab,
@@ -151,6 +155,7 @@ pub(crate) struct HudStudioState {
     active_guides: Vec<SnapGuide>,
     context_menu: Option<(Pos2, String)>,
     pub(crate) json_modal_open: bool,
+    json_as_share_code: bool,
     json_buffer: String,
     json_status: Option<String>,
     profile_picker_open: bool,
@@ -169,6 +174,7 @@ impl Default for HudStudioState {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             clipboard_style: None,
+            clipboard_nodes: Vec::new(),
             show_left_drawer: true,
             show_right_drawer: true,
             left_tab: StudioLeftTab::Widgets,
@@ -203,6 +209,7 @@ impl Default for HudStudioState {
             active_guides: Vec::new(),
             context_menu: None,
             json_modal_open: false,
+            json_as_share_code: false,
             json_buffer: String::new(),
             json_status: None,
             profile_picker_open: false,
@@ -834,6 +841,9 @@ fn handle_studio_keyboard(
         redo,
         group_k,
         ungroup_k,
+        copy_k,
+        paste_k,
+        paste_ev,
         dup_k,
         sel_all_k,
         del_k,
@@ -852,6 +862,13 @@ fn handle_studio_keyboard(
             (ctrl && i.key_pressed(egui::Key::Y)) || (ctrl && shift && i.key_pressed(egui::Key::Z));
         let group_k = ctrl && !shift && i.key_pressed(egui::Key::G);
         let ungroup_k = ctrl && shift && i.key_pressed(egui::Key::G);
+        let copy_k = (ctrl && !shift && i.key_pressed(egui::Key::C))
+            || i.events.iter().any(|ev| matches!(ev, egui::Event::Copy));
+        let paste_ev = i.events.iter().find_map(|ev| match ev {
+            egui::Event::Paste(text) => Some(text.clone()),
+            _ => None,
+        });
+        let paste_k = paste_ev.is_some() || (ctrl && !shift && i.key_pressed(egui::Key::V));
         let dup_k = ctrl && i.key_pressed(egui::Key::D);
         let sel_all_k = ctrl && i.key_pressed(egui::Key::A);
         let del_k = i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace);
@@ -882,6 +899,9 @@ fn handle_studio_keyboard(
             redo,
             group_k,
             ungroup_k,
+            copy_k,
+            paste_k,
+            paste_ev,
             dup_k,
             sel_all_k,
             del_k,
@@ -970,6 +990,75 @@ fn handle_studio_keyboard(
             let promoted = profile.ungroup_node(&target, &snap_rects, viewport);
             studio.selected_ids = promoted;
             studio.dirty_workspace = true;
+        }
+        return;
+    }
+    if copy_k && !studio.selected_ids.is_empty() {
+        let extracted = extract_nodes_subtree(profile, &studio.selected_ids);
+        if !extracted.is_empty() {
+            studio.clipboard_nodes.clone_from(&extracted);
+            if let Ok(pkg) = OverlayPackage::from_selected_nodes(profile, &studio.selected_ids)
+                && let Ok(code) = pkg.to_share_code()
+            {
+                ctx.copy_text(code.clone());
+                crate::platform::clipboard::write_text(code);
+            }
+        }
+        return;
+    }
+    if paste_k {
+        let raw_clip = paste_ev.or_else(crate::platform::clipboard::read_text);
+        if let Some(raw) = raw_clip
+            && let Ok(decoded) = OverlayPackage::decode(&raw)
+        {
+            match decoded.package.fragment {
+                OverlayFragment::HudNodes { nodes, .. } if !nodes.is_empty() => {
+                    studio.push_undo(profile);
+                    let new_ids = paste_nodes_into_profile(profile, &nodes, [16.0, 16.0]);
+                    if !new_ids.is_empty() {
+                        studio.selected_ids = new_ids;
+                        studio.dirty_workspace = true;
+                    }
+                    return;
+                }
+                OverlayFragment::HudStyle { style, .. } if !studio.selected_ids.is_empty() => {
+                    studio.push_undo(profile);
+                    for sid in &studio.selected_ids {
+                        if let Some(n) = profile.node_mut(sid) {
+                            n.style = style.clone();
+                            n.sanitize();
+                        }
+                    }
+                    studio.hex_drafts.clear();
+                    studio.dirty_workspace = true;
+                    return;
+                }
+                OverlayFragment::ColorGradient { gradient, .. }
+                    if !studio.selected_ids.is_empty() =>
+                {
+                    studio.push_undo(profile);
+                    for sid in &studio.selected_ids {
+                        if let Some(n) = profile.node_mut(sid) {
+                            n.style.text_color = ColorSource::Gradient {
+                                gradient: gradient.clone(),
+                            };
+                            n.sanitize();
+                        }
+                    }
+                    studio.hex_drafts.clear();
+                    studio.dirty_workspace = true;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if !studio.clipboard_nodes.is_empty() {
+            studio.push_undo(profile);
+            let new_ids = paste_nodes_into_profile(profile, &studio.clipboard_nodes, [16.0, 16.0]);
+            if !new_ids.is_empty() {
+                studio.selected_ids = new_ids;
+                studio.dirty_workspace = true;
+            }
         }
         return;
     }
@@ -2834,10 +2923,12 @@ fn render_templates_tab(
             .on_hover_text(st.json_btn_tip)
             .clicked()
         {
-            studio.json_buffer = workspace
-                .active_profile()
-                .to_share_json()
-                .unwrap_or_default();
+            let pkg = OverlayPackage::from_profile(workspace.active_profile(), Vec::new());
+            studio.json_buffer = if studio.json_as_share_code {
+                pkg.to_share_code().unwrap_or_default()
+            } else {
+                pkg.to_pretty_json().unwrap_or_default()
+            };
             studio.json_status = None;
             studio.json_modal_open = true;
         }
@@ -3084,7 +3175,12 @@ fn render_templates_tab(
         studio.dirty_workspace = true;
     }
     if let Some(tmpl) = action_export_json {
-        studio.json_buffer = tmpl.to_share_json().unwrap_or_default();
+        let pkg = OverlayPackage::from_profile(&tmpl, Vec::new());
+        studio.json_buffer = if studio.json_as_share_code {
+            pkg.to_share_code().unwrap_or_default()
+        } else {
+            pkg.to_pretty_json().unwrap_or_default()
+        };
         studio.json_status = Some(format!("{} '{}'.", st.exported_template_prefix, tmpl.name));
         studio.json_modal_open = true;
     }
@@ -4985,15 +5081,34 @@ fn render_inspector_style(
         ui.spacing_mut().item_spacing.x = 6.0;
         if wt_small_button_fixed(ui, act_w, true, st.copy_style, WtButtonTone::Standard).clicked() {
             studio.clipboard_style = Some(node.style.clone());
+            let pkg = OverlayPackage::from_style(&node.name, node.style.clone());
+            if let Ok(code) = pkg.to_share_code() {
+                ui.ctx().copy_text(code.clone());
+                crate::platform::clipboard::write_text(code);
+            }
         }
         let can_paste = studio.clipboard_style.is_some();
-        if wt_small_button_fixed(ui, act_w, can_paste, st.paste_style, WtButtonTone::Standard)
+        if wt_small_button_fixed(ui, act_w, true, st.paste_style, WtButtonTone::Standard)
+            .on_hover_text(if can_paste {
+                st.paste_style
+            } else {
+                st.json_btn_tip
+            })
             .clicked()
-            && let Some(clip) = studio.clipboard_style.clone()
         {
-            node.style = clip;
-            studio.hex_drafts.clear();
-            changed = true;
+            let pasted_style = studio.clipboard_style.clone().or_else(|| {
+                let raw = crate::platform::clipboard::read_text()?;
+                let decoded = OverlayPackage::decode(&raw).ok()?;
+                match decoded.package.fragment {
+                    OverlayFragment::HudStyle { style, .. } => Some(style),
+                    _ => None,
+                }
+            });
+            if let Some(clip) = pasted_style {
+                node.style = clip;
+                studio.hex_drafts.clear();
+                changed = true;
+            }
         }
         if wt_small_button_fixed(ui, act_w, true, cmn.reset, WtButtonTone::GhostDanger).clicked() {
             node.style = StyleSpec::default();
@@ -7101,9 +7216,72 @@ fn render_context_menu(
                         }
                         studio.context_menu = None;
                     }
+                    if wt_small_button(ui, st.ctx_copy_nodes, WtButtonTone::Standard).clicked() {
+                        let targets = if studio.selected_ids.is_empty() {
+                            vec![node_id.clone()]
+                        } else {
+                            studio.selected_ids.clone()
+                        };
+                        let extracted = extract_nodes_subtree(profile, &targets);
+                        if !extracted.is_empty() {
+                            studio.clipboard_nodes.clone_from(&extracted);
+                            if let Ok(pkg) = OverlayPackage::from_selected_nodes(profile, &targets)
+                                && let Ok(code) = pkg.to_share_code()
+                            {
+                                ctx.copy_text(code.clone());
+                                crate::platform::clipboard::write_text(code);
+                            }
+                        }
+                        studio.context_menu = None;
+                    }
+                    if wt_small_button(ui, st.ctx_paste_nodes, WtButtonTone::Standard).clicked() {
+                        let pasted = crate::platform::clipboard::read_text()
+                            .and_then(|raw| OverlayPackage::decode(&raw).ok())
+                            .and_then(|dec| match dec.package.fragment {
+                                OverlayFragment::HudNodes { nodes, .. } if !nodes.is_empty() => {
+                                    Some(nodes)
+                                }
+                                _ => None,
+                            })
+                            .or_else(|| {
+                                (!studio.clipboard_nodes.is_empty())
+                                    .then(|| studio.clipboard_nodes.clone())
+                            });
+                        if let Some(nodes) = pasted {
+                            studio.push_undo(profile);
+                            let new_ids = paste_nodes_into_profile(profile, &nodes, [16.0, 16.0]);
+                            if !new_ids.is_empty() {
+                                studio.selected_ids = new_ids;
+                                studio.dirty_workspace = true;
+                            }
+                        }
+                        studio.context_menu = None;
+                    }
+                    if wt_small_button(ui, st.ctx_export_nodes, WtButtonTone::Standard).clicked() {
+                        let targets = if studio.selected_ids.is_empty() {
+                            vec![node_id.clone()]
+                        } else {
+                            studio.selected_ids.clone()
+                        };
+                        if let Ok(pkg) = OverlayPackage::from_selected_nodes(profile, &targets) {
+                            studio.json_buffer = if studio.json_as_share_code {
+                                pkg.to_share_code().unwrap_or_default()
+                            } else {
+                                pkg.to_pretty_json().unwrap_or_default()
+                            };
+                            studio.json_status = Some(st.copied_nodes_status.to_owned());
+                            studio.json_modal_open = true;
+                        }
+                        studio.context_menu = None;
+                    }
                     if wt_small_button(ui, st.copy_style, WtButtonTone::Standard).clicked() {
                         if let Some(n) = profile.node(&node_id) {
                             studio.clipboard_style = Some(n.style.clone());
+                            let pkg = OverlayPackage::from_style(&n.name, n.style.clone());
+                            if let Ok(code) = pkg.to_share_code() {
+                                ctx.copy_text(code.clone());
+                                crate::platform::clipboard::write_text(code);
+                            }
                         }
                         studio.context_menu = None;
                     }
@@ -7178,6 +7356,37 @@ fn render_json_modal(
 
                     ui.horizontal(|ui| {
                         ui.label(rt_accent(st.json_modal_title, 13.0, COLOR_TEXT_BRIGHT));
+                        ui.add_space(8.0);
+                        let fmt_json_tone = if studio.json_as_share_code {
+                            WtButtonTone::Standard
+                        } else {
+                            WtButtonTone::PrimaryBlue
+                        };
+                        let fmt_code_tone = if studio.json_as_share_code {
+                            WtButtonTone::PrimaryBlue
+                        } else {
+                            WtButtonTone::Standard
+                        };
+                        if wt_small_button(ui, st.format_json_btn, fmt_json_tone).clicked()
+                            && studio.json_as_share_code
+                        {
+                            studio.json_as_share_code = false;
+                            if let Ok(dec) = OverlayPackage::decode(&studio.json_buffer)
+                                && let Ok(pretty) = dec.package.to_pretty_json()
+                            {
+                                studio.json_buffer = pretty;
+                            }
+                        }
+                        if wt_small_button(ui, st.format_code_btn, fmt_code_tone).clicked()
+                            && !studio.json_as_share_code
+                        {
+                            studio.json_as_share_code = true;
+                            if let Ok(dec) = OverlayPackage::decode(&studio.json_buffer)
+                                && let Ok(code) = dec.package.to_share_code()
+                            {
+                                studio.json_buffer = code;
+                            }
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if wt_close_button(ui).clicked() {
                                 studio.json_modal_open = false;
@@ -7204,20 +7413,92 @@ fn render_json_modal(
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                         if wt_small_button(ui, st.copy_json, WtButtonTone::Standard).clicked() {
                             ctx.copy_text(studio.json_buffer.clone());
+                            crate::platform::clipboard::write_text(studio.json_buffer.clone());
                             studio.json_status = Some(st.copied_json_status.to_owned());
+                        }
+                        if wt_small_button(ui, st.ctx_paste_nodes, WtButtonTone::Standard).clicked()
+                        {
+                            match OverlayPackage::decode(&studio.json_buffer) {
+                                Ok(dec) => match dec.package.fragment {
+                                    OverlayFragment::HudNodes { nodes, .. } => {
+                                        studio.push_undo(workspace.active_profile());
+                                        let new_ids = paste_nodes_into_profile(
+                                            workspace.active_profile_mut(),
+                                            &nodes,
+                                            [16.0, 16.0],
+                                        );
+                                        studio.selected_ids = new_ids;
+                                        studio.dirty_workspace = true;
+                                        studio.json_status =
+                                            Some(st.pasted_nodes_status.to_owned());
+                                        studio.json_modal_open = false;
+                                    }
+                                    OverlayFragment::HudStyle { name, style } => {
+                                        if studio.selected_ids.is_empty() {
+                                            let _ = workspace.save_style_preset(&name, style);
+                                        } else {
+                                            studio.push_undo(workspace.active_profile());
+                                            for sid in &studio.selected_ids {
+                                                if let Some(n) =
+                                                    workspace.active_profile_mut().node_mut(sid)
+                                                {
+                                                    n.style = style.clone();
+                                                    n.sanitize();
+                                                }
+                                            }
+                                        }
+                                        studio.dirty_workspace = true;
+                                        studio.json_modal_open = false;
+                                    }
+                                    OverlayFragment::HudProfile { profile, .. } => {
+                                        studio.push_undo(workspace.active_profile());
+                                        let new_ids = paste_nodes_into_profile(
+                                            workspace.active_profile_mut(),
+                                            &profile.nodes,
+                                            [16.0, 16.0],
+                                        );
+                                        studio.selected_ids = new_ids;
+                                        studio.dirty_workspace = true;
+                                        studio.json_modal_open = false;
+                                    }
+                                    _ => {
+                                        studio.json_status = Some(
+                                            "Use Settings -> Backup & Share to import full bundles or hotkeys."
+                                                .to_owned(),
+                                        );
+                                    }
+                                },
+                                Err(err) => studio.json_status = Some(err),
+                            }
                         }
                         if wt_small_button(ui, st.import_as_template, WtButtonTone::PrimaryBlue)
                             .on_hover_text(st.import_as_template_tip)
                             .clicked()
                         {
-                            match HudProfile::from_share_json(&studio.json_buffer) {
-                                Ok(imported) => {
-                                    workspace.save_profile_as_template(&imported, None, None);
-                                    studio.dirty_workspace = true;
-                                    studio.left_tab = StudioLeftTab::Templates;
-                                    studio.show_left_drawer = true;
-                                    studio.json_modal_open = false;
-                                }
+                            match OverlayPackage::decode(&studio.json_buffer) {
+                                Ok(dec) => match dec.package.fragment {
+                                    OverlayFragment::HudProfile { profile, .. } => {
+                                        workspace.save_profile_as_template(&profile, None, None);
+                                        studio.dirty_workspace = true;
+                                        studio.left_tab = StudioLeftTab::Templates;
+                                        studio.show_left_drawer = true;
+                                        studio.json_modal_open = false;
+                                    }
+                                    OverlayFragment::HudTemplates { templates } => {
+                                        for t in templates {
+                                            workspace.save_profile_as_template(&t, None, None);
+                                        }
+                                        studio.dirty_workspace = true;
+                                        studio.left_tab = StudioLeftTab::Templates;
+                                        studio.show_left_drawer = true;
+                                        studio.json_modal_open = false;
+                                    }
+                                    _ => {
+                                        studio.json_status = Some(
+                                            "Payload is not a HUD profile or template.".to_owned(),
+                                        );
+                                    }
+                                },
                                 Err(err) => {
                                     studio.json_status = Some(err);
                                 }
@@ -7226,15 +7507,21 @@ fn render_json_modal(
                         if wt_small_button(ui, st.import_as_profile, WtButtonTone::Standard)
                             .clicked()
                         {
-                            match HudProfile::from_share_json(&studio.json_buffer) {
-                                Ok(imported) => {
-                                    workspace.apply_template_as_new_profile(&imported);
-                                    studio.selected_ids.clear();
-                                    studio.hex_drafts.clear();
-                                    studio.expanded_color_key = None;
-                                    studio.dirty_workspace = true;
-                                    studio.json_modal_open = false;
-                                }
+                            match OverlayPackage::decode(&studio.json_buffer) {
+                                Ok(dec) => match dec.package.fragment {
+                                    OverlayFragment::HudProfile { profile, .. } => {
+                                        workspace.apply_template_as_new_profile(&profile);
+                                        studio.selected_ids.clear();
+                                        studio.hex_drafts.clear();
+                                        studio.expanded_color_key = None;
+                                        studio.dirty_workspace = true;
+                                        studio.json_modal_open = false;
+                                    }
+                                    _ => {
+                                        studio.json_status =
+                                            Some("Payload is not a HUD profile.".to_owned());
+                                    }
+                                },
                                 Err(err) => {
                                     studio.json_status = Some(err);
                                 }
@@ -7242,16 +7529,22 @@ fn render_json_modal(
                         }
                         if wt_small_button(ui, st.replace_active, WtButtonTone::Standard).clicked()
                         {
-                            match HudProfile::from_share_json(&studio.json_buffer) {
-                                Ok(imported) => {
-                                    studio.push_undo(workspace.active_profile());
-                                    workspace.apply_template_replace_active(&imported);
-                                    studio.selected_ids.clear();
-                                    studio.hex_drafts.clear();
-                                    studio.expanded_color_key = None;
-                                    studio.dirty_workspace = true;
-                                    studio.json_modal_open = false;
-                                }
+                            match OverlayPackage::decode(&studio.json_buffer) {
+                                Ok(dec) => match dec.package.fragment {
+                                    OverlayFragment::HudProfile { profile, .. } => {
+                                        studio.push_undo(workspace.active_profile());
+                                        workspace.apply_template_replace_active(&profile);
+                                        studio.selected_ids.clear();
+                                        studio.hex_drafts.clear();
+                                        studio.expanded_color_key = None;
+                                        studio.dirty_workspace = true;
+                                        studio.json_modal_open = false;
+                                    }
+                                    _ => {
+                                        studio.json_status =
+                                            Some("Payload is not a HUD profile.".to_owned());
+                                    }
+                                },
                                 Err(err) => {
                                     studio.json_status = Some(err);
                                 }

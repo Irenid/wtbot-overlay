@@ -5,9 +5,17 @@
 //! so user hex editing and color pickers behave naturally; conversion to premultiplied sRGB
 //! bytes guarantees `r, g, b <= a` for `wgpu` `CompositeAlphaMode::PreMultiplied` surfaces.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
-use crate::formula::{CompiledExpr, FormulaVars};
+use crate::formula::{CompiledExpr, FormulaVars, rewrite_widget_refs};
+use crate::storage::sanitize_formula_expr;
+
+/// Maximum stops permitted in any `ColorGradient` or 2D `FillStyle::LinearGradient` (anti-DoS).
+pub const MAX_GRADIENT_STOPS: usize = 16;
+/// Maximum character length for formula strings embedded in color/opacity channels.
+pub const MAX_STYLE_EXPR_CHARS: usize = 512;
 
 /// Straight (unpremultiplied) sRGB RGBA color stored in layouts & presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,14 +283,23 @@ impl ColorGradient {
         }
     }
 
-    /// Ensures stops are finite and sorted ascending by `at`.
+    /// Ensures stops are finite, bounded to [`MAX_GRADIENT_STOPS`], and sorted ascending by `at`.
     pub fn normalize(&mut self) {
+        self.expr = sanitize_formula_expr(&self.expr, MAX_STYLE_EXPR_CHARS);
+        if self.stops.len() > MAX_GRADIENT_STOPS {
+            self.stops.truncate(MAX_GRADIENT_STOPS);
+        }
         for stop in &mut self.stops {
             if !stop.at.is_finite() {
                 stop.at = 0.0;
             }
         }
         self.stops.sort_by(|a, b| a.at.total_cmp(&b.at));
+    }
+
+    /// Rewrites cross-widget references (`@id`, `w("id")`, `val("id")`) inside this gradient formula.
+    pub fn rewrite_widget_refs(&mut self, id_map: &HashMap<String, String>) {
+        self.expr = rewrite_widget_refs(&self.expr, id_map);
     }
 }
 
@@ -323,10 +340,17 @@ impl ColorSource {
         matches!(self, Self::Inherit)
     }
 
-    /// Normalizes any nested formula gradient stops (finite values, ascending order).
+    /// Normalizes any nested formula gradient stops (finite values, ascending order, bounded count).
     pub fn sanitize(&mut self) {
         if let Self::Gradient { gradient } = self {
             gradient.normalize();
+        }
+    }
+
+    /// Rewrites cross-widget formula references inside this color channel.
+    pub fn rewrite_widget_refs(&mut self, id_map: &HashMap<String, String>) {
+        if let Self::Gradient { gradient } = self {
+            gradient.rewrite_widget_refs(id_map);
         }
     }
 }
@@ -600,7 +624,8 @@ impl StyleSpec {
                 1.0
             };
         }
-        if let OpacitySource::Formula { min, max, .. } = &mut self.opacity {
+        if let OpacitySource::Formula { expr, min, max } = &mut self.opacity {
+            *expr = sanitize_formula_expr(expr, MAX_STYLE_EXPR_CHARS);
             *min = if min.is_finite() {
                 min.clamp(0.0, 1.0)
             } else {
@@ -640,6 +665,9 @@ impl StyleSpec {
                 } else {
                     0.0
                 };
+                if stops.len() > MAX_GRADIENT_STOPS {
+                    stops.truncate(MAX_GRADIENT_STOPS);
+                }
                 for stop in stops.iter_mut() {
                     stop.pos = if stop.pos.is_finite() {
                         stop.pos.clamp(0.0, 1.0)
@@ -686,6 +714,32 @@ impl StyleSpec {
             } else {
                 11.5
             };
+        }
+    }
+
+    /// Rewrites cross-widget formula references across all color & opacity channels.
+    pub fn rewrite_widget_refs(&mut self, id_map: &HashMap<String, String>) {
+        if id_map.is_empty() {
+            return;
+        }
+        if let OpacitySource::Formula { expr, .. } = &mut self.opacity {
+            *expr = rewrite_widget_refs(expr, id_map);
+        }
+        self.outline.color.rewrite_widget_refs(id_map);
+        self.outline.shadow_color.rewrite_widget_refs(id_map);
+        self.border.color.rewrite_widget_refs(id_map);
+        self.text_color.rewrite_widget_refs(id_map);
+        self.label_color.rewrite_widget_refs(id_map);
+        self.unit_color.rewrite_widget_refs(id_map);
+        self.accent_color.rewrite_widget_refs(id_map);
+        match &mut self.background {
+            FillStyle::Inherit | FillStyle::None => {}
+            FillStyle::Solid { color } => color.rewrite_widget_refs(id_map),
+            FillStyle::LinearGradient { stops, .. } => {
+                for stop in stops.iter_mut() {
+                    stop.color.rewrite_widget_refs(id_map);
+                }
+            }
         }
     }
 }

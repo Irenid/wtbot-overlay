@@ -4,18 +4,21 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-
-static HUD_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 
-use crate::color_engine::{ColorSource, FillStyle, RgbaColor, StyleSpec};
+use crate::color_engine::{
+    ColorSource, FillStyle, MAX_GRADIENT_STOPS, MAX_STYLE_EXPR_CHARS, RgbaColor, StyleSpec,
+};
+use crate::formula::{rewrite_template_widget_refs, rewrite_widget_refs};
 use crate::hud_presets::default_workspace;
+use crate::storage::{
+    atomic_write_private, sanitize_formula_expr, sanitize_identifier, sanitize_multiline,
+    sanitize_single_line,
+};
 use crate::wt8111::HudVehiclePreset;
 
 /// Current JSON schema version for `hud_layout.json`.
@@ -23,7 +26,13 @@ pub const HUD_SCHEMA_VERSION: u32 = 1;
 /// Maximum group nesting depth enforced during sanitization.
 pub const MAX_GROUP_DEPTH: usize = 8;
 /// Maximum nodes allowed in a single profile (guards against corrupted imports).
-const MAX_PROFILE_NODES: usize = 512;
+pub const MAX_PROFILE_NODES: usize = 512;
+/// Maximum profiles allowed in a workspace (anti-DoS bound).
+pub const MAX_PROFILES: usize = 64;
+/// Maximum user-created templates allowed in a workspace (anti-DoS bound).
+pub const MAX_USER_TEMPLATES: usize = 128;
+/// Maximum reusable named style presets allowed in a workspace (anti-DoS bound).
+pub const MAX_SAVED_STYLES: usize = 128;
 
 /// 9-point responsive screen anchor so widgets stay properly positioned across
 /// 1080p, 1440p, 4K, and Ultrawide resolutions.
@@ -870,6 +879,18 @@ impl HudNode {
     }
 
     pub fn sanitize(&mut self) {
+        self.id = sanitize_identifier(&self.id, 64);
+        self.name = sanitize_single_line(&self.name, 96);
+        if let Some(pid) = &mut self.parent_id {
+            let clean = sanitize_identifier(pid, 64);
+            if clean.is_empty() {
+                self.parent_id = None;
+            } else {
+                *pid = clean;
+            }
+        }
+        self.visibility.formula =
+            sanitize_formula_expr(&self.visibility.formula, MAX_STYLE_EXPR_CHARS);
         for v in &mut self.offset {
             if v.is_finite() {
                 *v = v.clamp(-16_384.0, 16_384.0);
@@ -926,15 +947,36 @@ impl HudNode {
                 };
             };
             match widget {
-                WidgetKind::MetricReadout { label_width, .. } => {
+                WidgetKind::MetricReadout {
+                    label,
+                    expr,
+                    unit,
+                    format,
+                    label_width,
+                    ..
+                } => {
+                    *label = sanitize_single_line(label, 64);
+                    *expr = sanitize_formula_expr(expr, MAX_STYLE_EXPR_CHARS);
+                    *unit = sanitize_single_line(unit, 32);
+                    *format = sanitize_single_line(format, 24);
                     clamp_f(label_width, 0.0, 320.0, 42.0);
                 }
                 WidgetKind::ProgressBar {
+                    label,
+                    value_expr,
+                    min_expr,
+                    max_expr,
                     segments,
                     fill,
                     track_color,
+                    format,
                     ..
                 } => {
+                    *label = sanitize_single_line(label, 64);
+                    *value_expr = sanitize_formula_expr(value_expr, MAX_STYLE_EXPR_CHARS);
+                    *min_expr = sanitize_formula_expr(min_expr, MAX_STYLE_EXPR_CHARS);
+                    *max_expr = sanitize_formula_expr(max_expr, MAX_STYLE_EXPR_CHARS);
+                    *format = sanitize_single_line(format, 24);
                     *segments = (*segments).clamp(1, 32);
                     track_color.sanitize();
                     match fill {
@@ -942,6 +984,9 @@ impl HudNode {
                         FillStyle::Solid { color } => color.sanitize(),
                         FillStyle::LinearGradient { angle_deg, stops } => {
                             clamp_f(angle_deg, -360.0, 360.0, 0.0);
+                            if stops.len() > MAX_GRADIENT_STOPS {
+                                stops.truncate(MAX_GRADIENT_STOPS);
+                            }
                             for s in stops.iter_mut() {
                                 clamp_f(&mut s.pos, 0.0, 1.0, 0.0);
                                 s.color.sanitize();
@@ -951,13 +996,23 @@ impl HudNode {
                     }
                 }
                 WidgetKind::RadialGauge {
+                    label,
+                    value_expr,
+                    min_expr,
+                    max_expr,
                     start_angle_deg,
                     sweep_angle_deg,
                     thickness,
                     fill_color,
                     track_color,
+                    format,
                     ..
                 } => {
+                    *label = sanitize_single_line(label, 64);
+                    *value_expr = sanitize_formula_expr(value_expr, MAX_STYLE_EXPR_CHARS);
+                    *min_expr = sanitize_formula_expr(min_expr, MAX_STYLE_EXPR_CHARS);
+                    *max_expr = sanitize_formula_expr(max_expr, MAX_STYLE_EXPR_CHARS);
+                    *format = sanitize_single_line(format, 24);
                     clamp_f(start_angle_deg, -360.0, 360.0, 135.0);
                     clamp_f(sweep_angle_deg, 15.0, 360.0, 270.0);
                     clamp_f(thickness, 1.0, 32.0, 6.0);
@@ -965,13 +1020,19 @@ impl HudNode {
                     track_color.sanitize();
                 }
                 WidgetKind::Sparkline {
+                    label,
+                    expr,
                     window_sec,
                     min_val,
                     max_val,
                     line_width,
                     line_color,
+                    format,
                     ..
                 } => {
+                    *label = sanitize_single_line(label, 64);
+                    *expr = sanitize_formula_expr(expr, MAX_STYLE_EXPR_CHARS);
+                    *format = sanitize_single_line(format, 24);
                     clamp_f(window_sec, 2.0, 300.0, 30.0);
                     clamp_f(line_width, 0.5, 8.0, 1.8);
                     if let Some(v) = min_val
@@ -1092,9 +1153,33 @@ impl HudNode {
                     clamp_f(width, 4.0, 2_048.0, 160.0);
                     clamp_f(height, 4.0, 2_048.0, 80.0);
                 }
-                WidgetKind::StatusBadge { .. }
-                | WidgetKind::DamagedModules { .. }
-                | WidgetKind::VehicleIdentity { .. }
+                WidgetKind::StatusBadge {
+                    custom_label,
+                    custom_expr,
+                    ..
+                } => {
+                    *custom_label = sanitize_single_line(custom_label, 48);
+                    *custom_expr = sanitize_formula_expr(custom_expr, MAX_STYLE_EXPR_CHARS);
+                }
+                WidgetKind::DamagedModules {
+                    filter_module,
+                    separator,
+                    ..
+                } => {
+                    if let Some(fm) = filter_module {
+                        let clean = sanitize_single_line(fm, 48);
+                        if clean.is_empty() {
+                            *filter_module = None;
+                        } else {
+                            *fm = clean;
+                        }
+                    }
+                    *separator = sanitize_single_line(separator, 16);
+                }
+                WidgetKind::CustomText { template } => {
+                    *template = sanitize_multiline(template, MAX_STYLE_EXPR_CHARS);
+                }
+                WidgetKind::VehicleIdentity { .. }
                 | WidgetKind::GridSectorBadge { .. }
                 | WidgetKind::BattleClock { .. }
                 | WidgetKind::TacticalGateBadge { .. }
@@ -1108,10 +1193,131 @@ impl HudNode {
                 | WidgetKind::HangarChecklist { .. }
                 | WidgetKind::HangarQueueRadar { .. }
                 | WidgetKind::PreBattleSetupTable { .. }
-                | WidgetKind::ConnectionStatusBadge { .. }
-                | WidgetKind::CustomText { .. } => {}
+                | WidgetKind::ConnectionStatusBadge { .. } => {}
             }
         }
+    }
+
+    /// Rewrites cross-widget formula references (`@id`, `w("id")`, `val("id")`) across this node's
+    /// visibility rule, style channels, and widget expressions using `id_map`.
+    pub fn rewrite_widget_refs(&mut self, id_map: &HashMap<String, String>) {
+        if id_map.is_empty() {
+            return;
+        }
+        self.visibility.formula = rewrite_widget_refs(&self.visibility.formula, id_map);
+        self.style.rewrite_widget_refs(id_map);
+        if let NodeContent::Widget(widget) = &mut self.content {
+            match widget {
+                WidgetKind::MetricReadout { expr, .. } | WidgetKind::Sparkline { expr, .. } => {
+                    *expr = rewrite_widget_refs(expr, id_map);
+                }
+                WidgetKind::ProgressBar {
+                    value_expr,
+                    min_expr,
+                    max_expr,
+                    fill,
+                    track_color,
+                    ..
+                } => {
+                    *value_expr = rewrite_widget_refs(value_expr, id_map);
+                    *min_expr = rewrite_widget_refs(min_expr, id_map);
+                    *max_expr = rewrite_widget_refs(max_expr, id_map);
+                    track_color.rewrite_widget_refs(id_map);
+                    match fill {
+                        FillStyle::Inherit | FillStyle::None => {}
+                        FillStyle::Solid { color } => color.rewrite_widget_refs(id_map),
+                        FillStyle::LinearGradient { stops, .. } => {
+                            for s in stops.iter_mut() {
+                                s.color.rewrite_widget_refs(id_map);
+                            }
+                        }
+                    }
+                }
+                WidgetKind::RadialGauge {
+                    value_expr,
+                    min_expr,
+                    max_expr,
+                    fill_color,
+                    track_color,
+                    ..
+                } => {
+                    *value_expr = rewrite_widget_refs(value_expr, id_map);
+                    *min_expr = rewrite_widget_refs(min_expr, id_map);
+                    *max_expr = rewrite_widget_refs(max_expr, id_map);
+                    fill_color.rewrite_widget_refs(id_map);
+                    track_color.rewrite_widget_refs(id_map);
+                }
+                WidgetKind::StatusBadge { custom_expr, .. } => {
+                    *custom_expr = rewrite_widget_refs(custom_expr, id_map);
+                }
+                WidgetKind::CustomText { template } => {
+                    *template = rewrite_template_widget_refs(template, id_map);
+                }
+                WidgetKind::CompassTape { tick_color, .. } => {
+                    tick_color.rewrite_widget_refs(id_map);
+                }
+                WidgetKind::AttitudeIndicator { horizon_color, .. } => {
+                    horizon_color.rewrite_widget_refs(id_map);
+                }
+                WidgetKind::CrewPips {
+                    alive_color,
+                    dead_color,
+                    ..
+                } => {
+                    alive_color.rewrite_widget_refs(id_map);
+                    dead_color.rewrite_widget_refs(id_map);
+                }
+                WidgetKind::OpposingTicketBar {
+                    ally_color,
+                    enemy_color,
+                    track_color,
+                    ..
+                } => {
+                    ally_color.rewrite_widget_refs(id_map);
+                    enemy_color.rewrite_widget_refs(id_map);
+                    track_color.rewrite_widget_refs(id_map);
+                }
+                WidgetKind::CaptureZoneDiamond {
+                    friendly_color,
+                    enemy_color,
+                    neutral_color,
+                    contested_color,
+                    ..
+                } => {
+                    friendly_color.rewrite_widget_refs(id_map);
+                    enemy_color.rewrite_widget_refs(id_map);
+                    neutral_color.rewrite_widget_refs(id_map);
+                    contested_color.rewrite_widget_refs(id_map);
+                }
+                WidgetKind::DividerLine { color, .. } => {
+                    color.rewrite_widget_refs(id_map);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Returns `true` when this widget consumes server-backed squadron/ML intelligence payloads.
+    pub const fn is_server_gated_widget(&self) -> bool {
+        matches!(
+            self.content,
+            NodeContent::Widget(
+                WidgetKind::EnemySquadronHeader { .. }
+                    | WidgetKind::EnemyClassRatioBar { .. }
+                    | WidgetKind::EnemyFlagsBar
+                    | WidgetKind::EnemyRoster(_)
+                    | WidgetKind::OpeningSectorsSummary { .. }
+                    | WidgetKind::ScoutStatusHint
+                    | WidgetKind::SquadHeader { .. }
+                    | WidgetKind::AllyRoster(_)
+                    | WidgetKind::CommanderPingCard { .. }
+                    | WidgetKind::TacticalCalloutsFeed { .. }
+                    | WidgetKind::HangarChecklist { .. }
+                    | WidgetKind::HangarQueueRadar { .. }
+                    | WidgetKind::PreBattleSetupTable { .. }
+                    | WidgetKind::PostBattleDebrief { .. }
+            )
+        )
     }
 }
 
@@ -1183,6 +1389,20 @@ impl HudProfile {
     /// Enforces unique IDs, strips missing parent references, breaks any parent cycles,
     /// enforces depth/node limits, and clamps all numeric parameters.
     pub fn sanitize(&mut self) {
+        self.id = sanitize_identifier(&self.id, 64);
+        self.name = sanitize_single_line(&self.name, 96);
+        if self.name.is_empty() {
+            "HUD Profile".clone_into(&mut self.name);
+        }
+        self.description = sanitize_multiline(&self.description, 512);
+        if let Some(src) = &mut self.source_template_id {
+            let clean = sanitize_identifier(src, 64);
+            if clean.is_empty() {
+                self.source_template_id = None;
+            } else {
+                *src = clean;
+            }
+        }
         self.master_opacity = if self.master_opacity.is_finite() {
             self.master_opacity.clamp(0.05, 1.0)
         } else {
@@ -1699,7 +1919,41 @@ pub struct VehicleProfileBindings {
     pub hangar_profile_id: Option<String>,
 }
 
-/// Top-level persisted HUD constructor workspace (`hud_layout.json`).
+/// Reusable named HUD style preset persisted inside `settings.json` (`hud.saved_styles`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedStylePreset {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub style: StyleSpec,
+}
+
+impl Default for SavedStylePreset {
+    fn default() -> Self {
+        Self {
+            id: "style".to_owned(),
+            name: "Custom Style".to_owned(),
+            description: String::new(),
+            style: StyleSpec::default(),
+        }
+    }
+}
+
+impl SavedStylePreset {
+    pub fn sanitize(&mut self) {
+        self.id = sanitize_identifier(&self.id, 64);
+        self.name = sanitize_single_line(&self.name, 96);
+        if self.name.is_empty() {
+            "Custom Style".clone_into(&mut self.name);
+        }
+        self.description = sanitize_multiline(&self.description, 256);
+        self.style.clamp();
+    }
+}
+
+/// Top-level persisted HUD constructor workspace (embedded inside `settings.json` or legacy `hud_layout.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HudWorkspace {
@@ -1707,9 +1961,12 @@ pub struct HudWorkspace {
     pub active_profile_id: String,
     pub bindings: VehicleProfileBindings,
     pub profiles: Vec<HudProfile>,
-    /// Unlimited user-created reusable HUD templates persisted alongside profiles.
+    /// Unlimited user-created reusable HUD templates persisted alongside profiles (bounded to `MAX_USER_TEMPLATES`).
     #[serde(default)]
     pub user_templates: Vec<HudProfile>,
+    /// Reusable named styles persisted across sessions and shareable as `hud_style` fragments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saved_styles: Vec<SavedStylePreset>,
 }
 
 impl Default for HudWorkspace {
@@ -1743,11 +2000,23 @@ impl HudWorkspace {
         self.schema_version = HUD_SCHEMA_VERSION;
         if self.profiles.is_empty() {
             let preserved_templates = std::mem::take(&mut self.user_templates);
+            let preserved_styles = std::mem::take(&mut self.saved_styles);
             *self = default_workspace();
             self.user_templates = preserved_templates;
+            self.saved_styles = preserved_styles;
+        }
+        if self.profiles.len() > MAX_PROFILES {
+            self.profiles.truncate(MAX_PROFILES);
+        }
+        if self.user_templates.len() > MAX_USER_TEMPLATES {
+            self.user_templates.truncate(MAX_USER_TEMPLATES);
+        }
+        if self.saved_styles.len() > MAX_SAVED_STYLES {
+            self.saved_styles.truncate(MAX_SAVED_STYLES);
         }
         let mut seen = HashSet::new();
         for (idx, p) in self.profiles.iter_mut().enumerate() {
+            p.sanitize();
             if p.id.trim().is_empty() || !seen.insert(p.id.clone()) {
                 let mut cand = format!("profile_{idx}");
                 let mut n = idx + 1;
@@ -1757,10 +2026,10 @@ impl HudWorkspace {
                 }
                 p.id = cand;
             }
-            p.sanitize();
         }
         let mut seen_tpl = HashSet::new();
         for (idx, t) in self.user_templates.iter_mut().enumerate() {
+            t.sanitize();
             if t.id.trim().is_empty() || !seen_tpl.insert(t.id.clone()) {
                 let mut cand = format!("tmpl_{idx}");
                 let mut n = idx + 1;
@@ -1770,7 +2039,19 @@ impl HudWorkspace {
                 }
                 t.id = cand;
             }
-            t.sanitize();
+        }
+        let mut seen_styles = HashSet::new();
+        for (idx, s) in self.saved_styles.iter_mut().enumerate() {
+            s.sanitize();
+            if s.id.trim().is_empty() || !seen_styles.insert(s.id.clone()) {
+                let mut cand = format!("style_{idx}");
+                let mut n = idx + 1;
+                while !seen_styles.insert(cand.clone()) {
+                    cand = format!("style_{n}");
+                    n += 1;
+                }
+                s.id = cand;
+            }
         }
         if !self.profiles.iter().any(|p| p.id == self.active_profile_id) {
             self.active_profile_id = self.profiles[0].id.clone();
@@ -2142,54 +2423,49 @@ impl HudWorkspace {
         Ok(ws)
     }
 
-    /// Atomically persists `hud_layout.json` in compact JSON with private permissions on Unix.
+    /// Atomically persists legacy `hud_layout.json` in compact JSON with private permissions on Unix.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let encoded = serde_json::to_string(self)
             .map_err(|err| format!("failed to serialize hud_layout.json: {err}"))?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+        atomic_write_private(path, encoded.as_bytes()).map_err(|err| err.to_string())
+    }
+
+    /// Generates a guaranteed-unique saved style preset ID based on `base`.
+    pub fn next_unique_style_id(&self, base: &str) -> String {
+        let stem = slugify_hud_id(base, "style");
+        if !self.saved_styles.iter().any(|s| s.id == stem) {
+            return stem;
         }
-        let seq = HUD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut tmp_name = path
-            .file_name()
-            .map_or_else(|| "hud_layout.json".into(), std::ffi::OsStr::to_os_string);
-        tmp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
-        let tmp = path
-            .parent()
-            .map_or_else(|| PathBuf::from(&tmp_name), |p| p.join(&tmp_name));
-        let write_res: std::io::Result<()> = (|| {
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
+        let mut idx = 2_usize;
+        loop {
+            let cand = format!("{stem}_{idx}");
+            if !self.saved_styles.iter().any(|s| s.id == cand) {
+                return cand;
             }
-            let mut f = opts.open(&tmp)?;
-            f.write_all(encoded.as_bytes())?;
-            f.flush()
-        })();
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("failed to write {}: {err}", tmp.display()));
+            idx += 1;
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+
+    /// Saves a named reusable style into `saved_styles` (respecting [`MAX_SAVED_STYLES`]).
+    pub fn save_style_preset(&mut self, name: &str, style: StyleSpec) -> Option<String> {
+        if self.saved_styles.len() >= MAX_SAVED_STYLES {
+            return None;
         }
-        if let Err(err) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!(
-                "failed to rename {} -> {}: {err}",
-                tmp.display(),
-                path.display()
-            ));
-        }
-        Ok(())
+        let resolved_name = if name.trim().is_empty() {
+            format!("Style {}", self.saved_styles.len() + 1)
+        } else {
+            name.trim().to_owned()
+        };
+        let id = self.next_unique_style_id(&resolved_name);
+        let mut preset = SavedStylePreset {
+            id: id.clone(),
+            name: resolved_name,
+            description: String::new(),
+            style,
+        };
+        preset.sanitize();
+        self.saved_styles.push(preset);
+        Some(id)
     }
 }
 

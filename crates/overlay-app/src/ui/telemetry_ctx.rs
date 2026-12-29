@@ -37,22 +37,34 @@ pub(crate) fn font_for_choice(choice: FontChoice, size: f32) -> FontId {
 }
 
 /// Bounded compiled-AST cache so user formulas compile once and evaluate in nanoseconds per frame.
+/// Two-generation compiled-formula cache preventing full-cache thrashing even on dense
+/// 512-node profiles with >1,024 unique expressions.
 #[derive(Default)]
 pub(crate) struct FormulaCache {
-    entries: HashMap<String, Result<CompiledExpr, FormulaError>>,
+    current: HashMap<String, Result<CompiledExpr, FormulaError>>,
+    previous: HashMap<String, Result<CompiledExpr, FormulaError>>,
 }
+
+const MAX_FORMULA_CACHE_GEN_ENTRIES: usize = 2_048;
 
 impl FormulaCache {
     pub(crate) fn get_or_compile(&mut self, expr: &str) -> Result<&CompiledExpr, &FormulaError> {
         let key = expr.trim();
-        if !self.entries.contains_key(key) {
-            if self.entries.len() >= 1_024 {
-                self.entries.clear();
+        if !self.current.contains_key(key) {
+            if let Some(promoted) = self.previous.remove(key) {
+                if self.current.len() >= MAX_FORMULA_CACHE_GEN_ENTRIES {
+                    self.previous = std::mem::take(&mut self.current);
+                }
+                self.current.insert(key.to_owned(), promoted);
+            } else {
+                if self.current.len() >= MAX_FORMULA_CACHE_GEN_ENTRIES {
+                    self.previous = std::mem::take(&mut self.current);
+                }
+                let compiled = CompiledExpr::compile(key);
+                self.current.insert(key.to_owned(), compiled);
             }
-            let compiled = CompiledExpr::compile(key);
-            self.entries.insert(key.to_owned(), compiled);
         }
-        self.entries
+        self.current
             .get(key)
             .expect("inserted key must exist")
             .as_ref()

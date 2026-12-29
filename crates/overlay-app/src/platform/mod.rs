@@ -2,6 +2,8 @@
 //!
 //! All OS FFI and `unsafe` calls stay strictly encapsulated inside OS-specific submodules.
 
+pub(crate) mod clipboard;
+pub(crate) mod file_dialog;
 pub(crate) mod hotkey_dispatch;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_evdev;
@@ -9,6 +11,7 @@ pub(crate) mod linux_evdev;
 pub(crate) mod linux_wayland;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_x11;
+pub(crate) mod secrets;
 #[cfg(target_os = "windows")]
 pub(crate) mod win32;
 #[cfg(target_os = "windows")]

@@ -38,6 +38,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use overlay_core::bundle::{
+    ExportSelection, ImportMergeMode, ImportOptions, OverlayPackage, PackageMeta, analyze_import,
+    apply_import,
+};
 use overlay_core::config::{
     ClientConfig, ConfigStore, DisplayMode, OverlayBackend, normalize_server_url,
 };
@@ -53,6 +57,12 @@ use overlay_core::protocol::{
     ConfirmSetupLoadoutsRequest, RecordSetupHoldRequest,
 };
 use overlay_core::state::{AppSnapshot, ConnectionState, StateStore};
+use overlay_core::storage::{
+    ConfigPaths, ConfigWriteError, LocalConfig, MAX_CONFIG_FILE_BYTES, PortableSettings,
+    SecretCodec, SecretsConfig, atomic_write_private, create_settings_backup,
+    list_settings_backups, load_settings_backup, load_storage, read_bounded_file,
+    save_local_config, save_portable_settings, save_secrets_config,
+};
 use overlay_net::auth::{login_via_discord_oauth, poll_discord_link_code, start_discord_link_code};
 use overlay_net::client::{OpenAuthRequest, OverlayApiClient};
 use overlay_net::sse::{SseAudioCue, run_sse_loop};
@@ -96,6 +106,13 @@ struct CliOptions {
     quit_all: bool,
     toggle_visibility: bool,
     open_settings: bool,
+    safe_mode: bool,
+    export_path: Option<PathBuf>,
+    export_parts: Option<String>,
+    import_path: Option<PathBuf>,
+    import_mode: Option<ImportMergeMode>,
+    allow_quarantined_hotkeys: bool,
+    validate_config_path: Option<PathBuf>,
     show_help: bool,
     show_version: bool,
 }
@@ -125,6 +142,46 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliOptions, Strin
             "--quit-all" => opts.quit_all = true,
             "--toggle" => opts.toggle_visibility = true,
             "--settings" => opts.open_settings = true,
+            "--safe-mode" => opts.safe_mode = true,
+            "--allow-quarantined-hotkeys" => opts.allow_quarantined_hotkeys = true,
+            "--export" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "missing file path for --export".to_owned())?;
+                opts.export_path = Some(PathBuf::from(value));
+            }
+            "--parts" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "missing comma-separated list for --parts".to_owned())?;
+                opts.export_parts = Some(value);
+            }
+            "--import" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "missing file path for --import".to_owned())?;
+                opts.import_path = Some(PathBuf::from(value));
+            }
+            "--import-mode" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --import-mode (merge|replace)".to_owned())?;
+                opts.import_mode = Some(match value.trim().to_ascii_lowercase().as_str() {
+                    "merge" => ImportMergeMode::Merge,
+                    "replace" => ImportMergeMode::Replace,
+                    _ => {
+                        return Err(format!(
+                            "invalid --import-mode value: {value} (expected merge or replace)"
+                        ));
+                    }
+                });
+            }
+            "--validate-config" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "missing file path for --validate-config".to_owned())?;
+                opts.validate_config_path = Some(PathBuf::from(value));
+            }
             "-h" | "--help" => opts.show_help = true,
             "-V" | "--version" => opts.show_version = true,
             "--lang" | "--language" => {
@@ -197,7 +254,14 @@ USAGE:
     wtbot-overlay [OPTIONS]
 
 OPTIONS:
-    --config <PATH>      Path to config.toml (default: ~/.config/wtbot-overlay/config.toml)
+    --config <PATH>      Path to settings.json / config dir (or legacy config.toml)
+    --safe-mode          Launch with default HUD in memory without overwriting settings.json
+    --export <PATH>      Export portable settings (or --parts) to a .wtov.json file and exit
+    --parts <LIST>       Comma-separated sections for --export (all,general,audio,capture,updater,hotkeys,hud,profiles,templates,styles)
+    --import <PATH>      Import a .wtov.json / settings.json / wtov1: file (creates backup first) and exit
+    --import-mode <M>    Import strategy for --import: merge (default) | replace
+    --allow-quarantined-hotkeys  Allow privileged/bare-key hotkeys to stay enabled during CLI --import
+    --validate-config <PATH>     Validate a settings.json / .wtov.json / wtov1: file and print security summary
     --lang <CODE>        Overlay UI language: auto | en | ru (separate from game /hudmsg locale)
     --mode <MODE>        Display mode: overlay | windowed (2nd monitor / GNOME / commander)
     --windowed           Shorthand for --mode windowed
@@ -231,6 +295,9 @@ fn attach_parent_console_if_cli(opts: &CliOptions) {
         || opts.quit_all
         || opts.toggle_visibility
         || opts.open_settings
+        || opts.export_path.is_some()
+        || opts.import_path.is_some()
+        || opts.validate_config_path.is_some()
         || matches!(opts.backend_override, Some(OverlayBackend::NoOverlay));
     if wants_console {
         use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
@@ -320,7 +387,7 @@ fn default_config_path() -> PathBuf {
         {
             return PathBuf::from(appdata)
                 .join("wtbot-overlay")
-                .join("config.toml");
+                .join("settings.json");
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -328,7 +395,9 @@ fn default_config_path() -> PathBuf {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
             && !xdg.trim().is_empty()
         {
-            return PathBuf::from(xdg).join("wtbot-overlay").join("config.toml");
+            return PathBuf::from(xdg)
+                .join("wtbot-overlay")
+                .join("settings.json");
         }
         if let Ok(home) = std::env::var("HOME")
             && !home.trim().is_empty()
@@ -336,10 +405,280 @@ fn default_config_path() -> PathBuf {
             return PathBuf::from(home)
                 .join(".config")
                 .join("wtbot-overlay")
-                .join("config.toml");
+                .join("settings.json");
         }
     }
-    PathBuf::from("config.toml")
+    PathBuf::from("settings.json")
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PersistScope {
+    settings: bool,
+    local: bool,
+    secrets: bool,
+}
+
+impl PersistScope {
+    const ALL: Self = Self {
+        settings: true,
+        local: true,
+        secrets: true,
+    };
+    const SETTINGS_ONLY: Self = Self {
+        settings: true,
+        local: false,
+        secrets: false,
+    };
+    const LOCAL_AND_SECRETS: Self = Self {
+        settings: false,
+        local: true,
+        secrets: true,
+    };
+    const LOCAL_ONLY: Self = Self {
+        settings: false,
+        local: true,
+        secrets: false,
+    };
+}
+
+/// Persists selected v2 layers (`settings.json`, `local.json`, `secrets.json`) atomically,
+/// honoring `--safe-mode` and NixOS/external symlink protection without clobbering symlinks.
+fn persist_v2_storage(
+    config_path: &Path,
+    config_store: &ConfigStore,
+    secret_codec: &dyn SecretCodec,
+    safe_mode: bool,
+    scope: PersistScope,
+) -> Result<bool, String> {
+    let paths = ConfigPaths::from_config_path(config_path);
+    let cfg = config_store.load();
+    let mut read_only_hit = false;
+
+    if scope.settings && !safe_mode {
+        let ws = config_store.hud_workspace().load();
+        let portable = PortableSettings::from_runtime(&cfg, &ws);
+        match save_portable_settings(&paths, &portable) {
+            Ok(()) => config_store.set_read_only_settings(false),
+            Err(ConfigWriteError::SymlinkProtected(_)) => {
+                config_store.set_read_only_settings(true);
+                read_only_hit = true;
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    if scope.local {
+        let local = LocalConfig::from_runtime(&cfg, config_store.device_id());
+        save_local_config(&paths, &local).map_err(|err| err.to_string())?;
+    }
+    if scope.secrets {
+        let secrets = SecretsConfig::from_runtime(&cfg);
+        save_secrets_config(&paths, &secrets, secret_codec).map_err(|err| err.to_string())?;
+    }
+    Ok(read_only_hit)
+}
+
+fn run_cli_validate(path: &Path, config_paths: &ConfigPaths, codec: &dyn SecretCodec) -> ExitCode {
+    let bytes = match read_bounded_file(path, MAX_CONFIG_FILE_BYTES) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("Validation failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let raw = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Validation failed (invalid UTF-8): {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let decoded = match OverlayPackage::decode(&raw) {
+        Ok(d) => d,
+        Err(err) => {
+            eprintln!("Validation failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (cur_cfg, cur_ws) = load_storage(config_paths, codec).map_or_else(
+        |_| (ClientConfig::default(), HudWorkspace::default()),
+        |l| (l.config, l.workspace),
+    );
+    let preview = analyze_import(&decoded, &cur_cfg, &cur_ws);
+    println!(
+        "Valid wtbot-overlay package: kind={} source={:?}",
+        preview.kind_id, preview.source_format
+    );
+    println!(
+        "Sections: general={} audio={} capture={} updater_policy={} hotkeys={} ({}) profiles={} (nodes={}) templates={} styles={}",
+        preview.has_general,
+        preview.has_audio,
+        preview.has_capture,
+        preview.has_updater_policy,
+        preview.has_hotkeys,
+        preview.hotkey_count,
+        preview.profile_count,
+        preview.node_count,
+        preview.template_count,
+        preview.style_count,
+    );
+    if !preview.quarantined_hotkeys.is_empty() {
+        println!(
+            "Security notice: {} quarantined hotkey(s) would be disabled on import by default.",
+            preview.quarantined_hotkeys.len()
+        );
+    }
+    if preview.would_unbind_edit_mode {
+        println!(
+            "Security notice: hotkeys payload omits ToggleEditMode (preserved automatically on replace)."
+        );
+    }
+    if !preview.custom_text_snippets.is_empty() {
+        println!(
+            "CustomText widgets ({}):",
+            preview.custom_text_snippets.len()
+        );
+        for snippet in &preview.custom_text_snippets {
+            println!("  - {snippet}");
+        }
+    }
+    if let Some(url) = &preview.personal_server_url {
+        println!(
+            "Tier-2 notice: contains optional personal_server_url={url} (ignored unless explicitly opted in)."
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_cli_export(
+    out_path: &Path,
+    parts_arg: Option<&str>,
+    config_paths: &ConfigPaths,
+    codec: &dyn SecretCodec,
+) -> ExitCode {
+    let loaded = match load_storage(config_paths, codec) {
+        Ok(l) => l,
+        Err(err) => {
+            eprintln!("Failed to load settings: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let selection = match parts_arg {
+        Some(raw) => match ExportSelection::parse_cli_parts(raw) {
+            Ok(sel) => sel,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => ExportSelection::all_portable(),
+    };
+    let pkg = match OverlayPackage::from_selection(
+        &loaded.config,
+        &loaded.workspace,
+        &selection,
+        PackageMeta::default(),
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("Export failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let json = match pkg.to_pretty_json() {
+        Ok(s) => format!("{s}\n"),
+        Err(err) => {
+            eprintln!("Export serialization failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(err) = atomic_write_private(out_path, json.as_bytes()) {
+        eprintln!("Failed to write {}: {err}", out_path.display());
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "Exported portable settings (0 secrets) to {}",
+        out_path.display()
+    );
+    ExitCode::SUCCESS
+}
+
+fn run_cli_import(
+    in_path: &Path,
+    merge_mode: ImportMergeMode,
+    allow_quarantined: bool,
+    config_paths: &ConfigPaths,
+    codec: &dyn SecretCodec,
+) -> ExitCode {
+    let bytes = match read_bounded_file(in_path, MAX_CONFIG_FILE_BYTES) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("Import failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let raw = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Import failed (invalid UTF-8): {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let decoded = match OverlayPackage::decode(&raw) {
+        Ok(d) => d,
+        Err(err) => {
+            eprintln!("Import decode failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut loaded = match load_storage(config_paths, codec) {
+        Ok(l) => l,
+        Err(err) => {
+            eprintln!("Failed to load existing settings: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if loaded.read_only_settings {
+        eprintln!(
+            "Refusing to overwrite externally managed/read-only {}",
+            config_paths.settings_json.display()
+        );
+        return ExitCode::FAILURE;
+    }
+    // Always snapshot existing settings into `backups/` before modifying.
+    let pre_portable = PortableSettings::from_runtime(&loaded.config, &loaded.workspace);
+    if let Err(err) = create_settings_backup(config_paths, &pre_portable) {
+        eprintln!("Warning: could not create pre-import backup: {err}");
+    }
+    let opts = ImportOptions {
+        merge_mode,
+        allow_quarantined_hotkeys: allow_quarantined,
+        ..ImportOptions::default()
+    };
+    let report = match apply_import(
+        &decoded,
+        &opts,
+        &mut loaded.config,
+        &mut loaded.workspace,
+        &[],
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("Import apply failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let next_portable = PortableSettings::from_runtime(&loaded.config, &loaded.workspace);
+    if let Err(err) = save_portable_settings(config_paths, &next_portable) {
+        eprintln!("Failed to save settings.json: {err}");
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "Imported {} ({} quarantined hotkey(s) disabled) -> {}",
+        report.summary_items.join(", "),
+        report.quarantined_disabled_count,
+        config_paths.settings_json.display()
+    );
+    ExitCode::SUCCESS
 }
 
 fn device_hostname() -> String {
@@ -592,11 +931,18 @@ async fn establish_open_session(
     let anon_client = OverlayApiClient::new(&server_url, None)?
         .with_language(cfg.effective_language(snap.system_language));
     let resp = anon_client.open_session(&req).await?;
-    let saved = config_store.update(|c| {
+    let _ = config_store.update(|c| {
         c.server.url.clone_from(&server_url);
         c.server.session_token = resp.token;
     });
-    let _ = saved.save(config_path);
+    let codec = platform::secrets::platform_secret_codec();
+    let _ = persist_v2_storage(
+        config_path,
+        config_store,
+        codec.as_ref(),
+        false,
+        PersistScope::LOCAL_AND_SECRETS,
+    );
 
     let seed = battle_ctx.lock().await.clone();
     let mut guard = session_slot.lock().await;
@@ -865,12 +1211,16 @@ fn spawn_apply_verified_update(
                     .await
                     {
                         Ok(replaced_path) => {
-                            // Flush any pending unsaved config / HUD layout changes before restart.
-                            let cfg_to_save = cfg_store_bg.load();
-                            let hud_to_save = cfg_store_bg.hud_workspace().load();
-                            let hud_path = HudWorkspace::path_for_config(&config_path);
-                            let _ = cfg_to_save.save(&config_path);
-                            let _ = hud_to_save.save(&hud_path);
+                            // Flush any pending unsaved v2 settings / local / secrets before restart.
+                            let codec = platform::secrets::platform_secret_codec();
+                            let safe_mode_now = store.load().safe_mode;
+                            let _ = persist_v2_storage(
+                                &config_path,
+                                &cfg_store_bg,
+                                codec.as_ref(),
+                                safe_mode_now,
+                                PersistScope::ALL,
+                            );
 
                             let snap_now = store.load();
                             let resume = relaunch::PostUpdateResumeState::capture(
@@ -1595,17 +1945,22 @@ async fn run_coordinator(
     }
 
     let mut active_auth_task: Option<tokio::task::JoinHandle<()>> = None;
-    // Coalesced off-thread HUD workspace persistence so large `hud_layout.json` writes never
-    // stall the async coordinator loop.
+    let secret_codec = platform::secrets::platform_secret_codec();
+    let import_payload_seq = Arc::new(AtomicU64::new(0));
+    // Coalesced off-thread v2 persistence (`settings.json` + `local.json`) so rapid HUD/slider
+    // edits never block the async coordinator or GPU render loop.
     let hud_save_notify = Arc::new(Notify::new());
     let hud_save_announce = Arc::new(AtomicBool::new(false));
+    let save_local_flag = Arc::new(AtomicBool::new(false));
     {
         let hs_cfg = config_store.clone();
-        let hs_path = HudWorkspace::path_for_config(&config_path);
+        let hs_config_path = config_path.clone();
+        let hs_codec = secret_codec.clone();
         let hs_store = store.clone();
         let hs_repaint = on_repaint.clone();
         let hs_notify = hud_save_notify.clone();
         let hs_announce = hud_save_announce.clone();
+        let hs_local = save_local_flag.clone();
         let mut hs_shutdown = shutdown.clone();
         tokio::spawn(async move {
             loop {
@@ -1613,16 +1968,40 @@ async fn run_coordinator(
                     _ = hs_shutdown.changed() => return,
                     () = hs_notify.notified() => {
                         let announce = hs_announce.swap(false, Ordering::AcqRel);
-                        let ws = hs_cfg.hud_workspace().load();
-                        let path = hs_path.clone();
-                        let res = tokio::task::spawn_blocking(move || ws.save(&path)).await;
+                        let include_local = hs_local.swap(false, Ordering::AcqRel);
+                        let safe_mode_now = hs_store.load().safe_mode;
+                        let cfg_clone = hs_cfg.clone();
+                        let path_clone = hs_config_path.clone();
+                        let codec_clone = hs_codec.clone();
+                        let scope = PersistScope {
+                            settings: true,
+                            local: include_local,
+                            secrets: false,
+                        };
+                        let res = tokio::task::spawn_blocking(move || {
+                            persist_v2_storage(
+                                &path_clone,
+                                &cfg_clone,
+                                codec_clone.as_ref(),
+                                safe_mode_now,
+                                scope,
+                            )
+                        })
+                        .await;
                         match res {
-                            Ok(Ok(())) => {
-                                if announce {
+                            Ok(Ok(read_only_hit)) => {
+                                if read_only_hit {
                                     hs_store.update(|s| {
-                                        s.status_banner = Some(StatusBanner::HudSaved(
-                                            hs_path.display().to_string(),
-                                        ));
+                                        s.settings_read_only = true;
+                                    });
+                                    hs_repaint();
+                                } else if announce {
+                                    let target_display = ConfigPaths::from_config_path(&hs_config_path)
+                                        .settings_json
+                                        .display()
+                                        .to_string();
+                                    hs_store.update(|s| {
+                                        s.status_banner = Some(StatusBanner::HudSaved(target_display));
                                     });
                                     hs_repaint();
                                 }
@@ -1836,11 +2215,18 @@ async fn run_coordinator(
                             .await;
                             match res {
                                 Ok(auth) => {
-                                    let saved = t_cfg.update(|c| {
+                                    let _ = t_cfg.update(|c| {
                                         c.server.url.clone_from(&server_url);
                                         c.server.session_token = auth.token;
                                     });
-                                    let _ = saved.save(&t_path);
+                                    let codec = platform::secrets::platform_secret_codec();
+                                    let _ = persist_v2_storage(
+                                        &t_path,
+                                        &t_cfg,
+                                        codec.as_ref(),
+                                        false,
+                                        PersistScope::LOCAL_AND_SECRETS,
+                                    );
                                     let seed = t_battle.lock().await.clone();
                                     let mut guard = t_slot.lock().await;
                                     if let Some(prev) = guard.take() {
@@ -1921,11 +2307,18 @@ async fn run_coordinator(
                                     .await
                                     {
                                         Ok(token) => {
-                                            let saved = t_cfg.update(|c| {
+                                            let _ = t_cfg.update(|c| {
                                                 c.server.url.clone_from(&server_url);
                                                 c.server.session_token = token;
                                             });
-                                            let _ = saved.save(&t_path);
+                                            let codec = platform::secrets::platform_secret_codec();
+                                            let _ = persist_v2_storage(
+                                                &t_path,
+                                                &t_cfg,
+                                                codec.as_ref(),
+                                                false,
+                                                PersistScope::LOCAL_AND_SECRETS,
+                                            );
                                             let seed = t_battle.lock().await.clone();
                                             let mut guard = t_slot.lock().await;
                                             if let Some(prev) = guard.take() {
@@ -2009,8 +2402,14 @@ async fn run_coordinator(
                             handle.abort();
                         }
                         let prev = session_slot.lock().await.take();
-                        let saved = config_store.update(|c| c.server.session_token.clear());
-                        let _ = saved.save(&config_path);
+                        let _ = config_store.update(|c| c.server.session_token.clear());
+                        let _ = persist_v2_storage(
+                            &config_path,
+                            &config_store,
+                            secret_codec.as_ref(),
+                            false,
+                            PersistScope::LOCAL_AND_SECRETS,
+                        );
                         store.clear_server_session_state();
                         store.update(|s| {
                             s.connection = ConnectionState::Revoked {
@@ -2229,7 +2628,7 @@ async fn run_coordinator(
                             }
                         });
                         if closing {
-                            let _ = config_store.load().save(&config_path);
+                            save_local_flag.store(true, Ordering::Release);
                             hud_save_notify.notify_one();
                             if pending_idle_close.swap(false, Ordering::AcqRel) {
                                 let snap_now = store.load();
@@ -2279,10 +2678,17 @@ async fn run_coordinator(
 
                             match res {
                                 Ok(Ok((status, watcher_active))) => {
-                                    let saved = cfg_store_clone.update(|c| {
+                                    let _ = cfg_store_clone.update(|c| {
                                         c.startup.auto_launch_with_game = enable;
                                     });
-                                    let _ = saved.save(&save_path);
+                                    let codec = platform::secrets::platform_secret_codec();
+                                    let _ = persist_v2_storage(
+                                        &save_path,
+                                        &cfg_store_clone,
+                                        codec.as_ref(),
+                                        false,
+                                        PersistScope::LOCAL_ONLY,
+                                    );
                                     task_store.update(|s| {
                                         s.autostart_registered = status.enabled;
                                         s.autostart_status = status.detail;
@@ -2380,6 +2786,11 @@ async fn run_coordinator(
                             (None, Some(_)) | (Some(_), None) => true,
                             (None, None) => false,
                         };
+                        let safe_mode_now = store.load().safe_mode;
+                        let settings_display = ConfigPaths::from_config_path(&config_path)
+                            .settings_json
+                            .display()
+                            .to_string();
                         if server_url_changed {
                             if let Some(handle) = active_auth_task.take() {
                                 handle.abort();
@@ -2388,20 +2799,26 @@ async fn run_coordinator(
                                 let _ = prev.shutdown_tx.send(true);
                             }
                             drop(guard);
-                            // Clear stale session token BEFORE persisting config so an old server's
-                            // Bearer token is never written to disk alongside a new server URL.
-                            let cleaned = config_store.update(|c| c.server.session_token.clear());
+                            // Clear stale session token BEFORE persisting so an old server's
+                            // Bearer token is never written alongside or sent to a new server URL.
+                            let _ = config_store.update(|c| c.server.session_token.clear());
                             store.clear_server_session_state();
-                            match cleaned.save(&config_path) {
-                                Ok(()) => {
+                            match persist_v2_storage(
+                                &config_path,
+                                &config_store,
+                                secret_codec.as_ref(),
+                                safe_mode_now,
+                                PersistScope::ALL,
+                            ) {
+                                Ok(read_only_hit) => {
                                     if desired_url.is_some() {
                                         reconnect_notify.notify_one();
                                     }
                                     store.update(|s| {
                                         s.auth_in_progress = false;
-                                        s.status_banner = Some(StatusBanner::ConfigSaved(
-                                            config_path.display().to_string(),
-                                        ));
+                                        s.settings_read_only = read_only_hit;
+                                        s.status_banner =
+                                            Some(StatusBanner::ConfigSaved(settings_display));
                                     });
                                 }
                                 Err(err) => {
@@ -2413,15 +2830,25 @@ async fn run_coordinator(
                             }
                         } else {
                             drop(guard);
-                            match current_cfg.save(&config_path) {
-                                Ok(()) => {
+                            match persist_v2_storage(
+                                &config_path,
+                                &config_store,
+                                secret_codec.as_ref(),
+                                safe_mode_now,
+                                PersistScope {
+                                    settings: true,
+                                    local: true,
+                                    secrets: false,
+                                },
+                            ) {
+                                Ok(read_only_hit) => {
                                     if needs_restart {
                                         reconnect_notify.notify_one();
                                     }
                                     store.update(|s| {
-                                        s.status_banner = Some(StatusBanner::ConfigSaved(
-                                            config_path.display().to_string(),
-                                        ));
+                                        s.settings_read_only = read_only_hit;
+                                        s.status_banner =
+                                            Some(StatusBanner::ConfigSaved(settings_display));
                                     });
                                 }
                                 Err(err) => {
@@ -2441,12 +2868,8 @@ async fn run_coordinator(
                         if let Some(active) = session_slot.lock().await.as_ref() {
                             active.client.set_language(active_lang);
                         }
-                        if let Err(err) = current_cfg.save(&config_path) {
-                            store.update(|s| {
-                                s.status_banner = Some(StatusBanner::ConfigSaveFailed(err));
-                            });
-                            on_repaint();
-                        }
+                        save_local_flag.store(true, Ordering::Release);
+                        hud_save_notify.notify_one();
                     }
                     UiAction::SaveHudWorkspace => {
                         hud_save_announce.store(true, Ordering::Release);
@@ -2563,7 +2986,7 @@ async fn run_coordinator(
                             s.recorded_hotkey_chord = None;
                             s.recorded_hotkey_cancelled = false;
                         });
-                        let _ = config_store.load().save(&config_path);
+                        save_local_flag.store(true, Ordering::Release);
                         hud_save_notify.notify_one();
                         if pending_idle_close.swap(false, Ordering::AcqRel) {
                             let snap_now = store.load();
@@ -2596,17 +3019,301 @@ async fn run_coordinator(
                             s.recorded_hotkey_cancelled = false;
                         });
                     }
+                    UiAction::OpenExportFileDialog {
+                        suggested_name,
+                        content,
+                    } => {
+                        let fallback_dir = ConfigPaths::from_config_path(&config_path)
+                            .dir
+                            .join("exports");
+                        let t_store = store.clone();
+                        let t_repaint = on_repaint.clone();
+                        tokio::spawn(async move {
+                            let target_path = match platform::file_dialog::pick_export_file(
+                                suggested_name.clone(),
+                            )
+                            .await
+                            {
+                                Ok(Some(chosen)) => Some(chosen),
+                                Ok(None) => None,
+                                Err(_) => {
+                                    // Graceful headless/minimal-WM fallback: save inside `<config_dir>/exports/`.
+                                    let safe_name = overlay_core::storage::sanitize_single_line(
+                                        &suggested_name,
+                                        64,
+                                    )
+                                    .replace(['/', '\\'], "_");
+                                    let fname = if safe_name.is_empty() {
+                                        "wtbot-overlay-export.wtov.json".to_owned()
+                                    } else {
+                                        safe_name
+                                    };
+                                    Some(fallback_dir.join(fname))
+                                }
+                            };
+                            if let Some(target_path) = target_path {
+                                let write_path = target_path.clone();
+                                let bytes = format!("{content}\n").into_bytes();
+                                let res = tokio::task::spawn_blocking(move || {
+                                    atomic_write_private(&write_path, &bytes)
+                                        .map_err(|err| err.to_string())
+                                })
+                                .await;
+                                match res {
+                                    Ok(Ok(())) => {
+                                        t_store.update(|s| {
+                                            s.status_banner = Some(StatusBanner::ConfigSaved(
+                                                target_path.display().to_string(),
+                                            ));
+                                        });
+                                    }
+                                    Ok(Err(err)) => {
+                                        t_store.update(|s| {
+                                            s.status_banner =
+                                                Some(StatusBanner::ConfigSaveFailed(err));
+                                        });
+                                    }
+                                    Err(err) => {
+                                        t_store.update(|s| {
+                                            s.status_banner = Some(StatusBanner::ConfigSaveFailed(
+                                                err.to_string(),
+                                            ));
+                                        });
+                                    }
+                                }
+                                t_repaint();
+                            }
+                        });
+                    }
+                    UiAction::OpenImportFileDialog => {
+                        let t_store = store.clone();
+                        let t_repaint = on_repaint.clone();
+                        let t_seq = import_payload_seq.clone();
+                        tokio::spawn(async move {
+                            match platform::file_dialog::pick_import_file().await {
+                                Ok(Some(path)) => {
+                                    let label = path.file_name().map_or_else(
+                                        || path.display().to_string(),
+                                        |n| n.to_string_lossy().into_owned(),
+                                    );
+                                    let read_res = tokio::task::spawn_blocking(move || {
+                                        let bytes =
+                                            read_bounded_file(&path, MAX_CONFIG_FILE_BYTES)?;
+                                        String::from_utf8(bytes)
+                                            .map_err(|err| format!("invalid UTF-8: {err}"))
+                                    })
+                                    .await;
+                                    match read_res {
+                                        Ok(Ok(text)) => {
+                                            let seq = t_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                                            t_store.update(|s| {
+                                                s.pending_import_payload = Some((seq, label, text));
+                                            });
+                                        }
+                                        Ok(Err(err)) => {
+                                            t_store.update(|s| {
+                                                s.status_banner =
+                                                    Some(StatusBanner::ConfigSaveFailed(err));
+                                            });
+                                        }
+                                        Err(err) => {
+                                            t_store.update(|s| {
+                                                s.status_banner =
+                                                    Some(StatusBanner::ConfigSaveFailed(
+                                                        err.to_string(),
+                                                    ));
+                                            });
+                                        }
+                                    }
+                                    t_repaint();
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    t_store.update(|s| {
+                                        s.status_banner =
+                                            Some(StatusBanner::CustomInfo(err));
+                                    });
+                                    t_repaint();
+                                }
+                            }
+                        });
+                    }
+                    UiAction::LoadImportFilePath { path } => {
+                        let t_store = store.clone();
+                        let t_repaint = on_repaint.clone();
+                        let t_seq = import_payload_seq.clone();
+                        tokio::spawn(async move {
+                            let label = path.file_name().map_or_else(
+                                || path.display().to_string(),
+                                |n| n.to_string_lossy().into_owned(),
+                            );
+                            let read_res = tokio::task::spawn_blocking(move || {
+                                let bytes = read_bounded_file(&path, MAX_CONFIG_FILE_BYTES)?;
+                                String::from_utf8(bytes)
+                                    .map_err(|err| format!("invalid UTF-8: {err}"))
+                            })
+                            .await;
+                            match read_res {
+                                Ok(Ok(text)) => {
+                                    let seq = t_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                                    t_store.update(|s| {
+                                        s.pending_import_payload = Some((seq, label, text));
+                                    });
+                                }
+                                Ok(Err(err)) => {
+                                    t_store.update(|s| {
+                                        s.status_banner =
+                                            Some(StatusBanner::ConfigSaveFailed(err));
+                                    });
+                                }
+                                Err(err) => {
+                                    t_store.update(|s| {
+                                        s.status_banner = Some(StatusBanner::ConfigSaveFailed(
+                                            err.to_string(),
+                                        ));
+                                    });
+                                }
+                            }
+                            t_repaint();
+                        });
+                    }
+                    UiAction::SavePreImportBackup(portable) => {
+                        let paths = ConfigPaths::from_config_path(&config_path);
+                        let t_store = store.clone();
+                        let t_repaint = on_repaint.clone();
+                        tokio::spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                let _ = create_settings_backup(&paths, &portable);
+                                list_settings_backups(&paths)
+                            })
+                            .await;
+                            if let Ok(list) = res {
+                                t_store.update(|s| s.available_backups = list);
+                                t_repaint();
+                            }
+                        });
+                    }
+                    UiAction::CreateSettingsBackup => {
+                        let paths = ConfigPaths::from_config_path(&config_path);
+                        let cfg_now = config_store.load();
+                        let ws_now = config_store.hud_workspace().load();
+                        let portable = PortableSettings::from_runtime(&cfg_now, &ws_now);
+                        let t_store = store.clone();
+                        let t_repaint = on_repaint.clone();
+                        tokio::spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                let entry = create_settings_backup(&paths, &portable)?;
+                                let list = list_settings_backups(&paths);
+                                Ok::<_, String>((entry, list))
+                            })
+                            .await;
+                            match res {
+                                Ok(Ok((entry, list))) => {
+                                    t_store.update(|s| {
+                                        s.available_backups = list;
+                                        s.status_banner =
+                                            Some(StatusBanner::ConfigSaved(entry.file_name));
+                                    });
+                                }
+                                Ok(Err(err)) => {
+                                    t_store.update(|s| {
+                                        s.status_banner =
+                                            Some(StatusBanner::ConfigSaveFailed(err));
+                                    });
+                                }
+                                Err(err) => {
+                                    t_store.update(|s| {
+                                        s.status_banner = Some(StatusBanner::ConfigSaveFailed(
+                                            err.to_string(),
+                                        ));
+                                    });
+                                }
+                            }
+                            t_repaint();
+                        });
+                    }
+                    UiAction::RestoreSettingsBackup { file_name } => {
+                        let paths = ConfigPaths::from_config_path(&config_path);
+                        let cfg_store_bg = config_store.clone();
+                        let codec_bg = secret_codec.clone();
+                        let t_store = store.clone();
+                        let t_repaint = on_repaint.clone();
+                        let cfg_path_bg = config_path.clone();
+                        tokio::spawn(async move {
+                            let safe_mode_now = t_store.load().safe_mode;
+                            let res = tokio::task::spawn_blocking(move || {
+                                let restored = load_settings_backup(&paths, &file_name)?;
+                                // Save safety snapshot of current state before restoring.
+                                let cur_cfg = cfg_store_bg.load();
+                                let cur_ws = cfg_store_bg.hud_workspace().load();
+                                let pre = PortableSettings::from_runtime(&cur_cfg, &cur_ws);
+                                let _ = create_settings_backup(&paths, &pre);
+
+                                let mut next_ws = HudWorkspace::default();
+                                cfg_store_bg.update(|c| {
+                                    restored.apply_to_runtime(c, &mut next_ws);
+                                });
+                                cfg_store_bg.hud_workspace().replace(next_ws);
+                                let read_only_hit = persist_v2_storage(
+                                    &cfg_path_bg,
+                                    &cfg_store_bg,
+                                    codec_bg.as_ref(),
+                                    safe_mode_now,
+                                    PersistScope::SETTINGS_ONLY,
+                                )?;
+                                let list = list_settings_backups(&paths);
+                                Ok::<_, String>((file_name, read_only_hit, list))
+                            })
+                            .await;
+                            match res {
+                                Ok(Ok((name, read_only_hit, list))) => {
+                                    t_store.update(|s| {
+                                        s.settings_read_only = read_only_hit;
+                                        s.available_backups = list;
+                                        s.status_banner = Some(StatusBanner::ConfigSaved(name));
+                                    });
+                                }
+                                Ok(Err(err)) => {
+                                    t_store.update(|s| {
+                                        s.status_banner =
+                                            Some(StatusBanner::ConfigSaveFailed(err));
+                                    });
+                                }
+                                Err(err) => {
+                                    t_store.update(|s| {
+                                        s.status_banner = Some(StatusBanner::ConfigSaveFailed(
+                                            err.to_string(),
+                                        ));
+                                    });
+                                }
+                            }
+                            t_repaint();
+                        });
+                    }
+                    UiAction::ClearPendingImportPayload => {
+                        store.update(|s| s.pending_import_payload = None);
+                    }
                     UiAction::ExitOverlay => {
-                        let _ = config_store.load().save(&config_path);
-                        let hud_path = HudWorkspace::path_for_config(&config_path);
-                        let _ = config_store.hud_workspace().load().save(&hud_path);
+                        let safe_mode_now = store.load().safe_mode;
+                        let _ = persist_v2_storage(
+                            &config_path,
+                            &config_store,
+                            secret_codec.as_ref(),
+                            safe_mode_now,
+                            PersistScope::ALL,
+                        );
                         exit_flag.store(true, Ordering::Release);
                         on_repaint();
                     }
                     UiAction::ExitOverlayAndWatcher => {
-                        let _ = config_store.load().save(&config_path);
-                        let hud_path = HudWorkspace::path_for_config(&config_path);
-                        let _ = config_store.hud_workspace().load().save(&hud_path);
+                        let safe_mode_now = store.load().safe_mode;
+                        let _ = persist_v2_storage(
+                            &config_path,
+                            &config_store,
+                            secret_codec.as_ref(),
+                            safe_mode_now,
+                            PersistScope::ALL,
+                        );
                         let cfg_clone = config_path.clone();
                         let _ = tokio::task::spawn_blocking(move || {
                             instance::request_stop_instance(&cfg_clone, InstanceKind::Watcher)
@@ -2701,6 +3408,29 @@ fn main() -> ExitCode {
 
     let custom_config_path = opts.config_path.clone();
     let config_path = opts.config_path.unwrap_or_else(default_config_path);
+    let config_paths = ConfigPaths::from_config_path(&config_path);
+    let secret_codec = platform::secrets::platform_secret_codec();
+
+    if let Some(validate_path) = opts.validate_config_path.as_deref() {
+        return run_cli_validate(validate_path, &config_paths, secret_codec.as_ref());
+    }
+    if let Some(export_path) = opts.export_path.as_deref() {
+        return run_cli_export(
+            export_path,
+            opts.export_parts.as_deref(),
+            &config_paths,
+            secret_codec.as_ref(),
+        );
+    }
+    if let Some(import_path) = opts.import_path.as_deref() {
+        return run_cli_import(
+            import_path,
+            opts.import_mode.unwrap_or(ImportMergeMode::Merge),
+            opts.allow_quarantined_hotkeys,
+            &config_paths,
+            secret_codec.as_ref(),
+        );
+    }
 
     if opts.quit_all {
         let stopped_gui = instance::request_stop_instance(&config_path, InstanceKind::Gui);
@@ -2742,15 +3472,37 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let config_existed = config_path.exists();
-    let mut config = match ClientConfig::load_or_default(&config_path) {
-        Ok(cfg) => cfg,
+    let loaded_storage = match load_storage(&config_paths, secret_codec.as_ref()) {
+        Ok(loaded) => loaded,
         Err(err) => {
             eprintln!("error loading config: {err}");
             #[cfg(target_os = "windows")]
             show_windows_error_dialog("wtbot-overlay", &format!("Failed to load config:\n{err}"));
             return ExitCode::FAILURE;
         }
+    };
+    for warn in &loaded_storage.warnings {
+        eprintln!("[overlay] warning: {warn}");
+    }
+    if loaded_storage.migrated_from_v1 {
+        println!(
+            "[overlay] migrated legacy v1 config to {} + {} + {}",
+            config_paths.settings_json.display(),
+            config_paths.local_json.display(),
+            config_paths.secrets_json.display()
+        );
+    }
+    let config_existed = loaded_storage.existed;
+    let settings_read_only = loaded_storage.read_only_settings;
+    let device_id = loaded_storage.device_id;
+    let mut config = loaded_storage.config;
+    let hud_workspace = if opts.safe_mode {
+        println!(
+            "[overlay] --safe-mode active: using default HUD in memory; settings.json will not be overwritten"
+        );
+        HudWorkspace::default()
+    } else {
+        loaded_storage.workspace
     };
     if let Some(lang) = opts.language_override {
         config.overlay.language = lang;
@@ -2912,18 +3664,13 @@ fn main() -> ExitCode {
     let watcher_active = opts.managed_by_watcher
         || instance::is_instance_running(&config_path, InstanceKind::Watcher);
 
-    let hud_layout_path = HudWorkspace::path_for_config(&config_path);
-    let hud_workspace = match HudWorkspace::load_or_default(&hud_layout_path) {
-        Ok(ws) => ws,
-        Err(err) => {
-            eprintln!(
-                "[overlay] warning: failed to load {}: {err}; using defaults",
-                hud_layout_path.display()
-            );
-            HudWorkspace::default()
-        }
-    };
-    let config_store = Arc::new(ConfigStore::new_with_hud_workspace(config, hud_workspace));
+    let available_backups = list_settings_backups(&config_paths);
+    let config_store = Arc::new(ConfigStore::new_with_metadata(
+        config,
+        hud_workspace,
+        device_id,
+        settings_read_only,
+    ));
 
     let wt_already_running = !opts.start_edit_mode
         && !opts.after_update
@@ -3001,6 +3748,9 @@ fn main() -> ExitCode {
         autostart_registered: autostart_status.enabled,
         autostart_status: autostart_status.detail,
         watcher_active,
+        settings_read_only,
+        safe_mode: opts.safe_mode,
+        available_backups,
         status_banner: initial_banner,
         ..AppSnapshot::default()
     }));
@@ -3490,5 +4240,40 @@ mod tests {
             c.after_update = true;
             c.wt_already_running = false;
         }));
+    }
+
+    #[test]
+    fn cli_parses_v2_storage_export_import_validate_and_safe_mode_flags() {
+        let args = [
+            "wtbot-overlay",
+            "--safe-mode",
+            "--export",
+            "/tmp/out.wtov.json",
+            "--parts",
+            "audio,hotkeys,hud",
+            "--import",
+            "/tmp/in.wtov.json",
+            "--import-mode",
+            "replace",
+            "--allow-quarantined-hotkeys",
+            "--validate-config",
+            "/tmp/check.json",
+        ]
+        .into_iter()
+        .map(str::to_owned);
+        let parsed = parse_cli(args).expect("parse v2 cli flags");
+        assert!(parsed.safe_mode);
+        assert_eq!(
+            parsed.export_path,
+            Some(PathBuf::from("/tmp/out.wtov.json"))
+        );
+        assert_eq!(parsed.export_parts.as_deref(), Some("audio,hotkeys,hud"));
+        assert_eq!(parsed.import_path, Some(PathBuf::from("/tmp/in.wtov.json")));
+        assert_eq!(parsed.import_mode, Some(ImportMergeMode::Replace));
+        assert!(parsed.allow_quarantined_hotkeys);
+        assert_eq!(
+            parsed.validate_config_path,
+            Some(PathBuf::from("/tmp/check.json"))
+        );
     }
 }

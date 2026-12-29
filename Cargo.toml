@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.14.0"
+version = "0.15.0"
 edition = "2024"
 rust-version = "1.88"
 license = "AGPL-3.0-or-later"
@@ -20,6 +20,8 @@ overlay-net = { path = "crates/overlay-net" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+zeroize = "1"
 arc-swap = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync", "io-util", "process", "fs", "signal"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
@@ -54,13 +56,18 @@ zbus = { version = "5", default-features = false, features = ["tokio"] }
 windows = { version = "0.58", features = [
   "Win32_Foundation",
   "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_System_Com",
   "Win32_System_Console",
+  "Win32_System_DataExchange",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
   "Win32_System_Registry",
   "Win32_System_Threading",
+  "Win32_Security_Cryptography",
   "Win32_Graphics_Gdi",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Direct3D12",

@@ -38,6 +38,13 @@ config.toml
 config.local.toml
 *.local.toml
 !config.example.toml
+settings.json
+local.json
+secrets.json
+hud_layout.json
+*.wtov.json
+backups/
+exports/
 
 .env
 .env.*

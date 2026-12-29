@@ -13,6 +13,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use overlay_core::config::ClientConfig;
+use overlay_core::storage::{
+    ConfigPaths, LocalConfig, MAX_CONFIG_FILE_BYTES, UpdaterPolicySettings, read_bounded_file,
+    strip_jsonc,
+};
 use overlay_net::updater::{
     CURRENT_VERSION, DEFAULT_RELEASE_PUBKEY_HEX, UpdateDecision, download_and_replace_binary,
     evaluate_update, fetch_signed_manifest, is_install_dir_writable, parse_ed25519_pubkey_hex,
@@ -250,28 +254,61 @@ async fn check_and_apply_watcher_update(
     }
 }
 
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct WatcherSettingsSlice {
+    updater_policy: UpdaterPolicySettings,
+}
+
 async fn load_config_cached(
     config_path: &Path,
-    cached_mtime: &mut Option<SystemTime>,
+    cached_mtime: &mut Option<(Option<SystemTime>, Option<SystemTime>)>,
     cached_cfg: &mut ClientConfig,
 ) -> ClientConfig {
-    let path = config_path.to_path_buf();
+    let paths = ConfigPaths::from_config_path(config_path);
     let prev_mtime = *cached_mtime;
     let reloaded = tokio::task::spawn_blocking(move || {
-        let mtime = std::fs::metadata(&path)
+        let local_mt = std::fs::metadata(&paths.local_json)
             .ok()
             .and_then(|m| m.modified().ok());
-        if mtime.is_some() && mtime == prev_mtime {
+        let settings_mt = std::fs::metadata(&paths.settings_json)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .or_else(|| {
+                std::fs::metadata(&paths.legacy_config_toml)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+            });
+        let cur_key = (local_mt, settings_mt);
+        if prev_mtime.is_some_and(|prev| prev == cur_key) {
             return None;
         }
-        let cfg = ClientConfig::load_or_default(&path).unwrap_or_default();
-        Some((mtime, cfg))
+        let mut cfg = ClientConfig::default();
+        if paths.local_json.exists() || paths.settings_json.exists() {
+            let local = LocalConfig::load_for_watcher(&paths);
+            local.apply_to_runtime(&mut cfg);
+            if paths.settings_json.exists()
+                && let Ok(bytes) = read_bounded_file(&paths.settings_json, MAX_CONFIG_FILE_BYTES)
+                && let Ok(raw) = String::from_utf8(bytes)
+                && let Ok(clean) = strip_jsonc(&raw)
+                && let Ok(mut slice) = serde_json::from_str::<WatcherSettingsSlice>(&clean)
+            {
+                slice.updater_policy.clamp();
+                cfg.updater.check_on_startup = slice.updater_policy.check_on_startup;
+                cfg.updater.check_interval_minutes = slice.updater_policy.check_interval_minutes;
+                cfg.updater.auto_apply_in_hangar = slice.updater_policy.auto_apply_in_hangar;
+            }
+        } else if paths.legacy_config_toml.exists() {
+            cfg = ClientConfig::load_or_default(&paths.legacy_config_toml).unwrap_or_default();
+        }
+        cfg.clamp();
+        Some((cur_key, cfg))
     })
     .await
     .ok()
     .flatten();
     if let Some((mtime, cfg)) = reloaded {
-        *cached_mtime = mtime;
+        *cached_mtime = Some(mtime);
         *cached_cfg = cfg;
     }
     cached_cfg.clone()
@@ -319,7 +356,7 @@ pub(crate) async fn run_game_watcher(
     let mut last_update_failed = false;
     let wt_active_flag = Arc::new(AtomicBool::new(false));
     let mut update_rx: Option<oneshot::Receiver<WatcherUpdateOutcome>> = None;
-    let mut cached_cfg_mtime: Option<SystemTime> = None;
+    let mut cached_cfg_mtime: Option<(Option<SystemTime>, Option<SystemTime>)> = None;
     let mut cached_cfg = ClientConfig::default();
 
     // When the watcher just reloaded after an in-app GUI update, wait briefly for the old GUI

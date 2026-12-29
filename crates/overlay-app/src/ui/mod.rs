@@ -2,6 +2,7 @@
 //! HUD mode and dark tabbed `windowed` 2nd-monitor / commander workspace mode.
 
 pub(crate) mod atomic_renderer;
+pub(crate) mod backup_tab;
 pub(crate) mod commander_bar;
 pub(crate) mod edit_mode;
 pub(crate) mod force_bar;
@@ -672,6 +673,8 @@ impl OverlayRenderer {
                         .local_api_url
                         .clone_from(&cfg.war_thunder.local_api_url);
                     live.war_thunder.locale = cfg.war_thunder.locale;
+                    live.war_thunder.battle_poll_ms = cfg.war_thunder.battle_poll_ms;
+                    live.war_thunder.hangar_poll_ms = cfg.war_thunder.hangar_poll_ms;
                     live.overlay.language = cfg.overlay.language;
                     live.overlay.backend = cfg.overlay.backend;
                     live.overlay.display_mode = cfg.overlay.display_mode;
@@ -1509,6 +1512,8 @@ fn pos_changed(a: [f32; 2], b: [f32; 2]) -> bool {
 fn ui_non_url_config_changed(a: &ClientConfig, b: &ClientConfig) -> bool {
     a.war_thunder.local_api_url != b.war_thunder.local_api_url
         || a.war_thunder.locale != b.war_thunder.locale
+        || a.war_thunder.battle_poll_ms != b.war_thunder.battle_poll_ms
+        || a.war_thunder.hangar_poll_ms != b.war_thunder.hangar_poll_ms
         || a.overlay.language != b.overlay.language
         || a.overlay.backend != b.overlay.backend
         || a.overlay.display_mode != b.overlay.display_mode
@@ -3188,6 +3193,7 @@ mod tests {
                 SettingsTab::Hotkeys,
                 SettingsTab::BattleAudio,
                 SettingsTab::DisplayStartup,
+                SettingsTab::BackupShare,
                 SettingsTab::Updates,
             ] {
                 if tab == SettingsTab::Hotkeys {
@@ -3316,6 +3322,7 @@ mod tests {
                 SettingsTab::Hotkeys,
                 SettingsTab::BattleAudio,
                 SettingsTab::DisplayStartup,
+                SettingsTab::BackupShare,
                 SettingsTab::Updates,
             ] {
                 let mut tabs = UiTabState {

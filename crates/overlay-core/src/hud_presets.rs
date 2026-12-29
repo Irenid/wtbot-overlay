@@ -1831,6 +1831,7 @@ pub fn default_workspace() -> HudWorkspace {
             preset_squadron_commander(),
         ],
         user_templates: Vec::new(),
+        saved_styles: Vec::new(),
     }
 }
 

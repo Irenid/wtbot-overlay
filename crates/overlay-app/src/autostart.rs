@@ -26,12 +26,25 @@ pub(crate) struct AutostartStatus {
     pub(crate) detail: AutostartDetail,
 }
 
+/// Validates that a path contains no ASCII/Unicode control characters (blocks newline injection
+/// into `.desktop` / `systemd` unit files or Windows Registry `Run` values).
+pub(crate) fn validate_autostart_path(path: &Path) -> Result<(), String> {
+    let raw = path.to_string_lossy();
+    if raw.chars().any(char::is_control) {
+        return Err("autostart path contains disallowed control characters".to_owned());
+    }
+    Ok(())
+}
+
 /// Escapes a path argument for `FreeDesktop` `.desktop` `Exec=` fields.
 #[allow(dead_code)]
 pub(crate) fn escape_desktop_exec_arg(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
     out.push('"');
     for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
         match ch {
             '"' | '\\' | '`' | '$' => {
                 out.push('\\');
@@ -51,6 +64,9 @@ pub(crate) fn escape_systemd_arg(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
     out.push('"');
     for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
         match ch {
             '"' | '\\' => {
                 out.push('\\');
@@ -126,9 +142,21 @@ pub(crate) fn build_windows_run_value(
     custom_config_path: Option<&Path>,
 ) -> String {
     use std::fmt::Write as _;
-    let mut value = format!("\"{}\" --watch-game", exe_path.display());
+    let clean_exe: String = exe_path
+        .display()
+        .to_string()
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"')
+        .collect();
+    let mut value = format!("\"{clean_exe}\" --watch-game");
     if let Some(cfg) = custom_config_path {
-        let _ = write!(value, " --config \"{}\"", cfg.display());
+        let clean_cfg: String = cfg
+            .display()
+            .to_string()
+            .chars()
+            .filter(|c| !c.is_control() && *c != '"')
+            .collect();
+        let _ = write!(value, " --config \"{clean_cfg}\"");
     }
     value
 }
@@ -213,6 +241,12 @@ pub(crate) fn sync_autostart(
     exe_path: &Path,
     custom_config_path: Option<&Path>,
 ) -> Result<AutostartStatus, String> {
+    if enabled {
+        validate_autostart_path(exe_path)?;
+        if let Some(cfg) = custom_config_path {
+            validate_autostart_path(cfg)?;
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         sync_linux_autostart(enabled, exe_path, custom_config_path)
@@ -535,5 +569,14 @@ mod tests {
     fn percent_signs_are_doubled_in_desktop_and_systemd_entries() {
         assert_eq!(escape_desktop_exec_arg("/tmp/a%b/app"), "\"/tmp/a%%b/app\"");
         assert_eq!(escape_systemd_arg("/tmp/a%b/app"), "\"/tmp/a%%b/app\"");
+    }
+
+    #[test]
+    fn control_chars_and_newlines_are_blocked_in_autostart_paths() {
+        assert!(validate_autostart_path(Path::new("/tmp/safe/settings.json")).is_ok());
+        assert!(validate_autostart_path(Path::new("/tmp/bad\nExecStart=/bin/sh")).is_err());
+        assert!(validate_autostart_path(Path::new("/tmp/bad\rline")).is_err());
+        assert!(!escape_systemd_arg("/tmp/a\nb").contains('\n'));
+        assert!(!escape_desktop_exec_arg("/tmp/a\nb").contains('\n'));
     }
 }
