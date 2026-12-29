@@ -35,7 +35,7 @@ use super::theme::{
 };
 use super::wt_widgets::{
     WtButtonTone, wt_dropdown, wt_flat_row, wt_segmented_control, wt_slider_f32, wt_small_button,
-    wt_text_input, wt_toggle_chip, wt_toggle_switch,
+    wt_small_button_fixed, wt_text_input, wt_toggle_switch,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -363,10 +363,10 @@ fn chord_keycap_pill(
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_owned(), font_mono(10.5), fg);
-    let body_w = (galley.size().x + 14.0).clamp(36.0, 210.0);
-    let remove_w = if show_remove { 16.0_f32 } else { 0.0 };
+    let body_w = (galley.size().x + 14.0).ceil().clamp(54.0, 148.0);
+    let remove_w = if show_remove { 18.0_f32 } else { 0.0 };
     let total_w = body_w + remove_w;
-    let h = 21.0_f32;
+    let h = 24.0_f32;
 
     let (full_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::hover());
     let body_rect = Rect::from_min_size(full_rect.min, Vec2::new(body_w, h));
@@ -699,26 +699,21 @@ pub(crate) fn render_hotkeys_tab(
         });
     });
 
-    ui.add_space(6.0);
+    ui.add_space(8.0);
 
-    // ── Category Filter Chips + Active Input Engine Pill ──
+    // ── Category Filter Bar (true single-select segmented strip) + Active Input Engine Pill ──
     ui.horizontal(|ui| {
         ui.set_min_width(full_w);
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = 8.0;
         let filters = [
-            (CategoryFilter::All, ht.cat_all),
-            (CategoryFilter::Core, ht.cat_core),
-            (CategoryFilter::Hud, ht.cat_hud),
-            (CategoryFilter::Widgets, ht.cat_widgets),
-            (CategoryFilter::AudioSession, ht.cat_audio_session),
-            (CategoryFilter::Commander, ht.cat_commander),
+            (CategoryFilter::All, ht.cat_all, false),
+            (CategoryFilter::Core, ht.cat_core, false),
+            (CategoryFilter::Hud, ht.cat_hud, false),
+            (CategoryFilter::Widgets, ht.cat_widgets, false),
+            (CategoryFilter::AudioSession, ht.cat_audio_session, false),
+            (CategoryFilter::Commander, ht.cat_commander, false),
         ];
-        for (cat, lbl) in filters {
-            let mut active = state.filter == cat;
-            if wt_toggle_chip(ui, &mut active, lbl) {
-                state.filter = cat;
-            }
-        }
+        wt_segmented_control(ui, &mut state.filter, &filters);
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let (eng_lbl, eng_tip, eng_col) = engine_badge_info(snap, config, lang);
@@ -739,8 +734,8 @@ pub(crate) fn render_hotkeys_tab(
                 );
                 ui.painter().galley(
                     Pos2::new(
-                        rect.center().x - galley.size().x * 0.5,
-                        rect.center().y - galley.size().y * 0.5,
+                        (rect.center().x - galley.size().x * 0.5).round(),
+                        (rect.center().y - galley.size().y * 0.5).round(),
                     ),
                     galley,
                     eng_col,
@@ -750,7 +745,7 @@ pub(crate) fn render_hotkeys_tab(
         });
     });
 
-    ui.add_space(6.0);
+    ui.add_space(8.0);
     let rule_rect = ui
         .allocate_exact_size(Vec2::new(full_w, 1.0), Sense::hover())
         .0;
@@ -761,7 +756,7 @@ pub(crate) fn render_hotkeys_tab(
         ],
         Stroke::new(1.0_f32, BORDER_RULE),
     );
-    ui.add_space(2.0);
+    ui.add_space(4.0);
 
     // ── Precompute Conflicts & Display Names ──
     let conflicts = find_conflicts(&config.hotkeys.bindings);
@@ -807,14 +802,13 @@ pub(crate) fn render_hotkeys_tab(
         return;
     }
 
+    // Compact recording placeholder (`...`) keeps the pill's width steady when clicked,
+    // expanding cleanly only to display actual held keys as they are pressed.
     let live_preview_text = snap
         .recording_hotkey_preview
         .as_ref()
         .or(state.fallback_preview.as_ref())
-        .map_or_else(
-            || ht.press_keys_prompt.to_owned(),
-            HotkeyChord::format_canonical,
-        );
+        .map_or_else(|| "...".to_owned(), HotkeyChord::format_canonical);
 
     let mut delete_id: Option<String> = None;
     let mut duplicate_idx: Option<usize> = None;
@@ -847,20 +841,19 @@ pub(crate) fn render_hotkeys_tab(
                 .iter()
                 .any(HotkeyChord::is_single_common_gameplay_key);
 
-        // ── Unified Single-Line Binding Row (Toggle + Name + All Trigger Chords + Add + Picker + Expand) ──
+        // ── Unified Single-Line Binding Row (Toggle + Name + All Trigger Chords + Add + Expand) ──
         let bg_slot = ui.painter().add(egui::Shape::Noop);
-        let inner_w = (full_w - 8.0).max(240.0);
+        let inner_w = (full_w - 16.0).max(240.0);
         let row_resp = egui::Frame::new()
             .fill(Color32::TRANSPARENT)
-            .inner_margin(egui::Margin::symmetric(4, 4))
+            .inner_margin(egui::Margin::symmetric(8, 5))
             .show(ui, |ui| {
                 ui.set_min_width(inner_w);
                 ui.set_max_width(inner_w);
                 ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 8.0;
 
                     // Enable toggle
-                    ui.add_space(0.0);
                     let enabled_changed =
                         wt_toggle_switch(ui, &mut config.hotkeys.bindings[idx].enabled)
                             .on_hover_text(ht.enable_tip)
@@ -870,14 +863,15 @@ pub(crate) fn render_hotkeys_tab(
                     }
 
                     // Split row: Left (Title + micro badges) | Right (ALL trigger chords + actions)
-                    let left_w = (inner_w * 0.39).clamp(136.0, 206.0);
-                    let right_w = (inner_w - left_w - 44.0).max(150.0);
+                    let left_w = (inner_w * 0.40).clamp(144.0, 224.0);
+                    let right_w = (inner_w - left_w - 48.0).max(150.0);
 
                     // Left: Name (single-click to rename inline) + trigger/scope/conflict pills
                     ui.allocate_ui_with_layout(
-                        Vec2::new(left_w, 21.0),
+                        Vec2::new(left_w, 24.0),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
+                            ui.set_min_width(left_w);
                             ui.set_max_width(left_w);
                             ui.spacing_mut().item_spacing.x = 4.0;
 
@@ -1016,20 +1010,21 @@ pub(crate) fn render_hotkeys_tab(
 
                     // Right: ONE unified area holding ALL trigger chords + Add (+) + Expand (>)
                     ui.allocate_ui_with_layout(
-                        Vec2::new(right_w, 21.0),
+                        Vec2::new(right_w, 24.0),
                         egui::Layout::right_to_left(egui::Align::Min),
                         |ui| {
+                            ui.set_min_width(right_w);
                             ui.set_max_width(right_w);
                             ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
 
-                            // Fixed right-edge controls: [>] [+]
+                            // Fixed-width right-edge controls: [>] [+] (never shift width on toggle)
                             let expand_lbl = if is_expanded { "v" } else { ">" };
                             let expand_tone = if is_expanded {
                                 WtButtonTone::PrimaryBlue
                             } else {
                                 WtButtonTone::Standard
                             };
-                            if wt_small_button(ui, expand_lbl, expand_tone)
+                            if wt_small_button_fixed(ui, 24.0, true, expand_lbl, expand_tone)
                                 .on_hover_text(ht.configure_tip)
                                 .clicked()
                             {
@@ -1040,7 +1035,7 @@ pub(crate) fn render_hotkeys_tab(
                                 };
                             }
 
-                            if wt_small_button(ui, "+", WtButtonTone::Standard)
+                            if wt_small_button_fixed(ui, 24.0, true, "+", WtButtonTone::Standard)
                                 .on_hover_text(ht.add_chord_tip)
                                 .clicked()
                             {
@@ -1057,7 +1052,7 @@ pub(crate) fn render_hotkeys_tab(
                             let mut remove_slot: Option<usize> = None;
 
                             ui.allocate_ui_with_layout(
-                                Vec2::new(pills_w, 21.0),
+                                Vec2::new(pills_w, 24.0),
                                 egui::Layout::right_to_left(egui::Align::Center)
                                     .with_main_wrap(true),
                                 |ui| {
@@ -1272,10 +1267,10 @@ fn render_binding_drawer(
         .fill(BG_WELL)
         .stroke(Stroke::new(1.0_f32, BORDER_WELL_SUBTLE))
         .corner_radius(CornerRadius::same(2))
-        .inner_margin(egui::Margin::symmetric(8, 6))
+        .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
 
             // 1. Action Picker
             let mut kind_id = binding.action.kind_id().to_owned();

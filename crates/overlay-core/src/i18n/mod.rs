@@ -1848,6 +1848,7 @@ pub struct StudioText {
     pub ch_shadow_color: &'static str,
     pub ch_border_color: &'static str,
     pub ch_background: &'static str,
+    pub panel_opacity_label: &'static str,
     pub text_outline_shadow: &'static str,
     pub outline_inh: &'static str,
     pub outline_off: &'static str,

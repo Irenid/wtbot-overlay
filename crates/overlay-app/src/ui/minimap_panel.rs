@@ -628,6 +628,7 @@ impl MiniMapState {
         }
 
         // 6. Historical enemy opening-position circles & numbered markers (`ViewPositions`, NEVER live enemy ESP)
+        let mut air_approaches: Vec<String> = Vec::new();
         if config.squadron.show_positions
             && perms.contains(Capability::ViewPositions)
             && let Some(scout) = &snap.scout_view
@@ -732,18 +733,10 @@ impl MiniMapState {
                     }
                 }
 
-                // Air approach directional badge at top-right of map
+                // Defer Air approach directional badges until after SPAA rings so they always
+                // paint crisply on top and SPAA upper-right ring labels yield space to them.
                 if let Some(air) = &pos_summary.air_approach {
-                    #[allow(clippy::cast_precision_loss)]
-                    let y_off = 18.0 + side_idx as f32 * 13.0;
-                    paint_hud_text(
-                        &painter,
-                        Pos2::new(rect.max.x - 6.0, rect.min.y + y_off),
-                        Align2::RIGHT_CENTER,
-                        format!("{}: {air}", lang.text().common.air),
-                        font_accent(10.0),
-                        COLOR_ACCENT,
-                    );
+                    air_approaches.push(format!("{}: {air}", lang.text().common.air));
                 }
             }
         }
@@ -769,6 +762,12 @@ impl MiniMapState {
             let (vx, vy) = map_img_to_view(me.x, me.y);
             let center = to_screen(vx, vy);
             let km_u = lang.text().common.units.km;
+            #[allow(clippy::cast_precision_loss)]
+            let air_clearance_y = if air_approaches.is_empty() {
+                rect.min.y + 26.0
+            } else {
+                rect.min.y + 34.0 + air_approaches.len() as f32 * 16.0
+            };
             for (range_m, km_val, col) in [
                 (2_000.0_f32, 2_u32, rgba_const(196, 168, 235, 115)),
                 (4_000.0_f32, 4_u32, rgba_const(196, 168, 235, 145)),
@@ -786,7 +785,7 @@ impl MiniMapState {
                         4.0,
                     );
                     let top_y = center.y - r_px;
-                    let (lbl_x, lbl_y) = if top_y >= rect.min.y + 22.0 {
+                    let (lbl_x, mut lbl_y) = if top_y >= rect.min.y + 22.0 {
                         (
                             center.x.clamp(rect.min.x + 28.0, rect.max.x - 28.0),
                             top_y.clamp(rect.min.y + 22.0, rect.max.y - 14.0),
@@ -799,6 +798,9 @@ impl MiniMapState {
                             (center.y - diag).clamp(rect.min.y + 26.0, rect.max.y - 18.0),
                         )
                     };
+                    if lbl_x > rect.max.x - 112.0 {
+                        lbl_y = lbl_y.max(air_clearance_y).min(rect.max.y - 14.0);
+                    }
                     paint_shadow_text(
                         &painter,
                         Pos2::new(lbl_x, lbl_y),
@@ -809,6 +811,35 @@ impl MiniMapState {
                     );
                 }
             }
+        }
+
+        // 7b. Air approach directional badges tucked below top grid numbers & above SPAA rings
+        for (air_idx, text) in air_approaches.into_iter().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let y_off = 25.0 + air_idx as f32 * 16.0;
+            let font = font_accent(10.0);
+            let galley = painter.layout_no_wrap(text.clone(), font.clone(), COLOR_ACCENT);
+            let pill_w = galley.size().x + 8.0;
+            let pill_h = galley.size().y + 3.0;
+            let pill_r = Rect::from_min_size(
+                Pos2::new(rect.max.x - pill_w - 5.0, rect.min.y + y_off - pill_h * 0.5),
+                Vec2::new(pill_w, pill_h),
+            );
+            painter.rect_filled(pill_r, CornerRadius::same(2), rgba_const(12, 16, 20, 232));
+            painter.rect_stroke(
+                pill_r,
+                CornerRadius::same(2),
+                Stroke::new(1.0_f32, with_alpha(COLOR_ACCENT, 0.35)),
+                egui::StrokeKind::Inside,
+            );
+            paint_hud_text(
+                &painter,
+                Pos2::new(pill_r.max.x - 4.0, pill_r.center().y),
+                Align2::RIGHT_CENTER,
+                text,
+                font,
+                COLOR_ACCENT,
+            );
         }
 
         // 8. Capture Zones (`A`, `B`, `C`) with optional exact capture-circle footprint + timers

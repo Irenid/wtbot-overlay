@@ -355,12 +355,14 @@ pub(crate) fn apply_hud_visuals(ctx: &egui::Context) {
     visuals.widgets.noninteractive.bg_stroke = Stroke::NONE;
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(2);
+    visuals.widgets.noninteractive.expansion = 0.0;
 
     visuals.widgets.inactive.bg_fill = BTN_FILL;
     visuals.widgets.inactive.weak_bg_fill = BG_WELL;
     visuals.widgets.inactive.bg_stroke = Stroke::NONE;
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(2);
+    visuals.widgets.inactive.expansion = 0.0;
 
     visuals.widgets.hovered.bg_fill = BTN_FILL_HOVER;
     visuals.widgets.hovered.weak_bg_fill = BG_WELL_HOVER;
@@ -381,6 +383,7 @@ pub(crate) fn apply_hud_visuals(ctx: &egui::Context) {
     visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, BTN_BORDER_HOVER);
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT_BRIGHT);
     visuals.widgets.open.corner_radius = CornerRadius::same(2);
+    visuals.widgets.open.expansion = 0.0;
 
     visuals.selection.bg_fill = COLOR_UI_ACCENT_SOFT;
     visuals.selection.stroke = Stroke::new(1.0_f32, COLOR_UI_ACCENT_BRIGHT);
@@ -394,13 +397,19 @@ pub(crate) fn apply_hud_visuals(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 
     ctx.style_mut(|style| {
+        // Zero implicit animations: eliminates egui Area fade-in flashes, popup transparency
+        // blinks on frame 1, and floating scrollbar fade jitter on reactive-repaint surfaces.
+        style.animation_time = 0.0;
+        style.interaction.tooltip_delay = 0.35;
         style.spacing.item_spacing = egui::vec2(6.0, 4.0);
         style.spacing.button_padding = egui::vec2(9.0, 3.0);
         style.spacing.menu_margin = egui::Margin::same(3);
         style.spacing.interact_size.y = 22.0;
         style.spacing.slider_rail_height = 3.0;
-        style.spacing.scroll.bar_width = 4.0;
-        style.spacing.scroll.floating = true;
+        style.spacing.scroll.bar_width = 5.0;
+        style.spacing.scroll.bar_inner_margin = 3.0;
+        style.spacing.scroll.bar_outer_margin = 1.0;
+        style.spacing.scroll.floating = false;
         style.spacing.scroll.foreground_color = false;
     });
 }

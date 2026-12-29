@@ -26,9 +26,10 @@ use super::theme::{
     rt_mono, rt_ui, with_alpha,
 };
 use super::wt_widgets::{
-    WtButtonTone, soft_shadow_shape_rounded, wt_close_button, wt_dotted_row, wt_dropdown,
-    wt_flat_row, wt_group_header, wt_nav_tab, wt_segmented_control, wt_slider_f32, wt_small_button,
-    wt_small_button_enabled, wt_text_input, wt_toggle_chip, wt_toggle_switch,
+    WtButtonTone, soft_shadow_shape_rounded, wt_close_button, wt_dropdown, wt_flat_row,
+    wt_flat_row_enabled, wt_group_header, wt_measure_small_button_width, wt_nav_tab,
+    wt_segmented_control, wt_slider_f32, wt_small_button, wt_small_button_enabled,
+    wt_small_button_fixed, wt_text_input, wt_toggle_chip, wt_toggle_switch,
 };
 
 /// Active section inside the `Alt+O` Options modal.
@@ -102,6 +103,7 @@ pub(crate) enum UiAction {
     ResetRoom,
     SaveConfig,
     SaveConfigQuiet,
+    #[allow(dead_code)]
     SaveHudWorkspace,
     SaveHudWorkspaceQuiet,
     #[allow(dead_code)]
@@ -181,22 +183,23 @@ pub(crate) fn render_edit_mode(
     let cmn = &lang.text().common;
 
     let screen = ctx.screen_rect();
-    let max_w = (screen.width() - 24.0).max(460.0);
-    let max_h = (screen.height() - 32.0).max(320.0);
-    let modal_w = (screen.width() - 64.0).clamp(560.0_f32.min(max_w), 700.0_f32.min(max_w));
-    let modal_h = (screen.height() - 72.0).clamp(420.0_f32.min(max_h), 548.0_f32.min(max_h));
-    let sidebar_w = 136.0_f32;
-    let hdr_h = 36.0_f32;
-    let foot_h = 34.0_f32;
+    let max_w = (screen.width() - 24.0).max(480.0);
+    let max_h = (screen.height() - 32.0).max(360.0);
+    let modal_w = (screen.width() - 64.0).clamp(620.0_f32.min(max_w), 760.0_f32.min(max_w));
+    let modal_h = (screen.height() - 72.0).clamp(460.0_f32.min(max_h), 552.0_f32.min(max_h));
+    let sidebar_w = 156.0_f32;
+    let hdr_h = 40.0_f32;
+    let foot_h = 40.0_f32;
     let body_h = (modal_h - hdr_h - foot_h).max(200.0);
     let modal_size = Vec2::new(modal_w, modal_h);
 
     let centered_pos = Pos2::new(
-        screen.min.x + ((screen.width() - modal_w) * 0.5).max(12.0),
-        screen.min.y + ((screen.height() - modal_h) * 0.45).max(16.0),
+        (screen.min.x + ((screen.width() - modal_w) * 0.5).max(12.0)).round(),
+        (screen.min.y + ((screen.height() - modal_h) * 0.45).max(16.0)).round(),
     );
     let current_pos =
         clamp_floating_pos(state.modal_pos.unwrap_or(centered_pos), modal_size, screen);
+    let modal_rect = Rect::from_min_size(current_pos, modal_size);
 
     let area = egui::Area::new(egui::Id::new("edit_mode_panel"))
         .current_pos(current_pos)
@@ -210,29 +213,85 @@ pub(crate) fn render_edit_mode(
             let canvas_slot = ui.painter().add(egui::Shape::Noop);
             let foot_slot = ui.painter().add(egui::Shape::Noop);
 
-            let mut hdr_rect = Rect::NOTHING;
-            let mut side_rect = Rect::NOTHING;
-            let mut canvas_rect = Rect::NOTHING;
-            let mut foot_rect = Rect::NOTHING;
+            // Paint deterministic 4-region carbon shell from fixed `modal_rect` so NO tab content
+            // can ever expand, stretch, or shift the modal window.
+            let outer_r = CornerRadius::same(2);
+            let hr = Rect::from_min_size(modal_rect.min, Vec2::new(modal_w, hdr_h));
+            let fr = Rect::from_min_size(
+                Pos2::new(modal_rect.min.x, modal_rect.max.y - foot_h),
+                Vec2::new(modal_w, foot_h),
+            );
+            let sr = Rect::from_min_max(
+                Pos2::new(modal_rect.min.x, hr.max.y),
+                Pos2::new(modal_rect.min.x + sidebar_w, fr.min.y),
+            );
+            let cr = Rect::from_min_max(
+                Pos2::new(sr.max.x, hr.max.y),
+                Pos2::new(modal_rect.max.x, fr.min.y),
+            );
 
-            let modal_resp = egui::Frame::new()
-                .fill(Color32::TRANSPARENT)
-                .inner_margin(egui::Margin::same(0))
-                .show(ui, |ui| {
+            ui.painter().set(
+                shadow_slot,
+                soft_shadow_shape_rounded(modal_rect, 0.92, outer_r),
+            );
+            ui.painter().set(
+                hdr_slot,
+                egui::Shape::rect_filled(
+                    hr,
+                    CornerRadius {
+                        nw: 2,
+                        ne: 2,
+                        sw: 0,
+                        se: 0,
+                    },
+                    with_alpha(BG_MODAL_HEADER, 0.97),
+                ),
+            );
+            ui.painter().set(
+                side_slot,
+                egui::Shape::rect_filled(sr, CornerRadius::ZERO, with_alpha(BG_SIDEBAR, 0.97)),
+            );
+            ui.painter().set(
+                canvas_slot,
+                egui::Shape::rect_filled(
+                    cr,
+                    CornerRadius::ZERO,
+                    with_alpha(BG_MODAL_CANVAS, MODAL_BODY_ALPHA),
+                ),
+            );
+            ui.painter().set(
+                foot_slot,
+                egui::Shape::rect_filled(
+                    fr,
+                    CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: 2,
+                        se: 2,
+                    },
+                    with_alpha(BG_FOOTER, 0.97),
+                ),
+            );
+
+            ui.allocate_ui_with_layout(
+                modal_size,
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
                     ui.set_min_size(modal_size);
                     ui.set_max_size(modal_size);
+                    ui.set_clip_rect(modal_rect);
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
 
                     // ── Top Header Bar (draggable; double-click re-centers) ──
-                    let hdr_resp = egui::Frame::new()
+                    egui::Frame::new()
                         .fill(Color32::TRANSPARENT)
-                        .inner_margin(egui::Margin::symmetric(12, 6))
+                        .inner_margin(egui::Margin::symmetric(16, 8))
                         .show(ui, |ui| {
-                            ui.set_min_size(Vec2::new(modal_w - 24.0, hdr_h - 12.0));
-                            ui.set_max_size(Vec2::new(modal_w - 24.0, hdr_h - 12.0));
+                            ui.set_min_size(Vec2::new(modal_w - 32.0, hdr_h - 16.0));
+                            ui.set_max_size(Vec2::new(modal_w - 32.0, hdr_h - 16.0));
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                ui.label(rt_accent("WTBot Overlay", 13.0, COLOR_TEXT_BRIGHT));
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.label(rt_accent("WTBot Overlay", 13.5, COLOR_TEXT_BRIGHT));
                                 ui.label(rt_ui("/", 12.0, COLOR_DIM));
                                 ui.label(rt_ui(st.title, 12.5, COLOR_MUTED));
                                 ui.label(rt_mono(
@@ -241,7 +300,7 @@ pub(crate) fn render_edit_mode(
                                     COLOR_DIM,
                                 ));
 
-                                let right_reserve = if allow_layout_editor { 136.0 } else { 30.0 };
+                                let right_reserve = if allow_layout_editor { 144.0 } else { 32.0 };
                                 let drag_w = (ui.available_width() - right_reserve).max(16.0);
                                 let (_dr, drag_resp) = ui.allocate_exact_size(
                                     Vec2::new(drag_w, 24.0),
@@ -263,7 +322,7 @@ pub(crate) fn render_edit_mode(
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.spacing_mut().item_spacing.x = 8.0;
                                         if wt_close_button(ui)
                                             .on_hover_text(st.save_and_close_tip)
                                             .clicked()
@@ -285,10 +344,9 @@ pub(crate) fn render_edit_mode(
                                 );
                             });
                         });
-                    hdr_rect = hdr_resp.response.rect;
 
                     // ── Middle Split: Left Rail + Flat Tabular Settings Pane ──
-                    let content_w = (modal_w - sidebar_w).max(300.0);
+                    let content_w = (modal_w - sidebar_w).max(320.0);
                     let update_badge = snap.available_update_version.as_ref().map(|_| {
                         if snap.update_required {
                             COLOR_DANGER
@@ -301,7 +359,7 @@ pub(crate) fn render_edit_mode(
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
 
                         // Left Navigation Rail
-                        let s_resp = ui.allocate_ui_with_layout(
+                        ui.allocate_ui_with_layout(
                             Vec2::new(sidebar_w, body_h),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
@@ -363,13 +421,15 @@ pub(crate) fn render_edit_mode(
                                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                                     let st_frame = egui::Frame::new()
                                         .fill(Color32::TRANSPARENT)
-                                        .inner_margin(egui::Margin::symmetric(12, 8))
+                                        .inner_margin(egui::Margin::symmetric(14, 10))
                                         .show(ui, |ui| {
-                                            ui.set_min_width(sidebar_w - 24.0);
-                                            ui.spacing_mut().item_spacing.y = 4.0;
+                                            ui.set_min_width(sidebar_w - 28.0);
+                                            ui.spacing_mut().item_spacing.y = 6.0;
 
-                                            if wt_small_button(
+                                            if wt_small_button_fixed(
                                                 ui,
+                                                sidebar_w - 28.0,
+                                                true,
                                                 st.quit_overlay,
                                                 WtButtonTone::GhostDanger,
                                             )
@@ -437,35 +497,36 @@ pub(crate) fn render_edit_mode(
                                 });
                             },
                         );
-                        side_rect = s_resp.response.rect;
 
-                        // Right Settings Pane
-                        let c_resp = ui.allocate_ui_with_layout(
+                        // Right Settings Pane (strictly clipped & fixed width so tabs never jump)
+                        ui.allocate_ui_with_layout(
                             Vec2::new(content_w, body_h),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 ui.set_min_size(Vec2::new(content_w, body_h));
                                 ui.set_max_size(Vec2::new(content_w, body_h));
+                                ui.set_clip_rect(cr);
                                 egui::Frame::new()
                                     .fill(Color32::TRANSPARENT)
                                     .inner_margin(egui::Margin {
-                                        left: 16,
-                                        right: 14,
-                                        top: 10,
-                                        bottom: 8,
+                                        left: 20,
+                                        right: 12,
+                                        top: 14,
+                                        bottom: 12,
                                     })
                                     .show(ui, |ui| {
-                                        let scroll_w = (content_w - 30.0).max(240.0);
-                                        let scroll_h = (body_h - 18.0).max(160.0);
+                                        // Reserve steady non-floating scrollbar gutter (~12px)
+                                        let scroll_h = (body_h - 26.0).max(160.0);
+                                        let inner_w = (content_w - 44.0).max(260.0);
                                         egui::ScrollArea::vertical()
                                             .id_salt(("settings_scroll", *active_tab as u8))
                                             .max_height(scroll_h)
+                                            .max_width(content_w - 32.0)
                                             .auto_shrink([false, false])
                                             .show(ui, |ui| {
-                                                let inner_w = (scroll_w - 4.0).max(236.0);
                                                 ui.set_min_width(inner_w);
                                                 ui.set_max_width(inner_w);
-                                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
                                                 match *active_tab {
                                                     SettingsTab::Overview => {
                                                         render_general_tab(
@@ -473,7 +534,6 @@ pub(crate) fn render_edit_mode(
                                                             snap,
                                                             config,
                                                             lang,
-                                                            active_tab,
                                                             actions,
                                                             &mut output.interactive_rects,
                                                         );
@@ -484,8 +544,6 @@ pub(crate) fn render_edit_mode(
                                                             config,
                                                             workspace,
                                                             lang,
-                                                            layout_editor,
-                                                            allow_layout_editor,
                                                             state,
                                                             actions,
                                                             &mut output.interactive_rects,
@@ -524,29 +582,28 @@ pub(crate) fn render_edit_mode(
                                                         );
                                                     }
                                                 }
-                                                ui.add_space(4.0);
+                                                ui.add_space(6.0);
                                             });
                                     });
                             },
                         );
-                        canvas_rect = c_resp.response.rect;
                     });
 
                     // ── Minimal Bottom Bar ──
-                    let foot_resp = egui::Frame::new()
+                    egui::Frame::new()
                         .fill(Color32::TRANSPARENT)
-                        .inner_margin(egui::Margin::symmetric(12, 6))
+                        .inner_margin(egui::Margin::symmetric(16, 8))
                         .show(ui, |ui| {
-                            let inner_w = (modal_w - 24.0).max(220.0);
-                            let right_w = 126.0_f32;
-                            let left_w = (inner_w - right_w - 10.0).max(100.0);
-                            ui.set_min_size(Vec2::new(inner_w, foot_h - 12.0));
-                            ui.set_max_size(Vec2::new(inner_w, foot_h - 12.0));
+                            let inner_w = (modal_w - 32.0).max(220.0);
+                            let right_w = 160.0_f32;
+                            let left_w = (inner_w - right_w - 12.0).max(100.0);
+                            ui.set_min_size(Vec2::new(inner_w, foot_h - 16.0));
+                            ui.set_max_size(Vec2::new(inner_w, foot_h - 16.0));
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 0.0;
 
                                 ui.allocate_ui_with_layout(
-                                    Vec2::new(left_w, 22.0),
+                                    Vec2::new(left_w, 24.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
                                         ui.set_min_width(left_w);
@@ -588,94 +645,52 @@ pub(crate) fn render_edit_mode(
                                     },
                                 );
 
-                                ui.add_space(10.0);
+                                ui.add_space(12.0);
 
                                 ui.allocate_ui_with_layout(
-                                    Vec2::new(right_w, 22.0),
+                                    Vec2::new(right_w, 24.0),
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         ui.set_min_width(right_w);
                                         ui.set_max_width(right_w);
-                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                        if wt_small_button(ui, cmn.done, WtButtonTone::PrimaryBlue)
-                                            .on_hover_text(st.save_and_close_tip)
-                                            .clicked()
+                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                        let done_w =
+                                            wt_measure_small_button_width(ui, &[cmn.done], 72.0);
+                                        if wt_small_button_fixed(
+                                            ui,
+                                            done_w,
+                                            true,
+                                            cmn.done,
+                                            WtButtonTone::PrimaryBlue,
+                                        )
+                                        .on_hover_text(st.save_and_close_tip)
+                                        .clicked()
                                         {
                                             actions.push(UiAction::CloseEditMode);
                                         }
-                                        let saved_fresh = state
-                                            .last_saved_at
-                                            .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
-                                        if saved_fresh {
-                                            ctx.request_repaint_after(Duration::from_millis(500));
-                                            ui.label(rt_ui(cmn.saved, 11.0, COLOR_OK));
+                                        // Schedule a single expiration repaint instead of periodic 500ms polling.
+                                        if let Some(saved_at) = state.last_saved_at {
+                                            let elapsed = saved_at.elapsed();
+                                            let window = Duration::from_millis(2500);
+                                            if elapsed < window {
+                                                ctx.request_repaint_after(
+                                                    window.saturating_sub(elapsed),
+                                                );
+                                                ui.label(rt_ui(cmn.saved, 11.0, COLOR_OK));
+                                            }
                                         }
                                     },
                                 );
                             });
                         });
-                    foot_rect = foot_resp.response.rect;
-                });
-
-            let r = modal_resp.response.rect;
-            let outer_r = CornerRadius::same(2);
-
-            ui.painter()
-                .set(shadow_slot, soft_shadow_shape_rounded(r, 0.92, outer_r));
-
-            // Strictly non-overlapping 4-region carbon painting (zero double-alpha seams)
-            let hr = Rect::from_min_max(r.min, Pos2::new(r.max.x, hdr_rect.max.y));
-            let fr = Rect::from_min_max(Pos2::new(r.min.x, foot_rect.min.y), r.max);
-            let sr = Rect::from_min_max(
-                Pos2::new(r.min.x, hr.max.y),
-                Pos2::new(side_rect.max.x, fr.min.y),
-            );
-            let cr = Rect::from_min_max(
-                Pos2::new(sr.max.x, hr.max.y),
-                Pos2::new(r.max.x.max(canvas_rect.max.x), fr.min.y),
-            );
-
-            ui.painter().set(
-                hdr_slot,
-                egui::Shape::rect_filled(
-                    hr,
-                    CornerRadius {
-                        nw: 2,
-                        ne: 2,
-                        sw: 0,
-                        se: 0,
-                    },
-                    with_alpha(BG_MODAL_HEADER, 0.97),
-                ),
-            );
-            ui.painter().set(
-                side_slot,
-                egui::Shape::rect_filled(sr, CornerRadius::ZERO, with_alpha(BG_SIDEBAR, 0.97)),
-            );
-            ui.painter().set(
-                canvas_slot,
-                egui::Shape::rect_filled(
-                    cr,
-                    CornerRadius::ZERO,
-                    with_alpha(BG_MODAL_CANVAS, MODAL_BODY_ALPHA),
-                ),
-            );
-            ui.painter().set(
-                foot_slot,
-                egui::Shape::rect_filled(
-                    fr,
-                    CornerRadius {
-                        nw: 0,
-                        ne: 0,
-                        sw: 2,
-                        se: 2,
-                    },
-                    with_alpha(BG_FOOTER, 0.97),
-                ),
+                },
             );
 
             ui.painter().line_segment(
-                [Pos2::new(r.min.x, hr.max.y), Pos2::new(r.max.x, hr.max.y)],
+                [
+                    Pos2::new(modal_rect.min.x, hr.max.y),
+                    Pos2::new(modal_rect.max.x, hr.max.y),
+                ],
                 Stroke::new(1.0_f32, BORDER_RULE),
             );
             ui.painter().line_segment(
@@ -683,11 +698,14 @@ pub(crate) fn render_edit_mode(
                 Stroke::new(1.0_f32, BORDER_RULE),
             );
             ui.painter().line_segment(
-                [Pos2::new(r.min.x, fr.min.y), Pos2::new(r.max.x, fr.min.y)],
+                [
+                    Pos2::new(modal_rect.min.x, fr.min.y),
+                    Pos2::new(modal_rect.max.x, fr.min.y),
+                ],
                 Stroke::new(1.0_f32, BORDER_RULE),
             );
             ui.painter().rect_stroke(
-                r,
+                modal_rect,
                 outer_r,
                 Stroke::new(1.0_f32, BORDER_MODAL_RIM),
                 egui::StrokeKind::Inside,
@@ -726,7 +744,6 @@ fn render_general_tab(
     snap: &AppSnapshot,
     config: &mut ClientConfig,
     lang: UiLanguage,
-    active_tab: &mut SettingsTab,
     actions: &mut Vec<UiAction>,
     interactive_rects: &mut Vec<Rect>,
 ) {
@@ -754,12 +771,12 @@ fn render_general_tab(
         UiLanguageSetting::Auto => auto_label,
         UiLanguageSetting::Fixed(fixed) => fixed.selector_label().to_owned(),
     };
-    wt_flat_row(ui, st.language_label, Some(st.language_tip), 220.0, |ui| {
+    wt_flat_row(ui, st.language_label, Some(st.language_tip), 236.0, |ui| {
         let (_changed, popup_rect) = wt_dropdown(
             ui,
             "overlay_ui_language_dropdown",
             &current_lang_label,
-            220.0,
+            236.0,
             &mut config.overlay.language,
             &lang_options,
         );
@@ -768,7 +785,7 @@ fn render_general_tab(
         }
     });
 
-    wt_group_header(ui, st.grp_connection_identity, 14.0);
+    wt_group_header(ui, st.grp_connection_identity, 16.0);
 
     let (status_text, status_col) = match &snap.connection {
         ConnectionState::Connected => {
@@ -921,30 +938,42 @@ fn render_general_tab(
         );
     }
 
-    let url_is_empty = config.server.url.trim().is_empty();
+    let url_trimmed = config.server.url.trim();
+    let can_reset_default = !url_trimmed.is_empty() && url_trimmed != DEFAULT_SERVER_URL;
     let placeholder_url = if DEFAULT_SERVER_URL.is_empty() {
         "https://wtbot.example.com"
     } else {
         DEFAULT_SERVER_URL
     };
-    wt_flat_row(ui, st.server_url, Some(st.server_url_tip), 320.0, |ui| {
+    wt_flat_row(ui, st.server_url, Some(st.server_url_tip), 350.0, |ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
-        if !url_is_empty && wt_small_button(ui, cmn.default, WtButtonTone::Standard).clicked() {
+        let def_w = wt_measure_small_button_width(ui, &[cmn.default], 56.0);
+        let apply_w = wt_measure_small_button_width(ui, &[cmn.apply], 54.0);
+        if wt_small_button_fixed(
+            ui,
+            def_w,
+            can_reset_default,
+            cmn.default,
+            WtButtonTone::Standard,
+        )
+        .clicked()
+        {
             DEFAULT_SERVER_URL.clone_into(&mut config.server.url);
             actions.push(UiAction::SaveConfig);
         }
-        if wt_small_button(ui, cmn.apply, WtButtonTone::Standard)
+        if wt_small_button_fixed(ui, apply_w, true, cmn.apply, WtButtonTone::Standard)
             .on_hover_text(st.server_url_apply_tip)
             .clicked()
         {
             actions.push(UiAction::SaveConfig);
         }
-        let input_w = if url_is_empty { 256.0 } else { 196.0 };
+        // Keep input width strictly invariant so typing or clearing never shifts controls.
+        let input_w = (350.0 - def_w - apply_w - 10.0).max(150.0);
         wt_text_input(ui, &mut config.server.url, placeholder_url, input_w);
     });
 
     wt_group_header(ui, st.grp_quick_actions, 14.0);
-    wt_flat_row(ui, st.actions_label, None, 320.0, |ui| {
+    wt_flat_row(ui, st.actions_label, None, 350.0, |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         if snap.permissions().contains(Capability::ManageRoom)
             && wt_small_button(ui, st.reset_room, WtButtonTone::GhostDanger).clicked()
@@ -963,8 +992,15 @@ fn render_general_tab(
         } else {
             st.capture_tab_btn
         };
-        if wt_small_button_enabled(
+        // Lock button width across all capture states so starting capture never shifts siblings.
+        let cap_w = wt_measure_small_button_width(
             ui,
+            &[st.capture_tab_btn, st.refresh_flags_btn, st.capturing],
+            88.0,
+        );
+        if wt_small_button_fixed(
+            ui,
+            cap_w,
             !snap.capture_in_progress,
             cap_label,
             WtButtonTone::Standard,
@@ -976,69 +1012,6 @@ fn render_general_tab(
             });
         }
     });
-
-    wt_group_header(ui, st.grp_shortcuts, 14.0);
-    let unbound = lang.text().hotkeys.unbound;
-    let hk_edit = config
-        .hotkeys
-        .display_edit_mode()
-        .unwrap_or_else(|| unbound.to_owned());
-    let hk_hide = config
-        .hotkeys
-        .display_toggle_visibility()
-        .unwrap_or_else(|| unbound.to_owned());
-    let hk_cap = config
-        .hotkeys
-        .display_capture_scoreboard()
-        .unwrap_or_else(|| unbound.to_owned());
-    let hk_quit = config
-        .hotkeys
-        .display_quit_overlay()
-        .unwrap_or_else(|| unbound.to_owned());
-    egui::Frame::new()
-        .fill(Color32::TRANSPARENT)
-        .inner_margin(egui::Margin::symmetric(4, 2))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            wt_dotted_row(
-                ui,
-                st.shortcut_settings,
-                &hk_edit,
-                COLOR_LABEL,
-                COLOR_TEXT_BRIGHT,
-                false,
-            );
-            wt_dotted_row(
-                ui,
-                st.shortcut_hide,
-                &hk_hide,
-                COLOR_LABEL,
-                COLOR_TEXT_BRIGHT,
-                false,
-            );
-            wt_dotted_row(
-                ui,
-                st.shortcut_capture,
-                &hk_cap,
-                COLOR_LABEL,
-                COLOR_TEXT_BRIGHT,
-                false,
-            );
-            wt_dotted_row(
-                ui,
-                st.shortcut_quit,
-                &hk_quit,
-                COLOR_LABEL,
-                COLOR_TEXT_BRIGHT,
-                false,
-            );
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if wt_small_button(ui, st.configure_hotkeys_btn, WtButtonTone::Standard).clicked() {
-                    *active_tab = SettingsTab::Hotkeys;
-                }
-            });
-        });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1047,51 +1020,17 @@ fn render_hud_layout_tab(
     config: &mut ClientConfig,
     workspace: &mut HudWorkspace,
     lang: UiLanguage,
-    layout_editor: &mut bool,
-    allow_layout_editor: bool,
     state: &mut EditModeState,
     actions: &mut Vec<UiAction>,
     interactive_rects: &mut Vec<Rect>,
 ) {
     let st = &lang.text().settings;
+    let cmn = &lang.text().common;
+    let avail_w = ui.available_width().max(260.0);
+
+    // ── Active Profile & Appearance (no duplicate HUD Studio CTA; header CTA is always visible) ──
     wt_group_header(ui, st.grp_atomic_hud, 0.0);
 
-    if allow_layout_editor {
-        wt_flat_row(
-            ui,
-            st.hud_studio_btn,
-            Some(st.hud_studio_row_tip),
-            240.0,
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if wt_small_button(ui, st.reset_active, WtButtonTone::Standard)
-                    .on_hover_text(st.reset_active_tip)
-                    .clicked()
-                {
-                    let cur = workspace.active_profile().clone();
-                    let origin_id = cur
-                        .source_template_id
-                        .clone()
-                        .unwrap_or_else(|| cur.id.clone());
-                    let mut replacement = builtin_templates()
-                        .into_iter()
-                        .find(|p| p.id == origin_id || p.id == cur.id)
-                        .unwrap_or_else(overlay_core::hud_presets::preset_default_tactical);
-                    let matched_tpl_id = replacement.id.clone();
-                    replacement.id = cur.id;
-                    replacement.name = cur.name;
-                    replacement.source_template_id = Some(matched_tpl_id);
-                    *workspace.active_profile_mut() = replacement;
-                    actions.push(UiAction::SaveHudWorkspaceQuiet);
-                }
-                if wt_small_button(ui, st.open_hud_studio, WtButtonTone::PrimaryBlue).clicked() {
-                    *layout_editor = true;
-                }
-            },
-        );
-    }
-
-    // Active HUD Profile Selector + Create Unlimited Profiles
     let profile_options: Vec<(String, String)> = workspace
         .profiles
         .iter()
@@ -1111,24 +1050,42 @@ fn render_hud_layout_tab(
         .map_or_else(|| active_prof.name.clone(), |(n, _)| n.to_owned());
     let can_delete_profile = workspace.profiles.len() > 1;
     let mut delete_active_profile = false;
+    let mut reset_active_profile = false;
+    let mut clone_active_profile = false;
+
     wt_flat_row(
         ui,
         st.active_hud_profile,
         Some(st.active_hud_profile_tip),
-        250.0,
+        360.0,
         |ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
-            if wt_small_button_enabled(ui, can_delete_profile, "X", WtButtonTone::GhostDanger)
+            if wt_small_button_fixed(ui, 24.0, can_delete_profile, "X", WtButtonTone::GhostDanger)
                 .on_hover_text(st.delete_profile_tip)
                 .clicked()
             {
                 delete_active_profile = true;
             }
+            let rst_w = wt_measure_small_button_width(ui, &[cmn.reset], 50.0);
+            if wt_small_button_fixed(ui, rst_w, true, cmn.reset, WtButtonTone::Standard)
+                .on_hover_text(st.reset_active_tip)
+                .clicked()
+            {
+                reset_active_profile = true;
+            }
+            let clone_w = wt_measure_small_button_width(ui, &[st.clone_btn], 50.0);
+            if wt_small_button_fixed(ui, clone_w, true, st.clone_btn, WtButtonTone::Standard)
+                .on_hover_text(st.new_clone_profile_tip)
+                .clicked()
+            {
+                clone_active_profile = true;
+            }
+            let dd_w = (360.0 - 24.0 - rst_w - clone_w - 15.0).max(140.0);
             let (changed, popup_r) = wt_dropdown(
                 ui,
                 "active_hud_profile_dropdown",
                 &active_label,
-                214.0,
+                dd_w,
                 &mut workspace.active_profile_id,
                 &profile_options,
             );
@@ -1140,33 +1097,55 @@ fn render_hud_layout_tab(
             }
         },
     );
+    if reset_active_profile {
+        let cur = workspace.active_profile().clone();
+        let origin_id = cur
+            .source_template_id
+            .clone()
+            .unwrap_or_else(|| cur.id.clone());
+        let mut replacement = builtin_templates()
+            .into_iter()
+            .find(|p| p.id == origin_id || p.id == cur.id)
+            .unwrap_or_else(overlay_core::hud_presets::preset_default_tactical);
+        let matched_tpl_id = replacement.id.clone();
+        replacement.id = cur.id;
+        replacement.name = cur.name;
+        replacement.source_template_id = Some(matched_tpl_id);
+        *workspace.active_profile_mut() = replacement;
+        actions.push(UiAction::SaveHudWorkspaceQuiet);
+    }
+    if clone_active_profile {
+        workspace.duplicate_active_profile();
+        actions.push(UiAction::SaveHudWorkspaceQuiet);
+    }
     if delete_active_profile && workspace.profiles.len() > 1 {
         let remove_id = workspace.active_profile_id.clone();
         workspace.profiles.retain(|p| p.id != remove_id);
         workspace.sanitize();
         actions.push(UiAction::SaveHudWorkspaceQuiet);
     }
+
     wt_flat_row(
         ui,
         st.new_clone_profile,
         Some(st.new_clone_profile_tip),
-        280.0,
+        270.0,
         |ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
-            if wt_small_button(ui, st.clone_btn, WtButtonTone::Standard).clicked() {
-                workspace.duplicate_active_profile();
-                actions.push(UiAction::SaveHudWorkspaceQuiet);
-            }
-            if wt_small_button(ui, st.blank_plus_btn, WtButtonTone::Standard).clicked() {
+            let blank_w = wt_measure_small_button_width(ui, &[st.blank_plus_btn], 64.0);
+            if wt_small_button_fixed(ui, blank_w, true, st.blank_plus_btn, WtButtonTone::Standard)
+                .clicked()
+            {
                 let name = std::mem::take(&mut state.new_profile_name);
                 workspace.create_blank_profile(&name);
                 actions.push(UiAction::SaveHudWorkspaceQuiet);
             }
+            let input_w = (270.0 - blank_w - 5.0).max(120.0);
             wt_text_input(
                 ui,
                 &mut state.new_profile_name,
                 st.new_profile_placeholder,
-                146.0,
+                input_w,
             );
         },
     );
@@ -1175,26 +1154,25 @@ fn render_hud_layout_tab(
         ui,
         st.master_hud_opacity,
         Some(st.master_hud_opacity_tip),
-        210.0,
+        236.0,
         |ui| {
             let prof = workspace.active_profile_mut();
             let lbl = format!("{:.0}%", prof.master_opacity * 100.0);
-            // Debounced 350 ms autosave in `OverlayRenderer` persists changes after dragging stops.
             wt_slider_f32(
                 ui,
                 &mut prof.master_opacity,
                 0.10..=1.0,
                 Some(0.01),
                 &lbl,
-                210.0,
+                236.0,
             );
         },
     );
 
-    wt_flat_row(ui, st.ui_scale, Some(st.ui_scale_tip), 210.0, |ui| {
+    wt_flat_row(ui, st.ui_scale, Some(st.ui_scale_tip), 236.0, |ui| {
         let mut shown_scale = state.draft_ui_scale.unwrap_or(config.overlay.ui_scale);
         let lbl = format!("{:.0}%", shown_scale * 100.0);
-        let resp = wt_slider_f32(ui, &mut shown_scale, 0.75..=2.0, Some(0.05), &lbl, 210.0);
+        let resp = wt_slider_f32(ui, &mut shown_scale, 0.75..=2.0, Some(0.05), &lbl, 236.0);
         if resp.dragged() {
             state.draft_ui_scale = Some(shown_scale);
         } else if resp.drag_stopped() || resp.changed() {
@@ -1203,7 +1181,8 @@ fn render_hud_layout_tab(
         }
     });
 
-    wt_group_header(ui, st.grp_auto_switch, 10.0);
+    // ── Auto-Switch by Vehicle (always rendered, dimmed when OFF -> zero vertical jump) ──
+    wt_group_header(ui, st.grp_auto_switch, 16.0);
     wt_flat_row(
         ui,
         st.enable_auto_switch,
@@ -1215,72 +1194,72 @@ fn render_hud_layout_tab(
             }
         },
     );
-    if workspace.bindings.enabled {
-        let mut bind_opts: Vec<(Option<String>, String)> =
-            Vec::with_capacity(workspace.profiles.len() + 1);
-        bind_opts.push((None, st.use_active_profile.to_owned()));
-        for p in &workspace.profiles {
-            let display_name = lang
-                .template_meta(&p.id)
-                .map_or_else(|| p.name.clone(), |(n, _)| n.to_owned());
-            bind_opts.push((Some(p.id.clone()), display_name));
-        }
-        let resolve_name =
-            |opt: &Option<String>, profiles: &[overlay_core::hud_schema::HudProfile]| -> String {
-                match opt {
-                    None => st.use_active_profile.to_owned(),
-                    Some(id) => profiles.iter().find(|p| &p.id == id).map_or_else(
-                        || id.clone(),
-                        |p| {
-                            lang.template_meta(&p.id)
-                                .map_or_else(|| p.name.clone(), |(n, _)| n.to_owned())
-                        },
-                    ),
-                }
-            };
-        let air_lbl = resolve_name(&workspace.bindings.air_profile_id, &workspace.profiles);
-        let heli_lbl = resolve_name(&workspace.bindings.heli_profile_id, &workspace.profiles);
-        let gnd_lbl = resolve_name(&workspace.bindings.ground_profile_id, &workspace.profiles);
-        let hng_lbl = resolve_name(&workspace.bindings.hangar_profile_id, &workspace.profiles);
+    let auto_enabled = workspace.bindings.enabled;
+    let mut bind_opts: Vec<(Option<String>, String)> =
+        Vec::with_capacity(workspace.profiles.len() + 1);
+    bind_opts.push((None, st.use_active_profile.to_owned()));
+    for p in &workspace.profiles {
+        let display_name = lang
+            .template_meta(&p.id)
+            .map_or_else(|| p.name.clone(), |(n, _)| n.to_owned());
+        bind_opts.push((Some(p.id.clone()), display_name));
+    }
+    let resolve_name =
+        |opt: &Option<String>, profiles: &[overlay_core::hud_schema::HudProfile]| -> String {
+            match opt {
+                None => st.use_active_profile.to_owned(),
+                Some(id) => profiles.iter().find(|p| &p.id == id).map_or_else(
+                    || id.clone(),
+                    |p| {
+                        lang.template_meta(&p.id)
+                            .map_or_else(|| p.name.clone(), |(n, _)| n.to_owned())
+                    },
+                ),
+            }
+        };
+    let air_lbl = resolve_name(&workspace.bindings.air_profile_id, &workspace.profiles);
+    let heli_lbl = resolve_name(&workspace.bindings.heli_profile_id, &workspace.profiles);
+    let gnd_lbl = resolve_name(&workspace.bindings.ground_profile_id, &workspace.profiles);
+    let hng_lbl = resolve_name(&workspace.bindings.hangar_profile_id, &workspace.profiles);
 
-        for (id_salt, row_lbl, slot, cur_lbl) in [
-            (
-                "bind_air",
-                st.aircraft_profile,
-                &mut workspace.bindings.air_profile_id,
-                air_lbl,
-            ),
-            (
-                "bind_heli",
-                st.helicopter_profile,
-                &mut workspace.bindings.heli_profile_id,
-                heli_lbl,
-            ),
-            (
-                "bind_ground",
-                st.ground_profile,
-                &mut workspace.bindings.ground_profile_id,
-                gnd_lbl,
-            ),
-            (
-                "bind_hangar",
-                st.hangar_profile,
-                &mut workspace.bindings.hangar_profile_id,
-                hng_lbl,
-            ),
-        ] {
-            wt_flat_row(ui, row_lbl, None, 210.0, |ui| {
-                let (ch, pr) = wt_dropdown(ui, id_salt, &cur_lbl, 210.0, slot, &bind_opts);
-                if let Some(r) = pr {
-                    interactive_rects.push(r);
-                }
-                if ch {
-                    actions.push(UiAction::SaveHudWorkspaceQuiet);
-                }
-            });
-        }
+    for (id_salt, row_lbl, slot, cur_lbl) in [
+        (
+            "bind_air",
+            st.aircraft_profile,
+            &mut workspace.bindings.air_profile_id,
+            air_lbl,
+        ),
+        (
+            "bind_heli",
+            st.helicopter_profile,
+            &mut workspace.bindings.heli_profile_id,
+            heli_lbl,
+        ),
+        (
+            "bind_ground",
+            st.ground_profile,
+            &mut workspace.bindings.ground_profile_id,
+            gnd_lbl,
+        ),
+        (
+            "bind_hangar",
+            st.hangar_profile,
+            &mut workspace.bindings.hangar_profile_id,
+            hng_lbl,
+        ),
+    ] {
+        wt_flat_row_enabled(ui, auto_enabled, row_lbl, None, 236.0, |ui| {
+            let (ch, pr) = wt_dropdown(ui, id_salt, &cur_lbl, 236.0, slot, &bind_opts);
+            if let Some(r) = pr {
+                interactive_rects.push(r);
+            }
+            if ch {
+                actions.push(UiAction::SaveHudWorkspaceQuiet);
+            }
+        });
     }
 
+    // ── Templates (fixed 2-column grid strictly within `avail_w` — never overflows modal!) ──
     wt_group_header(
         ui,
         &format!(
@@ -1288,16 +1267,18 @@ fn render_hud_layout_tab(
             st.my_templates_prefix,
             workspace.user_templates.len()
         ),
-        10.0,
+        16.0,
     );
     wt_flat_row(
         ui,
         st.create_template,
         Some(st.create_template_tip),
-        312.0,
+        340.0,
         |ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
-            if wt_small_button(ui, st.blank_plus_btn, WtButtonTone::Standard)
+            let blank_w = wt_measure_small_button_width(ui, &[st.blank_plus_btn], 60.0);
+            let save_w = wt_measure_small_button_width(ui, &[st.save_active_btn], 86.0);
+            if wt_small_button_fixed(ui, blank_w, true, st.blank_plus_btn, WtButtonTone::Standard)
                 .on_hover_text(st.blank_template_tip)
                 .clicked()
             {
@@ -1305,56 +1286,85 @@ fn render_hud_layout_tab(
                 workspace.create_blank_template(&name, "");
                 actions.push(UiAction::SaveHudWorkspaceQuiet);
             }
-            if wt_small_button(ui, st.save_active_btn, WtButtonTone::PrimaryBlue)
-                .on_hover_text(st.save_active_tip)
-                .clicked()
+            if wt_small_button_fixed(
+                ui,
+                save_w,
+                true,
+                st.save_active_btn,
+                WtButtonTone::PrimaryBlue,
+            )
+            .on_hover_text(st.save_active_tip)
+            .clicked()
             {
                 let name = std::mem::take(&mut state.new_template_name);
                 workspace.save_active_as_template(&name, "");
                 actions.push(UiAction::SaveHudWorkspaceQuiet);
             }
+            let input_w = (340.0 - blank_w - save_w - 10.0).max(110.0);
             wt_text_input(
                 ui,
                 &mut state.new_template_name,
                 st.template_name_placeholder,
-                142.0,
+                input_w,
             );
         },
     );
+
+    let grid_inner_w = (avail_w - 16.0).max(240.0);
+    let col_gap = 8.0_f32;
+    let col_w = ((grid_inner_w - col_gap) * 0.5).floor().max(110.0);
+    let action_btn_w = 26.0_f32;
+    let main_btn_w = (col_w - action_btn_w - 4.0).max(80.0);
+
     if !workspace.user_templates.is_empty() {
         let mut load_tmpl: Option<overlay_core::hud_schema::HudProfile> = None;
         let mut delete_tmpl_id: Option<String> = None;
         egui::Frame::new()
             .fill(Color32::TRANSPARENT)
-            .inner_margin(egui::Margin::symmetric(4, 4))
+            .inner_margin(egui::Margin::symmetric(8, 6))
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                    for tmpl in &workspace.user_templates {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            if wt_small_button(
-                                ui,
-                                &format!("{} ({})", tmpl.name, tmpl.nodes.len()),
-                                WtButtonTone::Standard,
-                            )
-                            .on_hover_text(format!(
-                                "{} '{}'\n{}",
-                                st.load_template_hover_prefix, tmpl.name, tmpl.description
-                            ))
-                            .clicked()
-                            {
-                                load_tmpl = Some(tmpl.clone());
-                            }
-                            if wt_small_button(ui, "X", WtButtonTone::GhostDanger)
-                                .on_hover_text(st.delete_template_tip)
-                                .clicked()
-                            {
-                                delete_tmpl_id = Some(tmpl.id.clone());
-                            }
-                        });
-                    }
-                });
+                ui.spacing_mut().item_spacing = Vec2::new(col_gap, 6.0);
+                for pair in workspace.user_templates.chunks(2) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = col_gap;
+                        for tmpl in pair {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(col_w, 24.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    if wt_small_button_fixed(
+                                        ui,
+                                        main_btn_w,
+                                        true,
+                                        &format!("{} ({})", tmpl.name, tmpl.nodes.len()),
+                                        WtButtonTone::Standard,
+                                    )
+                                    .on_hover_text(format!(
+                                        "{} '{}'\n{}",
+                                        st.load_template_hover_prefix, tmpl.name, tmpl.description
+                                    ))
+                                    .clicked()
+                                    {
+                                        load_tmpl = Some(tmpl.clone());
+                                    }
+                                    if wt_small_button_fixed(
+                                        ui,
+                                        action_btn_w,
+                                        true,
+                                        "X",
+                                        WtButtonTone::GhostDanger,
+                                    )
+                                    .on_hover_text(st.delete_template_tip)
+                                    .clicked()
+                                    {
+                                        delete_tmpl_id = Some(tmpl.id.clone());
+                                    }
+                                },
+                            );
+                        }
+                    });
+                }
             });
         if let Some(tmpl) = load_tmpl {
             workspace.switch_or_instantiate_template(&tmpl);
@@ -1366,65 +1376,57 @@ fn render_hud_layout_tab(
         }
     }
 
-    wt_group_header(ui, st.grp_builtin_templates, 10.0);
+    wt_group_header(ui, st.grp_builtin_templates, 16.0);
+    let factory_templates = builtin_templates();
     egui::Frame::new()
         .fill(Color32::TRANSPARENT)
-        .inner_margin(egui::Margin::symmetric(4, 4))
+        .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
-                for tmpl in builtin_templates() {
-                    let (t_name, t_desc) = lang
-                        .template_meta(&tmpl.id)
-                        .unwrap_or((tmpl.name.as_str(), tmpl.description.as_str()));
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        if wt_small_button(ui, t_name, WtButtonTone::Standard)
-                            .on_hover_text(t_desc)
-                            .clicked()
-                        {
-                            workspace.switch_or_instantiate_template(&tmpl);
-                            actions.push(UiAction::SaveHudWorkspaceQuiet);
-                        }
-                        if wt_small_button(ui, "+", WtButtonTone::Standard)
-                            .on_hover_text(st.duplicate_template_tip)
-                            .clicked()
-                        {
-                            workspace.apply_template_as_new_profile(&tmpl);
-                            actions.push(UiAction::SaveHudWorkspaceQuiet);
-                        }
-                    });
-                }
-            });
+            ui.spacing_mut().item_spacing = Vec2::new(col_gap, 6.0);
+            for pair in factory_templates.chunks(2) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = col_gap;
+                    for tmpl in pair {
+                        let (t_name, t_desc) = lang
+                            .template_meta(&tmpl.id)
+                            .unwrap_or((tmpl.name.as_str(), tmpl.description.as_str()));
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(col_w, 24.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if wt_small_button_fixed(
+                                    ui,
+                                    main_btn_w,
+                                    true,
+                                    t_name,
+                                    WtButtonTone::Standard,
+                                )
+                                .on_hover_text(t_desc)
+                                .clicked()
+                                {
+                                    workspace.switch_or_instantiate_template(tmpl);
+                                    actions.push(UiAction::SaveHudWorkspaceQuiet);
+                                }
+                                if wt_small_button_fixed(
+                                    ui,
+                                    action_btn_w,
+                                    true,
+                                    "+",
+                                    WtButtonTone::Standard,
+                                )
+                                .on_hover_text(st.duplicate_template_tip)
+                                .clicked()
+                                {
+                                    workspace.apply_template_as_new_profile(tmpl);
+                                    actions.push(UiAction::SaveHudWorkspaceQuiet);
+                                }
+                            },
+                        );
+                    }
+                });
+            }
         });
-
-    wt_group_header(ui, st.grp_windowed_defaults, 10.0);
-    wt_flat_row(
-        ui,
-        st.legacy_opacity,
-        Some(st.legacy_opacity_tip),
-        210.0,
-        |ui| {
-            let lbl = format!("{:.0}%", config.overlay.opacity * 100.0);
-            wt_slider_f32(
-                ui,
-                &mut config.overlay.opacity,
-                0.0..=0.95,
-                Some(0.01),
-                &lbl,
-                210.0,
-            );
-        },
-    );
-    wt_flat_row(
-        ui,
-        st.ground_alerts_only,
-        Some(st.ground_alerts_only_tip),
-        50.0,
-        |ui| {
-            wt_toggle_switch(ui, &mut config.hud.ground_alerts_only);
-        },
-    );
 }
 
 fn render_battle_audio_tab(
@@ -1441,7 +1443,7 @@ fn render_battle_audio_tab(
         ui,
         st.kill_feed_language,
         Some(st.kill_feed_language_tip),
-        160.0,
+        180.0,
         |ui| {
             let opts = [
                 (GameLocale::En, st.kill_feed_en, false),
@@ -1471,30 +1473,29 @@ fn render_battle_audio_tab(
         },
     );
 
-    if config.capture.auto_capture_tab {
-        wt_flat_row(
-            ui,
-            st.tab_hold_delay,
-            Some(st.tab_hold_delay_tip),
-            210.0,
-            |ui| {
-                #[allow(clippy::cast_precision_loss)]
-                let mut ms_f = config.capture.tab_hold_ms as f32;
-                let lbl = format!(
-                    "{} {}",
-                    config.capture.tab_hold_ms,
-                    lang.text().hotkeys.ms_unit
-                );
-                if wt_slider_f32(ui, &mut ms_f, 100.0..=1_500.0, Some(20.0), &lbl, 210.0).changed()
+    // Always render Tab hold delay (dimmed when auto-capture is OFF) -> zero vertical jump.
+    wt_flat_row_enabled(
+        ui,
+        config.capture.auto_capture_tab,
+        st.tab_hold_delay,
+        Some(st.tab_hold_delay_tip),
+        236.0,
+        |ui| {
+            #[allow(clippy::cast_precision_loss)]
+            let mut ms_f = config.capture.tab_hold_ms as f32;
+            let lbl = format!(
+                "{} {}",
+                config.capture.tab_hold_ms,
+                lang.text().hotkeys.ms_unit
+            );
+            if wt_slider_f32(ui, &mut ms_f, 100.0..=1_500.0, Some(20.0), &lbl, 236.0).changed() {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 {
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    {
-                        config.capture.tab_hold_ms = ms_f.round() as u64;
-                    }
+                    config.capture.tab_hold_ms = ms_f.round() as u64;
                 }
-            },
-        );
-    }
+            }
+        },
+    );
 
     #[cfg(target_os = "linux")]
     {
@@ -1503,7 +1504,7 @@ fn render_battle_audio_tab(
         } else {
             st.wayland_evdev_inactive_tip
         };
-        wt_flat_row(ui, st.wayland_evdev, Some(evdev_tip), 130.0, |ui| {
+        wt_flat_row(ui, st.wayland_evdev, Some(evdev_tip), 150.0, |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             wt_toggle_switch(ui, &mut config.capture.wayland_evdev_tab);
             let (txt, col) = if snap.evdev_active {
@@ -1515,13 +1516,13 @@ fn render_battle_audio_tab(
         });
     }
 
-    wt_group_header(ui, st.grp_tactical_audio, 14.0);
+    wt_group_header(ui, st.grp_tactical_audio, 16.0);
 
     wt_flat_row(
         ui,
         st.audio_alerts,
         Some(st.audio_alerts_tip),
-        140.0,
+        180.0,
         |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             wt_toggle_switch(ui, &mut config.audio.enabled);
@@ -1530,31 +1531,32 @@ fn render_battle_audio_tab(
             } else {
                 (st.mute, WtButtonTone::Standard)
             };
-            if wt_small_button(ui, lbl, tone).clicked() {
+            // Fixed width across Mute/Unmute and disabled when audio is OFF -> zero shift/clutter.
+            let mute_w = wt_measure_small_button_width(ui, &[st.mute, st.unmute], 68.0);
+            if wt_small_button_fixed(ui, mute_w, config.audio.enabled, lbl, tone).clicked() {
                 actions.push(UiAction::ToggleAudioMute);
             }
         },
     );
 
-    if config.audio.enabled {
-        wt_flat_row(ui, st.volume, None, 210.0, |ui| {
-            let lbl = format!("{:.0}%", config.audio.volume * 100.0);
-            wt_slider_f32(
-                ui,
-                &mut config.audio.volume,
-                0.0..=1.0,
-                Some(0.05),
-                &lbl,
-                210.0,
-            );
-        });
-        wt_flat_row(ui, st.triggers, None, 280.0, |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            wt_toggle_chip(ui, &mut config.audio.alert_commander_ping, st.trigger_ping);
-            wt_toggle_chip(ui, &mut config.audio.alert_action, st.trigger_action);
-            wt_toggle_chip(ui, &mut config.audio.alert_critical, st.trigger_critical);
-        });
-    }
+    // Always render Volume & Triggers (dimmed when audio is OFF) -> zero vertical jump.
+    wt_flat_row_enabled(ui, config.audio.enabled, st.volume, None, 236.0, |ui| {
+        let lbl = format!("{:.0}%", config.audio.volume * 100.0);
+        wt_slider_f32(
+            ui,
+            &mut config.audio.volume,
+            0.0..=1.0,
+            Some(0.05),
+            &lbl,
+            236.0,
+        );
+    });
+    wt_flat_row_enabled(ui, config.audio.enabled, st.triggers, None, 310.0, |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        wt_toggle_chip(ui, &mut config.audio.alert_commander_ping, st.trigger_ping);
+        wt_toggle_chip(ui, &mut config.audio.alert_action, st.trigger_action);
+        wt_toggle_chip(ui, &mut config.audio.alert_critical, st.trigger_critical);
+    });
 }
 
 fn render_display_startup_tab(
@@ -1588,13 +1590,13 @@ fn render_display_startup_tab(
         ui,
         st.target_screen,
         Some(st.target_screen_tip),
-        220.0,
+        236.0,
         |ui| {
             let (_changed, popup_rect) = wt_dropdown(
                 ui,
                 "target_monitor_dropdown",
                 &selected_label,
-                220.0,
+                236.0,
                 &mut config.overlay.monitor,
                 &monitor_options,
             );
@@ -1606,7 +1608,7 @@ fn render_display_startup_tab(
 
     let active_txt = snap.active_monitor_name.as_deref().unwrap_or(cmn.default);
     let wt_txt = snap.wt_monitor_name.as_deref().unwrap_or(cmn.none);
-    wt_flat_row(ui, st.detected_screens, None, 260.0, |ui| {
+    wt_flat_row(ui, st.detected_screens, None, 280.0, |ui| {
         ui.label(rt_mono(
             format!("{}: {active_txt}  ·  WT: {wt_txt}", st.overlay_label),
             11.0,
@@ -1618,7 +1620,7 @@ fn render_display_startup_tab(
         ui,
         st.display_mode,
         Some(st.display_mode_tip),
-        196.0,
+        210.0,
         |ui| {
             let prev_mode = config.overlay.display_mode;
             let opts = [
@@ -1633,8 +1635,10 @@ fn render_display_startup_tab(
         },
     );
 
-    wt_flat_row(
+    let is_overlay_mode = config.overlay.display_mode == DisplayMode::Overlay;
+    wt_flat_row_enabled(
         ui,
+        is_overlay_mode,
         st.hide_unfocused,
         Some(st.hide_unfocused_tip),
         50.0,
@@ -1643,7 +1647,38 @@ fn render_display_startup_tab(
         },
     );
 
-    wt_group_header(ui, st.grp_startup, 14.0);
+    // Windowed-mode companion defaults live cleanly under Display instead of cluttering HUD & Layout.
+    let is_windowed_mode = config.overlay.display_mode == DisplayMode::Windowed;
+    wt_flat_row_enabled(
+        ui,
+        is_windowed_mode,
+        st.legacy_opacity,
+        Some(st.legacy_opacity_tip),
+        236.0,
+        |ui| {
+            let lbl = format!("{:.0}%", config.overlay.opacity * 100.0);
+            wt_slider_f32(
+                ui,
+                &mut config.overlay.opacity,
+                0.0..=0.95,
+                Some(0.01),
+                &lbl,
+                236.0,
+            );
+        },
+    );
+    wt_flat_row_enabled(
+        ui,
+        is_windowed_mode,
+        st.ground_alerts_only,
+        Some(st.ground_alerts_only_tip),
+        50.0,
+        |ui| {
+            wt_toggle_switch(ui, &mut config.hud.ground_alerts_only);
+        },
+    );
+
+    wt_group_header(ui, st.grp_startup, 16.0);
 
     wt_flat_row(
         ui,
@@ -1658,17 +1693,17 @@ fn render_display_startup_tab(
         },
     );
 
-    if config.startup.auto_launch_with_game {
-        wt_flat_row(
-            ui,
-            st.close_with_wt,
-            Some(st.close_with_wt_tip),
-            50.0,
-            |ui| {
-                wt_toggle_switch(ui, &mut config.startup.auto_close_with_game);
-            },
-        );
-    }
+    // Always render Close with WT (dimmed when Launch with WT is OFF) -> zero vertical jump.
+    wt_flat_row_enabled(
+        ui,
+        config.startup.auto_launch_with_game,
+        st.close_with_wt,
+        Some(st.close_with_wt_tip),
+        50.0,
+        |ui| {
+            wt_toggle_switch(ui, &mut config.startup.auto_close_with_game);
+        },
+    );
 
     wt_flat_row(
         ui,
@@ -1834,15 +1869,22 @@ fn render_updates_tab(
         },
     );
 
-    wt_flat_row(ui, st.check_interval, None, 196.0, |ui| {
-        let opts = [
-            (15_u64, st.interval_15m, false),
-            (30, st.interval_30m, false),
-            (60, st.interval_1h, false),
-            (360, st.interval_6h, false),
-        ];
-        wt_segmented_control(ui, &mut config.updater.check_interval_minutes, &opts);
-    });
+    wt_flat_row_enabled(
+        ui,
+        config.updater.check_on_startup,
+        st.check_interval,
+        None,
+        210.0,
+        |ui| {
+            let opts = [
+                (15_u64, st.interval_15m, false),
+                (30, st.interval_30m, false),
+                (60, st.interval_1h, false),
+                (360, st.interval_6h, false),
+            ];
+            wt_segmented_control(ui, &mut config.updater.check_interval_minutes, &opts);
+        },
+    );
 
     wt_flat_row(
         ui,

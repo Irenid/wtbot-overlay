@@ -23,9 +23,9 @@ use overlay_core::color_engine::{
 use overlay_core::config::ClientConfig;
 use overlay_core::formula::{FormulaVars, format_template_with};
 use overlay_core::hud_schema::{
-    AllyRosterConfig, AllyRosterFilter, BarOrientation, EnemyRosterConfig, EnemyRosterFilter,
-    ForceCounterKind, GroupConfig, GroupLayoutMode, HudNode, HudProfile, MetricLayout, NodeContent,
-    StackAlign, StatusBadgeKind, WidgetKind,
+    AllyRosterConfig, AllyRosterFilter, Anchor9, BarOrientation, EnemyRosterConfig,
+    EnemyRosterFilter, ForceCounterKind, GroupConfig, GroupLayoutMode, HudNode, HudProfile,
+    MetricLayout, NodeContent, StackAlign, StatusBadgeKind, WidgetKind,
 };
 use overlay_core::i18n::UiLanguage;
 use overlay_core::permissions::Capability;
@@ -246,12 +246,16 @@ pub(crate) fn render_atomic_profile(
 
         if let Some(actual_rect) = area.inner {
             let new_sz = [actual_rect.width(), actual_rect.height()];
-            if let Some(prev) = prev_measured {
-                if (prev[0] - new_sz[0]).abs() > 1.5 || (prev[1] - new_sz[1]).abs() > 1.5 {
+            // `TopLeft` anchors do not depend on `est_size`, so only trigger a settle frame when
+            // non-TopLeft anchored nodes initialize or materially change dimensions (>4px).
+            if node.anchor != Anchor9::TopLeft {
+                if let Some(prev) = prev_measured {
+                    if (prev[0] - new_sz[0]).abs() > 4.0 || (prev[1] - new_sz[1]).abs() > 4.0 {
+                        hit_map.needs_layout_settle = true;
+                    }
+                } else {
                     hit_map.needs_layout_settle = true;
                 }
-            } else {
-                hit_map.needs_layout_settle = true;
             }
             runtime.last_measured_sizes.insert(node.id.clone(), new_sz);
         }
@@ -1776,7 +1780,7 @@ fn render_atomic_widget(
                     let cy = if label.is_empty() {
                         center.y
                     } else {
-                        center.y - style.font_size * 0.35
+                        center.y - style.font_size * 0.48
                     };
                     paint_styled_text(
                         painter,
@@ -1790,7 +1794,7 @@ fn render_atomic_widget(
                 }
                 if !label.is_empty() {
                     let ly = if *show_value {
-                        center.y + style.label_font_size * 0.72
+                        center.y + style.label_font_size * 0.85
                     } else {
                         center.y
                     };
@@ -3108,7 +3112,12 @@ fn render_atomic_widget(
                                 styled_label(ui, sec, val_font.clone(), val_col, style);
                             }
                         });
-                        styled_label(ui, ping_note, lbl_font, lbl_col, style);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(ping_note).font(lbl_font).color(lbl_col),
+                            )
+                            .wrap(),
+                        );
                     },
                 );
             } else if opts.studio_mode {
@@ -3126,7 +3135,14 @@ fn render_atomic_widget(
                             with_alpha(COLOR_GOLD, style.master_alpha),
                             style,
                         );
-                        styled_label(ui, studio_t.preview_ping_note, lbl_font, lbl_col, style);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(studio_t.preview_ping_note)
+                                    .font(lbl_font)
+                                    .color(lbl_col),
+                            )
+                            .wrap(),
+                        );
                     },
                 );
             }
@@ -3164,7 +3180,14 @@ fn render_atomic_widget(
                             None
                         };
                         paint_atomic_toast_strip(ui, col, ttl, style, |ui| {
-                            styled_label(ui, &c.title, val_font.clone(), val_col, style);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&c.title)
+                                        .font(val_font.clone())
+                                        .color(val_col),
+                                )
+                                .wrap(),
+                            );
                             if !c.detail.is_empty() {
                                 ui.add(
                                     egui::Label::new(
@@ -3196,12 +3219,16 @@ fn render_atomic_widget(
                             None
                         };
                         paint_atomic_toast_strip(ui, col, ttl, style, |ui| {
-                            styled_label(
-                                ui,
-                                &format!("{} {:?} · {}", cmn.gate, r.gate, r.title),
-                                val_font.clone(),
-                                val_col,
-                                style,
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "{} {:?} · {}",
+                                        cmn.gate, r.gate, r.title
+                                    ))
+                                    .font(val_font.clone())
+                                    .color(val_col),
+                                )
+                                .wrap(),
                             );
                             if !r.detail.is_empty() {
                                 ui.add(
@@ -3224,8 +3251,22 @@ fn render_atomic_widget(
                         Some(0.65),
                         style,
                         |ui| {
-                            styled_label(ui, tt.sample_title, val_font, val_col, style);
-                            styled_label(ui, tt.sample_detail, lbl_font, lbl_col, style);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(tt.sample_title)
+                                        .font(val_font)
+                                        .color(val_col),
+                                )
+                                .wrap(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(tt.sample_detail)
+                                        .font(lbl_font)
+                                        .color(lbl_col),
+                                )
+                                .wrap(),
+                            );
                         },
                     );
                 }
@@ -4827,12 +4868,16 @@ fn paint_atomic_toast_strip(
 ) {
     // Keep the inner strip transparent so the node's own `StyleSpec::background` (painted by
     // `paint_node_backdrop`) controls whether the toast has a dark card, gradient, or `None`.
+    // Lock uniform strip width (`300px` inner -> `320px` outer) so Commander pings and Gate
+    // callouts stack into one crisp aligned right-edge column with zero jagged overhang.
+    let strip_inner_w = 300.0_f32;
     let resp = egui::Frame::new()
         .fill(Color32::TRANSPARENT)
         .corner_radius(CornerRadius::ZERO)
-        .inner_margin(egui::Margin::symmetric(8, 4))
+        .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width().max(210.0));
+            ui.set_min_width(strip_inner_w);
+            ui.set_max_width(strip_inner_w);
             body(ui);
         });
     let r = resp.response.rect;

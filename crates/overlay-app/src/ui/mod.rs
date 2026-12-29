@@ -44,7 +44,7 @@ use theme::{
 };
 use wt_widgets::{
     WtButtonTone, paint_left_chevron, paint_panel_chrome, wt_keycap_badge, wt_panel_header,
-    wt_small_button, wt_tab_button,
+    wt_tab_button,
 };
 
 /// Active tab inside the dark `--windowed` companion workspace.
@@ -975,21 +975,21 @@ fn render_windowed_workspace(
     let top_bar_frame = egui::Frame::new()
         .fill(BG_HEADER)
         .stroke(Stroke::new(1.0_f32, BORDER_RULE))
-        .inner_margin(egui::Margin::symmetric(14, 7));
+        .inner_margin(egui::Margin::symmetric(16, 8));
     let body_frame = egui::Frame::new()
         .fill(BG_OBSIDIAN)
-        .inner_margin(egui::Margin::symmetric(12, 10));
+        .inner_margin(egui::Margin::symmetric(16, 14));
 
     egui::TopBottomPanel::top("windowed_top_bar")
         .frame(top_bar_frame)
         .show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.x = 8.0;
                 paint_left_chevron(ui, COLOR_MUTED);
                 ui.label(rt_body("WTBot", 13.5, COLOR_MUTED));
                 ui.label(rt_body("|", 13.5, COLOR_DIM));
                 ui.label(rt_accent(wt.header_command, 16.0, COLOR_TEXT_BRIGHT));
-                ui.add_space(10.0);
+                ui.add_space(12.0);
 
                 if wt_tab_button(
                     ui,
@@ -1017,7 +1017,7 @@ fn render_windowed_workspace(
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     let settings_lbl = if snap.edit_mode {
                         wt.close_options
                     } else {
@@ -1028,7 +1028,21 @@ fn render_windowed_workspace(
                     } else {
                         WtButtonTone::Standard
                     };
-                    if wt_small_button(ui, settings_lbl, settings_tone).clicked() {
+                    // Fixed width across Options / Close Options prevents sibling buttons jumping.
+                    let opt_w = wt_widgets::wt_measure_small_button_width(
+                        ui,
+                        &[wt.options, wt.close_options],
+                        76.0,
+                    );
+                    if wt_widgets::wt_small_button_fixed(
+                        ui,
+                        opt_w,
+                        true,
+                        settings_lbl,
+                        settings_tone,
+                    )
+                    .clicked()
+                    {
                         result.actions.push(UiAction::ToggleEditMode);
                     }
                     if let Some(ver) = &snap.available_update_version {
@@ -1047,7 +1061,9 @@ fn render_windowed_workspace(
                             WtButtonTone::PrimaryBlue
                         };
                         let can_click = snap.manual_update_required || !snap.in_battle;
-                        if wt_widgets::wt_button_enabled(ui, can_click, &upd_lbl, tone).clicked() {
+                        if wt_widgets::wt_small_button_enabled(ui, can_click, &upd_lbl, tone)
+                            .clicked()
+                        {
                             if snap.manual_update_required {
                                 result.actions.push(UiAction::OpenReleasesPage);
                             } else {
@@ -1062,17 +1078,39 @@ fn render_windowed_workspace(
                     } else {
                         (wt.audio_off, WtButtonTone::Standard)
                     };
-                    if wt_small_button(ui, mute_lbl, mute_tone).clicked() {
+                    // Fixed width across Off / On / MUTED prevents top-bar button shifting on click.
+                    let audio_w = wt_widgets::wt_measure_small_button_width(
+                        ui,
+                        &[wt.audio_muted, wt.audio_on, wt.audio_off],
+                        76.0,
+                    );
+                    if wt_widgets::wt_small_button_fixed(ui, audio_w, true, mute_lbl, mute_tone)
+                        .clicked()
+                    {
                         result.actions.push(UiAction::ToggleAudioMute);
                     }
                 });
             });
-            wt_widgets::wt_divider(ui);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                force_bar::render_force_bar_contents(ui, snap, lang);
-            });
-            commander_bar.render(ui, snap, lang, &mut result.actions);
+
+            // Only show live Force Bar & Commander Bar when relevant (battle state present or Battle tab),
+            // eliminating empty dividers & irrelevant battle controls on the Hangar workspace tab.
+            let show_force_strip = snap.in_battle
+                || snap.battle_state.is_some()
+                || snap.tactical_advice.is_some()
+                || snap.audio_muted;
+            let show_commander_strip = snap.in_battle || tabs.workspace_tab == WorkspaceTab::Battle;
+            if show_force_strip || show_commander_strip {
+                wt_widgets::wt_divider(ui);
+            }
+            if show_force_strip {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    force_bar::render_force_bar_contents(ui, snap, lang);
+                });
+            }
+            if show_commander_strip {
+                commander_bar.render(ui, snap, lang, &mut result.actions);
+            }
         });
 
     egui::CentralPanel::default()
@@ -1090,7 +1128,7 @@ fn render_windowed_workspace(
                             });
                             paint_panel_chrome(ui.painter(), r.response.rect, false, None);
                             if show_allies {
-                                ui.add_space(10.0);
+                                ui.add_space(14.0);
                                 let r = workspace_panel_frame().show(ui, |ui| {
                                     squad_panel::render_squad_panel_contents(
                                         ui, snap, minimap, lang, 0.95,
@@ -1105,7 +1143,7 @@ fn render_windowed_workspace(
                                     scout_panel::render_scout_panel_contents(ui, snap, cfg, lang);
                                 });
                                 paint_panel_chrome(ui.painter(), r.response.rect, false, None);
-                                ui.add_space(10.0);
+                                ui.add_space(14.0);
                             }
                             tactical_toast::render_tactical_toast_contents(
                                 ui, snap, lang, 0.95, true,
@@ -1123,7 +1161,7 @@ fn render_windowed_workspace(
                             squad_panel::render_squad_panel_contents(ui, snap, minimap, lang, 0.95);
                         });
                         paint_panel_chrome(ui.painter(), r.response.rect, false, None);
-                        ui.add_space(10.0);
+                        ui.add_space(14.0);
                     }
                     let r = workspace_panel_frame().show(ui, |ui| {
                         hangar_panel::render_hangar_panel_contents(
@@ -2658,6 +2696,54 @@ mod tests {
                 ground_tank: false,
             },
             AuditScenario {
+                filename: "02h_edit_hotkeys.png",
+                w: 1920,
+                h: 1080,
+                edit_mode: true,
+                layout_editor: false,
+                in_battle: false,
+                windowed: false,
+                settings_tab: SettingsTab::Hotkeys,
+                workspace_tab: WorkspaceTab::Battle,
+                ground_tank: false,
+            },
+            AuditScenario {
+                filename: "02i_edit_settings_ru.png",
+                w: 1920,
+                h: 1080,
+                edit_mode: true,
+                layout_editor: false,
+                in_battle: false,
+                windowed: false,
+                settings_tab: SettingsTab::HudLayout,
+                workspace_tab: WorkspaceTab::Battle,
+                ground_tank: false,
+            },
+            AuditScenario {
+                filename: "02j_hud_studio_overview.png",
+                w: 1920,
+                h: 1080,
+                edit_mode: true,
+                layout_editor: true,
+                in_battle: false,
+                windowed: false,
+                settings_tab: SettingsTab::HudLayout,
+                workspace_tab: WorkspaceTab::Battle,
+                ground_tank: false,
+            },
+            AuditScenario {
+                filename: "02k_hud_studio_ru.png",
+                w: 1920,
+                h: 1080,
+                edit_mode: true,
+                layout_editor: true,
+                in_battle: false,
+                windowed: false,
+                settings_tab: SettingsTab::HudLayout,
+                workspace_tab: WorkspaceTab::Battle,
+                ground_tank: false,
+            },
+            AuditScenario {
                 filename: "03_hangar_card.png",
                 w: 1440,
                 h: 900,
@@ -2801,10 +2887,18 @@ mod tests {
                 snap.post_battle_debrief = None;
                 cfg.overlay.opacity = 0.55;
             }
-            if filename == "02g_hud_layout_editor.png" {
+            if filename == "02g_hud_layout_editor.png"
+                || filename == "02j_hud_studio_overview.png"
+                || filename == "02k_hud_studio_ru.png"
+            {
                 snap.hangar_checklist = None;
                 snap.setup_hints = None;
                 snap.post_battle_debrief = None;
+            }
+            if filename == "02i_edit_settings_ru.png" || filename == "02k_hud_studio_ru.png" {
+                cfg.overlay.language = overlay_core::i18n::UiLanguageSetting::Fixed(
+                    overlay_core::i18n::UiLanguage::Ru,
+                );
             }
             let mut tabs = UiTabState {
                 settings_tab: sc.settings_tab,
@@ -2821,7 +2915,8 @@ mod tests {
                 hud_ws.active_profile_id = "air_rb_pro".to_owned();
             } else if filename == "07_ground_minimal.png" {
                 hud_ws.active_profile_id = "ground_minimal".to_owned();
-            } else if filename == "02g_hud_layout_editor.png" {
+            } else if filename == "02g_hud_layout_editor.png" || filename == "02k_hud_studio_ru.png"
+            {
                 studio.selected_ids = vec!["m_ias".to_owned()];
                 studio.inspector_tab = hud_studio::StudioInspectorTab::Style;
                 studio.expanded_color_key = Some("text_color".to_owned());
@@ -3112,5 +3207,228 @@ mod tests {
                 assert_ne!(out_win.shapes.len(), 0);
             }
         }
+    }
+
+    #[test]
+    fn settings_modal_and_studio_chrome_keep_invariant_geometry_without_jumps() {
+        let ctx = egui::Context::default();
+        theme::apply_hud_visuals(&ctx);
+        ctx.set_fonts(crate::wt_fonts::default_egui_font_definitions());
+
+        // Zero implicit egui animations so panels/popups/scrollbars never flash or fade-blink.
+        assert_eq!(ctx.style().animation_time, 0.0);
+        assert!(!ctx.style().spacing.scroll.floating);
+
+        let raw = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1920.0, 1080.0),
+            )),
+            ..egui::RawInput::default()
+        };
+
+        // 1. Settings modal geometry must be strictly invariant across all 6 tabs in every language.
+        for &lang in UiLanguage::ALL {
+            let mut cfg = ClientConfig::default();
+            cfg.overlay.language = overlay_core::i18n::UiLanguageSetting::Fixed(lang);
+            let mut hud_ws = HudWorkspace::default();
+            let mut edit_state = EditModeState::default();
+            let mut minimap = MiniMapState::new();
+            let mut atomic_rt = AtomicHudRuntime::default();
+            let mut studio = HudStudioState::default();
+            let snap_edit = rich_battle_snapshot(true, false);
+
+            let mut baseline_rect: Option<InteractiveRect> = None;
+            for tab in [
+                SettingsTab::Overview,
+                SettingsTab::HudLayout,
+                SettingsTab::Hotkeys,
+                SettingsTab::BattleAudio,
+                SettingsTab::DisplayStartup,
+                SettingsTab::Updates,
+            ] {
+                let mut tabs = UiTabState {
+                    settings_tab: tab,
+                    workspace_tab: WorkspaceTab::Battle,
+                    layout_editor: false,
+                };
+                let mut res = FrameResult::default();
+                let _ = ctx.run(raw(), |ctx| {
+                    let _ = render_transparent_overlay(
+                        ctx,
+                        &snap_edit,
+                        &mut cfg,
+                        &mut hud_ws,
+                        &mut tabs,
+                        &mut edit_state,
+                        &mut minimap,
+                        &mut atomic_rt,
+                        &mut studio,
+                        &mut res,
+                    );
+                });
+                let modal_r = *res
+                    .interactive_rects
+                    .last()
+                    .expect("settings modal must emit its bounding rect");
+                assert!(
+                    (modal_r.width - 760.0).abs() <= 1.0 && (modal_r.height - 552.0).abs() <= 1.0,
+                    "settings modal overflowed fixed 760x552 shell on {tab:?} ({lang:?}): {modal_r:?}"
+                );
+                if let Some(base) = baseline_rect {
+                    assert!(
+                        (modal_r.x - base.x).abs() <= 0.5
+                            && (modal_r.y - base.y).abs() <= 0.5
+                            && (modal_r.width - base.width).abs() <= 0.5
+                            && (modal_r.height - base.height).abs() <= 0.5,
+                        "settings modal jumped on {tab:?} ({lang:?}): base={base:?} got={modal_r:?}"
+                    );
+                } else {
+                    baseline_rect = Some(modal_r);
+                }
+            }
+        }
+
+        // 2. HUD Studio toolbar must stay single-row and strictly invariant when selection changes,
+        // and Library/Inspector default placement must clear the top Force Bar (y >= 140).
+        for &lang in UiLanguage::ALL {
+            let mut cfg = ClientConfig::default();
+            cfg.overlay.language = overlay_core::i18n::UiLanguageSetting::Fixed(lang);
+            let mut hud_ws = HudWorkspace::default();
+            let mut edit_state = EditModeState::default();
+            let mut minimap = MiniMapState::new();
+            let mut atomic_rt = AtomicHudRuntime::default();
+            let mut studio = HudStudioState::default();
+            let snap_edit = rich_battle_snapshot(true, true);
+            let mut tabs = UiTabState {
+                settings_tab: SettingsTab::HudLayout,
+                workspace_tab: WorkspaceTab::Battle,
+                layout_editor: true,
+            };
+
+            let mut prev_toolbar: Option<InteractiveRect> = None;
+            for sel in [
+                Vec::new(),
+                vec!["m_ias".to_owned()],
+                vec!["m_ias".to_owned(), "m_alt".to_owned()],
+            ] {
+                studio.selected_ids = sel;
+                // Run 2 passes so toolbar initial width settles cleanly.
+                let mut last_res = FrameResult::default();
+                for _ in 0..2 {
+                    let mut res = FrameResult::default();
+                    let _ = ctx.run(raw(), |ctx| {
+                        let _ = render_transparent_overlay(
+                            ctx,
+                            &snap_edit,
+                            &mut cfg,
+                            &mut hud_ws,
+                            &mut tabs,
+                            &mut edit_state,
+                            &mut minimap,
+                            &mut atomic_rt,
+                            &mut studio,
+                            &mut res,
+                        );
+                    });
+                    last_res = res;
+                }
+                assert!(last_res.interactive_rects.len() >= 3);
+                let tb = last_res.interactive_rects[0];
+                let lib_r = last_res.interactive_rects[1];
+                let insp_r = last_res.interactive_rects[2];
+                assert!(
+                    tb.height <= 42.0,
+                    "HUD Studio toolbar wrapped onto multiple rows ({lang:?}): {tb:?}"
+                );
+                assert!(
+                    lib_r.y >= 140.0 && insp_r.y >= 140.0,
+                    "HUD Studio panels overlapped top Force Bar ({lang:?}): lib={lib_r:?} insp={insp_r:?}"
+                );
+                if let Some(prev) = prev_toolbar {
+                    assert!(
+                        (tb.x - prev.x).abs() <= 1.0 && (tb.width - prev.width).abs() <= 1.0,
+                        "HUD Studio toolbar shifted width/position on selection change ({lang:?}): prev={prev:?} got={tb:?}"
+                    );
+                } else {
+                    prev_toolbar = Some(tb);
+                }
+            }
+        }
+
+        // 3. Interactive widget controls keep exact width invariance across state flips.
+        let mut seg_w_before = 0.0_f32;
+        let mut seg_w_after = 0.0_f32;
+        let mut chip_w_before = 0.0_f32;
+        let mut chip_w_after = 0.0_f32;
+        let mut tab_w_before = 0.0_f32;
+        let mut tab_w_after = 0.0_f32;
+
+        let _ = ctx.run(raw(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut cur = 0_u8;
+                let opts = [(0_u8, "Overlay", false), (1, "Windowed", false)];
+                seg_w_before = ui
+                    .scope(|ui| {
+                        wt_widgets::wt_segmented_control(ui, &mut cur, &opts);
+                    })
+                    .response
+                    .rect
+                    .width();
+                cur = 1;
+                seg_w_after = ui
+                    .scope(|ui| {
+                        wt_widgets::wt_segmented_control(ui, &mut cur, &opts);
+                    })
+                    .response
+                    .rect
+                    .width();
+
+                let mut flag = false;
+                chip_w_before = ui
+                    .scope(|ui| {
+                        wt_widgets::wt_toggle_chip(ui, &mut flag, "Critical");
+                    })
+                    .response
+                    .rect
+                    .width();
+                flag = true;
+                chip_w_after = ui
+                    .scope(|ui| {
+                        wt_widgets::wt_toggle_chip(ui, &mut flag, "Critical");
+                    })
+                    .response
+                    .rect
+                    .width();
+
+                tab_w_before = ui
+                    .scope(|ui| {
+                        wt_widgets::wt_tab_button(ui, false, "Hangar & Setup", None);
+                    })
+                    .response
+                    .rect
+                    .width();
+                tab_w_after = ui
+                    .scope(|ui| {
+                        wt_widgets::wt_tab_button(ui, true, "Hangar & Setup", None);
+                    })
+                    .response
+                    .rect
+                    .width();
+            });
+        });
+
+        assert!(
+            (seg_w_before - seg_w_after).abs() <= 0.01,
+            "segmented control shifted width on selection: {seg_w_before} vs {seg_w_after}"
+        );
+        assert!(
+            (chip_w_before - chip_w_after).abs() <= 0.01,
+            "toggle chip shifted width on toggle: {chip_w_before} vs {chip_w_after}"
+        );
+        assert!(
+            (tab_w_before - tab_w_after).abs() <= 0.01,
+            "tab button shifted width on select: {tab_w_before} vs {tab_w_after}"
+        );
     }
 }
