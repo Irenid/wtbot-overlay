@@ -18,25 +18,22 @@ use overlay_core::permissions::Capability;
 use overlay_core::protocol::ScoutState;
 use overlay_core::state::{MonitorChoice, StateStore};
 use tokio::sync::mpsc;
-use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
     MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
 };
-use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_F9, VK_H, VK_LWIN, VK_MENU, VK_O, VK_Q, VK_RWIN,
-    VK_SHIFT, VK_TAB,
+    GetAsyncKeyState, VK_CONTROL, VK_END, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8,
+    VK_F9, VK_F10, VK_F11, VK_F12, VK_HOME, VK_INSERT, VK_LWIN, VK_MENU, VK_NEXT, VK_PAUSE,
+    VK_PRIOR, VK_Q, VK_RWIN, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetClassNameW, GetClientRect, GetForegroundWindow, GetWindowLongPtrW,
-    GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindowVisible,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowLongPtrW,
-    SetWindowPos, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    GetWindowTextW, HWND_TOPMOST, IsIconic, IsWindowVisible, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
-use windows::core::PWSTR;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
@@ -44,9 +41,35 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
 
-use crate::platform::wt_detect;
+use crate::platform::{HotkeyChord, HotkeyKey, parse_hotkey_chord, wt_detect};
 use crate::ui::OverlayRenderer;
 use crate::ui::edit_mode::UiAction;
+
+const fn hotkey_key_to_vk(key: HotkeyKey) -> Option<u16> {
+    Some(match key {
+        HotkeyKey::Letter(b) if b.is_ascii_uppercase() => b as u16,
+        HotkeyKey::Digit(b) if b.is_ascii_digit() => b as u16,
+        HotkeyKey::Fn(1) => VK_F1.0,
+        HotkeyKey::Fn(2) => VK_F2.0,
+        HotkeyKey::Fn(3) => VK_F3.0,
+        HotkeyKey::Fn(4) => VK_F4.0,
+        HotkeyKey::Fn(5) => VK_F5.0,
+        HotkeyKey::Fn(6) => VK_F6.0,
+        HotkeyKey::Fn(7) => VK_F7.0,
+        HotkeyKey::Fn(8) => VK_F8.0,
+        HotkeyKey::Fn(9) => VK_F9.0,
+        HotkeyKey::Fn(10) => VK_F10.0,
+        HotkeyKey::Fn(11) => VK_F11.0,
+        HotkeyKey::Fn(12) => VK_F12.0,
+        HotkeyKey::Insert => VK_INSERT.0,
+        HotkeyKey::Home => VK_HOME.0,
+        HotkeyKey::End => VK_END.0,
+        HotkeyKey::PageUp => VK_PRIOR.0,
+        HotkeyKey::PageDown => VK_NEXT.0,
+        HotkeyKey::Pause => VK_PAUSE.0,
+        _ => return None,
+    })
+}
 
 const MONITORINFOF_PRIMARY: u32 = 1;
 
@@ -139,33 +162,9 @@ fn hwnd_war_thunder_score(hwnd: HWND) -> u8 {
             String::new()
         };
 
-        let mut verified_exe: Option<bool> = None;
-        let mut pid = 0_u32;
-        let _ = GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
-        if pid != 0
-            && let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-        {
-            let mut buf = [0_u16; 512];
-            let mut len = u32::try_from(buf.len()).unwrap_or(512);
-            let ok = QueryFullProcessImageNameW(
-                handle,
-                PROCESS_NAME_WIN32,
-                PWSTR(buf.as_mut_ptr()),
-                &raw mut len,
-            )
-            .is_ok();
-            let _ = CloseHandle(handle);
-            if ok {
-                let path = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
-                if wt_detect::is_war_thunder_exe_name(&path) {
-                    verified_exe = Some(true);
-                } else {
-                    verified_exe = Some(false);
-                }
-            }
-        }
-
-        let score = wt_detect::war_thunder_window_score(&class_name, "", &title, verified_exe);
+        // Strictly BattlEye-safe detection: NEVER call `OpenProcess` on `aces.exe` or arbitrary
+        // desktop windows — classify via Win32 window class (`DagorWClass`) and window title only.
+        let score = wt_detect::war_thunder_window_score(&class_name, "", &title, None);
         if score == 0 {
             return 0;
         }
@@ -425,7 +424,6 @@ pub(crate) fn spawn_win32_input_watcher(
         let mut prev_alt_h = false;
         let mut prev_alt_shift_q = false;
         let mut prev_f9 = false;
-        let mut prev_esc = false;
         let mut held_since: Option<Instant> = None;
         let mut fired = false;
 
@@ -435,9 +433,20 @@ pub(crate) fn spawn_win32_input_watcher(
             let ctrl = is_vk_down(VK_CONTROL.0);
             let win_key = is_vk_down(VK_LWIN.0) || is_vk_down(VK_RWIN.0);
 
+            let cfg = config_store.load();
             if handle_overlay_hotkeys {
-                let alt_o = alt && !ctrl && is_vk_down(VK_O.0);
-                if alt_o && !prev_alt_o {
+                let hk_edit = parse_hotkey_chord(
+                    &cfg.hotkeys.edit_mode,
+                    HotkeyChord::new(false, true, false, HotkeyKey::Letter(b'O')),
+                );
+                let hk_vis = parse_hotkey_chord(
+                    &cfg.hotkeys.toggle_visibility,
+                    HotkeyChord::new(false, true, false, HotkeyKey::Letter(b'H')),
+                );
+                let edit_down = !win_key
+                    && hk_edit.modifiers_match(ctrl, alt, shift)
+                    && hotkey_key_to_vk(hk_edit.key).is_some_and(is_vk_down);
+                if edit_down && !prev_alt_o {
                     let opening = !store.load().edit_mode;
                     store.update(|s| {
                         s.edit_mode = opening;
@@ -450,31 +459,33 @@ pub(crate) fn spawn_win32_input_watcher(
                     }
                     on_repaint();
                 }
-                prev_alt_o = alt_o;
+                prev_alt_o = edit_down;
 
-                let alt_h = alt && !ctrl && is_vk_down(VK_H.0);
-                if alt_h && !prev_alt_h {
+                let vis_down = !win_key
+                    && hk_vis.modifiers_match(ctrl, alt, shift)
+                    && hotkey_key_to_vk(hk_vis.key).is_some_and(is_vk_down);
+                if vis_down && !prev_alt_h {
                     store.update(|s| s.overlay_visible = !s.overlay_visible);
                     on_repaint();
                 }
-                prev_alt_h = alt_h;
+                prev_alt_h = vis_down;
 
-                let alt_shift_q = alt && shift && !ctrl && is_vk_down(VK_Q.0);
+                let alt_shift_q = !win_key && alt && shift && !ctrl && is_vk_down(VK_Q.0);
                 if alt_shift_q && !prev_alt_shift_q {
                     let _ = action_tx.try_send(UiAction::ExitOverlay);
                 }
                 prev_alt_shift_q = alt_shift_q;
-
-                let esc = is_vk_down(VK_ESCAPE.0);
-                if esc && !prev_esc && store.load().edit_mode {
-                    store.update(|s| s.edit_mode = false);
-                    let _ = action_tx.try_send(UiAction::CloseEditMode);
-                    on_repaint();
-                }
-                prev_esc = esc;
+                // `Escape` is intentionally NOT intercepted globally here so HUD Studio's
+                // layered Escape handler and other OS applications are never disrupted.
             }
 
-            let f9 = !alt && !ctrl && is_vk_down(VK_F9.0);
+            let hk_cap = parse_hotkey_chord(
+                &cfg.hotkeys.manual_scout_capture,
+                HotkeyChord::new(false, false, false, HotkeyKey::Fn(9)),
+            );
+            let f9 = !win_key
+                && hk_cap.modifiers_match(ctrl, alt, shift)
+                && hotkey_key_to_vk(hk_cap.key).is_some_and(is_vk_down);
             if f9 && !prev_f9 && (handle_overlay_hotkeys || is_war_thunder_foreground()) {
                 let snap = store.load();
                 let force = snap.scout_state != ScoutState::Needed
@@ -485,7 +496,6 @@ pub(crate) fn spawn_win32_input_watcher(
             }
             prev_f9 = f9;
 
-            let cfg = config_store.load();
             if cfg.capture.auto_capture_tab
                 && store.load().in_battle
                 && !alt
@@ -714,29 +724,39 @@ impl ApplicationHandler for Win32OverlayApp {
                 let raw_input = egui_state.take_egui_input(win);
                 #[allow(clippy::cast_possible_truncation)]
                 let ppp = win.scale_factor() as f32;
-                if let Ok(frame) = renderer.render(raw_input, ppp, &snap, &self.config_store) {
-                    egui_state.handle_platform_output(win, frame.platform_output);
-                    self.next_egui_repaint = if frame.repaint_after == Duration::MAX {
-                        None
-                    } else {
-                        Some(Instant::now() + frame.repaint_after.min(Duration::from_millis(250)))
-                    };
-                    let mut closed_edit = false;
-                    for action in frame.actions {
-                        if matches!(action, UiAction::CloseEditMode) {
-                            self.store.update(|s| s.edit_mode = false);
-                            let _ = self.action_tx.try_send(UiAction::CloseEditMode);
-                            closed_edit = true;
+                match renderer.render(raw_input, ppp, &snap, &self.config_store) {
+                    Ok(frame) => {
+                        egui_state.handle_platform_output(win, frame.platform_output);
+                        self.next_egui_repaint = if frame.repaint_after == Duration::MAX {
+                            None
                         } else {
-                            let _ = self.action_tx.try_send(action);
+                            Some(
+                                Instant::now()
+                                    + frame.repaint_after.min(Duration::from_millis(250)),
+                            )
+                        };
+                        let mut closed_edit = false;
+                        for action in frame.actions {
+                            if matches!(action, UiAction::CloseEditMode) {
+                                self.store.update(|s| s.edit_mode = false);
+                                let _ = self.action_tx.try_send(UiAction::CloseEditMode);
+                                closed_edit = true;
+                            } else {
+                                let _ = self.action_tx.try_send(action);
+                            }
+                        }
+                        if closed_edit {
+                            self.sync_interactive_mode(false);
+                            self.repaint_flag.store(true, Ordering::Release);
+                            if let Some(w) = self.window.as_ref() {
+                                w.request_redraw();
+                            }
                         }
                     }
-                    if closed_edit {
-                        self.sync_interactive_mode(false);
+                    Err(err) => {
+                        eprintln!("[win32] transient render error (retrying): {err}");
                         self.repaint_flag.store(true, Ordering::Release);
-                        if let Some(w) = self.window.as_ref() {
-                            w.request_redraw();
-                        }
+                        self.next_egui_repaint = Some(Instant::now() + Duration::from_millis(100));
                     }
                 }
             }

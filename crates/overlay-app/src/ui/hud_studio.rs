@@ -17,6 +17,7 @@
 //!   variable simulator.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
 use overlay_core::color_engine::{
@@ -150,6 +151,8 @@ pub(crate) struct HudStudioState {
     profile_picker_open: bool,
     pub(crate) expanded_color_key: Option<String>,
     hex_drafts: HashMap<String, String>,
+    last_active_profile_id: Option<String>,
+    last_undo_coalesce: Option<(String, Instant)>,
     pub(crate) dirty_workspace: bool,
 }
 
@@ -197,6 +200,8 @@ impl Default for HudStudioState {
             profile_picker_open: false,
             expanded_color_key: None,
             hex_drafts: HashMap::new(),
+            last_active_profile_id: None,
+            last_undo_coalesce: None,
             dirty_workspace: false,
         }
     }
@@ -309,7 +314,19 @@ impl HudStudioState {
         Vec2::new(w, h)
     }
 
+    fn reset_profile_session(&mut self) {
+        self.selected_ids.clear();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.hex_drafts.clear();
+        self.drag_state = None;
+        self.active_guides.clear();
+        self.context_menu = None;
+        self.last_undo_coalesce = None;
+    }
+
     fn push_undo(&mut self, snapshot: &HudProfile) {
+        self.last_undo_coalesce = None;
         if self.undo_stack.last().is_some_and(|last| last == snapshot) {
             return;
         }
@@ -320,12 +337,30 @@ impl HudStudioState {
         self.redo_stack.clear();
     }
 
+    /// Pushes an undo snapshot only when starting a new continuous edit gesture (e.g. slider
+    /// drag or arrow-key nudge burst), coalescing rapid per-frame edits with the same `tag`
+    /// within 650 ms so 64 undo slots are never flushed during a single slider drag.
+    fn push_undo_coalesced(&mut self, snapshot: &HudProfile, tag: &str) {
+        let now = Instant::now();
+        if let Some((prev_tag, prev_at)) = &mut self.last_undo_coalesce
+            && prev_tag == tag
+            && now.saturating_duration_since(*prev_at) < Duration::from_millis(650)
+        {
+            *prev_at = now;
+            return;
+        }
+        self.push_undo(snapshot);
+        self.last_undo_coalesce = Some((tag.to_owned(), now));
+    }
+
     fn undo(&mut self, profile: &mut HudProfile) -> bool {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
         };
         self.redo_stack.push(profile.clone());
         *profile = prev;
+        self.hex_drafts.clear();
+        self.last_undo_coalesce = None;
         self.prune_selection(profile);
         self.dirty_workspace = true;
         true
@@ -337,6 +372,8 @@ impl HudStudioState {
         };
         self.undo_stack.push(profile.clone());
         *profile = next;
+        self.hex_drafts.clear();
+        self.last_undo_coalesce = None;
         self.prune_selection(profile);
         self.dirty_workspace = true;
         true
@@ -351,11 +388,17 @@ impl HudStudioState {
     }
 
     fn select_single(&mut self, id: String) {
+        if self.selected_ids.len() != 1 || self.selected_ids[0] != id {
+            self.hex_drafts.clear();
+            self.last_undo_coalesce = None;
+        }
         self.selected_ids.clear();
         self.selected_ids.push(id);
     }
 
     fn toggle_selected(&mut self, id: String) {
+        self.hex_drafts.clear();
+        self.last_undo_coalesce = None;
         if let Some(pos) = self.selected_ids.iter().position(|s| s == &id) {
             self.selected_ids.remove(pos);
         } else {
@@ -454,6 +497,7 @@ pub(crate) fn build_studio_preview_snapshot(
             snap.telemetry = LocalVehicleTelemetry {
                 valid: true,
                 army: Some("air".to_owned()),
+                is_helicopter: true,
                 vehicle_name: Some("Ka-52".to_owned()),
                 vehicle_type: Some("ka_52".to_owned()),
                 ias_kmh: Some(218.0),
@@ -575,6 +619,18 @@ pub(crate) fn render_hud_studio(
     studio.dirty_workspace = false;
     let screen = ctx.screen_rect();
     let viewport = [screen.width().max(1.0), screen.height().max(1.0)];
+
+    let active_pid = workspace.active_profile_id.clone();
+    if studio.last_active_profile_id.as_deref() != Some(active_pid.as_str()) {
+        studio.reset_profile_session();
+        studio.last_active_profile_id = Some(active_pid);
+    }
+    // Clear any stale drag state if the primary mouse button was released outside the window
+    // or Edit Mode lost focus mid-drag.
+    if studio.drag_state.is_some() && !ctx.input(|i| i.pointer.primary_down()) {
+        studio.drag_state = None;
+        studio.active_guides.clear();
+    }
 
     studio.prune_selection(workspace.active_profile());
 
@@ -898,16 +954,22 @@ fn handle_studio_keyboard(
         return;
     }
     if (nudge[0].abs() > 0.0 || nudge[1].abs() > 0.0) && !studio.selected_ids.is_empty() {
-        studio.push_undo(profile);
-        for id in &studio.selected_ids {
-            if let Some(node) = profile.node_mut(id)
-                && !node.locked
-            {
-                node.offset[0] += nudge[0];
-                node.offset[1] += nudge[1];
+        let movable = resolve_draggable_ids(&studio.selected_ids, profile);
+        let any_unlocked = movable
+            .iter()
+            .any(|id| profile.node(id).is_some_and(|n| !n.locked));
+        if any_unlocked {
+            studio.push_undo_coalesced(profile, "keyboard_nudge");
+            for id in &movable {
+                if let Some(node) = profile.node_mut(id)
+                    && !node.locked
+                {
+                    node.offset[0] += nudge[0];
+                    node.offset[1] += nudge[1];
+                }
             }
+            studio.dirty_workspace = true;
         }
-        studio.dirty_workspace = true;
     }
 }
 
@@ -1213,18 +1275,27 @@ fn render_studio_canvas(
                 {
                     let sel_r = Rect::from_two_pos(start, current);
                     if sel_r.width() > 4.0 || sel_r.height() > 4.0 {
-                        let mut picked = Vec::new();
+                        let mut raw_picked = Vec::new();
                         for (id, &r) in &hit_map.rects {
-                            if sel_r.intersects(r) {
-                                // Prefer leaf widgets or root nodes when marqueeing
-                                if profile
+                            if sel_r.intersects(r)
+                                && profile
                                     .node(id)
                                     .is_some_and(|n| !n.is_group() || n.parent_id.is_none())
-                                {
-                                    picked.push(id.clone());
-                                }
+                            {
+                                raw_picked.push(id.clone());
                             }
                         }
+                        // Never select both a group and its own descendants simultaneously
+                        // (prevents Ctrl+D double-duplication and invalid self-grouping).
+                        let picked: Vec<String> = raw_picked
+                            .iter()
+                            .filter(|id| {
+                                !raw_picked
+                                    .iter()
+                                    .any(|other| other != *id && profile.is_ancestor(other, id))
+                            })
+                            .cloned()
+                            .collect();
                         studio.selected_ids = picked;
                     }
                 } else {
@@ -1284,7 +1355,7 @@ fn render_studio_canvas(
                     paint_corner_brackets(painter, r.expand(1.5), accent);
                     if let Some(node) = profile.node(sid) {
                         let tag = if node.locked {
-                            format!("🔒 {}", node.name)
+                            format!("[LOCK] {}", node.name)
                         } else if is_grp {
                             format!("{} {}", st.group_tag_prefix, node.name)
                         } else {
@@ -1392,7 +1463,7 @@ fn pick_node_at_pos(
 }
 
 fn resolve_draggable_ids(selected: &[String], profile: &HudProfile) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut raw = Vec::new();
     for id in selected {
         let mut target = id.clone();
         while let Some(node) = profile.node(&target) {
@@ -1407,11 +1478,19 @@ fn resolve_draggable_ids(selected: &[String], profile: &HudProfile) -> Vec<Strin
             }
             target.clone_from(pid);
         }
-        if !out.contains(&target) {
-            out.push(target);
+        if !raw.contains(&target) {
+            raw.push(target);
         }
     }
-    out
+    // Exclude any descendant whose ancestor is also being dragged (prevents 2x offset shift
+    // when a `Free` group and one of its children are selected simultaneously).
+    raw.iter()
+        .filter(|id| {
+            !raw.iter()
+                .any(|other| other != *id && profile.is_ancestor(other, id))
+        })
+        .cloned()
+        .collect()
 }
 
 fn single_selected_resize_handle(
@@ -2117,8 +2196,20 @@ fn render_profile_popover(
     let st = &lang.text().studio;
     let set_t = &lang.text().settings;
     let cmn = &lang.text().common;
+    let screen = ctx.screen_rect();
+    let clamped_pos = Pos2::new(
+        pos.x.clamp(
+            screen.min.x + 6.0,
+            (screen.max.x - 270.0).max(screen.min.x + 6.0),
+        ),
+        pos.y.clamp(
+            screen.min.y + 6.0,
+            (screen.max.y - 260.0).max(screen.min.y + 6.0),
+        ),
+    );
     let area = egui::Area::new(egui::Id::new("studio_profile_popover"))
-        .fixed_pos(pos)
+        .fixed_pos(clamped_pos)
+        .constrain(true)
         .order(egui::Order::Tooltip)
         .show(ctx, |ui| {
             egui::Frame::new()
@@ -2174,16 +2265,16 @@ fn render_profile_popover(
                         });
                     if let Some(id) = switch_to {
                         workspace.active_profile_id = id;
-                        studio.selected_ids.clear();
-                        studio.undo_stack.clear();
-                        studio.redo_stack.clear();
+                        studio.reset_profile_session();
+                        studio.last_active_profile_id = Some(workspace.active_profile_id.clone());
                         studio.profile_picker_open = false;
                         studio.dirty_workspace = true;
                     }
                     if let Some(id) = delete_id {
                         workspace.profiles.retain(|p| p.id != id);
                         workspace.sanitize();
-                        studio.selected_ids.clear();
+                        studio.reset_profile_session();
+                        studio.last_active_profile_id = Some(workspace.active_profile_id.clone());
                         studio.dirty_workspace = true;
                     }
                     ui.separator();
@@ -2199,9 +2290,9 @@ fn render_profile_popover(
                         {
                             let name = std::mem::take(&mut studio.new_profile_name);
                             workspace.create_blank_profile(&name);
-                            studio.selected_ids.clear();
-                            studio.undo_stack.clear();
-                            studio.redo_stack.clear();
+                            studio.reset_profile_session();
+                            studio.last_active_profile_id =
+                                Some(workspace.active_profile_id.clone());
                             studio.profile_picker_open = false;
                             studio.dirty_workspace = true;
                         }
@@ -2209,6 +2300,9 @@ fn render_profile_popover(
                             .clicked()
                         {
                             workspace.duplicate_active_profile();
+                            studio.reset_profile_session();
+                            studio.last_active_profile_id =
+                                Some(workspace.active_profile_id.clone());
                             studio.profile_picker_open = false;
                             studio.dirty_workspace = true;
                         }
@@ -2914,11 +3008,15 @@ fn render_templates_tab(
         studio.push_undo(workspace.active_profile());
         workspace.apply_template_replace_active(&tmpl);
         studio.selected_ids.clear();
+        studio.hex_drafts.clear();
+        studio.expanded_color_key = None;
         studio.dirty_workspace = true;
     }
     if let Some(tmpl) = action_new_prof {
         workspace.apply_template_as_new_profile(&tmpl);
         studio.selected_ids.clear();
+        studio.hex_drafts.clear();
+        studio.expanded_color_key = None;
         studio.undo_stack.clear();
         studio.redo_stack.clear();
         studio.dirty_workspace = true;
@@ -3037,9 +3135,37 @@ fn render_layers_tree(
     }
     if let Some((id, delta)) = move_order {
         studio.push_undo(profile);
-        if let Some(n) = profile.node_mut(&id) {
-            n.order += delta;
-            studio.dirty_workspace = true;
+        let parent_id = profile.node(&id).and_then(|n| n.parent_id.clone());
+        let mut sibling_ids: Vec<String> = match parent_id.as_deref() {
+            None => profile
+                .root_indices()
+                .into_iter()
+                .map(|i| profile.nodes[i].id.clone())
+                .collect(),
+            Some(pid) => profile
+                .child_indices(pid)
+                .into_iter()
+                .map(|i| profile.nodes[i].id.clone())
+                .collect(),
+        };
+        if let Some(pos) = sibling_ids.iter().position(|s| s == &id) {
+            let target = if delta < 0 {
+                pos.saturating_sub(1)
+            } else {
+                (pos + 1).min(sibling_ids.len().saturating_sub(1))
+            };
+            if target != pos {
+                sibling_ids.swap(pos, target);
+                for (ord, sid) in sibling_ids.iter().enumerate() {
+                    if let Some(n) = profile.node_mut(sid) {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                        {
+                            n.order = ord as i32;
+                        }
+                    }
+                }
+                studio.dirty_workspace = true;
+            }
         }
     }
 }
@@ -3139,7 +3265,10 @@ fn render_layer_row_recursive(
             *toggle_locked = Some(node.id.clone());
         }
         if tiny_icon_btn(ui, "^", COLOR_MUTED, st.move_up_tip) {
-            *move_order = Some((node.id.clone(), -2));
+            *move_order = Some((node.id.clone(), -1));
+        }
+        if tiny_icon_btn(ui, "v", COLOR_MUTED, st.move_down_tip) {
+            *move_order = Some((node.id.clone(), 1));
         }
         if node.parent_id.is_some() && tiny_icon_btn(ui, "<", COLOR_ACCENT, st.unparent_tip) {
             *unparent_id = Some(node.id.clone());
@@ -3336,26 +3465,23 @@ fn render_profile_overview_inspector(
     inspector_heading(ui, st.profile_settings);
     ui.label(rt_micro(st.profile_overview_hint, 10.5, COLOR_MUTED));
 
+    let mut draft_name = profile.name.clone();
     ui.horizontal(|ui| {
         ui.label(rt_ui(st.name_label, 11.5, COLOR_LABEL));
-        if wt_text_input(ui, &mut profile.name, st.profile_name_placeholder, 210.0).changed() {
+        if wt_text_input(ui, &mut draft_name, st.profile_name_placeholder, 210.0).changed() {
+            studio.push_undo_coalesced(profile, "profile:name");
+            profile.name = draft_name;
             studio.dirty_workspace = true;
         }
     });
 
+    let mut draft_opacity = profile.master_opacity;
     ui.horizontal(|ui| {
         ui.label(rt_ui(st.master_opacity, 11.5, COLOR_LABEL));
-        let lbl = format!("{:.0}%", profile.master_opacity * 100.0);
-        if wt_slider_f32(
-            ui,
-            &mut profile.master_opacity,
-            0.10..=1.0,
-            Some(0.01),
-            &lbl,
-            175.0,
-        )
-        .changed()
-        {
+        let lbl = format!("{:.0}%", draft_opacity * 100.0);
+        if wt_slider_f32(ui, &mut draft_opacity, 0.10..=1.0, Some(0.01), &lbl, 175.0).changed() {
+            studio.push_undo_coalesced(profile, "profile:opacity");
+            profile.master_opacity = draft_opacity;
             studio.dirty_workspace = true;
         }
     });
@@ -3433,8 +3559,25 @@ fn render_multi_select_inspector(
     });
 
     inspector_heading(ui, st.align_selected);
-    let rects: Vec<(String, Rect)> = studio
+    let alignable_ids: Vec<String> = studio
         .selected_ids
+        .iter()
+        .filter(|id| {
+            profile.node(id).is_some_and(|n| {
+                !n.locked
+                    && n.parent_id.as_deref().is_none_or(|pid| {
+                        profile.node(pid).is_some_and(|p| {
+                        matches!(
+                            p.content,
+                            NodeContent::Group(ref g) if matches!(g.layout, GroupLayoutMode::Free)
+                        )
+                    })
+                    })
+            })
+        })
+        .cloned()
+        .collect();
+    let rects: Vec<(String, Rect)> = alignable_ids
         .iter()
         .filter_map(|id| hit_map.rects.get(id).map(|&r| (id.clone(), r)))
         .collect();
@@ -3480,6 +3623,7 @@ fn render_multi_select_inspector(
                 node.style = copied.clone();
             }
         }
+        studio.hex_drafts.clear();
         studio.dirty_workspace = true;
     }
 
@@ -3805,6 +3949,11 @@ fn render_inspector_data(
                             false,
                         ),
                         (
+                            BarOrientation::TopToBottom,
+                            lang.bar_orientation_label(BarOrientation::TopToBottom),
+                            false,
+                        ),
+                        (
                             BarOrientation::CenterBidirectional,
                             lang.bar_orientation_label(BarOrientation::CenterBidirectional),
                             false,
@@ -3900,6 +4049,8 @@ fn render_inspector_data(
                     label,
                     expr,
                     window_sec,
+                    min_val,
+                    max_val,
                     line_width,
                     fill_area,
                     show_zero_line,
@@ -3932,6 +4083,28 @@ fn render_inspector_data(
                     if wt_slider_f32(ui, line_width, 0.8..=4.0, Some(0.2), &lwl, 250.0).changed() {
                         changed = true;
                     }
+                    ui.horizontal(|ui| {
+                        let mut has_min = min_val.is_some();
+                        if wt_toggle_chip(ui, &mut has_min, "Min") {
+                            *min_val = has_min.then_some(0.0);
+                            changed = true;
+                        }
+                        if let Some(mv) = min_val
+                            && ui.add(egui::DragValue::new(mv).speed(0.5)).changed()
+                        {
+                            changed = true;
+                        }
+                        let mut has_max = max_val.is_some();
+                        if wt_toggle_chip(ui, &mut has_max, "Max") {
+                            *max_val = has_max.then_some(100.0);
+                            changed = true;
+                        }
+                        if let Some(mv) = max_val
+                            && ui.add(egui::DragValue::new(mv).speed(0.5)).changed()
+                        {
+                            changed = true;
+                        }
+                    });
                     ui.horizontal(|ui| {
                         if wt_toggle_chip(ui, fill_area, st.area_fill) {
                             changed = true;
@@ -3981,6 +4154,38 @@ fn render_inspector_data(
                     show_icon,
                     pulse_when_active,
                 } => {
+                    let badge_opts: Vec<(StatusBadgeKind, String)> = [
+                        StatusBadgeKind::Lws,
+                        StatusBadgeKind::Fire,
+                        StatusBadgeKind::Repair,
+                        StatusBadgeKind::Ircm,
+                        StatusBadgeKind::Stabilizer,
+                        StatusBadgeKind::Overspeed,
+                        StatusBadgeKind::Wep,
+                        StatusBadgeKind::CruiseControl,
+                        StatusBadgeKind::ReserveSpawn,
+                        StatusBadgeKind::RollCritical,
+                        StatusBadgeKind::GunnerReplacing,
+                        StatusBadgeKind::DriverReplacing,
+                        StatusBadgeKind::HudDegraded,
+                        StatusBadgeKind::AudioMuted,
+                        StatusBadgeKind::TabRefreshHint,
+                        StatusBadgeKind::Custom,
+                    ]
+                    .into_iter()
+                    .map(|k| (k, lang.status_badge_label(k).to_owned()))
+                    .collect();
+                    let (b_changed, _) = super::wt_widgets::wt_dropdown(
+                        ui,
+                        ("studio_badge_kind", node_id),
+                        lang.status_badge_label(*badge),
+                        240.0,
+                        badge,
+                        &badge_opts,
+                    );
+                    if b_changed {
+                        changed = true;
+                    }
                     ui.horizontal(|ui| {
                         ui.label(rt_ui(st.text_field, 11.0, COLOR_LABEL));
                         if wt_text_input(ui, custom_label, lang.status_badge_label(*badge), 190.0)
@@ -4057,6 +4262,29 @@ fn render_inspector_data(
                         }
                         changed = true;
                     }
+                    let mut rs = f32::from(rcfg.row_start);
+                    let rsl_start = format!("#+{}", rcfg.row_start);
+                    if wt_slider_f32(ui, &mut rs, 0.0..=7.0, Some(1.0), &rsl_start, 250.0).changed()
+                    {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        {
+                            rcfg.row_start = rs.round() as u8;
+                        }
+                        changed = true;
+                    }
+                    let rsl = format!("{} {:.1}px", st.gap_prefix, rcfg.row_spacing);
+                    if wt_slider_f32(
+                        ui,
+                        &mut rcfg.row_spacing,
+                        0.0..=12.0,
+                        Some(0.5),
+                        &rsl,
+                        250.0,
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                    }
                 }
                 WidgetKind::AllyRoster(acfg) => {
                     ui.label(rt_micro(st.visible_columns, 10.5, COLOR_LABEL));
@@ -4082,6 +4310,54 @@ fn render_inspector_data(
                         (AllyRosterFilter::AliveOnly, st.filter_alive, false),
                     ];
                     if wt_segmented_control(ui, &mut acfg.filter, &fopts) {
+                        changed = true;
+                    }
+                    let nl = format!("{} {:.0}px", st.nick_width_prefix, acfg.nick_width);
+                    if wt_slider_f32(
+                        ui,
+                        &mut acfg.nick_width,
+                        48.0..=220.0,
+                        Some(4.0),
+                        &nl,
+                        250.0,
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                    }
+                    let vl = format!("{} {:.0}px", st.col_vehicle, acfg.vehicle_width);
+                    if wt_slider_f32(
+                        ui,
+                        &mut acfg.vehicle_width,
+                        48.0..=220.0,
+                        Some(4.0),
+                        &vl,
+                        250.0,
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                    }
+                    let mut mr = f32::from(acfg.max_rows);
+                    let mrl = format!("{} {}", st.rows_prefix, acfg.max_rows);
+                    if wt_slider_f32(ui, &mut mr, 1.0..=12.0, Some(1.0), &mrl, 250.0).changed() {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        {
+                            acfg.max_rows = mr.round() as u8;
+                        }
+                        changed = true;
+                    }
+                    let rsl = format!("{} {:.1}px", st.gap_prefix, acfg.row_spacing);
+                    if wt_slider_f32(
+                        ui,
+                        &mut acfg.row_spacing,
+                        0.0..=12.0,
+                        Some(0.5),
+                        &rsl,
+                        250.0,
+                    )
+                    .changed()
+                    {
                         changed = true;
                     }
                 }
@@ -4137,7 +4413,16 @@ fn render_inspector_data(
                     if wt_text_input(ui, template, "IAS {ias:.0} km/h", 275.0).changed() {
                         changed = true;
                     }
-                    let preview = overlay_core::formula::format_template(template, eval_ctx);
+                    let preview = overlay_core::formula::format_template_with(
+                        template,
+                        |expr_str| {
+                            formula_cache
+                                .get_or_compile(expr_str)
+                                .map(|c| c.eval_strict(eval_ctx))
+                                .map_err(|_| ())
+                        },
+                        |v, f| lang.format_hud_number(v, f),
+                    );
                     ui.label(rt_mono(
                         format!("{}: {preview}", st.preview_prefix),
                         10.5,
@@ -4145,11 +4430,22 @@ fn render_inspector_data(
                     ));
                 }
                 WidgetKind::CaptureZoneDiamond {
+                    zone_index,
                     diamond_radius,
                     show_timer,
                     spacing,
                     ..
                 } => {
+                    let zopts = [
+                        (None, st.all_chip, false),
+                        (Some(0_u8), "A", false),
+                        (Some(1_u8), "B", false),
+                        (Some(2_u8), "C", false),
+                        (Some(3_u8), "D", false),
+                    ];
+                    if wt_segmented_control(ui, zone_index, &zopts) {
+                        changed = true;
+                    }
                     let rl = format!("{} {diamond_radius:.0}px", st.radius_prefix);
                     if wt_slider_f32(ui, diamond_radius, 6.0..=22.0, Some(1.0), &rl, 250.0)
                         .changed()
@@ -4163,14 +4459,31 @@ fn render_inspector_data(
                     changed |= wt_toggle_chip(ui, show_timer, st.show_zone_timer);
                 }
                 WidgetKind::ForceCounter { counter, show_icon } => {
-                    let fb = &lang.text().force_bar;
-                    let opts = [
-                        (ForceCounterKind::AlliesCluster, st.allies_opt, false),
-                        (ForceCounterKind::EnemiesCluster, st.enemies_opt, false),
-                        (ForceCounterKind::AlliesAlive, fb.ally_short, false),
-                        (ForceCounterKind::EnemiesAlive, fb.enemy_short, false),
-                    ];
-                    changed |= wt_segmented_control(ui, counter, &opts);
+                    let fc_opts: Vec<(ForceCounterKind, String)> = [
+                        ForceCounterKind::AlliesCluster,
+                        ForceCounterKind::EnemiesCluster,
+                        ForceCounterKind::AlliesAlive,
+                        ForceCounterKind::AlliesReserve,
+                        ForceCounterKind::AlliesAir,
+                        ForceCounterKind::AlliesSpaa,
+                        ForceCounterKind::EnemiesAlive,
+                        ForceCounterKind::EnemiesKia,
+                        ForceCounterKind::EnemiesCrit,
+                    ]
+                    .into_iter()
+                    .map(|k| (k, lang.force_counter_label(k).to_owned()))
+                    .collect();
+                    let (fc_changed, _) = super::wt_widgets::wt_dropdown(
+                        ui,
+                        ("studio_force_counter", node_id),
+                        lang.force_counter_label(*counter),
+                        240.0,
+                        counter,
+                        &fc_opts,
+                    );
+                    if fc_changed {
+                        changed = true;
+                    }
                     changed |= wt_toggle_chip(ui, show_icon, st.show_icons);
                 }
                 WidgetKind::DividerLine {
@@ -4212,7 +4525,215 @@ fn render_inspector_data(
                         changed = true;
                     }
                 }
-                _ => {
+                WidgetKind::DamagedModules {
+                    filter_module,
+                    separator,
+                    show_icon,
+                } => {
+                    let mut filter_buf = filter_module.clone().unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.label(rt_ui("Filter", 11.0, COLOR_LABEL));
+                        if wt_text_input(ui, &mut filter_buf, "ALL / BREECH / TRACK", 170.0)
+                            .changed()
+                        {
+                            let t = filter_buf.trim();
+                            *filter_module = (!t.is_empty()).then(|| t.to_owned());
+                            changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(rt_ui("Sep", 11.0, COLOR_LABEL));
+                        if wt_text_input(ui, separator, " · ", 80.0).changed() {
+                            changed = true;
+                        }
+                        changed |= wt_toggle_chip(ui, show_icon, st.icon_chip);
+                    });
+                }
+                WidgetKind::CrewPips {
+                    show_count,
+                    pip_width,
+                    pip_height,
+                    pip_gap,
+                    ..
+                } => {
+                    changed |= wt_toggle_chip(ui, show_count, st.current_chip);
+                    let wl = format!("W {pip_width:.0}px");
+                    if wt_slider_f32(ui, pip_width, 3.0..=20.0, Some(1.0), &wl, 250.0).changed() {
+                        changed = true;
+                    }
+                    let hl = format!("H {pip_height:.0}px");
+                    if wt_slider_f32(ui, pip_height, 4.0..=20.0, Some(1.0), &hl, 250.0).changed() {
+                        changed = true;
+                    }
+                    let gl = format!("{} {pip_gap:.0}px", st.gap_prefix);
+                    if wt_slider_f32(ui, pip_gap, 1.0..=8.0, Some(1.0), &gl, 250.0).changed() {
+                        changed = true;
+                    }
+                }
+                WidgetKind::VehicleIdentity {
+                    show_icon,
+                    show_name,
+                    prettify_name,
+                } => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        changed |= wt_toggle_chip(ui, show_icon, st.icon_chip);
+                        changed |= wt_toggle_chip(ui, show_name, st.name_label);
+                        changed |= wt_toggle_chip(ui, prettify_name, "Prettify");
+                    });
+                }
+                WidgetKind::GridSectorBadge {
+                    show_label,
+                    show_heading,
+                } => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        changed |= wt_toggle_chip(ui, show_label, st.label_field);
+                        changed |= wt_toggle_chip(ui, show_heading, st.center_heading_box);
+                    });
+                }
+                WidgetKind::BattleClock { show_prefix }
+                | WidgetKind::TacticalGateBadge { show_prefix } => {
+                    changed |= wt_toggle_chip(ui, show_prefix, st.label_field);
+                }
+                WidgetKind::OpposingTicketBar {
+                    bar_width,
+                    bar_height,
+                    ..
+                } => {
+                    let wl = format!("W {bar_width:.0}px");
+                    if wt_slider_f32(ui, bar_width, 40.0..=480.0, Some(4.0), &wl, 250.0).changed() {
+                        changed = true;
+                    }
+                    let hl = format!("H {bar_height:.0}px");
+                    if wt_slider_f32(ui, bar_height, 3.0..=24.0, Some(1.0), &hl, 250.0).changed() {
+                        changed = true;
+                    }
+                }
+                WidgetKind::EnemySquadronHeader {
+                    show_br,
+                    show_alive_count,
+                    show_map_name,
+                    show_tab_hint,
+                } => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        changed |= wt_toggle_chip(ui, show_br, "BR");
+                        changed |= wt_toggle_chip(ui, show_alive_count, st.filter_alive);
+                        changed |= wt_toggle_chip(ui, show_map_name, st.col_grid);
+                        changed |= wt_toggle_chip(ui, show_tab_hint, "Tab");
+                    });
+                }
+                WidgetKind::EnemyClassRatioBar {
+                    show_counts,
+                    show_bar,
+                    bar_width,
+                    bar_height,
+                } => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        changed |= wt_toggle_chip(ui, show_counts, st.current_chip);
+                        changed |= wt_toggle_chip(ui, show_bar, "Bar");
+                    });
+                    let wl = format!("W {bar_width:.0}px");
+                    if wt_slider_f32(ui, bar_width, 40.0..=480.0, Some(4.0), &wl, 250.0).changed() {
+                        changed = true;
+                    }
+                    let hl = format!("H {bar_height:.0}px");
+                    if wt_slider_f32(ui, bar_height, 3.0..=20.0, Some(1.0), &hl, 250.0).changed() {
+                        changed = true;
+                    }
+                }
+                WidgetKind::OpeningSectorsSummary { show_air_approach } => {
+                    changed |= wt_toggle_chip(ui, show_air_approach, st.preview_air);
+                }
+                WidgetKind::SquadHeader { show_counts } => {
+                    changed |= wt_toggle_chip(ui, show_counts, st.current_chip);
+                }
+                WidgetKind::CommanderPingCard { show_ttl_bar } => {
+                    changed |= wt_toggle_chip(ui, show_ttl_bar, "TTL Bar");
+                }
+                WidgetKind::TacticalCalloutsFeed {
+                    max_callouts,
+                    max_recommendations,
+                    show_ttl_bar,
+                } => {
+                    let mut mc = f32::from(*max_callouts);
+                    let mcl = format!("Callouts {}", *max_callouts);
+                    if wt_slider_f32(ui, &mut mc, 0.0..=8.0, Some(1.0), &mcl, 250.0).changed() {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        {
+                            *max_callouts = mc.round() as u8;
+                        }
+                        changed = true;
+                    }
+                    let mut mr = f32::from(*max_recommendations);
+                    let mrl = format!("Tips {}", *max_recommendations);
+                    if wt_slider_f32(ui, &mut mr, 0.0..=8.0, Some(1.0), &mrl, 250.0).changed() {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        {
+                            *max_recommendations = mr.round() as u8;
+                        }
+                        changed = true;
+                    }
+                    changed |= wt_toggle_chip(ui, show_ttl_bar, "TTL Bar");
+                }
+                WidgetKind::HangarChecklist {
+                    show_issues,
+                    show_air_roles,
+                } => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        changed |= wt_toggle_chip(ui, show_issues, st.col_alerts);
+                        changed |= wt_toggle_chip(ui, show_air_roles, st.col_role);
+                    });
+                }
+                WidgetKind::HangarQueueRadar {
+                    show_queue,
+                    show_online,
+                } => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        changed |= wt_toggle_chip(ui, show_queue, "Queue");
+                        changed |= wt_toggle_chip(ui, show_online, "Online");
+                    });
+                }
+                WidgetKind::PreBattleSetupTable {
+                    show_win_metrics,
+                    show_reslot_hints,
+                    show_playbook,
+                } => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        changed |= wt_toggle_chip(ui, show_win_metrics, "Win %");
+                        changed |= wt_toggle_chip(ui, show_reslot_hints, "0-SL");
+                        changed |= wt_toggle_chip(ui, show_playbook, cmn.gate);
+                    });
+                }
+                WidgetKind::PostBattleDebrief { max_highlights } => {
+                    let mut mh = f32::from(*max_highlights);
+                    let mhl = format!("{} {}", st.rows_prefix, *max_highlights);
+                    if wt_slider_f32(ui, &mut mh, 1.0..=10.0, Some(1.0), &mhl, 250.0).changed() {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        {
+                            *max_highlights = mh.round() as u8;
+                        }
+                        changed = true;
+                    }
+                }
+                WidgetKind::ConnectionStatusBadge {
+                    show_wt,
+                    show_server,
+                    show_update,
+                } => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        changed |= wt_toggle_chip(ui, show_wt, "WT");
+                        changed |= wt_toggle_chip(ui, show_server, "Server");
+                        changed |= wt_toggle_chip(ui, show_update, "Update");
+                    });
+                }
+                WidgetKind::EnemyFlagsBar | WidgetKind::ScoutStatusHint => {
                     ui.label(rt_micro(st.customize_style_hint, 10.5, COLOR_MUTED));
                 }
             }
@@ -4220,7 +4741,7 @@ fn render_inspector_data(
     }
 
     if changed {
-        studio.push_undo(profile);
+        studio.push_undo_coalesced(profile, &format!("data:{node_id}"));
         node.sanitize();
         if let Some(slot) = profile.node_mut(node_id) {
             *slot = node;
@@ -4232,15 +4753,22 @@ fn render_inspector_data(
         studio.push_undo(profile);
         for child in &mut profile.nodes {
             if child.parent_id.as_deref() == Some(node_id) {
+                child.style.opacity = OpacitySource::Inherit;
+                child.style.background = FillStyle::Inherit;
                 child.style.text_color = ColorSource::Inherit;
                 child.style.label_color = ColorSource::Inherit;
                 child.style.unit_color = ColorSource::Inherit;
+                child.style.accent_color = ColorSource::Inherit;
                 child.style.outline.mode = OutlineMode::Inherit;
                 child.style.outline.color = ColorSource::Inherit;
                 child.style.outline.shadow_color = ColorSource::Inherit;
                 child.style.font_family = FontChoice::Inherit;
+                child.style.font_size = None;
+                child.style.label_font_size = None;
+                child.style.text_align = TextAlign::Inherit;
             }
         }
+        studio.hex_drafts.clear();
         studio.dirty_workspace = true;
     }
 }
@@ -4276,10 +4804,12 @@ fn render_inspector_style(
             && wt_small_button(ui, st.paste_style, WtButtonTone::Standard).clicked()
         {
             node.style = clip;
+            studio.hex_drafts.clear();
             changed = true;
         }
         if wt_small_button(ui, cmn.reset, WtButtonTone::GhostDanger).clicked() {
             node.style = StyleSpec::default();
+            studio.hex_drafts.clear();
             changed = true;
         }
     });
@@ -4507,6 +5037,174 @@ fn render_inspector_style(
                 studio,
             );
         }
+        NodeContent::Widget(WidgetKind::CaptureZoneDiamond {
+            friendly_color,
+            enemy_color,
+            neutral_color,
+            contested_color,
+            ..
+        }) => {
+            changed |= render_color_source_editor(
+                ui,
+                "zone_friendly",
+                "Friendly",
+                friendly_color,
+                RgbaColor::FRIENDLY,
+                lang,
+                eval_ctx,
+                self_val,
+                formula_cache,
+                numeric_widgets,
+                studio,
+            );
+            changed |= render_color_source_editor(
+                ui,
+                "zone_enemy",
+                "Enemy",
+                enemy_color,
+                RgbaColor::ENEMY,
+                lang,
+                eval_ctx,
+                self_val,
+                formula_cache,
+                numeric_widgets,
+                studio,
+            );
+            changed |= render_color_source_editor(
+                ui,
+                "zone_neutral",
+                "Neutral",
+                neutral_color,
+                RgbaColor::rgba(210, 215, 222, 215),
+                lang,
+                eval_ctx,
+                self_val,
+                formula_cache,
+                numeric_widgets,
+                studio,
+            );
+            changed |= render_color_source_editor(
+                ui,
+                "zone_contested",
+                "Contested",
+                contested_color,
+                RgbaColor::WARN,
+                lang,
+                eval_ctx,
+                self_val,
+                formula_cache,
+                numeric_widgets,
+                studio,
+            );
+        }
+        NodeContent::Widget(WidgetKind::OpposingTicketBar {
+            ally_color,
+            enemy_color,
+            track_color,
+            ..
+        }) => {
+            changed |= render_color_source_editor(
+                ui,
+                "ticket_ally",
+                "Ally",
+                ally_color,
+                RgbaColor::FRIENDLY,
+                lang,
+                eval_ctx,
+                self_val,
+                formula_cache,
+                numeric_widgets,
+                studio,
+            );
+            changed |= render_color_source_editor(
+                ui,
+                "ticket_enemy",
+                "Enemy",
+                enemy_color,
+                RgbaColor::ENEMY,
+                lang,
+                eval_ctx,
+                self_val,
+                formula_cache,
+                numeric_widgets,
+                studio,
+            );
+            changed |= render_color_source_editor(
+                ui,
+                "ticket_track",
+                st.ch_bar_track,
+                track_color,
+                RgbaColor::rgba(14, 19, 25, 190),
+                lang,
+                eval_ctx,
+                self_val,
+                formula_cache,
+                numeric_widgets,
+                studio,
+            );
+        }
+        NodeContent::Widget(WidgetKind::CrewPips {
+            alive_color,
+            dead_color,
+            ..
+        }) => {
+            changed |= render_color_source_editor(
+                ui,
+                "crew_alive",
+                st.filter_alive,
+                alive_color,
+                RgbaColor::OK,
+                lang,
+                eval_ctx,
+                self_val,
+                formula_cache,
+                numeric_widgets,
+                studio,
+            );
+            changed |= render_color_source_editor(
+                ui,
+                "crew_dead",
+                "KIA",
+                dead_color,
+                RgbaColor::DANGER,
+                lang,
+                eval_ctx,
+                self_val,
+                formula_cache,
+                numeric_widgets,
+                studio,
+            );
+        }
+        NodeContent::Widget(WidgetKind::CompassTape { tick_color, .. }) => {
+            changed |= render_color_source_editor(
+                ui,
+                "compass_ticks",
+                st.ch_line_color,
+                tick_color,
+                RgbaColor::WHITE,
+                lang,
+                eval_ctx,
+                self_val,
+                formula_cache,
+                numeric_widgets,
+                studio,
+            );
+        }
+        NodeContent::Widget(WidgetKind::AttitudeIndicator { horizon_color, .. }) => {
+            changed |= render_color_source_editor(
+                ui,
+                "attitude_horizon",
+                st.ch_line_color,
+                horizon_color,
+                RgbaColor::OK,
+                lang,
+                eval_ctx,
+                self_val,
+                formula_cache,
+                numeric_widgets,
+                studio,
+            );
+        }
         _ => {}
     }
 
@@ -4590,18 +5288,54 @@ fn render_inspector_style(
         (FontChoice::Accent, st.font_cond, false),
         (FontChoice::Body, st.font_light, false),
         (FontChoice::Ui, st.font_sans, false),
+        (
+            FontChoice::Micro,
+            lang.font_choice_label(FontChoice::Micro),
+            false,
+        ),
         (FontChoice::Mono, st.font_mono, false),
     ];
     if wt_segmented_control(ui, &mut node.style.font_family, &fopts) {
         changed = true;
     }
     let mut fsz = node.style.font_size.unwrap_or(13.0);
-    let flbl = format!("{} {fsz:.0}px", st.size_prefix);
-    if wt_slider_f32(ui, &mut fsz, 8.0..=48.0, Some(0.5), &flbl, 270.0).changed() {
-        node.style.font_size = Some(fsz);
-        changed = true;
-    }
+    let flbl = if node.style.font_size.is_some() {
+        format!("{} {fsz:.0}px", st.size_prefix)
+    } else {
+        format!("{} ({})", st.size_prefix, st.font_inh)
+    };
+    ui.horizontal(|ui| {
+        if wt_slider_f32(ui, &mut fsz, 8.0..=48.0, Some(0.5), &flbl, 222.0).changed() {
+            node.style.font_size = Some(fsz);
+            changed = true;
+        }
+        if node.style.font_size.is_some()
+            && wt_small_button(ui, st.font_inh, WtButtonTone::Standard).clicked()
+        {
+            node.style.font_size = None;
+            changed = true;
+        }
+    });
+    let mut lfsz = node.style.label_font_size.unwrap_or(11.5);
+    let lflbl = if node.style.label_font_size.is_some() {
+        format!("{} {lfsz:.0}px", st.label_field)
+    } else {
+        format!("{} ({})", st.label_field, st.font_inh)
+    };
+    ui.horizontal(|ui| {
+        if wt_slider_f32(ui, &mut lfsz, 7.0..=36.0, Some(0.5), &lflbl, 222.0).changed() {
+            node.style.label_font_size = Some(lfsz);
+            changed = true;
+        }
+        if node.style.label_font_size.is_some()
+            && wt_small_button(ui, st.font_inh, WtButtonTone::Standard).clicked()
+        {
+            node.style.label_font_size = None;
+            changed = true;
+        }
+    });
     let alopts = [
+        (TextAlign::Inherit, st.font_inh, false),
         (TextAlign::Left, st.align_left, false),
         (
             TextAlign::Center,
@@ -4700,7 +5434,7 @@ fn render_inspector_style(
     }
 
     if changed {
-        studio.push_undo(profile);
+        studio.push_undo_coalesced(profile, &format!("style:{node_id}"));
         node.sanitize();
         if let Some(slot) = profile.node_mut(node_id) {
             *slot = node;
@@ -4818,6 +5552,8 @@ fn render_fill_style_editor(
             }
             if let Some(ri) = remove_idx {
                 stops.remove(ri);
+                studio.hex_drafts.clear();
+                studio.expanded_color_key = None;
                 changed = true;
             }
             if stops.len() < 6
@@ -5070,6 +5806,7 @@ fn render_color_source_editor(
                                 .unwrap_or((preset.name, preset.description));
                             if tiny_chip_btn_tip(ui, pname, COLOR_TEXT, Some(pdesc)) {
                                 *gradient = preset.gradient;
+                                studio.hex_drafts.clear();
                                 changed = true;
                             }
                         }
@@ -5167,6 +5904,7 @@ fn render_color_source_editor(
                     }
                     if let Some(ri) = remove_idx {
                         gradient.stops.remove(ri);
+                        studio.hex_drafts.clear();
                         changed = true;
                     }
                     ui.horizontal(|ui| {
@@ -5179,11 +5917,13 @@ fn render_color_source_editor(
                                 at: next_at,
                                 color: RgbaColor::GOLD,
                             });
+                            studio.hex_drafts.clear();
                             changed = true;
                         }
                         if wt_small_button(ui, st.sort_stops_btn, WtButtonTone::Standard).clicked()
                         {
                             gradient.normalize();
+                            studio.hex_drafts.clear();
                             changed = true;
                         }
                     });
@@ -5615,6 +6355,17 @@ fn render_inspector_layout(
                 )
                 .changed()
         {
+            match &mut node.content {
+                NodeContent::Widget(WidgetKind::TacticalMap(m)) => {
+                    m.size_px = w.clamp(120.0, 640.0);
+                    *w = m.size_px;
+                    node.size[1] = Some(m.size_px);
+                }
+                NodeContent::Widget(WidgetKind::ShapeBox { width, .. }) => {
+                    *width = *w;
+                }
+                _ => {}
+            }
             changed = true;
         }
     });
@@ -5634,6 +6385,17 @@ fn render_inspector_layout(
                 )
                 .changed()
         {
+            match &mut node.content {
+                NodeContent::Widget(WidgetKind::TacticalMap(m)) => {
+                    m.size_px = h.clamp(120.0, 640.0);
+                    *h = m.size_px;
+                    node.size[0] = Some(m.size_px);
+                }
+                NodeContent::Widget(WidgetKind::ShapeBox { height, .. }) => {
+                    *height = *h;
+                }
+                _ => {}
+            }
             changed = true;
         }
     });
@@ -5656,7 +6418,7 @@ fn render_inspector_layout(
     });
 
     if changed {
-        studio.push_undo(profile);
+        studio.push_undo_coalesced(profile, &format!("layout:{node_id}"));
         node.sanitize();
         if let Some(slot) = profile.node_mut(node_id) {
             *slot = node;
@@ -5675,25 +6437,19 @@ fn render_snap_settings_section(
 ) {
     let st = &lang.text().studio;
     inspector_heading(ui, st.magnetic_snapping_section);
+    let mut snap = profile.snap.clone();
+    let mut snap_changed = false;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-        if wt_toggle_chip(ui, &mut profile.snap.magnetic_enabled, st.magnetic_chip) {
-            studio.dirty_workspace = true;
-        }
-        if wt_toggle_chip(ui, &mut profile.snap.snap_to_viewport, st.viewport_chip) {
-            studio.dirty_workspace = true;
-        }
-        if wt_toggle_chip(ui, &mut profile.snap.grid_enabled, st.grid_chip) {
-            studio.dirty_workspace = true;
-        }
-        if wt_toggle_chip(ui, &mut profile.snap.show_guides, st.guides_chip) {
-            studio.dirty_workspace = true;
-        }
+        snap_changed |= wt_toggle_chip(ui, &mut snap.magnetic_enabled, st.magnetic_chip);
+        snap_changed |= wt_toggle_chip(ui, &mut snap.snap_to_viewport, st.viewport_chip);
+        snap_changed |= wt_toggle_chip(ui, &mut snap.grid_enabled, st.grid_chip);
+        snap_changed |= wt_toggle_chip(ui, &mut snap.show_guides, st.guides_chip);
     });
-    let tl = format!("{} {:.0}px", st.pull_prefix, profile.snap.snap_threshold_px);
+    let tl = format!("{} {:.0}px", st.pull_prefix, snap.snap_threshold_px);
     if wt_slider_f32(
         ui,
-        &mut profile.snap.snap_threshold_px,
+        &mut snap.snap_threshold_px,
         2.0..=24.0,
         Some(1.0),
         &tl,
@@ -5701,26 +6457,17 @@ fn render_snap_settings_section(
     )
     .changed()
     {
-        studio.dirty_workspace = true;
+        snap_changed = true;
     }
-    let dl = format!("{} {:.0}px", st.dock_prefix, profile.snap.dock_gap_px);
-    if wt_slider_f32(
-        ui,
-        &mut profile.snap.dock_gap_px,
-        0.0..=24.0,
-        Some(1.0),
-        &dl,
-        265.0,
-    )
-    .changed()
-    {
-        studio.dirty_workspace = true;
+    let dl = format!("{} {:.0}px", st.dock_prefix, snap.dock_gap_px);
+    if wt_slider_f32(ui, &mut snap.dock_gap_px, 0.0..=24.0, Some(1.0), &dl, 265.0).changed() {
+        snap_changed = true;
     }
-    if profile.snap.grid_enabled {
-        let gl = format!("{} {:.0}px", st.grid_chip, profile.snap.grid_size_px);
+    if snap.grid_enabled {
+        let gl = format!("{} {:.0}px", st.grid_chip, snap.grid_size_px);
         if wt_slider_f32(
             ui,
-            &mut profile.snap.grid_size_px,
+            &mut snap.grid_size_px,
             4.0..=32.0,
             Some(2.0),
             &gl,
@@ -5728,8 +6475,13 @@ fn render_snap_settings_section(
         )
         .changed()
         {
-            studio.dirty_workspace = true;
+            snap_changed = true;
         }
+    }
+    if snap_changed {
+        studio.push_undo_coalesced(profile, "profile:snap");
+        profile.snap = snap;
+        studio.dirty_workspace = true;
     }
     ui.label(rt_micro(st.alt_bypass_hint, 9.5, COLOR_MUTED));
 }
@@ -5798,7 +6550,7 @@ fn render_inspector_rules(
     }
 
     if changed {
-        studio.push_undo(profile);
+        studio.push_undo_coalesced(profile, &format!("rules:{node_id}"));
         node.sanitize();
         if let Some(slot) = profile.node_mut(node_id) {
             *slot = node;
@@ -5874,24 +6626,10 @@ fn render_live_simulator_section(ui: &mut egui::Ui, lang: UiLanguage, studio: &m
                     .simulator
                     .overrides
                     .insert(key.to_owned(), f64::from(val));
-                // Keep derived max_temp synchronized if user scrubs water_temp or oil_temp
+                // Clear any stale explicit `max_temp` override so `HudEvalContext` computes
+                // `max(water_temp, oil_temp)` live from effective telemetry + simulator values.
                 if key == "water_temp" || key == "oil_temp" {
-                    let w = studio
-                        .simulator
-                        .overrides
-                        .get("water_temp")
-                        .copied()
-                        .unwrap_or(98.0);
-                    let o = studio
-                        .simulator
-                        .overrides
-                        .get("oil_temp")
-                        .copied()
-                        .unwrap_or(107.0);
-                    studio
-                        .simulator
-                        .overrides
-                        .insert("max_temp".to_owned(), w.max(o));
+                    studio.simulator.overrides.remove("max_temp");
                 }
             }
         }
@@ -5934,8 +6672,20 @@ fn render_context_menu(
     let (pos, node_id) = studio.context_menu.clone()?;
     let is_group = profile.node(&node_id).is_some_and(HudNode::is_group);
 
+    let screen = ctx.screen_rect();
+    let clamped_pos = Pos2::new(
+        pos.x.clamp(
+            screen.min.x + 6.0,
+            (screen.max.x - 175.0).max(screen.min.x + 6.0),
+        ),
+        pos.y.clamp(
+            screen.min.y + 6.0,
+            (screen.max.y - 240.0).max(screen.min.y + 6.0),
+        ),
+    );
     let area = egui::Area::new(egui::Id::new("studio_context_menu"))
-        .fixed_pos(pos)
+        .fixed_pos(clamped_pos)
+        .constrain(true)
         .order(egui::Order::Tooltip)
         .show(ctx, |ui| {
             egui::Frame::new()
@@ -6108,6 +6858,8 @@ fn render_json_modal(
                                 Ok(imported) => {
                                     workspace.apply_template_as_new_profile(&imported);
                                     studio.selected_ids.clear();
+                                    studio.hex_drafts.clear();
+                                    studio.expanded_color_key = None;
                                     studio.dirty_workspace = true;
                                     studio.json_modal_open = false;
                                 }
@@ -6123,6 +6875,8 @@ fn render_json_modal(
                                     studio.push_undo(workspace.active_profile());
                                     workspace.apply_template_replace_active(&imported);
                                     studio.selected_ids.clear();
+                                    studio.hex_drafts.clear();
+                                    studio.expanded_color_key = None;
                                     studio.dirty_workspace = true;
                                     studio.json_modal_open = false;
                                 }

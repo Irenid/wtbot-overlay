@@ -2,8 +2,8 @@
 # Copy to `config.toml` (gitignored). Never commit session tokens or restore tokens.
 
 [server]
-# Base URL of a compatible /api/overlay/v1/* server (leave empty for local-only WTRTI mode).
-url = "https://bot.epsti.site"
+# Base URL of a compatible /api/overlay/v1/* server (leave empty for local-only WTRTI mode, e.g. "https://wtbot.example.com").
+url = ""
 # Session token issued via Discord OAuth2 (Method A) or `/overlay link` (Method B).
 # Stored locally after login; never share.
 session_token = ""

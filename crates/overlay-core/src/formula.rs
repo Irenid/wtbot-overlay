@@ -240,21 +240,29 @@ fn tokenize(input: &str) -> Result<Vec<Token>, FormulaError> {
                 i += 2;
             }
             b'"' | b'\'' => {
-                let quote = b;
+                let quote = b as char;
                 i += 1;
                 let mut s = String::new();
                 let mut closed = false;
                 while i < bytes.len() {
-                    if bytes[i] == quote {
-                        i += 1;
+                    let Some(ch) = input[i..].chars().next() else {
+                        break;
+                    };
+                    if ch == quote {
+                        i += ch.len_utf8();
                         closed = true;
                         break;
                     }
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    if ch == '\\' && i + 1 < bytes.len() {
                         i += 1;
+                        if let Some(esc) = input[i..].chars().next() {
+                            s.push(esc);
+                            i += esc.len_utf8();
+                            continue;
+                        }
                     }
-                    s.push(bytes[i] as char);
-                    i += 1;
+                    s.push(ch);
+                    i += ch.len_utf8();
                 }
                 if !closed {
                     return Err(FormulaError {
@@ -345,9 +353,10 @@ fn tokenize(input: &str) -> Result<Vec<Token>, FormulaError> {
                     });
                 }
             }
-            other => {
+            _ => {
+                let ch = input[i..].chars().next().unwrap_or('?');
                 return Err(FormulaError {
-                    message: format!("Unexpected character '{}'", other as char),
+                    message: format!("Unexpected character '{ch}'"),
                     position: start,
                 });
             }
@@ -549,14 +558,17 @@ impl Parser {
     }
 
     fn parse_pow(&mut self) -> Result<Expr, FormulaError> {
+        self.enter()?;
         let base = self.parse_unary()?;
-        if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Caret)) {
+        let out = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Caret)) {
             self.advance();
             let exp = self.parse_pow()?;
-            Ok(Expr::Binary(BinOp::Pow, Box::new(base), Box::new(exp)))
+            Expr::Binary(BinOp::Pow, Box::new(base), Box::new(exp))
         } else {
-            Ok(base)
-        }
+            base
+        };
+        self.leave();
+        Ok(out)
     }
 
     fn parse_unary(&mut self) -> Result<Expr, FormulaError> {
@@ -771,9 +783,10 @@ impl CompiledExpr {
             .unwrap_or(0.0)
     }
 
-    /// Evaluates the expression as a boolean (`> 0.0` or non-zero finite value is `true`).
+    /// Evaluates the expression as a boolean strictly (`Some(v)` with `|v| > 1e-9` is `true`,
+    /// while missing variables return `false` unless combined via Kleene `||` or `coalesce(...)`).
     pub fn eval_bool(&self, vars: &dyn FormulaVars) -> bool {
-        self.eval_lenient(vars).abs() > 1e-9
+        self.eval_strict(vars).is_some_and(|v| v.abs() > 1e-9)
     }
 }
 
@@ -827,20 +840,32 @@ fn eval_expr(expr: &Expr, vars: &dyn FormulaVars, missing_as_zero: bool) -> Opti
         }
         Expr::Binary(op, lhs, rhs) => match op {
             BinOp::And => {
-                let a = eval_expr(lhs, vars, missing_as_zero)?;
-                if !truthy(a) {
+                let a = eval_expr(lhs, vars, missing_as_zero);
+                if a.is_some_and(|v| !truthy(v)) {
                     return Some(0.0);
                 }
-                let b = eval_expr(rhs, vars, missing_as_zero)?;
-                Some(if truthy(b) { 1.0 } else { 0.0 })
+                let b = eval_expr(rhs, vars, missing_as_zero);
+                if b.is_some_and(|v| !truthy(v)) {
+                    return Some(0.0);
+                }
+                match (a, b) {
+                    (Some(_), Some(_)) => Some(1.0),
+                    _ => None,
+                }
             }
             BinOp::Or => {
-                let a = eval_expr(lhs, vars, missing_as_zero)?;
-                if truthy(a) {
+                let a = eval_expr(lhs, vars, missing_as_zero);
+                if a.is_some_and(truthy) {
                     return Some(1.0);
                 }
-                let b = eval_expr(rhs, vars, missing_as_zero)?;
-                Some(if truthy(b) { 1.0 } else { 0.0 })
+                let b = eval_expr(rhs, vars, missing_as_zero);
+                if b.is_some_and(truthy) {
+                    return Some(1.0);
+                }
+                match (a, b) {
+                    (Some(_), Some(_)) => Some(0.0),
+                    _ => None,
+                }
             }
             _ => {
                 let a = eval_expr(lhs, vars, missing_as_zero)?;
@@ -914,8 +939,7 @@ fn eval_expr(expr: &Expr, vars: &dyn FormulaVars, missing_as_zero: bool) -> Opti
             then_br,
             else_br,
         } => {
-            let c = eval_expr(cond, vars, true).unwrap_or(0.0);
-            if truthy(c) {
+            if eval_expr(cond, vars, false).is_some_and(truthy) {
                 eval_expr(then_br, vars, missing_as_zero)
             } else {
                 eval_expr(else_br, vars, missing_as_zero)
@@ -936,8 +960,7 @@ fn eval_call(
             .filter(|v| v.is_finite())
             .or_else(|| eval_expr(&args[1], vars, missing_as_zero)),
         "if" => {
-            let c = eval_expr(&args[0], vars, true).unwrap_or(0.0);
-            if truthy(c) {
+            if eval_expr(&args[0], vars, false).is_some_and(truthy) {
                 eval_expr(&args[1], vars, missing_as_zero)
             } else {
                 eval_expr(&args[2], vars, missing_as_zero)
@@ -1143,7 +1166,9 @@ pub fn format_hud_number(val: f64, spec: &str) -> String {
             format!("{m}:{s:02}")
         }
         "compass" | "hdg" => {
-            let norm = val.rem_euclid(360.0);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let deg = (val.rem_euclid(360.0).round() as u32) % 360;
+            let norm = f64::from(deg);
             let card = match norm {
                 d if !(22.5..337.5).contains(&d) => "N",
                 d if d < 67.5 => "NE",
@@ -1154,7 +1179,7 @@ pub fn format_hud_number(val: f64, spec: &str) -> String {
                 d if d < 292.5 => "W",
                 _ => "NW",
             };
-            format!("{norm:03.0}° {card}")
+            format!("{deg:03}° {card}")
         }
         "gear" => {
             let g = val.round() as i32;
@@ -1168,9 +1193,14 @@ pub fn format_hud_number(val: f64, spec: &str) -> String {
     }
 }
 
-/// Interpolates `{expr}` or `{expr:fmt}` placeholders inside custom HUD text templates.
-/// Supports escaped `{{` and `}}`.
-pub fn format_template(template: &str, vars: &dyn FormulaVars) -> String {
+/// Interpolates `{expr}` or `{expr:fmt}` placeholders inside custom HUD text templates
+/// using caller-provided expression evaluation and number formatting hooks (e.g. an AST cache
+/// + localized compass formatter). Supports escaped `{{` and `}}`.
+pub fn format_template_with<E, F>(template: &str, mut eval_expr_fn: E, mut fmt_num_fn: F) -> String
+where
+    E: FnMut(&str) -> Result<Option<f64>, ()>,
+    F: FnMut(f64, &str) -> String,
+{
     let mut out = String::with_capacity(template.len() + 16);
     let chars: Vec<char> = template.chars().collect();
     let mut i = 0;
@@ -1198,15 +1228,14 @@ pub fn format_template(template: &str, vars: &dyn FormulaVars) -> String {
                 let inner: String = chars[start..end].iter().collect();
                 // Split last ':' outside parentheses/ternary only when suffix is a known format spec.
                 let (expr_str, fmt_spec) = split_template_format(&inner);
-                match CompiledExpr::compile(expr_str) {
-                    Ok(compiled) => {
-                        if let Some(val) = compiled.eval_strict(vars) {
-                            out.push_str(&format_hud_number(val, fmt_spec));
-                        } else {
-                            out.push('—');
-                        }
+                match eval_expr_fn(expr_str) {
+                    Ok(Some(val)) => {
+                        out.push_str(&fmt_num_fn(val, fmt_spec));
                     }
-                    Err(_) => {
+                    Ok(None) => {
+                        out.push('—');
+                    }
+                    Err(()) => {
                         out.push('?');
                     }
                 }
@@ -1223,6 +1252,20 @@ pub fn format_template(template: &str, vars: &dyn FormulaVars) -> String {
     }
 
     out
+}
+
+/// Interpolates `{expr}` or `{expr:fmt}` placeholders inside custom HUD text templates.
+/// Supports escaped `{{` and `}}`.
+pub fn format_template(template: &str, vars: &dyn FormulaVars) -> String {
+    format_template_with(
+        template,
+        |expr_str| {
+            CompiledExpr::compile(expr_str)
+                .map(|c| c.eval_strict(vars))
+                .map_err(|_| ())
+        },
+        format_hud_number,
+    )
 }
 
 fn split_template_format(inner: &str) -> (&str, &str) {
@@ -1250,11 +1293,43 @@ fn split_template_format(inner: &str) -> (&str, &str) {
                 | "gear"
                 | "pct"
         );
-        if is_known_spec && !lhs.contains('?') {
+        if is_known_spec && ternary_delimiters_balanced(lhs) {
             return (lhs.trim(), spec);
         }
     }
     (trimmed, "")
+}
+
+/// Returns `true` when every `?` outside quotes/parentheses in `expr` has a matching `:`.
+fn ternary_delimiters_balanced(expr: &str) -> bool {
+    let mut depth = 0_usize;
+    let mut questions = 0_usize;
+    let mut colons = 0_usize;
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    for ch in expr.chars() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '?' if depth == 0 => questions += 1,
+            ':' if depth == 0 => colons += 1,
+            _ => {}
+        }
+    }
+    questions == colons
 }
 
 /// Variable category for searchable pickers & formula autocomplete in HUD Studio.
@@ -2294,6 +2369,23 @@ mod tests {
 
         let deep = "(".repeat(40) + "1" + &")".repeat(40);
         assert!(CompiledExpr::compile(&deep).is_err());
+
+        // Right-recursive exponentiation must also enforce MAX_DEPTH (M-17).
+        let deep_pow = "2^".repeat(40) + "1";
+        assert!(CompiledExpr::compile(&deep_pow).is_err());
+
+        // Strict eval_bool with Kleene 3-valued logic (H-16): missing ammo_1st must NOT alert.
+        let low_ammo = CompiledExpr::compile("ammo_1st <= 3").unwrap();
+        assert!(!low_ammo.eval_bool(&vars));
+        let or_with_missing = CompiledExpr::compile("missing_a || 1").unwrap();
+        assert!(or_with_missing.eval_bool(&vars));
+
+        // Compass wraps 359.8 -> 000° N (L-01).
+        assert_eq!(format_hud_number(359.8, "compass"), "000° N");
+
+        // Ternary inside template keeps ':' intact (M-17).
+        let tpl = format_template("{1 ? 42 : 7:.0}", &vars);
+        assert_eq!(tpl, "42");
     }
 
     #[test]

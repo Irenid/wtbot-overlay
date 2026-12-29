@@ -162,8 +162,9 @@ async fn wait_for_loopback_callback(
                 .await
                 .map_err(|err| format!("loopback accept failed: {err}"))?;
 
-            // Read until the HTTP request line finishes (ignoring empty browser preconnects).
-            let mut buf = Vec::with_capacity(1_024);
+            // Drain the full HTTP header block (`\r\n\r\n`, capped at 8 KiB) before replying so
+            // closing the socket never triggers a TCP RST (`ERR_CONNECTION_RESET`) in browsers.
+            let mut buf = Vec::with_capacity(2_048);
             let mut chunk = [0_u8; 1_024];
             let read_ok = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
@@ -172,7 +173,7 @@ async fn wait_for_loopback_callback(
                         break;
                     }
                     buf.extend_from_slice(&chunk[..n]);
-                    if buf.windows(2).any(|w| w == b"\r\n") || buf.len() >= 4_096 {
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 8_192 {
                         break;
                     }
                 }
@@ -241,12 +242,37 @@ pub async fn login_via_discord_oauth(
     let start_url = build_discord_oauth_start_url(&normalized_base, port, &nonce);
 
     let open_url = start_url.clone();
-    tokio::task::spawn_blocking(move || open::that(&open_url))
-        .await
-        .map_err(|err| format!("browser launch task failed: {err}"))?
-        .map_err(|err| format!("failed to open browser for Discord login ({start_url}): {err}"))?;
+    // Spawn browser detached AND concurrently with the loopback listener so a Linux `xdg-open`
+    // launcher that does not daemonize immediately can never deadlock the OAuth2 redirect server.
+    let browser_task = tokio::task::spawn_blocking(move || open::that_detached(&open_url));
 
-    let exchange_code = wait_for_loopback_callback(listener, &nonce, timeout).await?;
+    let callback_fut = wait_for_loopback_callback(listener, &nonce, timeout);
+    tokio::pin!(callback_fut);
+    let mut browser_task = Some(browser_task);
+
+    let exchange_code = loop {
+        if let Some(bt) = browser_task.as_mut() {
+            tokio::select! {
+                cb_res = &mut callback_fut => {
+                    break cb_res?;
+                }
+                open_res = bt => {
+                    browser_task = None;
+                    match open_res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            return Err(format!("failed to open browser for Discord login ({start_url}): {err}"));
+                        }
+                        Err(err) => {
+                            return Err(format!("browser launch task failed: {err}"));
+                        }
+                    }
+                }
+            }
+        } else {
+            break callback_fut.await?;
+        }
+    };
 
     let client = OverlayApiClient::new(&normalized_base, None)?;
     client.exchange_oauth(&exchange_code, device_name).await
@@ -270,16 +296,34 @@ pub async fn poll_discord_link_code(
 ) -> Result<String, String> {
     let client = OverlayApiClient::new(server_base, None)?;
     let deadline = tokio::time::Instant::now() + max_wait;
+    let mut consecutive_errors = 0_u32;
     while tokio::time::Instant::now() < deadline {
-        let resp = client.poll_link_code(link_id, poll_secret).await?;
-        match resp.status.as_str() {
-            "linked" => {
-                return resp
-                    .token
-                    .ok_or_else(|| "server returned linked status without token".to_owned());
+        match client.poll_link_code(link_id, poll_secret).await {
+            Ok(resp) => {
+                consecutive_errors = 0;
+                match resp.status.as_str() {
+                    "linked" => {
+                        return resp.token.ok_or_else(|| {
+                            "server returned linked status without token".to_owned()
+                        });
+                    }
+                    "expired" => return Err("link code expired before confirmation".to_owned()),
+                    _ => tokio::time::sleep(Duration::from_secs(2)).await,
+                }
             }
-            "expired" => return Err("link code expired before confirmation".to_owned()),
-            _ => tokio::time::sleep(Duration::from_secs(2)).await,
+            Err(err) => {
+                // Only abort immediately on permanent 4xx errors; tolerate transient network/5xx blips.
+                let is_permanent = err.contains("HTTP 400")
+                    || err.contains("HTTP 401")
+                    || err.contains("HTTP 403")
+                    || err.contains("HTTP 404")
+                    || err.contains("HTTP 410");
+                consecutive_errors += 1;
+                if is_permanent || consecutive_errors >= 10 {
+                    return Err(err);
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
         }
     }
     Err("timed out waiting for /overlay link confirmation in Discord".to_owned())

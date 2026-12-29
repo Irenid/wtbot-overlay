@@ -648,15 +648,10 @@ impl OverlayApiClient {
         if !status.is_success() {
             return Err(format!("GET /fonts/{id} returned HTTP {status}"));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|err| format!("GET /fonts/{id} body error: {err}"))?;
-        if bytes.is_empty() || bytes.len() > MAX_FONT_BYTES {
-            return Err(format!(
-                "GET /fonts/{id} returned invalid size ({} bytes)",
-                bytes.len()
-            ));
+        let bytes =
+            read_bounded_response_bytes(resp, MAX_FONT_BYTES, &format!("GET /fonts/{id}")).await?;
+        if bytes.is_empty() {
+            return Err(format!("GET /fonts/{id} returned empty body"));
         }
         let expected = expected_sha256.trim().to_ascii_lowercase();
         if !expected.is_empty() {
@@ -667,7 +662,7 @@ impl OverlayApiClient {
                 ));
             }
         }
-        Ok(bytes.to_vec())
+        Ok(bytes)
     }
 }
 
@@ -680,15 +675,45 @@ async fn decode_json<T: for<'de> Deserialize<'de>>(
         .map_err(|err| err.display_message())
 }
 
+const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+async fn read_bounded_response_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(format!(
+            "{label} response ({len} bytes) exceeds {max_bytes}-byte safety cap"
+        ));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| format!("{label} body read error: {err}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "{label} response exceeded {max_bytes}-byte safety cap"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 async fn decode_json_detailed<T: for<'de> Deserialize<'de>>(
     resp: reqwest::Response,
     label: &str,
 ) -> Result<T, ApiError> {
     let status = resp.status();
-    let text = resp
-        .text()
+    let bytes = read_bounded_response_bytes(resp, MAX_JSON_RESPONSE_BYTES, label)
         .await
-        .map_err(|err| ApiError::Transport(format!("{label} body read error: {err}")))?;
+        .map_err(ApiError::Transport)?;
+    let text = String::from_utf8_lossy(&bytes);
     if !status.is_success() {
         let (code, message) = parse_server_error_body(&text, label);
         return Err(ApiError::Http {

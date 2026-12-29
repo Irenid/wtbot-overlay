@@ -1,8 +1,12 @@
 //! Client runtime configuration model (`config.toml`) with TOML load/save.
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
@@ -29,8 +33,8 @@ pub const DEFAULT_UPDATE_CHECK_INTERVAL_MINUTES: u64 = 15;
 /// Default public GitHub repository slug (`owner/repo`) hosting signed releases.
 pub const DEFAULT_UPDATE_GITHUB_REPO: &str = "Irenid/wtbot-overlay";
 
-/// Default companion `/api/overlay/v1/*` server URL pre-filled for out-of-the-box setup.
-pub const DEFAULT_SERVER_URL: &str = "https://bot.epsti.site";
+/// Default companion `/api/overlay/v1/*` server URL (empty = local-only WTRTI mode until configured).
+pub const DEFAULT_SERVER_URL: &str = "";
 
 /// Window presentation mode: compact transparent HUD over War Thunder vs standard
 /// dark workspace window for a 2nd monitor / GNOME Wayland / commander workstation.
@@ -252,6 +256,9 @@ impl OverlaySection {
     /// Resolves effective battle-HUD positions for `preset`, falling back to base layout
     /// whenever `per_vehicle_presets` is disabled or that preset has not been customized.
     pub fn layout_for(&self, preset: Option<HudVehiclePreset>) -> HudLayoutPreset {
+        if !self.per_vehicle_presets {
+            return self.default_layout();
+        }
         let selected = match preset {
             Some(HudVehiclePreset::Air) => self.air_preset.as_ref(),
             Some(HudVehiclePreset::Heli) => self.heli_preset.as_ref(),
@@ -594,7 +601,7 @@ impl ClientConfig {
         Ok(cfg)
     }
 
-    /// Persists `config.toml` atomically (best-effort private permissions on Unix).
+    /// Persists `config.toml` atomically with `0o600` permissions from creation on Unix.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let encoded = toml::to_string_pretty(self)
             .map_err(|err| format!("failed to serialize config: {err}"))?;
@@ -604,15 +611,30 @@ impl ClientConfig {
             fs::create_dir_all(parent)
                 .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
         }
+        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut tmp_name = path
             .file_name()
             .map_or_else(|| "config.toml".into(), std::ffi::OsStr::to_os_string);
-        tmp_name.push(format!(".tmp.{}", std::process::id()));
+        tmp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
         let tmp: PathBuf = path
             .parent()
             .map_or_else(|| PathBuf::from(&tmp_name), |p| p.join(&tmp_name));
-        fs::write(&tmp, encoded)
-            .map_err(|err| format!("failed to write {}: {err}", tmp.display()))?;
+        let write_res: std::io::Result<()> = (|| {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            f.write_all(encoded.as_bytes())?;
+            f.flush()
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("failed to write {}: {err}", tmp.display()));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

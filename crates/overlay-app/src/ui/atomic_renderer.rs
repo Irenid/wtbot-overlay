@@ -21,7 +21,7 @@ use overlay_core::color_engine::{
     SpatialGradientStop, StyleSpec, TextAlign, interpolate_rgba,
 };
 use overlay_core::config::ClientConfig;
-use overlay_core::formula::{FormulaVars, format_template};
+use overlay_core::formula::{FormulaVars, format_template_with};
 use overlay_core::hud_schema::{
     AllyRosterConfig, AllyRosterFilter, BarOrientation, EnemyRosterConfig, EnemyRosterFilter,
     ForceCounterKind, GroupConfig, GroupLayoutMode, HudNode, HudProfile, MetricLayout, NodeContent,
@@ -62,6 +62,7 @@ pub(crate) struct AtomicHudRuntime {
     pub(crate) formula_cache: FormulaCache,
     pub(crate) sparklines: SparklineStore,
     pub(crate) last_measured_sizes: HashMap<String, [f32; 2]>,
+    pub(crate) last_root_z_order: Vec<String>,
     pub(crate) start_instant: Instant,
 }
 
@@ -71,6 +72,7 @@ impl Default for AtomicHudRuntime {
             formula_cache: FormulaCache::default(),
             sparklines: SparklineStore::default(),
             last_measured_sizes: HashMap::new(),
+            last_root_z_order: Vec::new(),
             start_instant: Instant::now(),
         }
     }
@@ -148,6 +150,9 @@ pub(crate) fn render_atomic_profile(
     };
 
     let root_indices = profile.root_indices();
+    let mut rendered_root_ids: Vec<String> = Vec::with_capacity(root_indices.len());
+    let mut rendered_layers: Vec<egui::LayerId> = Vec::with_capacity(root_indices.len());
+
     for &idx in &root_indices {
         let node = &profile.nodes[idx];
         if !node.enabled {
@@ -165,7 +170,16 @@ pub(crate) fn render_atomic_profile(
         if !vis_ok {
             continue;
         }
-        if !node_has_visible_content(profile, node, snap, &mut eval_ctx, runtime, lang, opts) {
+        if !node_has_visible_content(
+            profile,
+            node,
+            snap,
+            config,
+            &mut eval_ctx,
+            runtime,
+            lang,
+            opts,
+        ) {
             continue;
         }
 
@@ -178,7 +192,9 @@ pub(crate) fn render_atomic_profile(
             top_left[1].clamp(-viewport[1] * 0.5, viewport[1] * 1.25),
         );
 
-        let area = egui::Area::new(egui::Id::new(("atomic_root", node.id.as_str())))
+        let prev_measured = runtime.last_measured_sizes.get(&node.id).copied();
+        let area_id = egui::Id::new(("atomic_root", node.id.as_str()));
+        let area = egui::Area::new(area_id)
             .current_pos(clamped_pos)
             .movable(false)
             .interactable(opts.interactive_widgets && !opts.studio_mode)
@@ -202,17 +218,29 @@ pub(crate) fn render_atomic_profile(
                 )
             });
 
+        rendered_root_ids.push(node.id.clone());
+        rendered_layers.push(area.response.layer_id);
+
         if let Some(actual_rect) = area.inner {
             let new_sz = [actual_rect.width(), actual_rect.height()];
-            if let Some(prev) = runtime.last_measured_sizes.get(&node.id)
-                && ((prev[0] - new_sz[0]).abs() > 1.5 || (prev[1] - new_sz[1]).abs() > 1.5)
-            {
-                hit_map.needs_layout_settle = true;
-            } else if !runtime.last_measured_sizes.contains_key(&node.id) {
+            if let Some(prev) = prev_measured {
+                if (prev[0] - new_sz[0]).abs() > 1.5 || (prev[1] - new_sz[1]).abs() > 1.5 {
+                    hit_map.needs_layout_settle = true;
+                }
+            } else {
                 hit_map.needs_layout_settle = true;
             }
             runtime.last_measured_sizes.insert(node.id.clone(), new_sz);
         }
+    }
+
+    // Sync egui's cached Area Z-stack whenever root `z_index` order changes so `"Bring Front"` /
+    // `"Send Back"` and explicit `z_index` values take visual effect immediately.
+    if runtime.last_root_z_order != rendered_root_ids {
+        for layer_id in rendered_layers {
+            ctx.move_to_top(layer_id);
+        }
+        runtime.last_root_z_order = rendered_root_ids;
     }
 
     hit_map.any_animated = eval_ctx.any_animated;
@@ -241,10 +269,12 @@ fn estimated_node_size(node: &HudNode, runtime: &AtomicHudRuntime) -> [f32; 2] {
     [w, h]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn node_has_visible_content(
     profile: &HudProfile,
     node: &HudNode,
     snap: &AppSnapshot,
+    config: &ClientConfig,
     eval_ctx: &mut HudEvalContext<'_>,
     runtime: &mut AtomicHudRuntime,
     lang: UiLanguage,
@@ -275,6 +305,7 @@ fn node_has_visible_content(
                     profile,
                     &profile.nodes[ci],
                     snap,
+                    config,
                     eval_ctx,
                     runtime,
                     lang,
@@ -286,11 +317,54 @@ fn node_has_visible_content(
             if opts.studio_mode {
                 return true;
             }
+            if snap.in_battle
+                && snap.telemetry.valid
+                && matches!(snap.telemetry.hud_preset(), HudVehiclePreset::Ground)
+                && config.hud.ground_alerts_only
+                && is_non_alert_ground_telemetry_widget(kind)
+            {
+                return false;
+            }
             if !node.visibility.hide_when_unavailable {
                 return true;
             }
             widget_has_live_data(kind, snap, eval_ctx, &mut runtime.formula_cache, lang)
         }
+    }
+}
+
+/// Returns `true` for routine vehicle gauges that `config.hud.ground_alerts_only` hides in
+/// ground vehicles while keeping combat alerts (`StatusBadge`, `DamagedModules`, `CrewPips`),
+/// tactical map, enemy scout, and squadron widgets visible.
+fn is_non_alert_ground_telemetry_widget(kind: &WidgetKind) -> bool {
+    let expr_is_alert = |expr: &str| {
+        let lower = expr.to_ascii_lowercase();
+        lower.contains("lws")
+            || lower.contains("burns")
+            || lower.contains("fire")
+            || lower.contains("repair")
+            || lower.contains("dmg")
+            || lower.contains("crew")
+            || lower.contains("ammo_1st")
+            || lower.contains("first_stage")
+            || lower.contains("ircm")
+            || lower.contains("gunner")
+            || lower.contains("driver")
+            || lower.contains("roll_crit")
+    };
+    match kind {
+        WidgetKind::MetricReadout { expr, .. }
+        | WidgetKind::ProgressBar {
+            value_expr: expr, ..
+        }
+        | WidgetKind::RadialGauge {
+            value_expr: expr, ..
+        }
+        | WidgetKind::Sparkline { expr, .. } => !expr_is_alert(expr),
+        WidgetKind::CompassTape { .. }
+        | WidgetKind::AttitudeIndicator { .. }
+        | WidgetKind::VehicleIdentity { .. } => true,
+        _ => false,
     }
 }
 
@@ -444,7 +518,7 @@ fn render_node_in_ui(
     actions: &mut Vec<UiAction>,
     hit_map: &mut FrameHitMap,
 ) -> Option<Rect> {
-    if !node_has_visible_content(profile, node, snap, eval_ctx, runtime, lang, opts) {
+    if !node_has_visible_content(profile, node, snap, config, eval_ctx, runtime, lang, opts) {
         return None;
     }
 
@@ -512,6 +586,9 @@ fn render_node_in_ui(
         &mut runtime.formula_cache,
     );
 
+    runtime
+        .last_measured_sizes
+        .insert(node.id.clone(), [rect.width(), rect.height()]);
     hit_map.rects.insert(node.id.clone(), rect);
     hit_map.order.push(node.id.clone());
     Some(rect)
@@ -554,15 +631,22 @@ fn render_group_children(
     match &gcfg.layout {
         GroupLayoutMode::Free => {
             let origin = ui.cursor().min;
+            let screen = ui.ctx().screen_rect();
+            let avail_w = screen.width().max(1200.0);
+            let avail_h = screen.height().max(900.0);
+            let mut min_x = origin.x;
+            let mut min_y = origin.y;
             let mut max_right = origin.x + 24.0;
             let mut max_bottom = origin.y + 18.0;
             for ci in child_indices {
                 let child = &profile.nodes[ci];
-                if !node_has_visible_content(profile, child, snap, eval_ctx, runtime, lang, opts) {
+                if !node_has_visible_content(
+                    profile, child, snap, config, eval_ctx, runtime, lang, opts,
+                ) {
                     continue;
                 }
                 let child_pos = Pos2::new(origin.x + child.offset[0], origin.y + child.offset[1]);
-                let child_rect_avail = Rect::from_min_size(child_pos, Vec2::new(1200.0, 900.0));
+                let child_rect_avail = Rect::from_min_size(child_pos, Vec2::new(avail_w, avail_h));
                 let mut child_ui = ui.new_child(
                     UiBuilder::new()
                         .max_rect(child_rect_avail)
@@ -583,32 +667,35 @@ fn render_group_children(
                     actions,
                     hit_map,
                 ) {
+                    min_x = min_x.min(r.min.x);
+                    min_y = min_y.min(r.min.y);
                     max_right = max_right.max(r.max.x);
                     max_bottom = max_bottom.max(r.max.y);
                 }
             }
-            let total = Vec2::new(
-                (max_right - origin.x).max(24.0),
-                (max_bottom - origin.y).max(18.0),
+            let bounds = Rect::from_min_max(
+                Pos2::new(min_x, min_y),
+                Pos2::new(max_right.max(min_x + 24.0), max_bottom.max(min_y + 18.0)),
             );
-            ui.allocate_exact_size(total, Sense::hover());
+            ui.allocate_rect(bounds, Sense::hover());
         }
         GroupLayoutMode::Vertical {
             gap,
             align,
             collapse_hidden,
         } => {
-            let egui_align = match align {
-                StackAlign::Start | StackAlign::Stretch => egui::Align::Min,
-                StackAlign::Center => egui::Align::Center,
-                StackAlign::End => egui::Align::Max,
+            let layout = match align {
+                StackAlign::Start => egui::Layout::top_down(egui::Align::Min),
+                StackAlign::Center => egui::Layout::top_down(egui::Align::Center),
+                StackAlign::End => egui::Layout::top_down(egui::Align::Max),
+                StackAlign::Stretch => egui::Layout::top_down_justified(egui::Align::Min),
             };
-            ui.with_layout(egui::Layout::top_down(egui_align), |ui| {
+            ui.with_layout(layout, |ui| {
                 ui.spacing_mut().item_spacing.y = *gap;
                 for ci in child_indices {
                     let child = &profile.nodes[ci];
                     if !node_has_visible_content(
-                        profile, child, snap, eval_ctx, runtime, lang, opts,
+                        profile, child, snap, config, eval_ctx, runtime, lang, opts,
                     ) {
                         if !collapse_hidden {
                             let sz = estimated_node_size(child, runtime);
@@ -636,17 +723,29 @@ fn render_group_children(
         }
         GroupLayoutMode::Horizontal {
             gap,
-            align: _,
+            align,
             wrap,
             collapse_hidden,
         } => {
-            let draw_children = |ui: &mut egui::Ui| {
+            let cross_align = match align {
+                StackAlign::Start => egui::Align::Min,
+                StackAlign::Center | StackAlign::Stretch => egui::Align::Center,
+                StackAlign::End => egui::Align::Max,
+            };
+            let layout = if *wrap {
+                egui::Layout::left_to_right(cross_align).with_main_wrap(true)
+            } else if matches!(align, StackAlign::Stretch) {
+                egui::Layout::left_to_right(egui::Align::Center).with_cross_justify(true)
+            } else {
+                egui::Layout::left_to_right(cross_align)
+            };
+            ui.with_layout(layout, |ui| {
                 ui.spacing_mut().item_spacing.x = *gap;
                 ui.spacing_mut().item_spacing.y = *gap;
                 for ci in child_indices {
                     let child = &profile.nodes[ci];
                     if !node_has_visible_content(
-                        profile, child, snap, eval_ctx, runtime, lang, opts,
+                        profile, child, snap, config, eval_ctx, runtime, lang, opts,
                     ) {
                         if !collapse_hidden {
                             let sz = estimated_node_size(child, runtime);
@@ -670,12 +769,7 @@ fn render_group_children(
                         hit_map,
                     );
                 }
-            };
-            if *wrap {
-                ui.horizontal_wrapped(draw_children);
-            } else {
-                ui.horizontal(draw_children);
-            }
+            });
         }
         GroupLayoutMode::Grid {
             columns,
@@ -692,7 +786,7 @@ fn render_group_children(
                     for ci in child_indices {
                         let child = &profile.nodes[ci];
                         if !node_has_visible_content(
-                            profile, child, snap, eval_ctx, runtime, lang, opts,
+                            profile, child, snap, config, eval_ctx, runtime, lang, opts,
                         ) {
                             if !collapse_hidden {
                                 let sz = estimated_node_size(child, runtime);
@@ -835,7 +929,7 @@ fn styled_cell(
     if ui.is_rect_visible(rect) {
         let clip = ui.painter().with_clip_rect(rect);
         let (x, align) = match style.text_align {
-            TextAlign::Left => (rect.min.x + 1.0, Align2::LEFT_CENTER),
+            TextAlign::Inherit | TextAlign::Left => (rect.min.x + 1.0, Align2::LEFT_CENTER),
             TextAlign::Center => (rect.center().x, Align2::CENTER_CENTER),
             TextAlign::Right => (rect.max.x - 1.0, Align2::RIGHT_CENTER),
         };
@@ -852,9 +946,12 @@ fn styled_cell(
 }
 
 /// Builds a 2D linear gradient `egui::Shape::Mesh` over `rect` at arbitrary `angle_deg`
-/// (strictly premultiplied sRGB vertex colors).
-pub(crate) fn build_linear_gradient_shape(
+/// (strictly premultiplied sRGB vertex colors), projecting colors across `grad_bounds` and
+/// optionally matching `corner_radius`.
+pub(crate) fn build_linear_gradient_shape_in(
     rect: Rect,
+    grad_bounds: Rect,
+    corner_radius: f32,
     angle_deg: f32,
     stops: &[(f32, RgbaColor)],
     alpha_mul: f32,
@@ -862,10 +959,12 @@ pub(crate) fn build_linear_gradient_shape(
     if stops.is_empty() || rect.width() <= 0.1 || rect.height() <= 0.1 {
         return egui::Shape::Noop;
     }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let cr_u8 = corner_radius.clamp(0.0, 24.0).round() as u8;
     if stops.len() == 1 {
         return egui::Shape::rect_filled(
             rect,
-            CornerRadius::ZERO,
+            CornerRadius::same(cr_u8),
             rgba_to_color32(stops[0].1, alpha_mul),
         );
     }
@@ -896,13 +995,84 @@ pub(crate) fn build_linear_gradient_shape(
     let rad = angle_deg.to_radians();
     let dx = rad.cos();
     let dy = rad.sin();
-    let cols = 12_usize;
-    let rows = 4_usize;
-    let half_proj = f32::midpoint(dx.abs() * rect.width(), dy.abs() * rect.height());
-    let center = rect.center();
+    let half_proj = f32::midpoint(
+        dx.abs() * grad_bounds.width(),
+        dy.abs() * grad_bounds.height(),
+    );
+    let center = grad_bounds.center();
     let uv = egui::epaint::WHITE_UV;
+    let color_at = |x: f32, y: f32| -> Color32 {
+        let proj = (x - center.x) * dx + (y - center.y) * dy;
+        let t = if half_proj > 1e-4 {
+            0.5 + proj / (2.0 * half_proj)
+        } else {
+            0.5
+        };
+        sample(t)
+    };
 
     let mut mesh = Mesh::default();
+    let r_clamped = corner_radius
+        .clamp(0.0, 24.0)
+        .min(rect.width() * 0.5)
+        .min(rect.height() * 0.5);
+    if r_clamped > 0.5 {
+        let rc = rect.center();
+        mesh.vertices.push(Vertex {
+            pos: rc,
+            uv,
+            color: color_at(rc.x, rc.y),
+        });
+        let arc_segs = 5_usize;
+        let corners = [
+            (
+                Pos2::new(rect.max.x - r_clamped, rect.min.y + r_clamped),
+                -std::f32::consts::FRAC_PI_2,
+                0.0_f32,
+            ),
+            (
+                Pos2::new(rect.max.x - r_clamped, rect.max.y - r_clamped),
+                0.0_f32,
+                std::f32::consts::FRAC_PI_2,
+            ),
+            (
+                Pos2::new(rect.min.x + r_clamped, rect.max.y - r_clamped),
+                std::f32::consts::FRAC_PI_2,
+                std::f32::consts::PI,
+            ),
+            (
+                Pos2::new(rect.min.x + r_clamped, rect.min.y + r_clamped),
+                std::f32::consts::PI,
+                std::f32::consts::PI * 1.5,
+            ),
+        ];
+        for (cc, a0, a1) in corners {
+            for s in 0..=arc_segs {
+                #[allow(clippy::cast_precision_loss)]
+                let f = s as f32 / arc_segs as f32;
+                let a = a0 + (a1 - a0) * f;
+                let px = cc.x + r_clamped * a.cos();
+                let py = cc.y + r_clamped * a.sin();
+                mesh.vertices.push(Vertex {
+                    pos: Pos2::new(px, py),
+                    uv,
+                    color: color_at(px, py),
+                });
+            }
+        }
+        let ring_count = mesh.vertices.len().saturating_sub(1);
+        for i in 0..ring_count {
+            #[allow(clippy::cast_possible_truncation)]
+            let v1 = (i + 1) as u32;
+            #[allow(clippy::cast_possible_truncation)]
+            let v2 = ((i + 1) % ring_count + 1) as u32;
+            mesh.indices.extend_from_slice(&[0, v1, v2]);
+        }
+        return egui::Shape::mesh(mesh);
+    }
+
+    let cols = 12_usize;
+    let rows = 4_usize;
     for r in 0..=rows {
         #[allow(clippy::cast_precision_loss)]
         let ry = r as f32 / rows as f32;
@@ -911,16 +1081,10 @@ pub(crate) fn build_linear_gradient_shape(
             #[allow(clippy::cast_precision_loss)]
             let rx = c as f32 / cols as f32;
             let x = rect.min.x + rx * rect.width();
-            let proj = (x - center.x) * dx + (y - center.y) * dy;
-            let t = if half_proj > 1e-4 {
-                0.5 + proj / (2.0 * half_proj)
-            } else {
-                0.5
-            };
             mesh.vertices.push(Vertex {
                 pos: Pos2::new(x, y),
                 uv,
-                color: sample(t),
+                color: color_at(x, y),
             });
         }
     }
@@ -938,6 +1102,17 @@ pub(crate) fn build_linear_gradient_shape(
         }
     }
     egui::Shape::mesh(mesh)
+}
+
+/// Builds a 2D linear gradient `egui::Shape::Mesh` over `rect` at arbitrary `angle_deg`
+/// (strictly premultiplied sRGB vertex colors).
+pub(crate) fn build_linear_gradient_shape(
+    rect: Rect,
+    angle_deg: f32,
+    stops: &[(f32, RgbaColor)],
+    alpha_mul: f32,
+) -> egui::Shape {
+    build_linear_gradient_shape_in(rect, rect, 0.0, angle_deg, stops, alpha_mul)
 }
 
 fn eval_spatial_stops(
@@ -1002,7 +1177,14 @@ fn paint_node_backdrop(
                     eval_spatial_stops(stops, RgbaColor::GLASS_BG, eval_ctx, self_val, cache);
                 painter.set(
                     bg_slot,
-                    build_linear_gradient_shape(rect, *angle_deg, &evaluated, bg_alpha),
+                    build_linear_gradient_shape_in(
+                        rect,
+                        rect,
+                        spec.border.corner_radius,
+                        *angle_deg,
+                        &evaluated,
+                        bg_alpha,
+                    ),
                 );
             }
         }
@@ -1242,18 +1424,25 @@ fn render_atomic_widget(
             show_value,
             format,
         } => {
-            if runtime.formula_cache.is_animated(value_expr) {
+            if runtime.formula_cache.is_animated(value_expr)
+                || runtime.formula_cache.is_animated(min_expr)
+                || runtime.formula_cache.is_animated(max_expr)
+            {
                 eval_ctx.any_animated = true;
             }
             let val = runtime.formula_cache.eval_lenient(value_expr, eval_ctx);
             let lo = runtime.formula_cache.eval_lenient(min_expr, eval_ctx);
             let hi = runtime.formula_cache.eval_lenient(max_expr, eval_ctx);
-            let span = (hi - lo).abs().max(1e-6);
+            let diff = hi - lo;
             #[allow(clippy::cast_possible_truncation)]
-            let frac = ((val - lo) / span).clamp(0.0, 1.0) as f32;
+            let frac = if diff.abs() <= 1e-6 {
+                0.0
+            } else {
+                ((val - lo) / diff).clamp(0.0, 1.0) as f32
+            };
             #[allow(clippy::cast_possible_truncation)]
             let signed_frac = if matches!(orientation, BarOrientation::CenterBidirectional) {
-                let half = (hi - lo) * 0.5;
+                let half = diff * 0.5;
                 let mid = f64::midpoint(hi, lo);
                 if half.abs() > 1e-6 {
                     ((val - mid) / half).clamp(-1.0, 1.0) as f32
@@ -1353,8 +1542,10 @@ fn render_atomic_widget(
                                 self_val,
                                 &mut runtime.formula_cache,
                             );
-                            painter.add(build_linear_gradient_shape(
+                            painter.add(build_linear_gradient_shape_in(
                                 target,
+                                rect,
+                                1.0,
                                 *angle_deg,
                                 &evaluated,
                                 style.master_alpha,
@@ -1362,22 +1553,40 @@ fn render_atomic_widget(
                         }
                     };
 
-                    if *segments > 1 && !vertical {
+                    if *segments > 1 {
                         let segs = usize::from((*segments).clamp(2, 32));
                         let gap = 1.5_f32;
-                        #[allow(clippy::cast_precision_loss)]
-                        let seg_w =
-                            ((rect.width() - gap * (segs as f32 - 1.0)) / segs as f32).max(2.0);
-                        for i in 0..segs {
+                        if vertical {
                             #[allow(clippy::cast_precision_loss)]
-                            let sx = rect.min.x + i as f32 * (seg_w + gap);
-                            let seg_r = Rect::from_min_size(
-                                Pos2::new(sx, rect.min.y),
-                                Vec2::new(seg_w, rect.height()),
-                            );
-                            let clipped = seg_r.intersect(fill_rect);
-                            if clipped.width() > 0.5 {
-                                paint_fill_rect(clipped);
+                            let seg_h = ((rect.height() - gap * (segs as f32 - 1.0)) / segs as f32)
+                                .max(2.0);
+                            for i in 0..segs {
+                                #[allow(clippy::cast_precision_loss)]
+                                let sy = rect.min.y + i as f32 * (seg_h + gap);
+                                let seg_r = Rect::from_min_size(
+                                    Pos2::new(rect.min.x, sy),
+                                    Vec2::new(rect.width(), seg_h),
+                                );
+                                let clipped = seg_r.intersect(fill_rect);
+                                if clipped.height() > 0.5 && clipped.width() > 0.5 {
+                                    paint_fill_rect(clipped);
+                                }
+                            }
+                        } else {
+                            #[allow(clippy::cast_precision_loss)]
+                            let seg_w =
+                                ((rect.width() - gap * (segs as f32 - 1.0)) / segs as f32).max(2.0);
+                            for i in 0..segs {
+                                #[allow(clippy::cast_precision_loss)]
+                                let sx = rect.min.x + i as f32 * (seg_w + gap);
+                                let seg_r = Rect::from_min_size(
+                                    Pos2::new(sx, rect.min.y),
+                                    Vec2::new(seg_w, rect.height()),
+                                );
+                                let clipped = seg_r.intersect(fill_rect);
+                                if clipped.width() > 0.5 {
+                                    paint_fill_rect(clipped);
+                                }
                             }
                         }
                     } else {
@@ -1436,15 +1645,22 @@ fn render_atomic_widget(
             show_value,
             format,
         } => {
-            if runtime.formula_cache.is_animated(value_expr) {
+            if runtime.formula_cache.is_animated(value_expr)
+                || runtime.formula_cache.is_animated(min_expr)
+                || runtime.formula_cache.is_animated(max_expr)
+            {
                 eval_ctx.any_animated = true;
             }
             let val = runtime.formula_cache.eval_lenient(value_expr, eval_ctx);
             let lo = runtime.formula_cache.eval_lenient(min_expr, eval_ctx);
             let hi = runtime.formula_cache.eval_lenient(max_expr, eval_ctx);
-            let span = (hi - lo).abs().max(1e-6);
+            let diff = hi - lo;
             #[allow(clippy::cast_possible_truncation)]
-            let frac = ((val - lo) / span).clamp(0.0, 1.0) as f32;
+            let frac = if diff.abs() <= 1e-6 {
+                0.0
+            } else {
+                ((val - lo) / diff).clamp(0.0, 1.0) as f32
+            };
 
             let side = node.size[0]
                 .or(node.size[1])
@@ -1537,6 +1753,9 @@ fn render_atomic_widget(
             format,
             ..
         } => {
+            if runtime.formula_cache.is_animated(expr) {
+                eval_ctx.any_animated = true;
+            }
             let w = node.size[0].unwrap_or(160.0).clamp(50.0, 600.0);
             let h = node.size[1].unwrap_or(48.0).clamp(24.0, 260.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
@@ -1609,7 +1828,8 @@ fn render_atomic_widget(
                         let data_max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                         let lo = min_val.unwrap_or(data_min);
                         let hi = max_val.unwrap_or(data_max);
-                        let span = (hi - lo).max(1.0);
+                        let span = (hi - lo).abs().max(1e-3);
+                        let (lo, hi) = if hi >= lo { (lo, hi) } else { (hi, lo) };
 
                         if *show_zero_line && lo <= 0.0 && hi >= 0.0 {
                             let zy =
@@ -1776,7 +1996,9 @@ fn render_atomic_widget(
                 painter.add(egui::Shape::convex_polygon(tri, accent_col, Stroke::NONE));
 
                 if *show_heading_readout {
-                    let htxt = format!("{hdg:03.0}°");
+                    #[allow(clippy::cast_possible_truncation)]
+                    let hdg_int = (hdg.round() as i32).rem_euclid(360);
+                    let htxt = format!("{hdg_int:03}°");
                     let box_r = Rect::from_center_size(
                         Pos2::new(center_x, rect.min.y + 9.0),
                         Vec2::new(34.0, 14.0),
@@ -1889,6 +2111,12 @@ fn render_atomic_widget(
             show_icon,
             pulse_when_active,
         } => {
+            if matches!(badge, StatusBadgeKind::Custom)
+                && !custom_expr.trim().is_empty()
+                && runtime.formula_cache.is_animated(custom_expr)
+            {
+                eval_ctx.any_animated = true;
+            }
             let active = eval_status_badge_active(
                 *badge,
                 custom_expr,
@@ -1957,16 +2185,32 @@ fn render_atomic_widget(
                         _ => {}
                     }
                 }
-                let final_txt = if !custom_label.is_empty()
-                    && !matches!(
-                        badge,
-                        StatusBadgeKind::Repair | StatusBadgeKind::CruiseControl
-                    ) {
-                    custom_label.as_str()
+                let final_txt = if custom_label.is_empty() {
+                    label_txt.clone()
                 } else {
-                    label_txt.as_str()
+                    match badge {
+                        StatusBadgeKind::Repair => snap.telemetry.repair_time_sec.map_or_else(
+                            || custom_label.clone(),
+                            |sec| format!("{custom_label} {:.0}s", sec.max(0.0)),
+                        ),
+                        StatusBadgeKind::CruiseControl => snap
+                            .telemetry
+                            .cruise_control
+                            .filter(|&cc| cc != 0)
+                            .map_or_else(
+                                || custom_label.clone(),
+                                |cc| {
+                                    if cc > 0 {
+                                        format!("{custom_label} +{cc}")
+                                    } else {
+                                        format!("{custom_label} {cc}")
+                                    }
+                                },
+                            ),
+                        _ => custom_label.clone(),
+                    }
                 };
-                styled_label(ui, final_txt, val_font, badge_col, style);
+                styled_label(ui, &final_txt, val_font, badge_col, style);
             });
         }
 
@@ -2447,11 +2691,11 @@ fn render_atomic_widget(
                     );
                 }
                 if *show_alive_count && let Some(bs) = &snap.battle_state {
-                    let alive = bs
+                    let dead = bs
                         .enemies
                         .iter()
                         .filter(|e| {
-                            !matches!(
+                            matches!(
                                 e.status,
                                 EnemyLiveStatus::Dead | EnemyLiveStatus::Disconnected
                             )
@@ -2459,6 +2703,7 @@ fn render_atomic_widget(
                         .count();
                     let total =
                         view.map_or(bs.enemies.len(), |v| v.players.len().max(bs.enemies.len()));
+                    let alive = total.saturating_sub(dead);
                     styled_label(
                         ui,
                         &format!("{alive}/{total}"),
@@ -2651,12 +2896,17 @@ fn render_atomic_widget(
                 ui.spacing_mut().item_spacing.x = 6.0;
                 styled_label(ui, &title, val_font, val_col, style);
                 if *show_counts && !snap.allies.is_empty() {
+                    let in_battle_total = snap.allies.iter().filter(|a| a.in_battle).count();
                     let alive = snap
                         .allies
                         .iter()
                         .filter(|a| a.in_battle && a.alive)
                         .count();
-                    let total = snap.allies.len();
+                    let total = if in_battle_total > 0 {
+                        in_battle_total
+                    } else {
+                        snap.allies.len()
+                    };
                     styled_label(ui, &format!("{alive}/{total}"), lbl_font, lbl_col, style);
                 }
             });
@@ -2995,14 +3245,24 @@ fn render_atomic_widget(
         }
 
         WidgetKind::CustomText { template } => {
-            if template.contains("pulse(")
-                || template.contains("blink(")
-                || template.contains("saw(")
-                || template.contains("time")
-            {
+            let mut any_anim = false;
+            let rendered = format_template_with(
+                template,
+                |expr_str| {
+                    if runtime.formula_cache.is_animated(expr_str) {
+                        any_anim = true;
+                    }
+                    runtime
+                        .formula_cache
+                        .get_or_compile(expr_str)
+                        .map(|c| c.eval_strict(eval_ctx))
+                        .map_err(|_| ())
+                },
+                |val, spec| lang.format_hud_number(val, spec),
+            );
+            if any_anim {
                 eval_ctx.any_animated = true;
             }
-            let rendered = format_template(template, eval_ctx);
             if let Some(w) = node.size[0] {
                 styled_cell(
                     ui,
@@ -3106,7 +3366,6 @@ fn eval_status_badge_active(
     cache: &mut FormulaCache,
     lang: UiLanguage,
 ) -> Option<String> {
-    let t = &snap.telemetry;
     let cmn = &lang.text().common;
     let h = &lang.text().hud;
     match badge {
@@ -3142,22 +3401,31 @@ fn eval_status_badge_active(
             .get_var("cc")
             .filter(|&c| c.abs() > 0.5)
             .map(|c| format!("{} {c:+.0}", h.cc_label)),
-        StatusBadgeKind::ReserveSpawn => t.in_spawn_screen.then(|| h.reserve_badge.to_owned()),
-        StatusBadgeKind::RollCritical => t
-            .roll_indicator_critical
+        StatusBadgeKind::ReserveSpawn => {
+            (eval_ctx.get_var("in_spawn").unwrap_or(0.0) > 0.5).then(|| h.reserve_badge.to_owned())
+        }
+        StatusBadgeKind::RollCritical => (eval_ctx.get_var("roll_crit").unwrap_or(0.0) > 0.5)
             .then(|| h.roll_crit_badge.to_owned()),
-        StatusBadgeKind::GunnerReplacing => t.gunner_down.then(|| {
-            t.gunner_time_sec.map_or_else(
-                || h.gunner_badge.to_owned(),
-                |s| format!("{} {s:.0}{}", h.gunner_badge, cmn.units.sec),
-            )
-        }),
-        StatusBadgeKind::DriverReplacing => t.driver_down.then(|| {
-            t.driver_time_sec.map_or_else(
-                || h.driver_badge.to_owned(),
-                |s| format!("{} {s:.0}{}", h.driver_badge, cmn.units.sec),
-            )
-        }),
+        StatusBadgeKind::GunnerReplacing => (eval_ctx.get_var("gunner_down").unwrap_or(0.0) > 0.5)
+            .then(|| {
+                eval_ctx
+                    .get_var("gunner_sec")
+                    .filter(|&s| s > 0.0)
+                    .map_or_else(
+                        || h.gunner_badge.to_owned(),
+                        |s| format!("{} {s:.0}{}", h.gunner_badge, cmn.units.sec),
+                    )
+            }),
+        StatusBadgeKind::DriverReplacing => (eval_ctx.get_var("driver_down").unwrap_or(0.0) > 0.5)
+            .then(|| {
+                eval_ctx
+                    .get_var("driver_sec")
+                    .filter(|&s| s > 0.0)
+                    .map_or_else(
+                        || h.driver_badge.to_owned(),
+                        |s| format!("{} {s:.0}{}", h.driver_badge, cmn.units.sec),
+                    )
+            }),
         StatusBadgeKind::HudDegraded => {
             (snap.in_battle && snap.webui_hud_degraded).then(|| h.hud_uninitialized.to_owned())
         }
@@ -3465,12 +3733,12 @@ fn collect_capture_zones(
                 .label
                 .clone()
                 .unwrap_or_else(|| format!("{}", (b'A' + u8::try_from(idx).unwrap_or(0)) as char));
-            let owner = match z.capturing_side {
+            let owner = match z.side {
                 CaptureZoneSide::Friendly => ZoneOwner::Friendly,
                 CaptureZoneSide::Enemy => ZoneOwner::Enemy,
                 CaptureZoneSide::Unknown => ZoneOwner::Neutral,
             };
-            (lbl, owner, z.capture_progress, z.blink != 0, None)
+            (lbl, owner, z.capture_progress, z.blink >= 2, None)
         })
         .collect()
 }
@@ -3873,6 +4141,17 @@ fn render_atomic_enemy_roster(
                         );
                     }
                 }
+                if !dimmed {
+                    for badge in player.threat_badges.iter().take(1) {
+                        styled_label(
+                            ui,
+                            badge,
+                            font_for_choice(FontChoice::Accent, 10.0),
+                            with_alpha(COLOR_WARN, style.master_alpha),
+                            style,
+                        );
+                    }
+                }
                 if rcfg.show_air_role
                     && let Some(role) = &player.top_air_role
                 {
@@ -4048,8 +4327,8 @@ fn render_atomic_ally_roster(
 
             let is_self = is_ally_self(snap, ally);
             let is_hangar = !ally.in_battle;
-            let is_kia = ally.in_battle && !ally.alive && ally.spawned == Some(true);
-            let is_reserve = ally.in_battle && ally.in_spawn_screen && !is_kia;
+            let is_reserve = ally.in_battle && ally.in_spawn_screen && ally.spawned != Some(true);
+            let is_kia = ally.in_battle && !ally.alive && !is_reserve;
             let cls = infer_ally_class(&ally.vehicle_type);
             let route_col = if ally.is_squadmate && is_hangar {
                 COLOR_SQUAD
@@ -4086,7 +4365,14 @@ fn render_atomic_ally_roster(
                                 sq.hangar_tag
                             },
                             font_for_choice(FontChoice::Accent, 10.0),
-                            with_alpha(COLOR_SQUAD, style.master_alpha),
+                            with_alpha(
+                                if ally.is_squadmate {
+                                    COLOR_SQUAD
+                                } else {
+                                    COLOR_MUTED
+                                },
+                                style.master_alpha,
+                            ),
                             style,
                         );
                     } else if is_kia {
@@ -4660,6 +4946,15 @@ fn render_atomic_setup_table(
                     },
                     style,
                 );
+                if seat.is_reserve {
+                    styled_label(
+                        ui,
+                        cmn.reserve,
+                        font_for_choice(FontChoice::Accent, 10.0),
+                        with_alpha(COLOR_WARN, style.master_alpha),
+                        style,
+                    );
+                }
             });
         }
         if show_reslot_hints {
@@ -4667,8 +4962,8 @@ fn render_atomic_setup_table(
                 styled_label(
                     ui,
                     &format!(
-                        "0-SL {}: {} ({})",
-                        hint.nick, hint.backup_vehicle, hint.reason
+                        "{} {}: {} ({})",
+                        h.reslot_prefix, hint.nick, hint.backup_vehicle, hint.reason
                     ),
                     lbl_font.clone(),
                     with_alpha(COLOR_WARN, style.master_alpha),
@@ -4690,8 +4985,17 @@ fn render_atomic_setup_table(
                 styled_label(
                     ui,
                     &format!("{} C: {gc}", cmn.gate),
-                    lbl_font,
+                    lbl_font.clone(),
                     style.unit_color32(),
+                    style,
+                );
+            }
+            if let Some(nash) = &hints.nash_mix_summary {
+                styled_label(
+                    ui,
+                    &format!("{} {nash}", h.mix_prefix),
+                    lbl_font,
+                    with_alpha(COLOR_ACCENT, style.master_alpha),
                     style,
                 );
             }
@@ -4706,7 +5010,7 @@ fn render_atomic_setup_table(
                     actions.push(UiAction::ConfirmOwnLoadout {
                         decision_id: dec_id.clone(),
                         vehicle_id: vid.clone(),
-                        ground_rb_br: hints.max_br,
+                        ground_rb_br: None,
                     });
                 }
                 if me.is_reserve

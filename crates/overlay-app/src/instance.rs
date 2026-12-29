@@ -7,7 +7,9 @@
 //! - post-update relaunches (`--after-update`) wait for the old instance to tear down rather than
 //!   accidentally signalling the dying process and exiting!
 
+use std::collections::hash_map::RandomState;
 use std::fs;
+use std::hash::BuildHasher as _;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -64,11 +66,71 @@ pub(crate) fn instance_file_path(config_path: &Path, kind: InstanceKind) -> Path
 }
 
 fn generate_token() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0_u128, |d| d.as_nanos());
-    let pid = u128::from(std::process::id());
-    format!("{:032x}", nanos ^ (pid.wrapping_mul(0x9e37_79b9_7f4a_7c15)))
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        let mut raw = [0_u8; 16];
+        if let Ok(mut f) = fs::File::open("/dev/urandom")
+            && f.read_exact(&mut raw).is_ok()
+        {
+            let mut out = String::with_capacity(32);
+            for b in raw {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "{b:02x}");
+            }
+            return out;
+        }
+    }
+    // Fallback seeded from OS CSPRNG via two independent `RandomState` instances.
+    let hi = u128::from(RandomState::new().hash_one(std::process::id()));
+    let lo = u128::from(
+        RandomState::new().hash_one(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0_u128, |d| d.as_nanos()),
+        ),
+    );
+    format!("{:032x}", (hi << 64) | lo)
+}
+
+fn write_private_instance_file(path: &Path, payload: &str) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let _ = fs::create_dir_all(parent);
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("instance"),
+        std::process::id()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let Ok(mut file) = opts.open(&tmp_path) else {
+        return false;
+    };
+    if file.write_all(payload.as_bytes()).is_err() || file.sync_all().is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return false;
+    }
+    drop(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+    if fs::rename(&tmp_path, path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return false;
+    }
+    true
 }
 
 fn parse_instance_file(content: &str) -> Option<(u16, String)> {
@@ -94,7 +156,7 @@ fn send_instance_command(config_path: &Path, kind: InstanceKind, cmd: &str) -> O
     let _ = stream.flush();
 
     let mut line = String::new();
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(std::io::Read::take(stream, 1_024));
     reader.read_line(&mut line).ok()?;
     Some(line.trim().to_owned())
 }
@@ -200,17 +262,9 @@ pub(crate) async fn start_gui_instance_server(
     let path = instance_file_path(config_path, InstanceKind::Gui);
     let role = if managed { "managed" } else { "manual" };
 
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let payload = format!("{port} {token} gui {role}\n");
-    if fs::write(&path, payload).is_err() {
+    if !write_private_instance_file(&path, &payload) {
         return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
     }
 
     let expected_token = token.clone();
@@ -228,7 +282,7 @@ pub(crate) async fn start_gui_instance_server(
                     tokio::spawn(async move {
                         let (reader, mut writer) = stream.into_split();
                         let mut line = String::new();
-                        let mut buf = AsyncBufReader::new(reader);
+                        let mut buf = AsyncBufReader::new(tokio::io::AsyncReadExt::take(reader, 1_024));
                         if tokio::time::timeout(Duration::from_millis(300), buf.read_line(&mut line)).await.is_ok() {
                             let mut parts = line.split_whitespace();
                             let cmd = parts.next();
@@ -307,17 +361,9 @@ pub(crate) async fn start_watcher_instance_server(
     let token = generate_token();
     let path = instance_file_path(config_path, InstanceKind::Watcher);
 
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let payload = format!("{port} {token} watcher\n");
-    if fs::write(&path, payload).is_err() {
+    if !write_private_instance_file(&path, &payload) {
         return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
     }
 
     let expected_token = token.clone();
@@ -332,7 +378,7 @@ pub(crate) async fn start_watcher_instance_server(
                     tokio::spawn(async move {
                         let (reader, mut writer) = stream.into_split();
                         let mut line = String::new();
-                        let mut buf = AsyncBufReader::new(reader);
+                        let mut buf = AsyncBufReader::new(tokio::io::AsyncReadExt::take(reader, 1_024));
                         if tokio::time::timeout(Duration::from_millis(300), buf.read_line(&mut line)).await.is_ok() {
                             let mut parts = line.split_whitespace();
                             let cmd = parts.next();

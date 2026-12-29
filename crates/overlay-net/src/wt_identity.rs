@@ -582,10 +582,31 @@ pub async fn resolve_local_wt_identity(
     previous: Option<&LocalWtIdentity>,
 ) -> Option<LocalWtIdentity> {
     let hints_owned = hints.clone();
-    let mut scan = tokio::task::spawn_blocking(move || scan_disk_identity(&hints_owned))
+    let scan = tokio::task::spawn_blocking(move || scan_disk_identity(&hints_owned))
         .await
         .ok()?;
+    resolve_local_wt_identity_with_scan(
+        http,
+        active_8111_url,
+        configured_8111_url,
+        in_battle,
+        extra_candidate_uids,
+        scan,
+        previous,
+    )
+    .await
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn resolve_local_wt_identity_with_scan(
+    http: &Client,
+    active_8111_url: Option<&str>,
+    configured_8111_url: &str,
+    in_battle: bool,
+    extra_candidate_uids: &[String],
+    mut scan: DiskIdentityScan,
+    previous: Option<&LocalWtIdentity>,
+) -> Option<LocalWtIdentity> {
     // Append any known extra UIDs (e.g. linked Discord WT account) as lowest-priority candidates
     // so the live 8111 oracle can still confirm identity even if Saves/ is in an unusual path.
     for raw_uid in extra_candidate_uids {
@@ -615,11 +636,10 @@ pub async fn resolve_local_wt_identity(
         if let Ok(urls) = fallback_wt_urls(configured_8111_url) {
             let mut found = None;
             for base in urls {
-                if http
-                    .get(format!("{base}/replay/status"))
-                    .send()
-                    .await
-                    .is_ok()
+                if let Ok(resp) = http.get(format!("{base}/replay/status")).send().await
+                    && resp.status().is_success()
+                    && let Ok(body) = resp.text().await
+                    && serde_json::from_str::<serde_json::Value>(&body).is_ok_and(|v| v.is_object())
                 {
                     found = Some(base);
                     break;
@@ -633,6 +653,7 @@ pub async fn resolve_local_wt_identity(
         None
     };
 
+    let mut rejected_uids: HashSet<String> = HashSet::new();
     if let Some(base) = probe_base.as_deref()
         && !in_battle
     {
@@ -689,7 +710,9 @@ pub async fn resolve_local_wt_identity(
                         previous,
                     ));
                 }
-                ReplayStartProbeResult::WrongUser => {}
+                ReplayStartProbeResult::WrongUser => {
+                    rejected_uids.insert(cand.wt_user_id.clone());
+                }
                 ReplayStartProbeResult::NotSupported | ReplayStartProbeResult::Unreachable => {
                     break;
                 }
@@ -697,7 +720,12 @@ pub async fn resolve_local_wt_identity(
         }
     }
 
-    let top = &scan.candidates[0];
+    // Never fall back to a candidate that the live `127.0.0.1:8111` oracle explicitly rejected
+    // as `WrongUser` (e.g. player logged into a different/new War Thunder account).
+    let top = scan
+        .candidates
+        .iter()
+        .find(|c| !rejected_uids.contains(&c.wt_user_id))?;
     let keep_verified = in_battle
         && previous
             .is_some_and(|p| p.verified_live && !p.not_logged_in && p.wt_user_id == top.wt_user_id);
@@ -769,6 +797,7 @@ pub async fn run_wt_identity_watcher(
     let mut last_in_battle = false;
     let mut last_active_url: Option<String> = None;
     let mut last_disk_fp = String::new();
+    let mut last_disk_scan_at: Option<Instant> = None;
     let mut last_oracle_probe_at: Option<Instant> = None;
     let mut post_battle_rescan_at: Option<Instant> = None;
 
@@ -800,12 +829,11 @@ pub async fn run_wt_identity_watcher(
                     post_battle_rescan_at = None;
                 }
 
-                // Quick disk-fingerprint check in blocking thread pool.
-                let hints_clone = hints.clone();
-                let Ok(scan) = tokio::task::spawn_blocking(move || scan_disk_identity(&hints_clone)).await else {
+                // Never run heavy Saves/ + .wrpl disk scans mid-battle once initial identity is known.
+                if in_battle_now && !last_disk_fp.is_empty() && !transition_url {
                     continue;
-                };
-                let disk_changed = scan.fingerprint != last_disk_fp;
+                }
+
                 let cur_id = snap.local_wt_identity.clone();
                 let needs_live_verification = connected_now
                     && !in_battle_now
@@ -816,6 +844,28 @@ pub async fn run_wt_identity_watcher(
                     && !in_battle_now
                     && last_oracle_probe_at
                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
+                let periodic_disk_due = last_disk_scan_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
+
+                if !(last_disk_fp.is_empty()
+                    || transition_to_connected
+                    || transition_url
+                    || transition_to_hangar
+                    || post_battle_due
+                    || needs_live_verification
+                    || periodic_sanity_due
+                    || periodic_disk_due)
+                {
+                    continue;
+                }
+
+                // Single disk scan in blocking thread pool (reused directly without scanning twice).
+                let hints_clone = hints.clone();
+                let Ok(scan) = tokio::task::spawn_blocking(move || scan_disk_identity(&hints_clone)).await else {
+                    continue;
+                };
+                last_disk_scan_at = Some(Instant::now());
+                let disk_changed = scan.fingerprint != last_disk_fp;
 
                 let should_resolve = last_disk_fp.is_empty()
                     || disk_changed
@@ -829,7 +879,7 @@ pub async fn run_wt_identity_watcher(
                 if !should_resolve {
                     continue;
                 }
-                last_disk_fp = scan.fingerprint;
+                last_disk_fp.clone_from(&scan.fingerprint);
 
                 let extra_uids: Vec<String> = snap
                     .member
@@ -842,13 +892,13 @@ pub async fn run_wt_identity_watcher(
                     last_oracle_probe_at = Some(Instant::now());
                 }
 
-                let resolved = resolve_local_wt_identity(
+                let resolved = resolve_local_wt_identity_with_scan(
                     &http,
                     active_url_now.as_deref(),
                     &configured_8111_url,
                     in_battle_now,
                     &extra_uids,
-                    &hints,
+                    scan,
                     cur_id.as_ref(),
                 )
                 .await;

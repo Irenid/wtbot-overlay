@@ -4,8 +4,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+static HUD_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
@@ -17,7 +21,7 @@ use crate::wt8111::HudVehiclePreset;
 /// Current JSON schema version for `hud_layout.json`.
 pub const HUD_SCHEMA_VERSION: u32 = 1;
 /// Maximum group nesting depth enforced during sanitization.
-const MAX_GROUP_DEPTH: usize = 8;
+pub const MAX_GROUP_DEPTH: usize = 8;
 /// Maximum nodes allowed in a single profile (guards against corrupted imports).
 const MAX_PROFILE_NODES: usize = 512;
 
@@ -913,17 +917,200 @@ impl HudNode {
                 }
             }
         }
-        if let NodeContent::Widget(WidgetKind::TacticalMap(m)) = &mut self.content {
-            m.size_px = if m.size_px.is_finite() {
-                m.size_px.clamp(120.0, 640.0)
-            } else {
-                300.0
+        if let NodeContent::Widget(widget) = &mut self.content {
+            let clamp_f = |v: &mut f32, lo: f32, hi: f32, fallback: f32| {
+                *v = if v.is_finite() {
+                    v.clamp(lo, hi)
+                } else {
+                    fallback
+                };
             };
-            m.texture_opacity = if m.texture_opacity.is_finite() {
-                m.texture_opacity.clamp(0.0, 1.0)
-            } else {
-                0.9
-            };
+            match widget {
+                WidgetKind::MetricReadout { label_width, .. } => {
+                    clamp_f(label_width, 0.0, 320.0, 42.0);
+                }
+                WidgetKind::ProgressBar {
+                    segments,
+                    fill,
+                    track_color,
+                    ..
+                } => {
+                    *segments = (*segments).clamp(1, 32);
+                    track_color.sanitize();
+                    match fill {
+                        FillStyle::Inherit | FillStyle::None => {}
+                        FillStyle::Solid { color } => color.sanitize(),
+                        FillStyle::LinearGradient { angle_deg, stops } => {
+                            clamp_f(angle_deg, -360.0, 360.0, 0.0);
+                            for s in stops.iter_mut() {
+                                clamp_f(&mut s.pos, 0.0, 1.0, 0.0);
+                                s.color.sanitize();
+                            }
+                            stops.sort_by(|a, b| a.pos.total_cmp(&b.pos));
+                        }
+                    }
+                }
+                WidgetKind::RadialGauge {
+                    start_angle_deg,
+                    sweep_angle_deg,
+                    thickness,
+                    fill_color,
+                    track_color,
+                    ..
+                } => {
+                    clamp_f(start_angle_deg, -360.0, 360.0, 135.0);
+                    clamp_f(sweep_angle_deg, 15.0, 360.0, 270.0);
+                    clamp_f(thickness, 1.0, 32.0, 6.0);
+                    fill_color.sanitize();
+                    track_color.sanitize();
+                }
+                WidgetKind::Sparkline {
+                    window_sec,
+                    min_val,
+                    max_val,
+                    line_width,
+                    line_color,
+                    ..
+                } => {
+                    clamp_f(window_sec, 2.0, 300.0, 30.0);
+                    clamp_f(line_width, 0.5, 8.0, 1.8);
+                    if let Some(v) = min_val
+                        && !v.is_finite()
+                    {
+                        *min_val = None;
+                    }
+                    if let Some(v) = max_val
+                        && !v.is_finite()
+                    {
+                        *max_val = None;
+                    }
+                    line_color.sanitize();
+                }
+                WidgetKind::CompassTape {
+                    span_deg,
+                    tick_color,
+                    ..
+                } => {
+                    clamp_f(span_deg, 30.0, 360.0, 120.0);
+                    tick_color.sanitize();
+                }
+                WidgetKind::AttitudeIndicator { horizon_color, .. } => {
+                    horizon_color.sanitize();
+                }
+                WidgetKind::CrewPips {
+                    pip_width,
+                    pip_height,
+                    pip_gap,
+                    alive_color,
+                    dead_color,
+                    ..
+                } => {
+                    clamp_f(pip_width, 2.0, 48.0, 8.0);
+                    clamp_f(pip_height, 2.0, 48.0, 12.0);
+                    clamp_f(pip_gap, 0.0, 24.0, 3.0);
+                    alive_color.sanitize();
+                    dead_color.sanitize();
+                }
+                WidgetKind::OpposingTicketBar {
+                    bar_width,
+                    bar_height,
+                    ally_color,
+                    enemy_color,
+                    track_color,
+                } => {
+                    clamp_f(bar_width, 24.0, 800.0, 140.0);
+                    clamp_f(bar_height, 2.0, 48.0, 7.0);
+                    ally_color.sanitize();
+                    enemy_color.sanitize();
+                    track_color.sanitize();
+                }
+                WidgetKind::CaptureZoneDiamond {
+                    diamond_radius,
+                    spacing,
+                    friendly_color,
+                    enemy_color,
+                    neutral_color,
+                    contested_color,
+                    ..
+                } => {
+                    clamp_f(diamond_radius, 4.0, 48.0, 10.0);
+                    clamp_f(spacing, 0.0, 48.0, 6.0);
+                    friendly_color.sanitize();
+                    enemy_color.sanitize();
+                    neutral_color.sanitize();
+                    contested_color.sanitize();
+                }
+                WidgetKind::EnemyClassRatioBar {
+                    bar_width,
+                    bar_height,
+                    ..
+                } => {
+                    clamp_f(bar_width, 24.0, 800.0, 120.0);
+                    clamp_f(bar_height, 2.0, 32.0, 6.0);
+                }
+                WidgetKind::EnemyRoster(r) => {
+                    clamp_f(&mut r.nick_width, 40.0, 320.0, 132.0);
+                    clamp_f(&mut r.row_spacing, 0.0, 24.0, 1.5);
+                    r.max_rows = r.max_rows.clamp(1, 16);
+                }
+                WidgetKind::AllyRoster(r) => {
+                    clamp_f(&mut r.nick_width, 40.0, 320.0, 98.0);
+                    clamp_f(&mut r.vehicle_width, 32.0, 280.0, 86.0);
+                    clamp_f(&mut r.row_spacing, 0.0, 24.0, 1.5);
+                    r.max_rows = r.max_rows.clamp(1, 16);
+                }
+                WidgetKind::TacticalMap(m) => {
+                    clamp_f(&mut m.size_px, 120.0, 640.0, 300.0);
+                    clamp_f(&mut m.texture_opacity, 0.0, 1.0, 0.9);
+                    m.opening_horizon_sec = m.opening_horizon_sec.clamp(15, 300);
+                }
+                WidgetKind::TacticalCalloutsFeed {
+                    max_callouts,
+                    max_recommendations,
+                    ..
+                } => {
+                    *max_callouts = (*max_callouts).min(12);
+                    *max_recommendations = (*max_recommendations).min(12);
+                }
+                WidgetKind::KillFeedLog { max_lines } => {
+                    *max_lines = (*max_lines).clamp(1, 32);
+                }
+                WidgetKind::PostBattleDebrief { max_highlights } => {
+                    *max_highlights = (*max_highlights).clamp(1, 16);
+                }
+                WidgetKind::DividerLine {
+                    thickness,
+                    length,
+                    color,
+                    ..
+                } => {
+                    clamp_f(thickness, 0.5, 16.0, 1.0);
+                    clamp_f(length, 4.0, 2_048.0, 80.0);
+                    color.sanitize();
+                }
+                WidgetKind::ShapeBox { width, height } => {
+                    clamp_f(width, 4.0, 2_048.0, 160.0);
+                    clamp_f(height, 4.0, 2_048.0, 80.0);
+                }
+                WidgetKind::StatusBadge { .. }
+                | WidgetKind::DamagedModules { .. }
+                | WidgetKind::VehicleIdentity { .. }
+                | WidgetKind::GridSectorBadge { .. }
+                | WidgetKind::BattleClock { .. }
+                | WidgetKind::TacticalGateBadge { .. }
+                | WidgetKind::ForceCounter { .. }
+                | WidgetKind::EnemySquadronHeader { .. }
+                | WidgetKind::EnemyFlagsBar
+                | WidgetKind::OpeningSectorsSummary { .. }
+                | WidgetKind::ScoutStatusHint
+                | WidgetKind::SquadHeader { .. }
+                | WidgetKind::CommanderPingCard { .. }
+                | WidgetKind::HangarChecklist { .. }
+                | WidgetKind::HangarQueueRadar { .. }
+                | WidgetKind::PreBattleSetupTable { .. }
+                | WidgetKind::ConnectionStatusBadge { .. }
+                | WidgetKind::CustomText { .. } => {}
+            }
         }
     }
 }
@@ -1017,19 +1204,42 @@ impl HudProfile {
             self.nodes.truncate(MAX_PROFILE_NODES);
         }
 
-        // Deduplicate IDs.
+        // Deduplicate IDs and keep child `parent_id` references consistent when an empty/duplicate
+        // parent ID had to be rewritten.
         let mut seen = HashSet::new();
+        let mut renamed_first: HashMap<String, String> = HashMap::new();
         for (idx, node) in self.nodes.iter_mut().enumerate() {
-            if node.id.trim().is_empty() || !seen.insert(node.id.clone()) {
+            let trimmed = node.id.trim().to_owned();
+            if trimmed.is_empty() || !seen.insert(trimmed.clone()) {
+                let old_id = node.id.clone();
                 let mut candidate = format!("node_{idx}");
                 let mut suffix = 1_usize;
                 while !seen.insert(candidate.clone()) {
                     candidate = format!("node_{idx}_{suffix}");
                     suffix += 1;
                 }
+                if !old_id.is_empty() && !seen.contains(&old_id) {
+                    renamed_first
+                        .entry(old_id)
+                        .or_insert_with(|| candidate.clone());
+                }
                 node.id = candidate;
+            } else if trimmed != node.id {
+                let old_id = std::mem::replace(&mut node.id, trimmed);
+                renamed_first
+                    .entry(old_id)
+                    .or_insert_with(|| node.id.clone());
             }
             node.sanitize();
+        }
+        if !renamed_first.is_empty() {
+            for node in &mut self.nodes {
+                if let Some(pid) = &mut node.parent_id
+                    && let Some(mapped) = renamed_first.get(pid)
+                {
+                    *pid = mapped.clone();
+                }
+            }
         }
 
         // Only existing Group nodes may be parents.
@@ -1159,16 +1369,15 @@ impl HudProfile {
         viewport: [f32; 2],
         layout: GroupLayoutMode,
     ) -> Option<String> {
-        // Filter out children whose parent is already in the selection.
+        // Filter out any descendant whose ancestor (at any depth) is already in the selection.
         let selected: HashSet<&str> = node_ids.iter().map(String::as_str).collect();
         let top_ids: Vec<String> = node_ids
             .iter()
             .filter(|id| {
                 self.node(id).is_some()
-                    && self
-                        .node(id)
-                        .and_then(|n| n.parent_id.as_deref())
-                        .is_none_or(|p| !selected.contains(p))
+                    && !selected
+                        .iter()
+                        .any(|&other| other != id.as_str() && self.is_ancestor(other, id))
             })
             .cloned()
             .collect();
@@ -1204,11 +1413,17 @@ impl HudProfile {
             Anchor9::TopLeft.offset_from_top_left(viewport, [min_x, min_y], [0.0, 0.0])
         };
 
+        let min_order = top_ids
+            .iter()
+            .filter_map(|id| self.node(id).map(|n| n.order))
+            .min()
+            .unwrap_or_else(|| i32::try_from(self.nodes.len()).unwrap_or(0));
+
         let group_node = HudNode {
             id: group_id.clone(),
             name: "Group".to_owned(),
             parent_id: target_parent,
-            order: i32::try_from(self.nodes.len()).unwrap_or(0),
+            order: min_order,
             enabled: true,
             locked: false,
             anchor: Anchor9::TopLeft,
@@ -1303,9 +1518,62 @@ impl HudProfile {
         self.nodes.retain(|n| !to_remove.contains(&n.id));
     }
 
+    /// Generates a unique readable node ID avoiding both existing nodes and `reserved`.
+    fn next_unique_id_avoiding(&self, prefix: &str, reserved: &HashSet<String>) -> String {
+        let base: String = prefix
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let clean = base.trim_matches('_');
+        let stem = if clean.is_empty() { "item" } else { clean };
+        if self.node(stem).is_none() && !reserved.contains(stem) {
+            return stem.to_owned();
+        }
+        for i in 1..10_000 {
+            let cand = format!("{stem}_{i}");
+            if self.node(&cand).is_none() && !reserved.contains(&cand) {
+                return cand;
+            }
+        }
+        format!("{stem}_x_{}", reserved.len())
+    }
+
+    fn node_depth(&self, node_id: &str) -> usize {
+        let mut depth = 0_usize;
+        let mut cur = self.node(node_id).and_then(|n| n.parent_id.as_deref());
+        while let Some(pid) = cur {
+            depth += 1;
+            if depth > MAX_GROUP_DEPTH + 2 {
+                break;
+            }
+            cur = self.node(pid).and_then(|n| n.parent_id.as_deref());
+        }
+        depth
+    }
+
+    fn subtree_height(&self, root_id: &str, guard: usize) -> usize {
+        if guard > MAX_GROUP_DEPTH + 2 {
+            return 0;
+        }
+        let mut max_child = 0_usize;
+        for n in &self.nodes {
+            if n.parent_id.as_deref() == Some(root_id) {
+                max_child = max_child.max(1 + self.subtree_height(&n.id, guard + 1));
+            }
+        }
+        max_child
+    }
+
     /// Duplicates a node (and recursively its subtree if it is a group), offsetting slightly.
     pub fn duplicate_node_recursive(&mut self, root_id: &str, shift: [f32; 2]) -> Option<String> {
         let source = self.node(root_id)?.clone();
+        let mut reserved: HashSet<String> = self.nodes.iter().map(|n| n.id.clone()).collect();
         let mut id_map: HashMap<String, String> = HashMap::new();
         let mut queue = vec![source];
         let mut clones = Vec::new();
@@ -1317,9 +1585,9 @@ impl HudProfile {
                 .filter(|n| n.parent_id.as_deref() == Some(orig.id.as_str()))
                 .cloned()
                 .collect();
-            let new_id = self.next_unique_id(&orig.id);
+            let new_id = self.next_unique_id_avoiding(&orig.id, &reserved);
+            reserved.insert(new_id.clone());
             id_map.insert(orig.id.clone(), new_id.clone());
-            // Reserve temporary node so next_unique_id doesn't collide within subtree.
             let mut copy = orig;
             copy.id = new_id;
             clones.push(copy);
@@ -1344,13 +1612,19 @@ impl HudProfile {
         Some(new_root_id)
     }
 
-    /// Reparents `node_id` into `new_parent_id` (`None` = root), rejecting invalid cycles.
+    /// Reparents `node_id` into `new_parent_id` (`None` = root), rejecting invalid cycles and
+    /// enforcing `MAX_GROUP_DEPTH`.
     pub fn reparent_node(&mut self, node_id: &str, new_parent_id: Option<String>) -> bool {
         if let Some(pid) = &new_parent_id {
             if self.is_ancestor(node_id, pid) {
                 return false;
             }
             if !self.node(pid).is_some_and(HudNode::is_group) {
+                return false;
+            }
+            let parent_depth = self.node_depth(pid);
+            let subtree_h = self.subtree_height(node_id, 0);
+            if parent_depth + 1 + subtree_h > MAX_GROUP_DEPTH {
                 return false;
             }
         }
@@ -1362,6 +1636,34 @@ impl HudProfile {
             return true;
         }
         false
+    }
+
+    /// Reparents `node_id` into `new_parent_id` while transforming its offset across parent spaces
+    /// so it stays at the same visual screen position.
+    pub fn reparent_node_preserving_rect(
+        &mut self,
+        node_id: &str,
+        new_parent_id: Option<String>,
+        rects_by_id: &HashMap<String, SnapRect>,
+        viewport: [f32; 2],
+    ) -> bool {
+        let prev_rect = rects_by_id.get(node_id).copied();
+        let target_parent_rect = new_parent_id
+            .as_deref()
+            .and_then(|pid| rects_by_id.get(pid).copied());
+        if !self.reparent_node(node_id, new_parent_id) {
+            return false;
+        }
+        if let (Some(r), Some(node)) = (prev_rect, self.node_mut(node_id)) {
+            node.anchor = Anchor9::TopLeft;
+            if let Some(pr) = target_parent_rect {
+                node.offset = [r.x - pr.x, r.y - pr.y];
+            } else {
+                node.offset =
+                    Anchor9::TopLeft.offset_from_top_left(viewport, [r.x, r.y], [r.w, r.h]);
+            }
+        }
+        true
     }
 
     /// Exports this profile as pretty JSON for clipboard sharing / backup.
@@ -1468,6 +1770,18 @@ impl HudWorkspace {
         }
         if !self.profiles.iter().any(|p| p.id == self.active_profile_id) {
             self.active_profile_id = self.profiles[0].id.clone();
+        }
+        // Prune dangling auto-switch profile bindings so dropdowns never show raw deleted IDs.
+        let valid_ids: HashSet<&str> = self.profiles.iter().map(|p| p.id.as_str()).collect();
+        for binding in [
+            &mut self.bindings.air_profile_id,
+            &mut self.bindings.heli_profile_id,
+            &mut self.bindings.ground_profile_id,
+            &mut self.bindings.hangar_profile_id,
+        ] {
+            if binding.as_deref().is_some_and(|id| !valid_ids.contains(id)) {
+                *binding = None;
+            }
         }
     }
 
@@ -1705,13 +2019,18 @@ impl HudWorkspace {
     }
 
     pub fn active_profile(&self) -> &HudProfile {
+        static FALLBACK: OnceLock<HudProfile> = OnceLock::new();
         self.profiles
             .iter()
             .find(|p| p.id == self.active_profile_id)
-            .unwrap_or(&self.profiles[0])
+            .or_else(|| self.profiles.first())
+            .unwrap_or_else(|| FALLBACK.get_or_init(HudProfile::default))
     }
 
     pub fn active_profile_mut(&mut self) -> &mut HudProfile {
+        if self.profiles.is_empty() {
+            self.sanitize();
+        }
         let idx = self
             .profiles
             .iter()
@@ -1753,15 +2072,30 @@ impl HudWorkspace {
             fs::create_dir_all(parent)
                 .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
         }
+        let seq = HUD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut tmp_name = path
             .file_name()
             .map_or_else(|| "hud_layout.json".into(), std::ffi::OsStr::to_os_string);
-        tmp_name.push(format!(".tmp.{}", std::process::id()));
+        tmp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
         let tmp = path
             .parent()
             .map_or_else(|| PathBuf::from(&tmp_name), |p| p.join(&tmp_name));
-        fs::write(&tmp, encoded)
-            .map_err(|err| format!("failed to write {}: {err}", tmp.display()))?;
+        let write_res: std::io::Result<()> = (|| {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            f.write_all(encoded.as_bytes())?;
+            f.flush()
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("failed to write {}: {err}", tmp.display()));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

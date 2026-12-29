@@ -15,15 +15,58 @@ use tokio::process::Command;
 
 use crate::platform::wt_detect;
 
+fn de_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Discovers the active Hyprland instance signature from env or `$XDG_RUNTIME_DIR/hypr/*`
+/// (ensures Tab capture works even when launched from `systemd --user` `--watch-game`).
+fn discover_hyprland_signature() -> Option<String> {
+    if let Ok(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
+        && !sig.trim().is_empty()
+    {
+        return Some(sig);
+    }
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok()?;
+    let hypr_dir = std::path::Path::new(&runtime_dir).join("hypr");
+    let entries = std::fs::read_dir(hypr_dir).ok()?;
+    let mut best: Option<(std::time::SystemTime, String)> = None;
+    for entry in entries.flatten() {
+        let sock2 = entry.path().join(".socket2.sock");
+        if sock2.exists()
+            && let Some(name) = entry.file_name().to_str()
+            && !name.is_empty()
+        {
+            let mtime = std::fs::metadata(&sock2)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+                best = Some((mtime, name.to_owned()));
+            }
+        }
+    }
+    best.map(|(_, sig)| sig)
+}
+
 #[derive(Debug, Deserialize)]
 struct HyprWorkspaceRef {
+    #[serde(default, deserialize_with = "de_null_default")]
     id: i32,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HyprMonitorRef {
+    #[serde(default)]
     active_workspace: Option<HyprWorkspaceRef>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    width: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    height: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -31,21 +74,31 @@ struct HyprMonitorRef {
 struct HyprClient {
     #[serde(default)]
     mapped: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     hidden: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     at: [i32; 2],
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     size: [i32; 2],
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     class: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     initial_class: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     title: String,
     #[serde(default)]
     pid: Option<i64>,
+    #[serde(default)]
     workspace: Option<HyprWorkspaceRef>,
+}
+
+fn parse_hypr_array_resilient<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<Vec<T>> {
+    let raw: Vec<serde_json::Value> = serde_json::from_slice(bytes).ok()?;
+    Some(
+        raw.into_iter()
+            .filter_map(|v| serde_json::from_value::<T>(v).ok())
+            .collect(),
+    )
 }
 
 fn hypr_client_wt_score(client: &HyprClient) -> u8 {
@@ -59,13 +112,14 @@ fn hypr_client_wt_score(client: &HyprClient) -> u8 {
     wt_detect::score_linux_window(&client.class, &client.initial_class, &client.title, pid)
 }
 
-async fn visible_hyprland_workspaces() -> Option<HashSet<i32>> {
+async fn visible_hyprland_workspaces(sig: &str) -> Option<HashSet<i32>> {
     if let Ok(out) = Command::new("hyprctl")
+        .env("HYPRLAND_INSTANCE_SIGNATURE", sig)
         .args(["monitors", "-j"])
         .output()
         .await
         && out.status.success()
-        && let Ok(monitors) = serde_json::from_slice::<Vec<HyprMonitorRef>>(&out.stdout)
+        && let Some(monitors) = parse_hypr_array_resilient::<HyprMonitorRef>(&out.stdout)
     {
         let ids: HashSet<i32> = monitors
             .into_iter()
@@ -76,6 +130,7 @@ async fn visible_hyprland_workspaces() -> Option<HashSet<i32>> {
         }
     }
     let ws_out = Command::new("hyprctl")
+        .env("HYPRLAND_INSTANCE_SIGNATURE", sig)
         .args(["activeworkspace", "-j"])
         .output()
         .await
@@ -88,12 +143,13 @@ async fn visible_hyprland_workspaces() -> Option<HashSet<i32>> {
 }
 
 async fn find_hyprland_wt_geometry(require_active: bool) -> Result<Option<String>, String> {
-    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+    let Some(sig) = discover_hyprland_signature() else {
         return Ok(None);
-    }
+    };
 
     if require_active {
         let out = Command::new("hyprctl")
+            .env("HYPRLAND_INSTANCE_SIGNATURE", &sig)
             .args(["activewindow", "-j"])
             .output()
             .await
@@ -118,11 +174,12 @@ async fn find_hyprland_wt_geometry(require_active: bool) -> Result<Option<String
         )));
     }
 
-    let Some(visible_ws) = visible_hyprland_workspaces().await else {
+    let Some(visible_ws) = visible_hyprland_workspaces(&sig).await else {
         return Ok(None);
     };
 
     let out = Command::new("hyprctl")
+        .env("HYPRLAND_INSTANCE_SIGNATURE", &sig)
         .args(["clients", "-j"])
         .output()
         .await
@@ -130,8 +187,8 @@ async fn find_hyprland_wt_geometry(require_active: bool) -> Result<Option<String
     if !out.status.success() {
         return Ok(None);
     }
-    let clients: Vec<HyprClient> = serde_json::from_slice(&out.stdout)
-        .map_err(|err| format!("hyprctl clients JSON error: {err}"))?;
+    let clients: Vec<HyprClient> = parse_hypr_array_resilient(&out.stdout)
+        .ok_or_else(|| "hyprctl clients JSON error: expected JSON array".to_owned())?;
     let wt = clients
         .into_iter()
         .filter_map(|c| {
@@ -319,5 +376,43 @@ pub(crate) async fn capture_wayland_png(
         .await
         .map_err(|err| format!("failed reading portal screenshot {}: {err}", path.display()))?;
     let _ = tokio::fs::remove_file(&path).await;
+    // Privacy & OCR guard: XDG Screenshot portal captures the entire multi-monitor desktop
+    // when multiple displays are connected. Prefer exact monitor-geometry comparison on Hyprland
+    // (so 32:9 ultrawides like 5120x1440 work seamlessly while side-by-side or vertically stacked
+    // multi-monitor spans are caught), falling back to a 3.7:1 span guard when monitor layout is unknown.
+    if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if h > 0 {
+            let mut rejected_multi_monitor = false;
+            if let Some(sig) = discover_hyprland_signature()
+                && let Ok(out) = Command::new("hyprctl")
+                    .env("HYPRLAND_INSTANCE_SIGNATURE", &sig)
+                    .args(["monitors", "-j"])
+                    .output()
+                    .await
+                && out.status.success()
+                && let Some(monitors) = parse_hypr_array_resilient::<HyprMonitorRef>(&out.stdout)
+                && monitors.len() > 1
+            {
+                let matches_single_monitor = monitors.iter().any(|m| {
+                    m.width > 0
+                        && m.height > 0
+                        && w.abs_diff(m.width) <= 64
+                        && h.abs_diff(m.height) <= 64
+                });
+                if !matches_single_monitor {
+                    rejected_multi_monitor = true;
+                }
+            } else if u64::from(w) * 10 > u64::from(h) * 37 {
+                rejected_multi_monitor = true;
+            }
+            if rejected_multi_monitor {
+                return Err(format!(
+                    "XDG Screenshot portal returned a multi-monitor desktop capture ({w}x{h}); install grim on Hyprland/Sway or use a single-display capture to avoid exposing secondary monitors"
+                ));
+            }
+        }
+    }
     Ok(bytes)
 }

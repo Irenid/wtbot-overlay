@@ -69,8 +69,16 @@ pub struct LocalAirfield {
 }
 
 /// Extracts directional airfield runway strips from `/map_obj.json` (`type == "airfield"`).
-#[allow(clippy::cast_possible_truncation)]
 pub fn extract_airfields(objects: &[LocalMapObject]) -> Vec<LocalAirfield> {
+    extract_airfields_with_hues(objects, crate::wt_identity::SquadPaletteHues::default())
+}
+
+/// Extracts directional airfield runway strips using custom War Thunder HUD palette hues.
+#[allow(clippy::cast_possible_truncation)]
+pub fn extract_airfields_with_hues(
+    objects: &[LocalMapObject],
+    hues: crate::wt_identity::SquadPaletteHues,
+) -> Vec<LocalAirfield> {
     let mut out = Vec::new();
     for obj in objects {
         if obj.kind != "airfield" {
@@ -91,7 +99,7 @@ pub fn extract_airfields(objects: &[LocalMapObject]) -> Vec<LocalAirfield> {
             sy: sy as f32,
             ex: ex as f32,
             ey: ey as f32,
-            side: side_from_object(obj),
+            side: side_from_object(obj, hues),
         });
         if out.len() >= 16 {
             break;
@@ -132,7 +140,35 @@ pub fn build_local_map_evidence(
     objects: &[LocalMapObject],
     captured_at_ms: u64,
 ) -> Option<ScoutLocalMapEvidence> {
-    if !info.valid || info.map_max.0 <= info.map_min.0 || info.map_max.1 <= info.map_min.1 {
+    build_local_map_evidence_with_hues(
+        info,
+        objects,
+        captured_at_ms,
+        crate::wt_identity::SquadPaletteHues::default(),
+    )
+}
+
+/// Builds `ScoutLocalMapEvidence` using custom War Thunder team palette hues (`machine.blk`).
+pub fn build_local_map_evidence_with_hues(
+    info: &LocalMapInfo,
+    objects: &[LocalMapObject],
+    captured_at_ms: u64,
+    hues: crate::wt_identity::SquadPaletteHues,
+) -> Option<ScoutLocalMapEvidence> {
+    if !info.valid
+        || !info.map_min.0.is_finite()
+        || !info.map_min.1.is_finite()
+        || !info.map_max.0.is_finite()
+        || !info.map_max.1.is_finite()
+        || !info.grid_zero.0.is_finite()
+        || !info.grid_zero.1.is_finite()
+        || !info.grid_size.0.is_finite()
+        || !info.grid_size.1.is_finite()
+        || !info.grid_steps.0.is_finite()
+        || !info.grid_steps.1.is_finite()
+        || info.map_max.0 <= info.map_min.0
+        || info.map_max.1 <= info.map_min.1
+    {
         return None;
     }
     let bounds = MapBounds {
@@ -161,7 +197,7 @@ pub fn build_local_map_evidence(
             {
                 spawns.push(MapSpawnPoint {
                     kind: MapSpawnKind::Airfield,
-                    side: side_from_object(obj),
+                    side: side_from_object(obj, hues),
                     x,
                     z,
                 });
@@ -187,7 +223,7 @@ pub fn build_local_map_evidence(
         {
             spawns.push(MapSpawnPoint {
                 kind,
-                side: side_from_object(obj),
+                side: side_from_object(obj, hues),
                 x,
                 z,
             });
@@ -235,7 +271,7 @@ fn spawn_kind_from_object(obj: &LocalMapObject) -> Option<MapSpawnKind> {
 
 fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
     let s = hex.trim().strip_prefix('#')?;
-    if s.len() != 6 {
+    if !s.is_ascii() || s.len() != 6 {
         return None;
     }
     let r = u8::from_str_radix(&s[0..2], 16).ok()?;
@@ -244,11 +280,54 @@ fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
     Some([r, g, b])
 }
 
-fn side_from_object(obj: &LocalMapObject) -> MapSpawnSide {
-    if let Some([r, g, b]) = obj.color_rgb.or_else(|| parse_hex_rgb(&obj.color)) {
-        let r = i16::from(r);
-        let g = i16::from(g);
-        let b = i16::from(b);
+fn rgb_hue_sat(rgb: [u8; 3]) -> (f32, f32) {
+    let r = f32::from(rgb[0]) / 255.0;
+    let g = f32::from(rgb[1]) / 255.0;
+    let b = f32::from(rgb[2]) / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let sat = if max <= 1e-6 { 0.0 } else { delta / max };
+    let hue = if delta <= 1e-6 {
+        0.0
+    } else if (max - r).abs() <= 1e-6 {
+        60.0 * (((g - b) / delta).rem_euclid(6.0))
+    } else if (max - g).abs() <= 1e-6 {
+        60.0 * (((b - r) / delta) + 2.0)
+    } else {
+        60.0 * (((r - g) / delta) + 4.0)
+    };
+    (hue.rem_euclid(360.0), sat)
+}
+
+fn hue_dist(a: f32, b: f32) -> f32 {
+    let d = (a - b).abs().rem_euclid(360.0);
+    d.min(360.0 - d)
+}
+
+fn side_from_object(
+    obj: &LocalMapObject,
+    hues: crate::wt_identity::SquadPaletteHues,
+) -> MapSpawnSide {
+    if let Some(rgb) = obj.color_rgb.or_else(|| parse_hex_rgb(&obj.color)) {
+        if hues.ally_hue_deg.is_some() || hues.enemy_hue_deg.is_some() {
+            let (h, s) = rgb_hue_sat(rgb);
+            if s >= 0.25 {
+                let ally_h = hues.ally_hue_deg.map_or(220.0_f32, f32::from);
+                let enemy_h = hues.enemy_hue_deg.map_or(0.0_f32, f32::from);
+                let d_ally = hue_dist(h, ally_h);
+                let d_enemy = hue_dist(h, enemy_h);
+                if d_ally <= 40.0 && d_ally + 15.0 < d_enemy {
+                    return MapSpawnSide::Friendly;
+                }
+                if d_enemy <= 40.0 && d_enemy + 15.0 < d_ally {
+                    return MapSpawnSide::Enemy;
+                }
+            }
+        }
+        let r = i16::from(rgb[0]);
+        let g = i16::from(rgb[1]);
+        let b = i16::from(rgb[2]);
         if b - r >= 40 {
             return MapSpawnSide::Friendly;
         }

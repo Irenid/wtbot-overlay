@@ -966,8 +966,8 @@ pub fn preset_default_tactical() -> HudProfile {
         order: 3,
         enabled: true,
         locked: false,
-        anchor: Anchor9::TopLeft,
-        offset: [18.0, 590.0],
+        anchor: Anchor9::BottomLeft,
+        offset: [18.0, -24.0],
         size: [None, None],
         z_index: 10,
         style: StyleSpec {

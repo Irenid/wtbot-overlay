@@ -18,11 +18,72 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
+use crate::platform::{HotkeyChord, HotkeyKey, parse_hotkey_chord};
 use crate::ui::OverlayRenderer;
 use crate::ui::edit_mode::UiAction;
+
+const fn hotkey_key_to_winit(key: HotkeyKey) -> Option<KeyCode> {
+    Some(match key {
+        HotkeyKey::Letter(b'A') => KeyCode::KeyA,
+        HotkeyKey::Letter(b'B') => KeyCode::KeyB,
+        HotkeyKey::Letter(b'C') => KeyCode::KeyC,
+        HotkeyKey::Letter(b'D') => KeyCode::KeyD,
+        HotkeyKey::Letter(b'E') => KeyCode::KeyE,
+        HotkeyKey::Letter(b'F') => KeyCode::KeyF,
+        HotkeyKey::Letter(b'G') => KeyCode::KeyG,
+        HotkeyKey::Letter(b'H') => KeyCode::KeyH,
+        HotkeyKey::Letter(b'I') => KeyCode::KeyI,
+        HotkeyKey::Letter(b'J') => KeyCode::KeyJ,
+        HotkeyKey::Letter(b'K') => KeyCode::KeyK,
+        HotkeyKey::Letter(b'L') => KeyCode::KeyL,
+        HotkeyKey::Letter(b'M') => KeyCode::KeyM,
+        HotkeyKey::Letter(b'N') => KeyCode::KeyN,
+        HotkeyKey::Letter(b'O') => KeyCode::KeyO,
+        HotkeyKey::Letter(b'P') => KeyCode::KeyP,
+        HotkeyKey::Letter(b'Q') => KeyCode::KeyQ,
+        HotkeyKey::Letter(b'R') => KeyCode::KeyR,
+        HotkeyKey::Letter(b'S') => KeyCode::KeyS,
+        HotkeyKey::Letter(b'T') => KeyCode::KeyT,
+        HotkeyKey::Letter(b'U') => KeyCode::KeyU,
+        HotkeyKey::Letter(b'V') => KeyCode::KeyV,
+        HotkeyKey::Letter(b'W') => KeyCode::KeyW,
+        HotkeyKey::Letter(b'X') => KeyCode::KeyX,
+        HotkeyKey::Letter(b'Y') => KeyCode::KeyY,
+        HotkeyKey::Letter(b'Z') => KeyCode::KeyZ,
+        HotkeyKey::Digit(b'0') => KeyCode::Digit0,
+        HotkeyKey::Digit(b'1') => KeyCode::Digit1,
+        HotkeyKey::Digit(b'2') => KeyCode::Digit2,
+        HotkeyKey::Digit(b'3') => KeyCode::Digit3,
+        HotkeyKey::Digit(b'4') => KeyCode::Digit4,
+        HotkeyKey::Digit(b'5') => KeyCode::Digit5,
+        HotkeyKey::Digit(b'6') => KeyCode::Digit6,
+        HotkeyKey::Digit(b'7') => KeyCode::Digit7,
+        HotkeyKey::Digit(b'8') => KeyCode::Digit8,
+        HotkeyKey::Digit(b'9') => KeyCode::Digit9,
+        HotkeyKey::Fn(1) => KeyCode::F1,
+        HotkeyKey::Fn(2) => KeyCode::F2,
+        HotkeyKey::Fn(3) => KeyCode::F3,
+        HotkeyKey::Fn(4) => KeyCode::F4,
+        HotkeyKey::Fn(5) => KeyCode::F5,
+        HotkeyKey::Fn(6) => KeyCode::F6,
+        HotkeyKey::Fn(7) => KeyCode::F7,
+        HotkeyKey::Fn(8) => KeyCode::F8,
+        HotkeyKey::Fn(9) => KeyCode::F9,
+        HotkeyKey::Fn(10) => KeyCode::F10,
+        HotkeyKey::Fn(11) => KeyCode::F11,
+        HotkeyKey::Fn(12) => KeyCode::F12,
+        HotkeyKey::Insert => KeyCode::Insert,
+        HotkeyKey::Home => KeyCode::Home,
+        HotkeyKey::End => KeyCode::End,
+        HotkeyKey::PageUp => KeyCode::PageUp,
+        HotkeyKey::PageDown => KeyCode::PageDown,
+        HotkeyKey::Pause => KeyCode::Pause,
+        _ => return None,
+    })
+}
 
 struct WindowedHostApp {
     config_store: Arc<ConfigStore>,
@@ -115,29 +176,48 @@ impl ApplicationHandler for WindowedHostApp {
             && key_ev.state == ElementState::Pressed
             && !key_ev.repeat
         {
-            match &key_ev.logical_key {
-                Key::Character(ch)
-                    if self.modifiers.alt_key()
-                        && !self.modifiers.control_key()
-                        && ch.eq_ignore_ascii_case("o") =>
-                {
-                    self.store.update(|s| s.edit_mode = !s.edit_mode);
-                    self.repaint_flag.store(true, Ordering::Release);
+            let cfg = self.config_store.load();
+            let hk_edit = parse_hotkey_chord(
+                &cfg.hotkeys.edit_mode,
+                HotkeyChord::new(false, true, false, HotkeyKey::Letter(b'O')),
+            );
+            let hk_cap = parse_hotkey_chord(
+                &cfg.hotkeys.manual_scout_capture,
+                HotkeyChord::new(false, false, false, HotkeyKey::Fn(9)),
+            );
+            let ctrl = self.modifiers.control_key();
+            let alt = self.modifiers.alt_key();
+            let shift = self.modifiers.shift_key();
+            let phys_code = match key_ev.physical_key {
+                PhysicalKey::Code(c) => Some(c),
+                PhysicalKey::Unidentified(_) => None,
+            };
+            let matched_edit = phys_code.is_some()
+                && phys_code == hotkey_key_to_winit(hk_edit.key)
+                && hk_edit.modifiers_match(ctrl, alt, shift);
+            let matched_cap = (phys_code.is_some()
+                && phys_code == hotkey_key_to_winit(hk_cap.key)
+                && hk_cap.modifiers_match(ctrl, alt, shift))
+                || (matches!(&key_ev.logical_key, Key::Named(NamedKey::F9))
+                    && hk_cap.key == HotkeyKey::Fn(9)
+                    && hk_cap.modifiers_match(ctrl, alt, shift));
+            if matched_edit {
+                let opening = !self.store.load().edit_mode;
+                self.store.update(|s| s.edit_mode = opening);
+                if !opening {
+                    let _ = self.action_tx.try_send(UiAction::CloseEditMode);
                 }
-                Key::Named(NamedKey::F9) => {
-                    let snap = self.store.load();
-                    let force = snap.scout_state != ScoutState::Needed
-                        && snap.permissions().contains(Capability::ForceRescout);
-                    let _ = self.action_tx.try_send(UiAction::ManualTabCapture {
-                        force_refresh: force,
-                    });
-                }
-                Key::Named(NamedKey::Escape) if self.store.load().edit_mode => {
-                    self.store.update(|s| s.edit_mode = false);
-                    self.repaint_flag.store(true, Ordering::Release);
-                }
-                _ => {}
+                self.repaint_flag.store(true, Ordering::Release);
+            } else if matched_cap {
+                let snap = self.store.load();
+                let force = snap.scout_state != ScoutState::Needed
+                    && snap.permissions().contains(Capability::ForceRescout);
+                let _ = self.action_tx.try_send(UiAction::ManualTabCapture {
+                    force_refresh: force,
+                });
             }
+            // Note: `Escape` intentionally passes through to `egui` so HUD Studio's 5-level
+            // Escape handler and modals work cleanly, exiting only via `UiAction::CloseEditMode`.
         }
 
         if let (Some(win), Some(egui_state)) = (self.window.as_ref(), self.egui_winit.as_mut()) {
@@ -148,7 +228,12 @@ impl ApplicationHandler for WindowedHostApp {
         }
 
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                if self.store.load().edit_mode {
+                    let _ = self.action_tx.try_send(UiAction::CloseEditMode);
+                }
+                event_loop.exit();
+            }
             WindowEvent::Resized(new_size) => {
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.resize(new_size.width, new_size.height);
@@ -190,10 +275,15 @@ impl ApplicationHandler for WindowedHostApp {
                             match action {
                                 UiAction::CloseEditMode => {
                                     self.store.update(|s| s.edit_mode = false);
+                                    let _ = self.action_tx.try_send(UiAction::CloseEditMode);
                                     edit_toggled = true;
                                 }
                                 UiAction::ToggleEditMode => {
-                                    self.store.update(|s| s.edit_mode = !s.edit_mode);
+                                    let opening = !self.store.load().edit_mode;
+                                    self.store.update(|s| s.edit_mode = opening);
+                                    if !opening {
+                                        let _ = self.action_tx.try_send(UiAction::CloseEditMode);
+                                    }
                                     edit_toggled = true;
                                 }
                                 other => {

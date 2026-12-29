@@ -8,7 +8,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use overlay_core::config::ClientConfig;
 use overlay_net::updater::{
@@ -17,7 +19,7 @@ use overlay_net::updater::{
     resolve_replaceable_binary_path,
 };
 use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::instance::{self, GuiRunningKind, InstanceKind, WatcherCommand};
 use crate::platform::wt_detect;
@@ -111,7 +113,7 @@ impl WatcherStateMachine {
                     self.user_closed_for_session = false;
                     self.crash_restarts = 0;
                     self.last_crash_at = None;
-                    if auto_close_with_game && gui_running {
+                    if auto_close_with_game && gui_running && gui_is_managed {
                         let due = self.last_close_sent_at.is_none_or(|t| {
                             now.saturating_duration_since(t) >= CLOSE_RETRY_INTERVAL
                         });
@@ -173,37 +175,87 @@ fn spawn_gui_child(
         .map_err(|err| format!("failed to launch wtbot-overlay GUI child: {err}"))
 }
 
-async fn check_and_apply_watcher_update(cfg: &ClientConfig) -> Option<PathBuf> {
+enum WatcherUpdateOutcome {
+    Updated(PathBuf),
+    CheckedNoUpdate,
+    Failed,
+}
+
+async fn check_and_apply_watcher_update(
+    cfg: ClientConfig,
+    wt_active: Arc<AtomicBool>,
+) -> WatcherUpdateOutcome {
     if !cfg.updater.auto_apply_in_hangar {
-        return None;
+        return WatcherUpdateOutcome::CheckedNoUpdate;
     }
     let repo = cfg.updater.github_repo.trim();
     if repo.is_empty() {
-        return None;
+        return WatcherUpdateOutcome::CheckedNoUpdate;
     }
-    let pubkey = parse_release_pubkey()?;
-    let manifest = fetch_signed_manifest(repo, &pubkey).await.ok()?;
-    let exe_path = resolve_replaceable_binary_path().ok()?;
+    let Some(pubkey) = parse_release_pubkey() else {
+        return WatcherUpdateOutcome::CheckedNoUpdate;
+    };
+    let Ok(manifest) = fetch_signed_manifest(repo, &pubkey).await else {
+        return WatcherUpdateOutcome::Failed;
+    };
+    let Ok(exe_path) = resolve_replaceable_binary_path() else {
+        return WatcherUpdateOutcome::CheckedNoUpdate;
+    };
     let writable = is_install_dir_writable(&exe_path);
     match evaluate_update(CURRENT_VERSION, &manifest.version, None, false, writable) {
         UpdateDecision::ReadyToApply { target_version, .. } => {
             let target = overlay_net::updater::current_target_key();
-            let asset = manifest.targets.get(target)?;
-            match download_and_replace_binary(asset, || false).await {
+            let Some(asset) = manifest.targets.get(target) else {
+                return WatcherUpdateOutcome::CheckedNoUpdate;
+            };
+            // Final pre-download and pre-swap guard: abort if War Thunder launched while fetching.
+            if wt_active.load(Ordering::Acquire) {
+                return WatcherUpdateOutcome::CheckedNoUpdate;
+            }
+            let wt_guard = wt_active.clone();
+            match download_and_replace_binary(asset, move || wt_guard.load(Ordering::Acquire)).await
+            {
                 Ok(replaced) => {
                     println!(
                         "[watcher] auto-updated to v{target_version} while idle — reloading watcher"
                     );
-                    Some(replaced)
+                    WatcherUpdateOutcome::Updated(replaced)
                 }
                 Err(err) => {
                     eprintln!("[watcher] background update failed: {err}");
-                    None
+                    WatcherUpdateOutcome::Failed
                 }
             }
         }
-        _ => None,
+        _ => WatcherUpdateOutcome::CheckedNoUpdate,
     }
+}
+
+async fn load_config_cached(
+    config_path: &Path,
+    cached_mtime: &mut Option<SystemTime>,
+    cached_cfg: &mut ClientConfig,
+) -> ClientConfig {
+    let path = config_path.to_path_buf();
+    let prev_mtime = *cached_mtime;
+    let reloaded = tokio::task::spawn_blocking(move || {
+        let mtime = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        if mtime.is_some() && mtime == prev_mtime {
+            return None;
+        }
+        let cfg = ClientConfig::load_or_default(&path).unwrap_or_default();
+        Some((mtime, cfg))
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some((mtime, cfg)) = reloaded {
+        *cached_mtime = mtime;
+        *cached_cfg = cfg;
+    }
+    cached_cfg.clone()
 }
 
 /// Runs the dormant War Thunder watcher until stopped or updated.
@@ -245,13 +297,37 @@ pub(crate) async fn run_game_watcher(
     let mut sm = WatcherStateMachine::default();
     let mut child: Option<Child> = None;
     let mut last_update_check: Option<Instant> = None;
-    let mut startup_retry_count: u8 = 0;
+    let mut last_update_failed = false;
+    let wt_active_flag = Arc::new(AtomicBool::new(false));
+    let mut update_rx: Option<oneshot::Receiver<WatcherUpdateOutcome>> = None;
+    let mut cached_cfg_mtime: Option<SystemTime> = None;
+    let mut cached_cfg = ClientConfig::default();
+
+    #[cfg(unix)]
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
 
     let relaunch_path: Option<PathBuf> = loop {
         if let Some(limit) = max_duration
             && started.elapsed() >= limit
         {
             break None;
+        }
+
+        // Check completed non-blocking background update task first.
+        if let Some(rx) = update_rx.as_mut() {
+            match rx.try_recv() {
+                Ok(WatcherUpdateOutcome::Updated(updated_exe)) => break Some(updated_exe),
+                Ok(WatcherUpdateOutcome::CheckedNoUpdate) => {
+                    last_update_failed = false;
+                    update_rx = None;
+                }
+                Ok(WatcherUpdateOutcome::Failed) | Err(oneshot::error::TryRecvError::Closed) => {
+                    last_update_failed = true;
+                    update_rx = None;
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
         }
 
         // Check incoming watcher IPC commands non-blockingly first.
@@ -281,7 +357,7 @@ pub(crate) async fn run_game_watcher(
             }
         }
 
-        let cfg = ClientConfig::load_or_default(&config_path).unwrap_or_default();
+        let cfg = load_config_cached(&config_path, &mut cached_cfg_mtime, &mut cached_cfg).await;
         let wt = wt_detect::detect_war_thunder_running(&cfg.war_thunder.local_api_url).await;
         let gui_kind = {
             let cfg_clone = config_path.clone();
@@ -295,6 +371,7 @@ pub(crate) async fn run_game_watcher(
             gui_kind
         };
         let external_gui_running = effective_gui_kind != GuiRunningKind::NotRunning;
+        wt_active_flag.store(wt.running || external_gui_running, Ordering::Release);
 
         let now = Instant::now();
         match sm.tick(
@@ -312,6 +389,7 @@ pub(crate) async fn run_game_watcher(
                                 wt.pid, wt.via_8111
                             );
                             child = Some(spawned);
+                            wt_active_flag.store(true, Ordering::Release);
                         }
                         Err(err) => {
                             eprintln!("[watcher] {err}");
@@ -329,28 +407,36 @@ pub(crate) async fn run_game_watcher(
             WatcherAction::None => {}
         }
 
-        // Silent idle auto-update while War Thunder & GUI are both closed so the next
-        // game launch immediately runs the newest signed version.
-        if !wt.running && !external_gui_running && cfg.updater.check_on_startup {
+        // Silent non-blocking idle auto-update while War Thunder & GUI are both closed so the
+        // next game launch immediately runs the newest signed version without blocking detection.
+        if update_rx.is_none()
+            && !wt.running
+            && !external_gui_running
+            && cfg.updater.check_on_startup
+        {
             let interval =
                 Duration::from_secs(cfg.updater.check_interval_minutes.clamp(5, 1_440) * 60);
             let due = match last_update_check {
                 None => true,
                 Some(t) => {
-                    let retry_wait = if startup_retry_count == 1 {
+                    let wait = if last_update_failed {
                         Duration::from_secs(45)
                     } else {
                         interval
                     };
-                    t.elapsed() >= retry_wait
+                    t.elapsed() >= wait
                 }
             };
             if due {
                 last_update_check = Some(Instant::now());
-                if let Some(updated_exe) = check_and_apply_watcher_update(&cfg).await {
-                    break Some(updated_exe);
-                }
-                startup_retry_count = startup_retry_count.saturating_add(1);
+                last_update_failed = false;
+                let (tx, rx) = oneshot::channel();
+                let cfg_bg = cfg.clone();
+                let active_bg = wt_active_flag.clone();
+                tokio::spawn(async move {
+                    let _ = tx.send(check_and_apply_watcher_update(cfg_bg, active_bg).await);
+                });
+                update_rx = Some(rx);
             }
         }
 
@@ -360,15 +446,40 @@ pub(crate) async fn run_game_watcher(
             IDLE_POLL_INTERVAL
         };
 
-        tokio::select! {
-            () = tokio::time::sleep(sleep_dur) => {}
-            _ = tokio::signal::ctrl_c() => break None,
-            cmd = cmd_rx.recv() => {
-                match cmd {
-                    Some(WatcherCommand::RelaunchUpdated) => {
-                        break resolve_replaceable_binary_path().ok();
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                () = tokio::time::sleep(sleep_dur) => {}
+                _ = tokio::signal::ctrl_c() => break None,
+                () = async {
+                    if let Some(s) = sigterm.as_mut() {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
                     }
-                    Some(WatcherCommand::Stop) | None => break None,
+                } => break None,
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(WatcherCommand::RelaunchUpdated) => {
+                            break resolve_replaceable_binary_path().ok();
+                        }
+                        Some(WatcherCommand::Stop) | None => break None,
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::select! {
+                () = tokio::time::sleep(sleep_dur) => {}
+                _ = tokio::signal::ctrl_c() => break None,
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(WatcherCommand::RelaunchUpdated) => {
+                            break resolve_replaceable_binary_path().ok();
+                        }
+                        Some(WatcherCommand::Stop) | None => break None,
+                    }
                 }
             }
         }
@@ -580,6 +691,37 @@ mod tests {
 
         assert_eq!(
             sm.tick(false, GuiRunningKind::Manual, true, t0),
+            WatcherAction::None
+        );
+        assert_eq!(
+            sm.tick(
+                false,
+                GuiRunningKind::Manual,
+                true,
+                t0 + Duration::from_secs(30)
+            ),
+            WatcherAction::None
+        );
+    }
+
+    #[test]
+    fn watcher_does_not_close_manual_gui_after_game_exits() {
+        let mut sm = WatcherStateMachine::default();
+        let t0 = Instant::now();
+
+        // Game runs alongside a manually opened GUI (e.g. user editing HUD Studio).
+        assert_eq!(
+            sm.tick(true, GuiRunningKind::Manual, true, t0),
+            WatcherAction::None
+        );
+        // Game exits and stays closed past GAME_EXIT_DEBOUNCE: manual GUI must NOT be closed.
+        assert_eq!(
+            sm.tick(
+                false,
+                GuiRunningKind::Manual,
+                true,
+                t0 + Duration::from_secs(1)
+            ),
             WatcherAction::None
         );
         assert_eq!(

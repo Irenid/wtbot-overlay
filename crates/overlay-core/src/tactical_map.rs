@@ -308,9 +308,12 @@ impl TacticalMapProjection {
         let step_x = self.grid.step_x;
         let step_z = self.grid.step_z;
         if step_x > 1.0 {
+            #[allow(clippy::cast_sign_loss)]
+            let max_lines =
+                ((self.active_view.width() / step_x).max(0.0).ceil() as usize + 4).clamp(16, 512);
             let start_k = ((self.active_view.x0 - self.grid.zero_x) / step_x).ceil();
             let mut k = start_k;
-            for _ in 0..64 {
+            for _ in 0..max_lines {
                 let x = self.grid.zero_x + k * step_x;
                 if x >= self.active_view.x1 {
                     break;
@@ -323,9 +326,12 @@ impl TacticalMapProjection {
             }
         }
         if step_z > 1.0 {
+            #[allow(clippy::cast_sign_loss)]
+            let max_lines =
+                ((self.active_view.height() / step_z).max(0.0).ceil() as usize + 4).clamp(16, 512);
             let start_k = ((self.grid.zero_z - self.active_view.z1) / step_z).ceil();
             let mut k = start_k;
-            for _ in 0..64 {
+            for _ in 0..max_lines {
                 let z = self.grid.zero_z - k * step_z;
                 if z <= self.active_view.z0 {
                     break;
@@ -354,10 +360,11 @@ impl TacticalMapProjection {
         let step_z = self.grid.step_z;
         let eps = 1e-3;
         if step_x > 1.0 {
+            let max_cols = ((self.active_view.width() / step_x).ceil() as usize + 6).clamp(16, 512);
             let first_col =
                 ((self.battle_view.x0 + eps - self.grid.zero_x) / step_x - 0.5).floor() + 1.0;
             let mut k = ((self.active_view.x0 - self.grid.zero_x) / step_x).floor() - 1.0;
-            for _ in 0..64 {
+            for _ in 0..max_cols {
                 let x = self.grid.zero_x + (k + 0.5) * step_x;
                 if x >= self.active_view.x1 - eps {
                     break;
@@ -371,10 +378,12 @@ impl TacticalMapProjection {
             }
         }
         if step_z > 1.0 {
+            let max_rows =
+                ((self.active_view.height() / step_z).ceil() as usize + 6).clamp(16, 512);
             let first_row =
                 ((self.grid.zero_z - self.battle_view.z1 + eps) / step_z - 0.5).floor() + 1.0;
             let mut k = ((self.grid.zero_z - self.active_view.z1) / step_z).floor() - 1.0;
-            for _ in 0..64 {
+            for _ in 0..max_rows {
                 let z = self.grid.zero_z - (k + 0.5) * step_z;
                 if z <= self.active_view.z0 + eps {
                     break;
@@ -401,12 +410,26 @@ impl TacticalMapProjection {
         if step <= 1.0 || span <= 1.0 {
             return None;
         }
-        let cell = (step / span) as f32;
+        let mut eff_step = step;
+        let mut cell = (eff_step / span) as f32;
+        // On huge air/full-map views where 1 grid cell is <3% of the panel width, scale up by
+        // clean multiples so the metric scale bar remains legible instead of disappearing.
+        if cell < 0.03 {
+            for mult in [2.0_f64, 5.0, 10.0, 20.0, 50.0, 100.0] {
+                let cand_step = step * mult;
+                let cand_cell = (cand_step / span) as f32;
+                if (0.06..=0.45).contains(&cand_cell) {
+                    eff_step = cand_step;
+                    cell = cand_cell;
+                    break;
+                }
+            }
+        }
         if !(0.03..=0.55).contains(&cell) {
             return None;
         }
         let last_world = self.grid.zero_x
-            + ((self.active_view.x1 - self.grid.zero_x) / step - 1e-6).floor() * step;
+            + ((self.active_view.x1 - self.grid.zero_x) / eff_step - 1e-6).floor() * eff_step;
         let last_norm = ((last_world - self.active_view.x0) / span) as f32;
         let right = if last_norm >= cell + 0.02 && last_norm <= 0.99 {
             last_norm
@@ -414,8 +437,8 @@ impl TacticalMapProjection {
             (0.97_f32).max(cell + 0.02)
         };
         let left = (right - cell).max(0.02);
-        let meters = step.round() as u32;
-        let label = if meters >= 10_000 {
+        let meters = eff_step.round() as u32;
+        let label = if meters >= 2_000 && meters.is_multiple_of(1_000) {
             format!("{} km", meters / 1_000)
         } else {
             format!("{meters} m")
@@ -715,7 +738,9 @@ impl AllyTrailTracker {
                 .iter()
                 .any(|a| a.display_name.eq_ignore_ascii_case(name));
             if !already_tracked {
-                self.record_player(name, self_pos, self_alive, false, battle_elapsed_sec);
+                let was_alive = self.trail_for(name).is_some_and(|t| t.last_alive);
+                let self_is_kia = !self_alive && was_alive;
+                self.record_player(name, self_pos, self_alive, self_is_kia, battle_elapsed_sec);
             }
         }
     }
@@ -738,12 +763,24 @@ impl AllyTrailTracker {
         });
 
         if is_active_alive {
+            // Break the route when a player respawns after KIA so no teleport line connects death to spawn.
+            if !entry.last_alive && entry.death.is_some() {
+                entry.points.clear();
+            }
             if let Some(p) = pos.filter(|p| {
                 p.x.is_finite()
                     && p.y.is_finite()
-                    && (0.0..=1.0).contains(&p.x)
-                    && (0.0..=1.0).contains(&p.y)
+                    && (-4.0..=5.0).contains(&p.x)
+                    && (-4.0..=5.0).contains(&p.y)
             }) {
+                // Also detect sudden backup/respawn teleport jumps (>22% of map span in <=5s).
+                if let Some(prev) = entry.points.last() {
+                    let dist = (p.x - prev.x).hypot(p.y - prev.y);
+                    let dt = battle_sec.saturating_sub(prev.battle_sec);
+                    if dist > 0.22 && dt <= 5 {
+                        entry.points.clear();
+                    }
+                }
                 entry.last_pos = Some(p);
                 let should_push = match entry.points.last() {
                     None => true,

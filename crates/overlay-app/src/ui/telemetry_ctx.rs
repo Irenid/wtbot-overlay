@@ -9,7 +9,7 @@ use overlay_core::color_engine::{
     ColorSource, FontChoice, OpacitySource, OutlineMode, RgbaColor, StyleSpec, TextAlign,
 };
 use overlay_core::formula::{CompiledExpr, FormulaError, FormulaVars};
-use overlay_core::hud_schema::{HudProfile, NodeContent, VisibilityRule};
+use overlay_core::hud_schema::{HudProfile, MAX_GROUP_DEPTH, NodeContent, VisibilityRule};
 use overlay_core::protocol::{EnemyLiveStatus, TacticalGate, TacticalSeverity, ZoneOwner};
 use overlay_core::state::{AppSnapshot, ConnectionState};
 use overlay_core::wt8111::{CaptureZoneSide, HudVehiclePreset};
@@ -178,24 +178,41 @@ impl<'a> HudEvalContext<'a> {
         }
     }
 
-    /// Pre-evaluates every widget's primary numeric expression in 2 passes so cross-widget
-    /// references (`w("id")` / `@id`) resolve cleanly without circular recursion.
+    /// Pre-evaluates every enabled widget's primary numeric expression in 2 passes (skipping
+    /// descendants of disabled groups up to `MAX_GROUP_DEPTH`) so cross-widget references
+    /// (`w("id")` / `@id`) resolve cleanly without leaking values from disabled subtrees.
     pub(crate) fn populate_widget_values(
         &mut self,
         profile: &HudProfile,
         cache: &mut FormulaCache,
     ) {
-        for _pass in 0..2 {
-            let mut next_vals = HashMap::with_capacity(profile.nodes.len());
+        let mut active_widgets: Vec<(&str, &str)> = Vec::new();
+        let mut stack: Vec<(Option<&str>, usize)> = vec![(None, 0)];
+        while let Some((parent_id, depth)) = stack.pop() {
+            if depth > MAX_GROUP_DEPTH {
+                continue;
+            }
             for node in &profile.nodes {
-                if !node.enabled {
+                if !node.enabled || node.parent_id.as_deref() != parent_id {
                     continue;
                 }
-                if let NodeContent::Widget(kind) = &node.content
-                    && let Some(expr) = kind.primary_value_expr()
-                    && let Some(val) = cache.eval_strict(expr, self)
-                {
-                    next_vals.insert(node.id.to_ascii_lowercase(), val);
+                match &node.content {
+                    NodeContent::Group(_) => {
+                        stack.push((Some(node.id.as_str()), depth + 1));
+                    }
+                    NodeContent::Widget(kind) => {
+                        if let Some(expr) = kind.primary_value_expr() {
+                            active_widgets.push((node.id.as_str(), expr));
+                        }
+                    }
+                }
+            }
+        }
+        for _pass in 0..2 {
+            let mut next_vals = HashMap::with_capacity(active_widgets.len());
+            for &(node_id, expr) in &active_widgets {
+                if let Some(val) = cache.eval_strict(expr, self) {
+                    next_vals.insert(node_id.to_ascii_lowercase(), val);
                 }
             }
             self.widget_values = next_vals;
@@ -210,33 +227,68 @@ impl<'a> HudEvalContext<'a> {
     }
 
     fn resolve_zone_var(&self, idx: usize, field: &str) -> Option<f64> {
-        if let Some(bs) = &self.snap.battle_state
-            && let Some(z) = bs.zones.get(idx)
-        {
-            return match field {
-                "progress" => Some(f64::from(z.capture_progress)),
-                "owner" => Some(match z.owner {
-                    ZoneOwner::Friendly => 1.0,
-                    ZoneOwner::Enemy => -1.0,
-                    ZoneOwner::Neutral => 0.0,
-                }),
-                "contested" => Some(if z.contested { 1.0 } else { 0.0 }),
-                "timer" => z
-                    .contested_elapsed_sec
-                    .or(z.owned_elapsed_sec)
-                    .map(f64::from),
-                _ => None,
-            };
+        let expected_letter = (b'A' + u8::try_from(idx).unwrap_or(0)) as char;
+        if let Some(bs) = &self.snap.battle_state {
+            let any_labeled = bs
+                .zones
+                .iter()
+                .any(|z| z.label.as_deref().is_some_and(|l| !l.trim().is_empty()));
+            let zone = bs
+                .zones
+                .iter()
+                .find(|z| {
+                    z.label
+                        .as_deref()
+                        .and_then(|l| l.trim().chars().next())
+                        .is_some_and(|c| c.eq_ignore_ascii_case(&expected_letter))
+                })
+                .or_else(|| (!any_labeled).then(|| bs.zones.get(idx)).flatten());
+            if let Some(z) = zone {
+                return match field {
+                    "progress" => Some(f64::from(z.capture_progress)),
+                    "owner" => Some(match z.owner {
+                        ZoneOwner::Friendly => 1.0,
+                        ZoneOwner::Enemy => -1.0,
+                        ZoneOwner::Neutral => 0.0,
+                    }),
+                    "contested" => Some(if z.contested { 1.0 } else { 0.0 }),
+                    "timer" => z
+                        .contested_elapsed_sec
+                        .or(z.owned_elapsed_sec)
+                        .map(f64::from),
+                    _ => None,
+                };
+            }
         }
-        if let Some(z) = self.snap.capture_zones.get(idx) {
+        let any_local_labeled = self
+            .snap
+            .capture_zones
+            .iter()
+            .any(|z| z.label.as_deref().is_some_and(|l| !l.trim().is_empty()));
+        let local_zone = self
+            .snap
+            .capture_zones
+            .iter()
+            .find(|z| {
+                z.label
+                    .as_deref()
+                    .and_then(|l| l.trim().chars().next())
+                    .is_some_and(|c| c.eq_ignore_ascii_case(&expected_letter))
+            })
+            .or_else(|| {
+                (!any_local_labeled)
+                    .then(|| self.snap.capture_zones.get(idx))
+                    .flatten()
+            });
+        if let Some(z) = local_zone {
             return match field {
                 "progress" => Some(f64::from(z.capture_progress)),
-                "owner" => Some(match z.capturing_side {
+                "owner" => Some(match z.side {
                     CaptureZoneSide::Friendly => 1.0,
                     CaptureZoneSide::Enemy => -1.0,
                     CaptureZoneSide::Unknown => 0.0,
                 }),
-                "contested" => Some(if z.blink != 0 { 1.0 } else { 0.0 }),
+                "contested" => Some(if z.blink >= 2 { 1.0 } else { 0.0 }),
                 _ => None,
             };
         }
@@ -280,6 +332,7 @@ impl FormulaVars for HudEvalContext<'_> {
         }
 
         let t = &self.snap.telemetry;
+        let tv = t.valid.then_some(t);
         let bs = self.snap.battle_state.as_ref();
         let scout = self.snap.scout_view.as_ref();
         let adv = self.snap.tactical_advice.as_ref();
@@ -287,92 +340,110 @@ impl FormulaVars for HudEvalContext<'_> {
         let setup = self.snap.setup_hints.as_ref();
 
         match key.as_str() {
-            // Flight & Speed
-            "ias" => t.ias_kmh.map(f64::from),
-            "tas" => t.tas_kmh.map(f64::from),
-            "mach" | "m" => t.mach.map(f64::from),
-            "spd" | "ground_speed" => t.ground_speed_kmh.map(f64::from),
-            "speed" => t.primary_speed_kmh().map(f64::from),
-            "alt" | "altitude" | "h" => t.altitude_m.map(f64::from),
-            "vy" | "climb" => t.climb_ms.map(f64::from),
-            "sep" | "es" => t.specific_excess_power_ms.map(f64::from),
-            "g" | "ny" | "g_load" => t.g_load.map(f64::from),
-            "aoa" => t.aoa_deg.map(f64::from),
-            "aos" => t.aos_deg.map(f64::from),
-            "wx" | "roll_rate" => t.roll_rate_deg_s.map(f64::from),
-            "pitch" => t.pitch_deg.map(f64::from),
-            "roll" => t.roll_deg.map(f64::from),
-            "hdg" | "compass" | "heading" => t.compass_deg.map(f64::from),
-            "accel" => t.accel_ms2.map(f64::from),
-            "turn_rate" => t.turn_rate_deg_s.map(f64::from),
-            "energy_m" | "energy" => t.specific_energy_m.map(f64::from),
-            "ttg" => t.time_to_ground_sec().map(f64::from),
-            "speed_warn" => t.has_speed_warning.map(|b| if b { 1.0 } else { 0.0 }),
+            // Flight & Speed (gated on `telemetry.valid` so stale hangar/spawn values never leak)
+            "ias" => tv.and_then(|t| t.ias_kmh).map(f64::from),
+            "tas" => tv.and_then(|t| t.tas_kmh).map(f64::from),
+            "mach" | "m" => tv.and_then(|t| t.mach).map(f64::from),
+            "spd" | "ground_speed" => tv.and_then(|t| t.ground_speed_kmh).map(f64::from),
+            "speed" => tv
+                .and_then(overlay_core::wt8111::LocalVehicleTelemetry::primary_speed_kmh)
+                .map(f64::from),
+            "alt" | "altitude" | "h" => tv.and_then(|t| t.altitude_m).map(f64::from),
+            "vy" | "climb" => tv.and_then(|t| t.climb_ms).map(f64::from),
+            "sep" | "es" => tv.and_then(|t| t.specific_excess_power_ms).map(f64::from),
+            "g" | "ny" | "g_load" => tv.and_then(|t| t.g_load).map(f64::from),
+            "aoa" => tv.and_then(|t| t.aoa_deg).map(f64::from),
+            "aos" => tv.and_then(|t| t.aos_deg).map(f64::from),
+            "wx" | "roll_rate" => tv.and_then(|t| t.roll_rate_deg_s).map(f64::from),
+            "pitch" => tv.and_then(|t| t.pitch_deg).map(f64::from),
+            "roll" => tv.and_then(|t| t.roll_deg).map(f64::from),
+            "hdg" | "compass" | "heading" => tv.and_then(|t| t.compass_deg).map(f64::from),
+            "accel" => tv.and_then(|t| t.accel_ms2).map(f64::from),
+            "turn_rate" => tv.and_then(|t| t.turn_rate_deg_s).map(f64::from),
+            "energy_m" | "energy" => tv.and_then(|t| t.specific_energy_m).map(f64::from),
+            "ttg" => tv
+                .and_then(overlay_core::wt8111::LocalVehicleTelemetry::time_to_ground_sec)
+                .map(f64::from),
+            "speed_warn" => tv
+                .and_then(|t| t.has_speed_warning)
+                .map(|b| if b { 1.0 } else { 0.0 }),
 
             // Engine & Fuel
-            "thr" | "throttle" | "col" => t.throttle_pct.map(f64::from),
-            "rpm" => t.rpm.map(f64::from),
-            "water_temp" | "water" => t.water_temp_c.map(f64::from),
-            "oil_temp" | "oil" => t.oil_temp_c.map(f64::from),
-            "max_temp" | "temp" => t.max_engine_temp_c().map(f64::from),
-            "fuel_kg" => t.fuel_kg.map(f64::from),
-            "fuel_max_kg" => t.max_fuel_kg.map(f64::from),
-            "fuel_pct" | "fuel" => t.fuel_pct_f32().map(f64::from),
-            "fuel_sec" | "fuel_rtb" => t.fuel_remaining_sec.map(f64::from),
-            "fuel_burn" => t.fuel_burn_kg_per_sec.map(f64::from),
-            "power_hp" | "power" => t.power_hp.map(f64::from),
-            "thrust_kgs" | "thrust" => t.thrust_kgs.map(f64::from),
-            "manifold_atm" | "manifold" => t.manifold_pressure_atm.map(f64::from),
-            "eff_pct" | "prop_eff" => t.prop_efficiency_pct.map(f64::from),
-            "prop_pitch" => t.prop_pitch_deg.map(f64::from),
+            "thr" | "throttle" | "col" => tv.and_then(|t| t.throttle_pct).map(f64::from),
+            "rpm" => tv.and_then(|t| t.rpm).map(f64::from),
+            "water_temp" | "water" => tv.and_then(|t| t.water_temp_c).map(f64::from),
+            "oil_temp" | "oil" => tv.and_then(|t| t.oil_temp_c).map(f64::from),
+            "max_temp" | "temp" => {
+                // Compute dynamically from effective `water_temp` and `oil_temp` so simulator
+                // overrides of either temperature reflect immediately without stale constants.
+                match (self.get_var("water_temp"), self.get_var("oil_temp")) {
+                    (Some(w), Some(o)) => Some(w.max(o)),
+                    (Some(w), None) => Some(w),
+                    (None, Some(o)) => Some(o),
+                    (None, None) => None,
+                }
+            }
+            "fuel_kg" => tv.and_then(|t| t.fuel_kg).map(f64::from),
+            "fuel_max_kg" => tv.and_then(|t| t.max_fuel_kg).map(f64::from),
+            "fuel_pct" | "fuel" => tv
+                .and_then(overlay_core::wt8111::LocalVehicleTelemetry::fuel_pct_f32)
+                .map(f64::from),
+            "fuel_sec" | "fuel_rtb" => tv.and_then(|t| t.fuel_remaining_sec).map(f64::from),
+            "fuel_burn" => tv.and_then(|t| t.fuel_burn_kg_per_sec).map(f64::from),
+            "power_hp" | "power" => tv.and_then(|t| t.power_hp).map(f64::from),
+            "thrust_kgs" | "thrust" => tv.and_then(|t| t.thrust_kgs).map(f64::from),
+            "manifold_atm" | "manifold" => tv.and_then(|t| t.manifold_pressure_atm).map(f64::from),
+            "eff_pct" | "prop_eff" => tv.and_then(|t| t.prop_efficiency_pct).map(f64::from),
+            "prop_pitch" => tv.and_then(|t| t.prop_pitch_deg).map(f64::from),
 
             // Controls
-            "aileron" => t.aileron_pct.map(f64::from),
-            "elevator" => t.elevator_pct.map(f64::from),
-            "rudder" => t.rudder_pct.map(f64::from),
-            "flaps" => t.flaps_pct.map(f64::from),
-            "gear_pct" => t.gear_pct.map(f64::from),
-            "airbrake" => t.airbrake_pct.map(f64::from),
+            "aileron" => tv.and_then(|t| t.aileron_pct).map(f64::from),
+            "elevator" => tv.and_then(|t| t.elevator_pct).map(f64::from),
+            "rudder" => tv.and_then(|t| t.rudder_pct).map(f64::from),
+            "flaps" => tv.and_then(|t| t.flaps_pct).map(f64::from),
+            "gear_pct" => tv.and_then(|t| t.gear_pct).map(f64::from),
+            "airbrake" => tv.and_then(|t| t.airbrake_pct).map(f64::from),
 
             // Ground & Alerts
-            "gear" => t.gear.map(f64::from),
-            "cc" | "cruise_control" => t.cruise_control.map(f64::from),
-            "crew" | "crew_current" => t.crew_current.map(f64::from),
-            "crew_total" => t.crew_total.map(f64::from),
-            "crew_ratio" => t
-                .crew_current
-                .zip(t.crew_total)
+            "gear" => tv.and_then(|t| t.gear).map(f64::from),
+            "cc" | "cruise_control" => tv.and_then(|t| t.cruise_control).map(f64::from),
+            "crew" | "crew_current" => tv.and_then(|t| t.crew_current).map(f64::from),
+            "crew_total" => tv.and_then(|t| t.crew_total).map(f64::from),
+            "crew_ratio" => tv
+                .and_then(|t| t.crew_current.zip(t.crew_total))
                 .filter(|&(_, tot)| tot > 0)
                 .map(|(cur, tot)| f64::from(cur) / f64::from(tot)),
-            "crew_heal_sec" => t.crew_heal_sec.map(f64::from),
-            "ammo_1st" | "first_stage_ammo" => t.first_stage_ammo.map(f64::from),
-            "stab" | "stabilizer" => t.stabilizer.map(|b| if b { 1.0 } else { 0.0 }),
-            "lws" => Some(if t.lws == Some(true) { 1.0 } else { 0.0 }),
-            "ircm" => Some(if t.ircm == Some(true) { 1.0 } else { 0.0 }),
-            "burns" | "fire" => Some(if t.burns { 1.0 } else { 0.0 }),
-            "repairing" | "is_repairing" => Some(if t.is_repairing { 1.0 } else { 0.0 }),
-            "repair_sec" | "repair_time" => t.repair_time_sec.map(f64::from),
-            "dmg_count" =>
-            {
+            "crew_heal_sec" => tv.and_then(|t| t.crew_heal_sec).map(f64::from),
+            "ammo_1st" | "first_stage_ammo" => tv.and_then(|t| t.first_stage_ammo).map(f64::from),
+            "stab" | "stabilizer" => tv
+                .and_then(|t| t.stabilizer)
+                .map(|b| if b { 1.0 } else { 0.0 }),
+            "lws" => tv.map(|t| if t.lws == Some(true) { 1.0 } else { 0.0 }),
+            "ircm" => tv.map(|t| if t.ircm == Some(true) { 1.0 } else { 0.0 }),
+            "burns" | "fire" => tv.map(|t| if t.burns { 1.0 } else { 0.0 }),
+            "repairing" | "is_repairing" => tv.map(|t| if t.is_repairing { 1.0 } else { 0.0 }),
+            "repair_sec" | "repair_time" => tv.and_then(|t| t.repair_time_sec).map(f64::from),
+            "dmg_count" => tv.map(|t| {
                 #[allow(clippy::cast_precision_loss)]
-                Some(t.damaged_modules.len() as f64)
-            }
-            "dmg_barrel" => Some(if t.dmg_barrel { 1.0 } else { 0.0 }),
-            "dmg_breech" => Some(if t.dmg_breech { 1.0 } else { 0.0 }),
-            "dmg_engine" => Some(if t.dmg_engine { 1.0 } else { 0.0 }),
-            "dmg_trans" => Some(if t.dmg_transmission { 1.0 } else { 0.0 }),
-            "dmg_track" => Some(if t.dmg_track { 1.0 } else { 0.0 }),
-            "dmg_hdrive" => Some(if t.dmg_h_drive { 1.0 } else { 0.0 }),
-            "dmg_vdrive" => Some(if t.dmg_v_drive { 1.0 } else { 0.0 }),
-            "dmg_rl" => Some(if t.dmg_rocket_launcher { 1.0 } else { 0.0 }),
-            "gunner_down" => Some(if t.gunner_down { 1.0 } else { 0.0 }),
-            "gunner_sec" => t.gunner_time_sec.map(f64::from),
-            "driver_down" => Some(if t.driver_down { 1.0 } else { 0.0 }),
-            "driver_sec" => t.driver_time_sec.map(f64::from),
-            "roll_angle" => t.roll_indicator_angle.map(f64::from),
-            "roll_crit" => Some(if t.roll_indicator_critical { 1.0 } else { 0.0 }),
-            "map_x" => t.map_pos.map(|p| f64::from(p.x)),
-            "map_y" => t.map_pos.map(|p| f64::from(p.y)),
+                let n = t.damaged_modules.len() as f64;
+                n
+            }),
+            "dmg_barrel" => tv.map(|t| if t.dmg_barrel { 1.0 } else { 0.0 }),
+            "dmg_breech" => tv.map(|t| if t.dmg_breech { 1.0 } else { 0.0 }),
+            "dmg_engine" => tv.map(|t| if t.dmg_engine { 1.0 } else { 0.0 }),
+            "dmg_trans" => tv.map(|t| if t.dmg_transmission { 1.0 } else { 0.0 }),
+            "dmg_track" => tv.map(|t| if t.dmg_track { 1.0 } else { 0.0 }),
+            "dmg_hdrive" => tv.map(|t| if t.dmg_h_drive { 1.0 } else { 0.0 }),
+            "dmg_vdrive" => tv.map(|t| if t.dmg_v_drive { 1.0 } else { 0.0 }),
+            "dmg_rl" => tv.map(|t| if t.dmg_rocket_launcher { 1.0 } else { 0.0 }),
+            "gunner_down" => tv.map(|t| if t.gunner_down { 1.0 } else { 0.0 }),
+            "gunner_sec" => tv.and_then(|t| t.gunner_time_sec).map(f64::from),
+            "driver_down" => tv.map(|t| if t.driver_down { 1.0 } else { 0.0 }),
+            "driver_sec" => tv.and_then(|t| t.driver_time_sec).map(f64::from),
+            "roll_angle" => tv.and_then(|t| t.roll_indicator_angle).map(f64::from),
+            "roll_crit" => tv.map(|t| if t.roll_indicator_critical { 1.0 } else { 0.0 }),
+            "map_x" => tv.and_then(|t| t.map_pos).map(|p| f64::from(p.x)),
+            "map_y" => tv.and_then(|t| t.map_pos).map(|p| f64::from(p.y)),
 
             // Battle & Forces
             "battle.time" | "battle_time" => bs.map(|b| f64::from(b.battle_elapsed_sec)),
@@ -492,29 +563,68 @@ impl FormulaVars for HudEvalContext<'_> {
             "zone.d.owner" => self.resolve_zone_var(3, "owner"),
             "zone.d.contested" => self.resolve_zone_var(3, "contested"),
             "zone.d.timer" => self.resolve_zone_var(3, "timer"),
-            "zones.friendly" => bs.map(|b| {
-                #[allow(clippy::cast_precision_loss)]
-                let n = b
-                    .zones
-                    .iter()
-                    .filter(|z| matches!(z.owner, ZoneOwner::Friendly))
-                    .count() as f64;
-                n
-            }),
-            "zones.enemy" => bs.map(|b| {
-                #[allow(clippy::cast_precision_loss)]
-                let n = b
-                    .zones
-                    .iter()
-                    .filter(|z| matches!(z.owner, ZoneOwner::Enemy))
-                    .count() as f64;
-                n
-            }),
-            "zones.contested" => bs.map(|b| {
-                #[allow(clippy::cast_precision_loss)]
-                let n = b.zones.iter().filter(|z| z.contested).count() as f64;
-                n
-            }),
+            "zones.friendly" => bs
+                .map(|b| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let n = b
+                        .zones
+                        .iter()
+                        .filter(|z| matches!(z.owner, ZoneOwner::Friendly))
+                        .count() as f64;
+                    n
+                })
+                .or_else(|| {
+                    (!self.snap.capture_zones.is_empty()).then(|| {
+                        #[allow(clippy::cast_precision_loss)]
+                        let n = self
+                            .snap
+                            .capture_zones
+                            .iter()
+                            .filter(|z| matches!(z.side, CaptureZoneSide::Friendly))
+                            .count() as f64;
+                        n
+                    })
+                }),
+            "zones.enemy" => bs
+                .map(|b| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let n = b
+                        .zones
+                        .iter()
+                        .filter(|z| matches!(z.owner, ZoneOwner::Enemy))
+                        .count() as f64;
+                    n
+                })
+                .or_else(|| {
+                    (!self.snap.capture_zones.is_empty()).then(|| {
+                        #[allow(clippy::cast_precision_loss)]
+                        let n = self
+                            .snap
+                            .capture_zones
+                            .iter()
+                            .filter(|z| matches!(z.side, CaptureZoneSide::Enemy))
+                            .count() as f64;
+                        n
+                    })
+                }),
+            "zones.contested" => bs
+                .map(|b| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let n = b.zones.iter().filter(|z| z.contested).count() as f64;
+                    n
+                })
+                .or_else(|| {
+                    (!self.snap.capture_zones.is_empty()).then(|| {
+                        #[allow(clippy::cast_precision_loss)]
+                        let n = self
+                            .snap
+                            .capture_zones
+                            .iter()
+                            .filter(|z| z.blink >= 2)
+                            .count() as f64;
+                        n
+                    })
+                }),
 
             // Scout & Tactical Advice
             "scout.ready" => Some(if scout.is_some() { 1.0 } else { 0.0 }),
@@ -558,20 +668,28 @@ impl FormulaVars for HudEvalContext<'_> {
             }),
             "advice.crit" => adv.map(|a| {
                 #[allow(clippy::cast_precision_loss)]
-                let n = a
+                let n = (a
                     .callouts
                     .iter()
                     .filter(|c| matches!(c.severity, TacticalSeverity::Critical))
-                    .count() as f64;
+                    .count()
+                    + a.recommendations
+                        .iter()
+                        .filter(|r| matches!(r.severity, TacticalSeverity::Critical))
+                        .count()) as f64;
                 n
             }),
             "advice.action" => adv.map(|a| {
                 #[allow(clippy::cast_precision_loss)]
-                let n = a
-                    .recommendations
+                let n = (a
+                    .callouts
                     .iter()
-                    .filter(|r| matches!(r.severity, TacticalSeverity::Action))
-                    .count() as f64;
+                    .filter(|c| matches!(c.severity, TacticalSeverity::Action))
+                    .count()
+                    + a.recommendations
+                        .iter()
+                        .filter(|r| matches!(r.severity, TacticalSeverity::Action))
+                        .count()) as f64;
                 n
             }),
             "advice.ping" => Some(if self.snap.last_commander_ping.is_some() {
@@ -799,8 +917,18 @@ impl ResolvedStyle {
         let font_size = spec.font_size.unwrap_or(self.font_size).clamp(7.0, 72.0);
         let label_font_size = spec
             .label_font_size
-            .unwrap_or_else(|| (font_size - 1.5).max(8.5))
+            .unwrap_or_else(|| {
+                if spec.font_size.is_some() {
+                    (font_size - 1.5).max(8.5)
+                } else {
+                    self.label_font_size
+                }
+            })
             .clamp(7.0, 48.0);
+        let text_align = match spec.text_align {
+            TextAlign::Inherit => self.text_align,
+            other => other,
+        };
 
         Self {
             master_alpha,
@@ -817,7 +945,7 @@ impl ResolvedStyle {
             font_family,
             font_size,
             label_font_size,
-            text_align: spec.text_align,
+            text_align,
         }
     }
 
@@ -842,7 +970,11 @@ impl ResolvedStyle {
     }
 
     pub(crate) fn label_font(&self) -> FontId {
-        font_for_choice(FontChoice::Body, self.label_font_size)
+        let choice = match self.font_family {
+            FontChoice::Inherit | FontChoice::Accent => FontChoice::Body,
+            other => other,
+        };
+        font_for_choice(choice, self.label_font_size)
     }
 }
 
@@ -872,6 +1004,12 @@ pub(crate) fn eval_visibility(
                 HudVehiclePreset::Ground if !rule.in_ground => return false,
                 _ => {}
             }
+        } else if !(snap.telemetry.in_spawn_screen
+            || (rule.in_air && rule.in_heli && rule.in_ground))
+        {
+            // While telemetry is invalid (loading screen, spectator, degraded 8111), hide
+            // vehicle-class-specific widgets so Air/Heli/Ground HUDs never overlap simultaneously.
+            return false;
         }
     } else if !rule.in_hangar {
         return false;
@@ -977,5 +1115,63 @@ mod tests {
         sim.overrides.insert("oil_temp".to_owned(), 72.0);
         let sim_ctx = HudEvalContext::new(&snap, 0.0, Some(&sim));
         assert!((sim_ctx.get_var("oil_temp").unwrap() - 72.0).abs() < 1e-6);
+        // Audit #31: `max_temp` computes dynamically from effective water_temp (92.0) and overridden oil_temp (72.0).
+        assert!((sim_ctx.get_var("max_temp").unwrap() - 92.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn zone_lookup_does_not_substitute_b_for_missing_a_and_invalid_telemetry_hides_class_widgets() {
+        let mut snap = AppSnapshot {
+            in_battle: true,
+            ..AppSnapshot::default()
+        };
+        snap.telemetry.valid = false;
+        snap.capture_zones
+            .push(overlay_core::wt8111::LocalCaptureZone {
+                zone_id: Some(1),
+                label: Some("B".to_owned()),
+                label_code: Some(1),
+                color: "#174DFF".to_owned(),
+                color_rgb: Some([0x17, 0x4D, 0xFF]),
+                side: CaptureZoneSide::Friendly,
+                blink: 0,
+                capture_progress: 1.0,
+                capturing_side: CaptureZoneSide::Friendly,
+                x: 0.5,
+                y: 0.5,
+            });
+        let mut ctx = HudEvalContext::new(&snap, 0.0, None);
+        assert!(ctx.get_var("zone.a.owner").is_none());
+        assert_eq!(ctx.get_var("zone.b.owner"), Some(1.0));
+
+        let mut cache = FormulaCache::default();
+        let air_only = VisibilityRule {
+            in_battle: true,
+            in_hangar: false,
+            in_air: true,
+            in_heli: false,
+            in_ground: false,
+            ..VisibilityRule::always()
+        };
+        assert!(!eval_visibility(
+            &air_only, &snap, false, &mut ctx, None, &mut cache
+        ));
+
+        let all_classes = VisibilityRule {
+            in_battle: true,
+            in_hangar: false,
+            in_air: true,
+            in_heli: true,
+            in_ground: true,
+            ..VisibilityRule::always()
+        };
+        assert!(eval_visibility(
+            &all_classes,
+            &snap,
+            false,
+            &mut ctx,
+            None,
+            &mut cache,
+        ));
     }
 }

@@ -1,6 +1,6 @@
 //! Incremental Server-Sent Events (SSE) parser and auto-reconnecting stream runner (Protocol v1.1).
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -49,10 +49,12 @@ pub enum SseFrameAction {
     RevokedPermanent,
 }
 
-/// Deduplicates tactical callout/recommendation/ping IDs across SSE updates and reconnects.
+/// Deduplicates tactical callout/recommendation/ping IDs across SSE updates and reconnects
+/// using a bounded FIFO ring (never clearing active IDs in bulk).
 #[derive(Debug, Default)]
 pub struct SseAlertTracker {
     seen_ids: HashSet<String>,
+    seen_order: VecDeque<String>,
 }
 
 impl SseAlertTracker {
@@ -62,13 +64,22 @@ impl SseAlertTracker {
 
     pub fn clear(&mut self) {
         self.seen_ids.clear();
+        self.seen_order.clear();
     }
 
     fn record_id(&mut self, id: &str) -> bool {
-        if self.seen_ids.len() >= MAX_SEEN_ALERT_IDS {
-            self.seen_ids.clear();
+        if self.seen_ids.contains(id) {
+            return false;
         }
-        self.seen_ids.insert(id.to_owned())
+        while self.seen_order.len() >= MAX_SEEN_ALERT_IDS {
+            if let Some(oldest) = self.seen_order.pop_front() {
+                self.seen_ids.remove(&oldest);
+            }
+        }
+        let owned = id.to_owned();
+        self.seen_ids.insert(owned.clone());
+        self.seen_order.push_back(owned);
+        true
     }
 
     /// Seeds IDs already present in an initial `room_snapshot` without chiming on connect.
@@ -408,6 +419,7 @@ pub fn apply_sse_frame_with_alerts(
                         }
                         s.scout_view = ev.scout;
                         s.allies = ev.allies;
+                        s.battle_state = ev.battle_state;
                         s.tactical_advice = ev.tactical_advice;
                         s.setup_hints = ev.setup_hints;
                     });
@@ -473,11 +485,11 @@ pub fn apply_sse_frame_with_alerts(
                 s.wants_flags_refresh = false;
                 s.wants_flags_refresh_reason = None;
                 s.scout_view = None;
-                s.allies.clear();
+                // Keep hangar squadmates (`!a.in_battle`) and pre-battle `setup_hints` intact across matches.
+                s.allies.retain(|a| !a.in_battle);
                 s.battle_state = None;
                 s.tactical_advice = None;
                 s.last_commander_ping = None;
-                s.setup_hints = None;
             });
         }
         SseEventKind::Ping | SseEventKind::Unknown => {}
@@ -592,12 +604,13 @@ pub async fn run_sse_loop(
             return;
         };
         parser.reset_stream();
+        let connected_lang = client.language();
         let mut req = client
             .sse_http()
             .get(client.endpoints().stream())
             .header("authorization", format!("Bearer {token}"))
             .header("accept", "text/event-stream")
-            .header("accept-language", client.language().code());
+            .header("accept-language", connected_lang.code());
         if let Some(last_id) = parser.last_event_id() {
             req = req.header("last-event-id", last_id);
         }
@@ -616,12 +629,26 @@ pub async fn run_sse_loop(
 
                 let mut stream = resp.bytes_stream();
                 let mut recoverable_revoke = false;
+                let mut lang_check_tick = tokio::time::interval(Duration::from_secs(1));
+                lang_check_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
                 loop {
                     tokio::select! {
-                        item = tokio::time::timeout(Duration::from_secs(45), stream.next()) => {
-                            let Ok(Some(chunk_res)) = item else { break };
+                        _ = lang_check_tick.tick() => {
+                            // Reconnect immediately if UI language changed (even for read-only subscribers without heartbeats).
+                            if client.language() != connected_lang {
+                                break;
+                            }
+                        }
+                        () = tokio::time::sleep_until(idle_deadline) => {
+                            // Half-open TCP watchdog: no bytes received for 45 s -> reconnect.
+                            break;
+                        }
+                        item = stream.next() => {
+                            let Some(chunk_res) = item else { break };
                             match chunk_res {
                                 Ok(bytes) => {
+                                    idle_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
                                     for frame in parser.push_bytes(&bytes) {
                                         let (action, cue) = apply_sse_frame_with_alerts(&store, &frame, &mut alerts);
                                         if let Some(c) = cue {

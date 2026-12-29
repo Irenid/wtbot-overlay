@@ -5,14 +5,14 @@
 //! Thunder's exact screen rectangle when DX12/Vulkan returns a blank surface (our overlay
 //! is already hidden via `capture_hidden` before capture starts).
 
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HGDIOBJ, ReleaseDC, SRCCOPY,
-    SelectObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleBitmap,
+    CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HGDIOBJ,
+    ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PW_RENDERFULLCONTENT};
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, PW_CLIENTONLY, PW_RENDERFULLCONTENT};
 
 use crate::platform::win32::find_war_thunder_hwnd;
 
@@ -31,8 +31,17 @@ pub(crate) fn capture_windows_rgba(require_wt_focus: bool) -> Result<(u32, u32, 
     // SAFETY: Standard read-only Win32 GDI capture on a verified live `aces.exe` HWND
     // with explicit validation and cleanup of every GDI handle on all paths.
     unsafe {
+        // Capture strictly the client area (excluding window titlebar and invisible DWM shadow
+        // borders that would otherwise shift Tab scoreboard OCR coordinates).
         let mut rect = RECT::default();
-        GetWindowRect(hwnd, &raw mut rect).map_err(|err| format!("GetWindowRect failed: {err}"))?;
+        GetClientRect(hwnd, &raw mut rect).map_err(|err| format!("GetClientRect failed: {err}"))?;
+        let mut origin = POINT {
+            x: rect.left,
+            y: rect.top,
+        };
+        if !ClientToScreen(hwnd, &raw mut origin).as_bool() {
+            return Err("ClientToScreen failed".to_owned());
+        }
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
         if width < 64 || height < 64 {
@@ -56,7 +65,6 @@ pub(crate) fn capture_windows_rgba(require_wt_focus: bool) -> Result<(u32, u32, 
             let _ = ReleaseDC(HWND::default(), hdc_screen);
             return Err("CreateCompatibleBitmap failed".to_owned());
         }
-        let old = SelectObject(hdc_mem, HGDIOBJ(hbm.0));
 
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -77,30 +85,18 @@ pub(crate) fn capture_windows_rgba(require_wt_focus: bool) -> Result<(u32, u32, 
             .ok_or_else(|| "window dimensions overflow buffer size".to_owned())?;
         let mut bgra = vec![0_u8; buf_len];
 
-        let mut scanlines =
-            if PrintWindow(hwnd, hdc_mem, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool() {
-                GetDIBits(
-                    hdc_mem,
-                    hbm,
-                    0,
-                    height_u32,
-                    Some(bgra.as_mut_ptr().cast()),
-                    &raw mut bmi,
-                    DIB_RGB_COLORS,
-                )
-            } else {
-                0
-            };
+        // MSDN requires `hbm` NOT to be selected into a DC when calling `GetDIBits`.
+        let old = SelectObject(hdc_mem, HGDIOBJ(hbm.0));
+        let printed = PrintWindow(
+            hwnd,
+            hdc_mem,
+            PRINT_WINDOW_FLAGS(PW_CLIENTONLY | PW_RENDERFULLCONTENT),
+        )
+        .as_bool();
+        let _ = SelectObject(hdc_mem, old);
 
-        // DX12/Vulkan borderless War Thunder can return all-black from PrintWindow; fall back to
-        // desktop BitBlt at War Thunder's exact window coordinates.
-        if (scanlines == 0 || frame_is_all_black(&bgra))
-            && BitBlt(
-                hdc_mem, 0, 0, width, height, hdc_screen, rect.left, rect.top, SRCCOPY,
-            )
-            .is_ok()
-        {
-            scanlines = GetDIBits(
+        let mut scanlines = if printed {
+            GetDIBits(
                 hdc_mem,
                 hbm,
                 0,
@@ -108,10 +104,33 @@ pub(crate) fn capture_windows_rgba(require_wt_focus: bool) -> Result<(u32, u32, 
                 Some(bgra.as_mut_ptr().cast()),
                 &raw mut bmi,
                 DIB_RGB_COLORS,
-            );
+            )
+        } else {
+            0
+        };
+
+        // DX12/Vulkan borderless War Thunder can return all-black from PrintWindow; fall back to
+        // desktop BitBlt at War Thunder's exact client-area screen coordinates.
+        if scanlines == 0 || frame_is_all_black(&bgra) {
+            let old2 = SelectObject(hdc_mem, HGDIOBJ(hbm.0));
+            let blitted = BitBlt(
+                hdc_mem, 0, 0, width, height, hdc_screen, origin.x, origin.y, SRCCOPY,
+            )
+            .is_ok();
+            let _ = SelectObject(hdc_mem, old2);
+            if blitted {
+                scanlines = GetDIBits(
+                    hdc_mem,
+                    hbm,
+                    0,
+                    height_u32,
+                    Some(bgra.as_mut_ptr().cast()),
+                    &raw mut bmi,
+                    DIB_RGB_COLORS,
+                );
+            }
         }
 
-        let _ = SelectObject(hdc_mem, old);
         let _ = DeleteObject(HGDIOBJ(hbm.0));
         let _ = DeleteDC(hdc_mem);
         let _ = ReleaseDC(HWND::default(), hdc_screen);

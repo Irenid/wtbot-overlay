@@ -257,6 +257,30 @@ impl StateStore {
         self.inner.store(arc.clone());
         arc
     }
+
+    /// Clears all server-authenticated session, room, scout, and battle-advice state
+    /// while preserving local War Thunder telemetry, monitor info, and UI settings.
+    pub fn clear_server_session_state(&self) -> Arc<AppSnapshot> {
+        self.update(|s| {
+            s.connection = ConnectionState::Disconnected;
+            s.member = None;
+            s.match_fingerprint = None;
+            s.scout_state = ScoutState::Needed;
+            s.scout_submitted_by = None;
+            s.wants_flags_refresh = false;
+            s.wants_flags_refresh_reason = None;
+            s.scout_view = None;
+            s.allies.clear();
+            s.battle_state = None;
+            s.tactical_advice = None;
+            s.last_commander_ping = None;
+            s.hangar_checklist = None;
+            s.setup_hints = None;
+            s.post_battle_debrief = None;
+            s.active_link_code = None;
+            s.active_wt_verify_code = None;
+        })
+    }
 }
 
 #[cfg(test)]

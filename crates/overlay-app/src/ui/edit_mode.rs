@@ -61,6 +61,10 @@ pub(crate) struct EditModeOutput {
 #[derive(Debug, Clone)]
 pub(crate) enum UiAction {
     ReconnectServer,
+    StartDiscordOAuth,
+    StartDiscordLinkCode,
+    StartWtVerify,
+    LogoutSession,
     ManualTabCapture {
         force_refresh: bool,
     },
@@ -718,7 +722,10 @@ fn render_general_tab(
             }
         }
         ConnectionState::Connecting => (st.status_connecting.to_owned(), COLOR_WARN),
-        ConnectionState::Revoked { .. } => (st.status_reconnecting.to_owned(), COLOR_WARN),
+        ConnectionState::Revoked { reason } => (
+            format!("{} ({reason})", st.status_reconnecting),
+            COLOR_DANGER,
+        ),
         ConnectionState::Disconnected => (st.status_local_waiting.to_owned(), COLOR_MUTED),
     };
     wt_flat_row(ui, st.room_status, Some(st.room_status_tip), 320.0, |ui| {
@@ -731,6 +738,73 @@ fn render_general_tab(
         }
         ui.add(egui::Label::new(rt_ui(status_text, 11.5, status_col)).truncate());
     });
+
+    // Discord OAuth2 / Link Code / WT IRC Verification controls (required for restricted servers
+    // and optional for linking a Discord account on open-access servers).
+    if config.server_url().is_some() {
+        let has_token = config.session_token().is_some();
+        let needs_wt_verify = snap.member.as_ref().is_some_and(|m| m.wt_account.is_none())
+            || matches!(
+                &snap.connection,
+                ConnectionState::Revoked { reason } if reason.eq_ignore_ascii_case("wt_link_required")
+            );
+        wt_flat_row(ui, st.auth_label, None, 320.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            if has_token
+                && wt_small_button_enabled(
+                    ui,
+                    !snap.auth_in_progress,
+                    st.logout_btn,
+                    WtButtonTone::GhostDanger,
+                )
+                .clicked()
+            {
+                actions.push(UiAction::LogoutSession);
+            }
+            if has_token
+                && needs_wt_verify
+                && wt_small_button_enabled(
+                    ui,
+                    !snap.auth_in_progress,
+                    st.wt_verify_btn,
+                    WtButtonTone::Standard,
+                )
+                .clicked()
+            {
+                actions.push(UiAction::StartWtVerify);
+            }
+            if wt_small_button_enabled(
+                ui,
+                !snap.auth_in_progress,
+                "/overlay link",
+                WtButtonTone::Standard,
+            )
+            .clicked()
+            {
+                actions.push(UiAction::StartDiscordLinkCode);
+            }
+            if wt_small_button_enabled(
+                ui,
+                !snap.auth_in_progress,
+                st.discord_oauth_btn,
+                WtButtonTone::PrimaryBlue,
+            )
+            .clicked()
+            {
+                actions.push(UiAction::StartDiscordOAuth);
+            }
+        });
+        if let Some(code) = &snap.active_link_code {
+            wt_flat_row(ui, st.link_code_label, None, 320.0, |ui| {
+                ui.label(rt_mono(format!("/overlay link {code}"), 11.5, COLOR_GOLD));
+            });
+        }
+        if let Some(code) = &snap.active_wt_verify_code {
+            wt_flat_row(ui, st.wt_irc_label, None, 320.0, |ui| {
+                ui.label(rt_mono(code, 11.5, COLOR_GOLD));
+            });
+        }
+    }
 
     if let Some(local_id) = &snap.local_wt_identity {
         let streamer_tag = if local_id.streamer_mode == Some(true) {
@@ -784,10 +858,15 @@ fn render_general_tab(
         );
     }
 
-    let is_default_url = config.server.url.trim() == DEFAULT_SERVER_URL;
+    let url_is_empty = config.server.url.trim().is_empty();
+    let placeholder_url = if DEFAULT_SERVER_URL.is_empty() {
+        "https://wtbot.example.com"
+    } else {
+        DEFAULT_SERVER_URL
+    };
     wt_flat_row(ui, st.server_url, Some(st.server_url_tip), 320.0, |ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
-        if !is_default_url && wt_small_button(ui, cmn.default, WtButtonTone::Standard).clicked() {
+        if !url_is_empty && wt_small_button(ui, cmn.default, WtButtonTone::Standard).clicked() {
             DEFAULT_SERVER_URL.clone_into(&mut config.server.url);
             actions.push(UiAction::SaveConfig);
         }
@@ -797,8 +876,8 @@ fn render_general_tab(
         {
             actions.push(UiAction::SaveConfig);
         }
-        let input_w = if is_default_url { 256.0 } else { 196.0 };
-        wt_text_input(ui, &mut config.server.url, DEFAULT_SERVER_URL, input_w);
+        let input_w = if url_is_empty { 256.0 } else { 196.0 };
+        wt_text_input(ui, &mut config.server.url, placeholder_url, input_w);
     });
 
     wt_group_header(ui, st.grp_quick_actions, 14.0);
@@ -841,10 +920,25 @@ fn render_general_tab(
         .inner_margin(egui::Margin::symmetric(4, 2))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
+            let hk_edit = if config.hotkeys.edit_mode.trim().is_empty() {
+                "Alt+O"
+            } else {
+                config.hotkeys.edit_mode.trim()
+            };
+            let hk_hide = if config.hotkeys.toggle_visibility.trim().is_empty() {
+                "Alt+H"
+            } else {
+                config.hotkeys.toggle_visibility.trim()
+            };
+            let hk_cap = if config.hotkeys.manual_scout_capture.trim().is_empty() {
+                "F9"
+            } else {
+                config.hotkeys.manual_scout_capture.trim()
+            };
             wt_dotted_row(
                 ui,
                 st.shortcut_settings,
-                "Alt+O",
+                hk_edit,
                 COLOR_LABEL,
                 COLOR_TEXT_BRIGHT,
                 false,
@@ -852,7 +946,7 @@ fn render_general_tab(
             wt_dotted_row(
                 ui,
                 st.shortcut_hide,
-                "Alt+H",
+                hk_hide,
                 COLOR_LABEL,
                 COLOR_TEXT_BRIGHT,
                 false,
@@ -860,7 +954,7 @@ fn render_general_tab(
             wt_dotted_row(
                 ui,
                 st.shortcut_capture,
-                "F9",
+                hk_cap,
                 COLOR_LABEL,
                 COLOR_TEXT_BRIGHT,
                 false,
@@ -904,9 +998,15 @@ fn render_hud_layout_tab(
                     .clicked()
                 {
                     let cur_id = workspace.active_profile().id.clone();
-                    let mut def = overlay_core::hud_presets::preset_default_tactical();
-                    def.id = cur_id;
-                    *workspace.active_profile_mut() = def;
+                    let replacement = builtin_templates()
+                        .into_iter()
+                        .find(|p| p.id == cur_id)
+                        .unwrap_or_else(|| {
+                            let mut def = overlay_core::hud_presets::preset_default_tactical();
+                            def.id = cur_id;
+                            def
+                        });
+                    *workspace.active_profile_mut() = replacement;
                     actions.push(UiAction::SaveHudWorkspaceQuiet);
                 }
                 if wt_small_button(ui, st.open_hud_studio, WtButtonTone::PrimaryBlue).clicked() {
@@ -1419,11 +1519,16 @@ fn render_display_startup_tab(
         Some(st.display_mode_tip),
         196.0,
         |ui| {
+            let prev_mode = config.overlay.display_mode;
             let opts = [
                 (DisplayMode::Overlay, st.mode_overlay, false),
                 (DisplayMode::Windowed, st.mode_windowed, false),
             ];
             wt_segmented_control(ui, &mut config.overlay.display_mode, &opts);
+            if config.overlay.display_mode != prev_mode {
+                // Reset any legacy explicit `overlay.backend` override so `display_mode` takes effect.
+                config.overlay.backend = overlay_core::config::OverlayBackend::Auto;
+            }
         },
     );
 

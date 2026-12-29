@@ -24,6 +24,7 @@ pub const MAX_SCOUT_IMAGE_BYTES: usize = 12 * 1024 * 1024;
 #[serde(rename_all = "snake_case")]
 pub enum AuthMethod {
     /// Method A: Discord `OAuth2` via server + local loopback callback.
+    #[serde(rename = "discord_oauth", alias = "discord_o_auth")]
     DiscordOAuth,
     /// Method B: One-time short code confirmed via `/overlay link <code>`.
     DiscordLinkCode,
@@ -133,6 +134,8 @@ pub struct RoomSummaryWire {
     pub connected_members: u32,
     #[serde(default)]
     pub active_room_count: u32,
+    #[serde(default)]
+    pub wants_flags_refresh: bool,
 }
 
 /// One War Thunder UI/symbol font advertised by `GET /api/overlay/v1/fonts/manifest`.
@@ -1160,6 +1163,8 @@ pub struct PermissionsUpdatedEvent {
     pub scout: Option<OverlayScoutView>,
     #[serde(default)]
     pub allies: Vec<AllyStatus>,
+    #[serde(default)]
+    pub battle_state: Option<OverlayBattleStateView>,
     #[serde(default)]
     pub tactical_advice: Option<TacticalAdviceView>,
     #[serde(default)]

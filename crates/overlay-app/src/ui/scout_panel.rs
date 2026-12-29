@@ -125,16 +125,17 @@ fn render_live_battle_scout_view(
             wt_hud_label(ui, &format!("{br:.1}"), font_accent(12.0), COLOR_GOLD);
         }
         if !live_by_uid.is_empty() {
-            let alive = live_by_uid
+            let dead = live_by_uid
                 .values()
                 .filter(|e| {
-                    !matches!(
+                    matches!(
                         e.status,
                         EnemyLiveStatus::Dead | EnemyLiveStatus::Disconnected
                     )
                 })
                 .count();
             let total = view.players.len().max(live_by_uid.len());
+            let alive = total.saturating_sub(dead);
             wt_hud_label(
                 ui,
                 &format!("{alive}/{total}"),
@@ -324,7 +325,7 @@ fn render_live_battle_scout_view(
                     if let Some(kd) = format_enemy_kd(l) {
                         let kd_col = if dimmed {
                             COLOR_DIM
-                        } else if l.air_kills + l.ground_kills >= 2 {
+                        } else if u16::from(l.air_kills) + u16::from(l.ground_kills) >= 2 {
                             COLOR_GOLD
                         } else {
                             COLOR_LABEL
@@ -456,16 +457,17 @@ pub(crate) fn render_scout_panel_contents(
             };
             wt_panel_header(ui, &header_title, opacity, |ui| {
                 if !live_by_uid.is_empty() {
-                    let alive = live_by_uid
+                    let dead = live_by_uid
                         .values()
                         .filter(|e| {
-                            !matches!(
+                            matches!(
                                 e.status,
                                 EnemyLiveStatus::Dead | EnemyLiveStatus::Disconnected
                             )
                         })
                         .count();
                     let total = view.players.len().max(live_by_uid.len());
+                    let alive = total.saturating_sub(dead);
                     ui.label(rt_accent(format!("{alive}/{total}"), 11.5, COLOR_ENEMY));
                 }
                 if (snap.wants_flags_refresh || view.wants_flags_refresh)

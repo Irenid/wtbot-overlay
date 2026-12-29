@@ -8,7 +8,7 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _, ImageFormat, MapState};
 use x11rb::rust_connection::RustConnection;
 
-use crate::platform::is_war_thunder_window_name;
+use crate::platform::wt_detect;
 
 fn intern_atom(conn: &RustConnection, name: &[u8]) -> Option<Atom> {
     conn.intern_atom(false, name)
@@ -18,13 +18,14 @@ fn intern_atom(conn: &RustConnection, name: &[u8]) -> Option<Atom> {
         .map(|r| r.atom)
 }
 
-fn window_matches_war_thunder(
+fn score_x11_war_thunder_window(
     conn: &RustConnection,
     win: u32,
     atom_net_wm_name: Option<Atom>,
     atom_utf8_string: Option<Atom>,
-) -> bool {
-    let class_str = conn
+    atom_net_wm_pid: Option<Atom>,
+) -> u8 {
+    let class_parts: Vec<String> = conn
         .get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 128)
         .ok()
         .and_then(|c| c.reply().ok())
@@ -33,8 +34,7 @@ fn window_matches_war_thunder(
                 .split(|&b| b == 0)
                 .filter(|s| !s.is_empty())
                 .map(|s| String::from_utf8_lossy(s).into_owned())
-                .collect::<Vec<_>>()
-                .join(" ")
+                .collect()
         })
         .unwrap_or_default();
     let title_str = atom_net_wm_name
@@ -53,7 +53,18 @@ fn window_matches_war_thunder(
         })
         .map(|r| String::from_utf8_lossy(&r.value).into_owned())
         .unwrap_or_default();
-    is_war_thunder_window_name(&class_str, &title_str)
+    let pid = atom_net_wm_pid
+        .and_then(|pid_atom| {
+            conn.get_property(false, win, pid_atom, AtomEnum::CARDINAL, 0, 1)
+                .ok()?
+                .reply()
+                .ok()
+        })
+        .and_then(|r| r.value32()?.next())
+        .filter(|&p| p > 0);
+    let inst = class_parts.first().map_or("", String::as_str);
+    let cls = class_parts.get(1).map_or(inst, String::as_str);
+    wt_detect::score_linux_window(cls, inst, &title_str, pid)
 }
 
 fn find_war_thunder_x11_window(
@@ -65,13 +76,20 @@ fn find_war_thunder_x11_window(
     let atom_clients = intern_atom(conn, b"_NET_CLIENT_LIST");
     let atom_net_wm_name = intern_atom(conn, b"_NET_WM_NAME");
     let atom_utf8_string = intern_atom(conn, b"UTF8_STRING");
+    let atom_net_wm_pid = intern_atom(conn, b"_NET_WM_PID");
 
     if let Some(active_atom) = atom_active
         && let Ok(cookie) = conn.get_property(false, root, active_atom, AtomEnum::WINDOW, 0, 1)
         && let Ok(reply) = cookie.reply()
         && let Some(active_win) = reply.value32().and_then(|mut it| it.next())
         && active_win != 0
-        && window_matches_war_thunder(conn, active_win, atom_net_wm_name, atom_utf8_string)
+        && score_x11_war_thunder_window(
+            conn,
+            active_win,
+            atom_net_wm_name,
+            atom_utf8_string,
+            atom_net_wm_pid,
+        ) > 0
     {
         return Ok(active_win);
     }
@@ -80,6 +98,7 @@ fn find_war_thunder_x11_window(
         return Err("War Thunder is not the active X11 window".to_owned());
     }
 
+    let mut best: Option<(u8, u32)> = None;
     if let Some(clients_atom) = atom_clients
         && let Ok(cookie) = conn.get_property(false, root, clients_atom, AtomEnum::WINDOW, 0, 1_024)
         && let Ok(reply) = cookie.reply()
@@ -94,11 +113,24 @@ fn find_war_thunder_x11_window(
                 .ok()
                 .and_then(|c| c.reply().ok())
                 .is_some_and(|a| a.map_state == MapState::VIEWABLE);
-            if viewable && window_matches_war_thunder(conn, win, atom_net_wm_name, atom_utf8_string)
-            {
-                return Ok(win);
+            if !viewable {
+                continue;
+            }
+            let score = score_x11_war_thunder_window(
+                conn,
+                win,
+                atom_net_wm_name,
+                atom_utf8_string,
+                atom_net_wm_pid,
+            );
+            if score > 0 && best.is_none_or(|(best_score, _)| score > best_score) {
+                best = Some((score, win));
             }
         }
+    }
+
+    if let Some((_, win)) = best {
+        return Ok(win);
     }
 
     Err("War Thunder X11 window not found (is the game running and visible?)".to_owned())

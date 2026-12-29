@@ -35,9 +35,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use overlay_core::config::{
-    ClientConfig, ConfigStore, DEFAULT_SERVER_URL, DisplayMode, OverlayBackend,
-    normalize_server_url,
+    ClientConfig, ConfigStore, DisplayMode, OverlayBackend, normalize_server_url,
 };
+use overlay_core::hud_presets::{builtin_templates, preset_default_tactical};
 use overlay_core::hud_schema::HudWorkspace;
 use overlay_core::i18n::{StatusBanner, UiLanguageSetting};
 #[cfg(unix)]
@@ -49,6 +49,7 @@ use overlay_core::protocol::{
     ConfirmSetupLoadoutsRequest, RecordSetupHoldRequest,
 };
 use overlay_core::state::{AppSnapshot, ConnectionState, StateStore};
+use overlay_net::auth::{login_via_discord_oauth, poll_discord_link_code, start_discord_link_code};
 use overlay_net::client::{OpenAuthRequest, OverlayApiClient};
 use overlay_net::sse::{SseAudioCue, run_sse_loop};
 use overlay_net::sync::{
@@ -59,7 +60,7 @@ use overlay_net::updater::{
     CURRENT_VERSION, DEFAULT_RELEASE_PUBKEY_HEX, UpdateDecision, cleanup_old_binary,
     current_target_key, download_and_replace_binary, evaluate_update, exec_or_spawn_relaunch,
     fetch_signed_manifest, github_releases_page_url, is_install_dir_writable,
-    parse_ed25519_pubkey_hex, parse_semver, resolve_replaceable_binary_path,
+    parse_ed25519_pubkey_hex, resolve_replaceable_binary_path,
 };
 use overlay_net::wt_identity::{probe_local_wt_identity_once, run_wt_identity_watcher};
 use overlay_net::wt8111_poller::{
@@ -472,6 +473,13 @@ fn spawn_session_tasks(
     })
 }
 
+fn is_recoverable_revocation(reason: &str) -> bool {
+    matches!(
+        reason.trim().to_ascii_lowercase().as_str(),
+        "wt_link_required" | "not_in_clan_roster" | "no_role_permission" | "connect_denied"
+    )
+}
+
 async fn establish_open_session(
     config_store: &Arc<ConfigStore>,
     config_path: &Path,
@@ -482,7 +490,9 @@ async fn establish_open_session(
     on_audio: &Arc<dyn Fn(SseAudioCue) + Send + Sync>,
 ) -> Result<(), String> {
     let cfg = config_store.load();
-    let raw_url = cfg.server_url().unwrap_or(DEFAULT_SERVER_URL);
+    let Some(raw_url) = cfg.server_url() else {
+        return Err("no server URL configured".to_owned());
+    };
     let server_url = normalize_server_url(raw_url)?;
     let snap = store.load();
     let local_id = snap
@@ -582,6 +592,20 @@ async fn attempt_capture_and_queue(
         {
             TabUploadKind::FlagsRefresh
         } else if !require_wt_focus {
+            // Manual F9 capture must still respect battle state & RBAC when connected so it never
+            // hides the overlay or captures the desktop in hangar / without `submit_scout_image`.
+            if snap.member.is_some() {
+                if !snap.in_battle
+                    || !perms.contains(overlay_core::permissions::Capability::SubmitScoutImage)
+                {
+                    return;
+                }
+                if snap.scout_state != overlay_core::protocol::ScoutState::Needed
+                    && !perms.contains(overlay_core::permissions::Capability::ForceRescout)
+                {
+                    return;
+                }
+            }
             TabUploadKind::FullScout
         } else {
             return;
@@ -754,6 +778,16 @@ fn spawn_apply_verified_update(
                             });
                         }
                     }
+                } else if overlay_net::updater::is_appimage_runtime() {
+                    // Release manifest has no dedicated AppImage bundle: open Releases page
+                    // instead of surfacing a cryptic asset-missing failure.
+                    let page = github_releases_page_url(&repo);
+                    let _ = open::that_detached(&page);
+                    store.update(|s| {
+                        s.update_apply_in_progress = false;
+                        s.status_banner =
+                            Some(StatusBanner::UpdateAvailable(manifest.version.clone()));
+                    });
                 } else {
                     store.update(|s| {
                         s.update_apply_in_progress = false;
@@ -963,6 +997,7 @@ async fn run_coordinator(
 
             let mut fail_streak: u8 = 0;
             let mut last_attempt: Option<Instant> = None;
+            let mut open_auth_blocked = false;
             let mut tick = tokio::time::interval(Duration::from_secs(2));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -975,30 +1010,62 @@ async fn run_coordinator(
                 if manual_trigger {
                     fail_streak = 0;
                     last_attempt = None;
+                    open_auth_blocked = false;
+                }
+
+                // Pure local WTRTI mode when no server URL is configured.
+                if ac_cfg.load().server_url().is_none() {
+                    fail_streak = 0;
+                    continue;
                 }
 
                 let snap = ac_store.load();
+                if snap.auth_in_progress {
+                    continue;
+                }
                 let current_uid = snap
                     .local_wt_identity
                     .as_ref()
                     .filter(|id| !id.not_logged_in)
                     .map(|id| id.wt_user_id.clone());
 
-                let (has_session, needs_uid_upgrade) = {
+                let (has_session, is_open_session, needs_uid_upgrade) = {
                     let guard = ac_slot.lock().await;
                     match guard.as_ref() {
-                        None => (false, false),
+                        None => (false, false, false),
                         Some(active) => {
                             let upgrade = active.is_open_session
                                 && current_uid.is_some()
                                 && active.bound_wt_user_id != current_uid;
-                            (true, upgrade)
+                            (true, active.is_open_session, upgrade)
                         }
                     }
                 };
-                let is_revoked = matches!(snap.connection, ConnectionState::Revoked { .. });
-                let needs_connect = !has_session || is_revoked || needs_uid_upgrade;
-                if !needs_connect {
+
+                // Distinguish recoverable access gates (where the existing Discord session must
+                // remain intact while polling `/me`) from permanent revocations.
+                let revoked_reason = match &snap.connection {
+                    ConnectionState::Revoked { reason } => Some(reason.as_str()),
+                    _ => None,
+                };
+                if let Some(reason) = revoked_reason {
+                    if is_recoverable_revocation(reason) && !manual_trigger {
+                        continue;
+                    }
+                    let lower = reason.trim().to_ascii_lowercase();
+                    if (lower == "banned" || lower == "logout" || !is_open_session)
+                        && !manual_trigger
+                    {
+                        // Do not silently wipe or downgrade a revoked/logged-out Discord session
+                        // into an anonymous `/auth/open` loop; keep `AccessRevoked` visible.
+                        continue;
+                    }
+                }
+
+                let is_revoked_open = revoked_reason.is_some() && is_open_session;
+                let needs_connect =
+                    (!has_session && !open_auth_blocked) || is_revoked_open || needs_uid_upgrade;
+                if !needs_connect && !manual_trigger {
                     fail_streak = 0;
                     continue;
                 }
@@ -1015,7 +1082,7 @@ async fn run_coordinator(
                 }
                 last_attempt = Some(Instant::now());
 
-                if is_revoked {
+                if is_revoked_open {
                     ac_cfg.update(|c| c.server.session_token.clear());
                 }
 
@@ -1032,6 +1099,7 @@ async fn run_coordinator(
                 {
                     Ok(()) => {
                         fail_streak = 0;
+                        open_auth_blocked = false;
                         if manual_trigger {
                             ac_store.update(|s| {
                                 s.status_banner = Some(StatusBanner::ConnectedToServer);
@@ -1041,7 +1109,19 @@ async fn run_coordinator(
                     }
                     Err(err) => {
                         fail_streak = fail_streak.saturating_add(1);
-                        if manual_trigger {
+                        if err.contains("403") || err.contains("open_access_disabled") {
+                            // Server requires Discord login — stop hammering `/auth/open`.
+                            open_auth_blocked = true;
+                            ac_store.update(|s| {
+                                s.connection = ConnectionState::Revoked {
+                                    reason: "discord_login_required".to_owned(),
+                                };
+                                s.status_banner = Some(StatusBanner::AccessRevoked(
+                                    "discord_login_required".to_owned(),
+                                ));
+                            });
+                            ac_repaint();
+                        } else if manual_trigger {
                             ac_store.update(|s| {
                                 s.status_banner = Some(StatusBanner::ConnectionFailed(err));
                             });
@@ -1078,11 +1158,13 @@ async fn run_coordinator(
                     _ = font_shutdown.changed() => return,
                     _ = interval.tick() => {
                         let snap = font_store.load();
-                        let desired_url = font_cfg
+                        let Some(desired_url) = font_cfg
                             .load()
                             .server_url()
                             .and_then(|u| normalize_server_url(u).ok())
-                            .unwrap_or_else(|| DEFAULT_SERVER_URL.to_owned());
+                        else {
+                            continue;
+                        };
                         let url_changed = last_synced_url.as_deref() != Some(desired_url.as_str());
                         let version_changed = snap
                             .server_fonts_version
@@ -1152,9 +1234,10 @@ async fn run_coordinator(
                             .server_min_client_version
                             .as_ref()
                             .is_some_and(|min_v| {
-                                let newer_than_cur = parse_semver(CURRENT_VERSION)
-                                    .zip(parse_semver(min_v))
-                                    .is_some_and(|(cur, min)| cur < min);
+                                let newer_than_cur =
+                                    overlay_net::updater::parse_semver_full(CURRENT_VERSION)
+                                        .zip(overlay_net::updater::parse_semver_full(min_v))
+                                        .is_some_and(|(cur, min)| cur < min);
                                 newer_than_cur && triggered_min_ver.as_deref() != Some(min_v.as_str())
                             });
 
@@ -1209,9 +1292,14 @@ async fn run_coordinator(
         });
     }
 
+    let mut active_auth_task: Option<tokio::task::JoinHandle<()>> = None;
+
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
+                if let Some(handle) = active_auth_task.take() {
+                    handle.abort();
+                }
                 if let Some(active) = session_slot.lock().await.take() {
                     let _ = active.shutdown_tx.send(true);
                 }
@@ -1286,7 +1374,13 @@ async fn run_coordinator(
                     guard.as_ref().map(|s| s.wt_forward_tx.clone())
                 };
                 if let Some(tx) = fwd {
-                    let _ = tx.try_send(ev);
+                    if matches!(ev, Wt8111Event::HudMessages { .. }) {
+                        let _ = tx.try_send(ev);
+                    } else {
+                        // Lifecycle events (`BattleStarted`/`BattleSwitched`/`BattleEnded`/
+                        // `LocalMapReady`) must not be silently lost under `/hudmsg` bursts.
+                        let _ = tokio::time::timeout(Duration::from_millis(250), tx.send(ev)).await;
+                    }
                 }
             }
             Some(()) = tab_rx.recv() => {
@@ -1307,16 +1401,251 @@ async fn run_coordinator(
             Some(action) = action_rx.recv() => {
                 match action {
                     UiAction::ReconnectServer => {
+                        if let Some(handle) = active_auth_task.take() {
+                            handle.abort();
+                        }
                         if let Some(prev) = session_slot.lock().await.take() {
                             let _ = prev.shutdown_tx.send(true);
                         }
                         config_store.update(|c| c.server.session_token.clear());
                         store.update(|s| {
+                            s.auth_in_progress = false;
                             s.connection = ConnectionState::Connecting;
                             s.status_banner = Some(StatusBanner::ConnectingToServer);
                         });
                         on_repaint();
                         reconnect_notify.notify_one();
+                    }
+                    UiAction::StartDiscordOAuth => {
+                        if let Some(handle) = active_auth_task.take() {
+                            handle.abort();
+                        }
+                        let Some(server_url) = config_store
+                            .load()
+                            .server_url()
+                            .and_then(|u| normalize_server_url(u).ok())
+                        else {
+                            store.update(|s| {
+                                s.auth_in_progress = false;
+                                s.status_banner = Some(StatusBanner::ConnectionFailed(
+                                    "Server URL is not configured".to_owned(),
+                                ));
+                            });
+                            on_repaint();
+                            continue;
+                        };
+                        store.update(|s| {
+                            s.auth_in_progress = true;
+                            s.active_link_code = None;
+                            s.status_banner = Some(StatusBanner::ConnectingToServer);
+                        });
+                        on_repaint();
+                        let t_cfg = config_store.clone();
+                        let t_path = config_path.clone();
+                        let t_store = store.clone();
+                        let t_slot = session_slot.clone();
+                        let t_battle = battle_ctx.clone();
+                        let t_repaint = on_repaint.clone();
+                        let t_audio = on_audio.clone();
+                        active_auth_task = Some(tokio::spawn(async move {
+                            let res = login_via_discord_oauth(
+                                &server_url,
+                                &device_hostname(),
+                                Duration::from_secs(180),
+                            )
+                            .await;
+                            match res {
+                                Ok(auth) => {
+                                    let saved = t_cfg.update(|c| {
+                                        c.server.url.clone_from(&server_url);
+                                        c.server.session_token = auth.token;
+                                    });
+                                    let _ = saved.save(&t_path);
+                                    let seed = t_battle.lock().await.clone();
+                                    let mut guard = t_slot.lock().await;
+                                    if let Some(prev) = guard.take() {
+                                        let _ = prev.shutdown_tx.send(true);
+                                    }
+                                    *guard = spawn_session_tasks(
+                                        t_cfg,
+                                        t_store.clone(),
+                                        t_repaint.clone(),
+                                        t_audio,
+                                        seed,
+                                        None,
+                                    );
+                                    t_store.update(|s| {
+                                        s.auth_in_progress = false;
+                                        s.status_banner = Some(StatusBanner::ConnectedToServer);
+                                    });
+                                }
+                                Err(err) => {
+                                    t_store.update(|s| {
+                                        s.auth_in_progress = false;
+                                        s.status_banner =
+                                            Some(StatusBanner::ConnectionFailed(err));
+                                    });
+                                }
+                            }
+                            t_repaint();
+                        }));
+                    }
+                    UiAction::StartDiscordLinkCode => {
+                        if let Some(handle) = active_auth_task.take() {
+                            handle.abort();
+                        }
+                        let Some(server_url) = config_store
+                            .load()
+                            .server_url()
+                            .and_then(|u| normalize_server_url(u).ok())
+                        else {
+                            store.update(|s| {
+                                s.auth_in_progress = false;
+                                s.status_banner = Some(StatusBanner::ConnectionFailed(
+                                    "Server URL is not configured".to_owned(),
+                                ));
+                            });
+                            on_repaint();
+                            continue;
+                        };
+                        store.update(|s| {
+                            s.auth_in_progress = true;
+                            s.active_link_code = None;
+                            s.status_banner = Some(StatusBanner::ConnectingToServer);
+                        });
+                        on_repaint();
+                        let t_cfg = config_store.clone();
+                        let t_path = config_path.clone();
+                        let t_store = store.clone();
+                        let t_slot = session_slot.clone();
+                        let t_battle = battle_ctx.clone();
+                        let t_repaint = on_repaint.clone();
+                        let t_audio = on_audio.clone();
+                        active_auth_task = Some(tokio::spawn(async move {
+                            match start_discord_link_code(&server_url, &device_hostname()).await {
+                                Ok(link) => {
+                                    t_store.update(|s| {
+                                        s.active_link_code = Some(link.code.clone());
+                                        s.status_banner = Some(StatusBanner::CustomInfo(format!(
+                                            "/overlay link {}",
+                                            link.code
+                                        )));
+                                    });
+                                    t_repaint();
+                                    match poll_discord_link_code(
+                                        &server_url,
+                                        &link.link_id,
+                                        &link.poll_secret,
+                                        Duration::from_secs(300),
+                                    )
+                                    .await
+                                    {
+                                        Ok(token) => {
+                                            let saved = t_cfg.update(|c| {
+                                                c.server.url.clone_from(&server_url);
+                                                c.server.session_token = token;
+                                            });
+                                            let _ = saved.save(&t_path);
+                                            let seed = t_battle.lock().await.clone();
+                                            let mut guard = t_slot.lock().await;
+                                            if let Some(prev) = guard.take() {
+                                                let _ = prev.shutdown_tx.send(true);
+                                            }
+                                            *guard = spawn_session_tasks(
+                                                t_cfg,
+                                                t_store.clone(),
+                                                t_repaint.clone(),
+                                                t_audio,
+                                                seed,
+                                                None,
+                                            );
+                                            t_store.update(|s| {
+                                                s.auth_in_progress = false;
+                                                s.active_link_code = None;
+                                                s.status_banner =
+                                                    Some(StatusBanner::ConnectedToServer);
+                                            });
+                                        }
+                                        Err(err) => {
+                                            t_store.update(|s| {
+                                                s.auth_in_progress = false;
+                                                s.active_link_code = None;
+                                                s.status_banner =
+                                                    Some(StatusBanner::ConnectionFailed(err));
+                                            });
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    t_store.update(|s| {
+                                        s.auth_in_progress = false;
+                                        s.status_banner =
+                                            Some(StatusBanner::ConnectionFailed(err));
+                                    });
+                                }
+                            }
+                            t_repaint();
+                        }));
+                    }
+                    UiAction::StartWtVerify => {
+                        let client = {
+                            let guard = session_slot.lock().await;
+                            guard.as_ref().map(|s| s.client.clone())
+                        };
+                        if let Some(client) = client {
+                            let t_store = store.clone();
+                            let t_repaint = on_repaint.clone();
+                            tokio::spawn(async move {
+                                match client.start_wt_link().await {
+                                    Ok(resp) => {
+                                        t_store.update(|s| {
+                                            s.active_wt_verify_code = Some(resp.code.clone());
+                                            s.status_banner = Some(StatusBanner::CustomInfo(
+                                                format!(
+                                                    "{} -> {}",
+                                                    resp.code, resp.target_hint
+                                                ),
+                                            ));
+                                        });
+                                    }
+                                    Err(err) => {
+                                        t_store.update(|s| {
+                                            s.status_banner =
+                                                Some(StatusBanner::ConnectionFailed(err));
+                                        });
+                                    }
+                                }
+                                t_repaint();
+                            });
+                        } else {
+                            store.update(|s| {
+                                s.status_banner = Some(StatusBanner::NotConnectedYet);
+                            });
+                            on_repaint();
+                        }
+                    }
+                    UiAction::LogoutSession => {
+                        if let Some(handle) = active_auth_task.take() {
+                            handle.abort();
+                        }
+                        let prev = session_slot.lock().await.take();
+                        let saved = config_store.update(|c| c.server.session_token.clear());
+                        let _ = saved.save(&config_path);
+                        store.clear_server_session_state();
+                        store.update(|s| {
+                            s.connection = ConnectionState::Revoked {
+                                reason: "logout".to_owned(),
+                            };
+                            s.auth_in_progress = false;
+                            s.status_banner = None;
+                        });
+                        on_repaint();
+                        if let Some(active) = prev {
+                            let _ = active.shutdown_tx.send(true);
+                            tokio::spawn(async move {
+                                let _ = active.client.logout().await;
+                            });
+                        }
                     }
                     UiAction::ManualTabCapture { force_refresh } => {
                         tokio::spawn(attempt_capture_and_queue(
@@ -1500,7 +1829,12 @@ async fn run_coordinator(
                     }
                     UiAction::ToggleEditMode => {
                         let closing = store.load().edit_mode;
-                        store.update(|s| s.edit_mode = !closing);
+                        store.update(|s| {
+                            s.edit_mode = !closing;
+                            if !closing {
+                                s.overlay_visible = true;
+                            }
+                        });
                         if closing {
                             let _ = config_store.load().save(&config_path);
                             let hud_path = HudWorkspace::path_for_config(&config_path);
@@ -1630,38 +1964,73 @@ async fn run_coordinator(
                         let current_cfg = config_store.load();
                         let active_lang =
                             current_cfg.effective_language(store.load().system_language);
-                        match current_cfg.save(&config_path) {
-                            Ok(()) => {
-                                let desired_url = current_cfg
-                                    .server_url()
-                                    .and_then(|u| normalize_server_url(u).ok());
-                                let mut guard = session_slot.lock().await;
-                                if let Some(active) = guard.as_ref() {
-                                    active.client.set_language(active_lang);
-                                }
-                                let needs_restart = match (guard.as_ref(), desired_url.as_deref()) {
-                                    (Some(active), Some(url)) => active.server_url != url,
-                                    (None, Some(_)) | (Some(_), None) => true,
-                                    (None, None) => false,
-                                };
-                                if needs_restart {
-                                    if let Some(prev) = guard.take() {
-                                        let _ = prev.shutdown_tx.send(true);
-                                    }
-                                    drop(guard);
-                                    config_store.update(|c| c.server.session_token.clear());
-                                    reconnect_notify.notify_one();
-                                }
-                                store.update(|s| {
-                                    s.status_banner = Some(StatusBanner::ConfigSaved(
-                                        config_path.display().to_string(),
-                                    ));
-                                });
+                        let desired_url = current_cfg
+                            .server_url()
+                            .and_then(|u| normalize_server_url(u).ok());
+                        let mut guard = session_slot.lock().await;
+                        if let Some(active) = guard.as_ref() {
+                            active.client.set_language(active_lang);
+                        }
+                        let server_url_changed = match (guard.as_ref(), desired_url.as_deref()) {
+                            (Some(active), Some(url)) => active.server_url != url,
+                            (Some(_), None) => true,
+                            (None, Some(_) | None) => false,
+                        };
+                        let needs_restart = match (guard.as_ref(), desired_url.as_deref()) {
+                            (Some(active), Some(url)) => active.server_url != url,
+                            (None, Some(_)) | (Some(_), None) => true,
+                            (None, None) => false,
+                        };
+                        if server_url_changed {
+                            if let Some(handle) = active_auth_task.take() {
+                                handle.abort();
                             }
-                            Err(err) => {
-                                store.update(|s| {
-                                    s.status_banner = Some(StatusBanner::ConfigSaveFailed(err));
-                                });
+                            if let Some(prev) = guard.take() {
+                                let _ = prev.shutdown_tx.send(true);
+                            }
+                            drop(guard);
+                            // Clear stale session token BEFORE persisting config so an old server's
+                            // Bearer token is never written to disk alongside a new server URL.
+                            let cleaned = config_store.update(|c| c.server.session_token.clear());
+                            store.clear_server_session_state();
+                            match cleaned.save(&config_path) {
+                                Ok(()) => {
+                                    if desired_url.is_some() {
+                                        reconnect_notify.notify_one();
+                                    }
+                                    store.update(|s| {
+                                        s.auth_in_progress = false;
+                                        s.status_banner = Some(StatusBanner::ConfigSaved(
+                                            config_path.display().to_string(),
+                                        ));
+                                    });
+                                }
+                                Err(err) => {
+                                    store.update(|s| {
+                                        s.status_banner =
+                                            Some(StatusBanner::ConfigSaveFailed(err));
+                                    });
+                                }
+                            }
+                        } else {
+                            drop(guard);
+                            match current_cfg.save(&config_path) {
+                                Ok(()) => {
+                                    if needs_restart {
+                                        reconnect_notify.notify_one();
+                                    }
+                                    store.update(|s| {
+                                        s.status_banner = Some(StatusBanner::ConfigSaved(
+                                            config_path.display().to_string(),
+                                        ));
+                                    });
+                                }
+                                Err(err) => {
+                                    store.update(|s| {
+                                        s.status_banner =
+                                            Some(StatusBanner::ConfigSaveFailed(err));
+                                    });
+                                }
                             }
                         }
                         on_repaint();
@@ -1749,7 +2118,56 @@ async fn run_coordinator(
                         let url = github_releases_page_url(&repo);
                         let _ = open::that_detached(&url);
                     }
-                    UiAction::ResetLayout | UiAction::ClearVehicleLayoutPreset(_) => {}
+                    UiAction::ResetLayout => {
+                        let hud_ws = config_store.hud_workspace();
+                        let updated = hud_ws.update(|ws| {
+                            let active_id = ws.active_profile_id.clone();
+                            let replacement = builtin_templates()
+                                .into_iter()
+                                .find(|p| p.id == active_id)
+                                .unwrap_or_else(|| {
+                                    let mut def = preset_default_tactical();
+                                    def.id.clone_from(&active_id);
+                                    def
+                                });
+                            if let Some(existing) =
+                                ws.profiles.iter_mut().find(|p| p.id == active_id)
+                            {
+                                *existing = replacement;
+                            } else {
+                                ws.profiles.push(replacement);
+                            }
+                            ws.sanitize();
+                        });
+                        let hud_path = HudWorkspace::path_for_config(&config_path);
+                        let _ = updated.save(&hud_path);
+                        store.update(|s| {
+                            s.status_banner = Some(StatusBanner::HudSaved(
+                                hud_path.display().to_string(),
+                            ));
+                        });
+                        on_repaint();
+                    }
+                    UiAction::ClearVehicleLayoutPreset(preset) => {
+                        let hud_ws = config_store.hud_workspace();
+                        let updated = hud_ws.update(|ws| {
+                            match preset {
+                                overlay_core::wt8111::HudVehiclePreset::Air => {
+                                    ws.bindings.air_profile_id = None;
+                                }
+                                overlay_core::wt8111::HudVehiclePreset::Heli => {
+                                    ws.bindings.heli_profile_id = None;
+                                }
+                                overlay_core::wt8111::HudVehiclePreset::Ground => {
+                                    ws.bindings.ground_profile_id = None;
+                                }
+                            }
+                            ws.sanitize();
+                        });
+                        let hud_path = HudWorkspace::path_for_config(&config_path);
+                        let _ = updated.save(&hud_path);
+                        on_repaint();
+                    }
                     UiAction::CloseEditMode => {
                         store.update(|s| s.edit_mode = false);
                         let _ = config_store.load().save(&config_path);
@@ -2211,14 +2629,13 @@ fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
     if matches!(resolved_backend, OverlayBackend::LinuxWayland) && !evdev_active {
         rt.spawn(platform::linux_wayland::run_xdg_global_shortcuts(
+            config_store.clone(),
             store.clone(),
             on_repaint.clone(),
             action_tx.clone(),
-            initial_ui_lang,
             shutdown_rx.clone(),
         ));
     }
-    #[cfg(not(target_os = "linux"))]
     let _ = initial_ui_lang;
 
     #[cfg(unix)]

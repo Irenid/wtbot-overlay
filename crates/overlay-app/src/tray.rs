@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use overlay_core::config::ConfigStore;
@@ -15,6 +16,7 @@ use overlay_core::permissions::Capability;
 use overlay_core::protocol::ScoutState;
 use overlay_core::state::StateStore;
 use tokio::sync::{mpsc, watch};
+use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, interface};
 
@@ -305,10 +307,14 @@ impl StatusNotifierItem {
     fn scroll(&self, delta: i32, orientation: &str) {
         let _ = (delta, orientation);
     }
+
+    #[zbus(signal)]
+    async fn new_tool_tip(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 }
 
 struct DbusMenu {
     dispatch: Arc<TrayDispatcher>,
+    revision: Arc<AtomicU32>,
 }
 
 #[allow(clippy::unused_self, clippy::needless_pass_by_value)]
@@ -347,9 +353,10 @@ impl DbusMenu {
             .config_store
             .load()
             .effective_language(snap.system_language);
+        let rev = self.revision.load(Ordering::Acquire);
         if parent_id != MENU_ID_ROOT {
             let props = build_item_props(parent_id, snap.edit_mode, snap.overlay_visible, lang);
-            return (1, (parent_id, props, Vec::new()));
+            return (rev, (parent_id, props, Vec::new()));
         }
 
         let mut root_props = HashMap::new();
@@ -372,7 +379,7 @@ impl DbusMenu {
         })
         .collect();
 
-        (1, (MENU_ID_ROOT, root_props, children))
+        (rev, (MENU_ID_ROOT, root_props, children))
     }
 
     fn get_group_properties(
@@ -398,6 +405,13 @@ impl DbusMenu {
     }
 
     fn get_property(&self, id: i32, name: &str) -> OwnedValue {
+        if id == MENU_ID_ROOT {
+            return if name == "children-display" {
+                owned_str("submenu")
+            } else {
+                owned_str("")
+            };
+        }
         let snap = self.dispatch.store.load();
         let lang = self
             .dispatch
@@ -433,6 +447,13 @@ impl DbusMenu {
     fn about_to_show_group(&self, ids: Vec<i32>) -> (Vec<i32>, Vec<i32>) {
         (ids, Vec::new())
     }
+
+    #[zbus(signal)]
+    async fn layout_updated(
+        emitter: &SignalEmitter<'_>,
+        revision: u32,
+        parent: i32,
+    ) -> zbus::Result<()>;
 }
 
 async fn query_watcher_owner(conn: &Connection) -> Option<String> {
@@ -485,12 +506,16 @@ pub(crate) async fn run_linux_tray(
         on_repaint,
         action_tx,
     });
+    let revision = Arc::new(AtomicU32::new(1));
     let sni = StatusNotifierItem {
         dispatch: dispatch.clone(),
         icon_pixmap: vec![(TRAY_ICON_SIZE, TRAY_ICON_SIZE, build_tray_icon_argb32())],
         menu_path,
     };
-    let menu = DbusMenu { dispatch };
+    let menu = DbusMenu {
+        dispatch: dispatch.clone(),
+        revision: revision.clone(),
+    };
 
     if conn.object_server().at(SNI_OBJECT_PATH, sni).await.is_err() {
         return;
@@ -510,8 +535,16 @@ pub(crate) async fn run_linux_tray(
     }
 
     let mut registered_owner: Option<String> = None;
+    let initial_snap = dispatch.store.load();
+    let mut last_menu_state = (
+        initial_snap.edit_mode,
+        initial_snap.overlay_visible,
+        dispatch.lang(),
+    );
     let mut poll = tokio::time::interval(Duration::from_secs(5));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut state_poll = tokio::time::interval(Duration::from_millis(500));
+    state_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -524,6 +557,36 @@ pub(crate) async fn run_linux_tray(
                     registered_owner = owner;
                 } else if owner.is_none() {
                     registered_owner = None;
+                }
+            }
+            _ = state_poll.tick() => {
+                let snap = dispatch.store.load();
+                let lang = dispatch.lang();
+                let next_state = (snap.edit_mode, snap.overlay_visible, lang);
+                if next_state != last_menu_state {
+                    let lang_changed = next_state.2 != last_menu_state.2;
+                    last_menu_state = next_state;
+                    let rev = revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                    if let Ok(iface) = conn
+                        .object_server()
+                        .interface::<_, DbusMenu>(MENU_OBJECT_PATH)
+                        .await
+                    {
+                        let _ = DbusMenu::layout_updated(
+                            iface.signal_emitter(),
+                            rev,
+                            MENU_ID_ROOT,
+                        )
+                        .await;
+                    }
+                    if lang_changed
+                        && let Ok(iface) = conn
+                            .object_server()
+                            .interface::<_, StatusNotifierItem>(SNI_OBJECT_PATH)
+                            .await
+                    {
+                        let _ = StatusNotifierItem::new_tool_tip(iface.signal_emitter()).await;
+                    }
                 }
             }
         }

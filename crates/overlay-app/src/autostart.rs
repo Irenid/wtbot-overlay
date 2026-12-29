@@ -269,7 +269,7 @@ fn sync_linux_autostart(
                     .stderr(Stdio::null())
                     .status()
                     .is_ok_and(|s| s.success());
-                systemd_ok = enable_ok || unit.exists();
+                systemd_ok = enable_ok;
             }
         }
 
@@ -476,8 +476,15 @@ pub(crate) fn ensure_background_watcher_running(
         use std::os::windows::process::CommandExt as _;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd.spawn()
+    let mut child = cmd
+        .spawn()
         .map_err(|err| format!("failed to start background game watcher: {err}"))?;
+    // Reap exit status in a detached thread so a stopped/exited watcher never becomes a Linux zombie.
+    let _ = std::thread::Builder::new()
+        .name("watcher-reaper".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        });
     Ok(true)
 }
 

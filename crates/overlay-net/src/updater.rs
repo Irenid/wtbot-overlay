@@ -60,10 +60,74 @@ pub enum UpdateDecision {
     },
 }
 
-/// Simple `MAJOR.MINOR.PATCH` comparison without external crates.
+/// Simple `MAJOR.MINOR.PATCH` parser without external crates.
 pub fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
+    parse_semver_full(version).map(|v| (v.major, v.minor, v.patch))
+}
+
+/// Parsed `SemVer` 2.0.0 version preserving optional pre-release identifiers (`0.9.0-rc1 < 0.9.0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSemver {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub prerelease: Option<String>,
+}
+
+impl Ord for ParsedSemver {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let base =
+            (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch));
+        if base != std::cmp::Ordering::Equal {
+            return base;
+        }
+        match (&self.prerelease, &other.prerelease) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (Some(a), Some(b)) => compare_prerelease(a, b),
+        }
+    }
+}
+
+impl PartialOrd for ParsedSemver {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ai = a.split('.');
+    let mut bi = b.split('.');
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(pa), Some(pb)) => {
+                let ord = match (pa.parse::<u64>(), pb.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                    (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                    (Err(_), Err(_)) => pa.cmp(pb),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+/// Parses `v?MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]`.
+pub fn parse_semver_full(version: &str) -> Option<ParsedSemver> {
     let trimmed = version.trim().trim_start_matches('v');
-    let core = trimmed.split(['-', '+']).next()?;
+    let without_build = trimmed.split('+').next()?;
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((c, pre)) if !pre.is_empty() => (c, Some(pre.to_owned())),
+        Some((c, _)) => (c, None),
+        None => (without_build, None),
+    };
     let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
@@ -71,7 +135,12 @@ pub fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch))
+    Some(ParsedSemver {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
 }
 
 /// Evaluates whether an update should be applied now, deferred until hangar, or handled manually.
@@ -82,10 +151,10 @@ pub fn evaluate_update(
     in_battle: bool,
     install_dir_writable: bool,
 ) -> UpdateDecision {
-    let Some(cur) = parse_semver(current_version) else {
+    let Some(cur) = parse_semver_full(current_version) else {
         return UpdateDecision::UpToDate;
     };
-    let Some(latest) = parse_semver(latest_version) else {
+    let Some(latest) = parse_semver_full(latest_version) else {
         return UpdateDecision::UpToDate;
     };
     if latest <= cur {
@@ -93,7 +162,7 @@ pub fn evaluate_update(
     }
 
     let mandatory = server_min_version
-        .and_then(parse_semver)
+        .and_then(parse_semver_full)
         .is_some_and(|min| cur < min);
     let target_version = latest_version.trim().trim_start_matches('v').to_owned();
 
@@ -143,6 +212,28 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+/// Returns `true` when running inside a Linux `AppImage` bundle (`$APPIMAGE` is set).
+pub fn is_appimage_runtime() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Resolves the release target asset from `manifest`, matching `current_target_key()`.
+/// Returns `None` when the current packaging format (e.g. `AppImage` on a release without an
+/// `AppImage` asset) cannot be replaced in-place and should prompt for manual download.
+pub fn resolve_manifest_asset<'a>(
+    manifest: &'a UpdateManifest,
+    target_key: &str,
+) -> Option<&'a ReleaseTargetAsset> {
+    manifest.targets.get(target_key)
 }
 
 /// Resolves the target key inside `manifest.targets` for the current OS / package type.
@@ -232,9 +323,65 @@ pub fn cleanup_old_binary_at(exe_path: &Path) {
     }
 }
 
+const MAX_MANIFEST_BYTES: usize = 512 * 1024;
+const MAX_UPDATE_BINARY_BYTES: usize = 256 * 1024 * 1024;
+
+/// Validates a `github_repo` slug strictly as `owner/repo` without path traversal or URL injection.
+pub fn validate_github_repo(github_repo: &str) -> Result<String, String> {
+    let slug = github_repo.trim().trim_matches('/');
+    let Some((owner, repo)) = slug.split_once('/') else {
+        return Err(format!(
+            "invalid github_repo '{github_repo}': expected owner/repo"
+        ));
+    };
+    let valid_part = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 100
+            && s != "."
+            && s != ".."
+            && !s.contains("..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if !valid_part(owner) || !valid_part(repo) {
+        return Err(format!(
+            "invalid github_repo '{github_repo}': disallowed characters in owner/repo"
+        ));
+    }
+    Ok(format!("{owner}/{repo}"))
+}
+
+async fn read_bounded_bytes(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    use futures_util::StreamExt;
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(format!(
+            "{label} size ({len} bytes) exceeds {max_bytes}-byte safety cap"
+        ));
+    }
+    let mut out = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|err| format!("failed to read {label}: {err}"))?;
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "{label} exceeded {max_bytes}-byte safety cap during download"
+            ));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 /// Builds GitHub Releases download URLs for `manifest.json` and `manifest.json.sig`.
 pub fn github_manifest_urls(github_repo: &str) -> (String, String) {
-    let slug = github_repo.trim().trim_matches('/');
+    let slug = validate_github_repo(github_repo)
+        .unwrap_or_else(|_| overlay_core::config::DEFAULT_UPDATE_GITHUB_REPO.to_owned());
     let base = format!("https://github.com/{slug}/releases/latest/download");
     (
         format!("{base}/manifest.json"),
@@ -244,7 +391,8 @@ pub fn github_manifest_urls(github_repo: &str) -> (String, String) {
 
 /// Builds the human-readable GitHub Releases page URL for manual updates.
 pub fn github_releases_page_url(github_repo: &str) -> String {
-    let slug = github_repo.trim().trim_matches('/');
+    let slug = validate_github_repo(github_repo)
+        .unwrap_or_else(|_| overlay_core::config::DEFAULT_UPDATE_GITHUB_REPO.to_owned());
     format!("https://github.com/{slug}/releases/latest")
 }
 
@@ -253,7 +401,8 @@ pub async fn fetch_signed_manifest(
     github_repo: &str,
     public_key: &[u8; 32],
 ) -> Result<UpdateManifest, String> {
-    let (manifest_url, sig_url) = github_manifest_urls(github_repo);
+    let valid_slug = validate_github_repo(github_repo)?;
+    let (manifest_url, sig_url) = github_manifest_urls(&valid_slug);
     let http = Client::builder()
         .timeout(Duration::from_secs(15))
         .user_agent(concat!("wtbot-overlay/", env!("CARGO_PKG_VERSION")))
@@ -261,20 +410,16 @@ pub async fn fetch_signed_manifest(
         .map_err(|err| format!("failed to build updater client: {err}"))?;
 
     let (m_res, s_res) = tokio::join!(http.get(&manifest_url).send(), http.get(&sig_url).send());
-    let manifest_bytes = m_res
+    let m_resp = m_res
         .map_err(|err| format!("failed to download manifest.json: {err}"))?
         .error_for_status()
-        .map_err(|err| format!("manifest.json HTTP error: {err}"))?
-        .bytes()
-        .await
-        .map_err(|err| format!("failed to read manifest.json: {err}"))?;
-    let sig_bytes = s_res
+        .map_err(|err| format!("manifest.json HTTP error: {err}"))?;
+    let manifest_bytes = read_bounded_bytes(m_resp, MAX_MANIFEST_BYTES, "manifest.json").await?;
+    let s_resp = s_res
         .map_err(|err| format!("failed to download manifest.json.sig: {err}"))?
         .error_for_status()
-        .map_err(|err| format!("manifest.json.sig HTTP error: {err}"))?
-        .bytes()
-        .await
-        .map_err(|err| format!("failed to read manifest.json.sig: {err}"))?;
+        .map_err(|err| format!("manifest.json.sig HTTP error: {err}"))?;
+    let sig_bytes = read_bounded_bytes(s_resp, 4_096, "manifest.json.sig").await?;
 
     verify_manifest_signature(&manifest_bytes, &sig_bytes, public_key)
 }
@@ -307,16 +452,14 @@ pub async fn download_and_replace_binary(
         .user_agent(concat!("wtbot-overlay/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|err| format!("failed to build updater download client: {err}"))?;
-    let bytes = http
+    let resp = http
         .get(asset.url.trim())
         .send()
         .await
         .map_err(|err| format!("failed to download update binary: {err}"))?
         .error_for_status()
-        .map_err(|err| format!("update download HTTP error: {err}"))?
-        .bytes()
-        .await
-        .map_err(|err| format!("failed to read update binary: {err}"))?;
+        .map_err(|err| format!("update download HTTP error: {err}"))?;
+    let bytes = read_bounded_bytes(resp, MAX_UPDATE_BINARY_BYTES, "update binary").await?;
 
     let actual_sha = sha256_hex(&bytes);
     if !actual_sha.eq_ignore_ascii_case(asset.sha256.trim()) {
@@ -330,7 +473,7 @@ pub async fn download_and_replace_binary(
         return Err("battle started during download; update deferred until hangar".to_owned());
     }
 
-    let payload = bytes.to_vec();
+    let payload = bytes;
     let replaced_path = exe_path.clone();
     tokio::task::spawn_blocking(move || replace_binary_bytes(&exe_path, &payload, is_in_battle))
         .await
@@ -400,10 +543,15 @@ where
             "--duration" => {
                 let _ = iter.next();
             }
-            _ => {
-                if !out.iter().any(|existing| existing == a) {
-                    out.push(a.to_owned());
+            s if s.starts_with("--duration=") => {}
+            s if s.starts_with("--") => {
+                if !out.iter().any(|existing| existing == s) {
+                    out.push(s.to_owned());
                 }
+            }
+            _ => {
+                // Preserve non-flag argument values unconditionally (avoid dropping matching values across flags).
+                out.push(a.to_owned());
             }
         }
     }
@@ -670,6 +818,30 @@ mod tests {
         assert_eq!(
             strip_linux_deleted_suffix(PathBuf::from("/home/user/.local/bin/wtbot-overlay")),
             PathBuf::from("/home/user/.local/bin/wtbot-overlay")
+        );
+    }
+
+    #[test]
+    fn semver_prerelease_updates_to_stable_release() {
+        let dec = evaluate_update("0.9.0-rc1", "0.9.0", None, false, true);
+        assert_eq!(
+            dec,
+            UpdateDecision::ReadyToApply {
+                target_version: "0.9.0".to_owned(),
+                mandatory: false,
+            }
+        );
+        let rc2 = evaluate_update("0.9.0-rc1", "0.9.0-rc2", None, false, true);
+        assert_eq!(
+            rc2,
+            UpdateDecision::ReadyToApply {
+                target_version: "0.9.0-rc2".to_owned(),
+                mandatory: false,
+            }
+        );
+        assert_eq!(
+            evaluate_update("0.9.0", "0.9.0-rc9", None, false, true),
+            UpdateDecision::UpToDate
         );
     }
 }

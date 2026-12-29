@@ -722,10 +722,9 @@ pub fn classify_replay_start_probe(http_status: u16, body: &str) -> ReplayStartP
 
     match http_status {
         400 => {
-            if status_text.is_empty()
-                || status_text == "invalid position"
-                || status_text == "bad request"
-            {
+            // Require explicit War Thunder JSON `"status"` text so non-WT services on port 9222
+            // (e.g. Chrome/VS Code DevTools returning an empty/HTML 400) never verify as live WT.
+            if status_text == "invalid position" || status_text == "bad request" {
                 ReplayStartProbeResult::Matched
             } else {
                 ReplayStartProbeResult::Unreachable

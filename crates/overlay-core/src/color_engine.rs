@@ -80,6 +80,9 @@ impl RgbaColor {
     /// Parses `#RGB`, `#RRGGBB`, or `#RRGGBBAA` hex color strings.
     pub fn from_hex(raw: &str) -> Option<Self> {
         let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+        if !hex.is_ascii() {
+            return None;
+        }
         match hex.len() {
             3 => {
                 let red = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
@@ -191,11 +194,44 @@ impl ColorGradient {
             return self.stops[0].color;
         }
 
+        #[allow(clippy::cast_possible_truncation)]
+        let x = val as f32;
+
+        // Fast zero-allocation path when stops are already sorted ascending (the common case).
+        let already_sorted = self
+            .stops
+            .windows(2)
+            .all(|w| w[0].at.is_finite() && w[1].at.is_finite() && w[0].at <= w[1].at);
+        if already_sorted {
+            if x <= self.stops[0].at {
+                return self.stops[0].color;
+            }
+            let last = &self.stops[self.stops.len() - 1];
+            if x >= last.at {
+                return last.color;
+            }
+            for pair in self.stops.windows(2) {
+                let a = &pair[0];
+                let b = &pair[1];
+                if x >= a.at && x < b.at {
+                    if matches!(self.space, GradientSpace::Step) {
+                        return a.color;
+                    }
+                    let span = b.at - a.at;
+                    let t = if span.abs() <= 1e-6 {
+                        0.0
+                    } else {
+                        ((x - a.at) / span).clamp(0.0, 1.0)
+                    };
+                    return interpolate_rgba(a.color, b.color, t, self.space);
+                }
+            }
+            return last.color;
+        }
+
         let mut sorted: Vec<&GradientStop> = self.stops.iter().collect();
         sorted.sort_by(|a, b| a.at.total_cmp(&b.at));
 
-        #[allow(clippy::cast_possible_truncation)]
-        let x = val as f32;
         if x <= sorted[0].at {
             return sorted[0].color;
         }
@@ -207,7 +243,7 @@ impl ColorGradient {
         for pair in sorted.windows(2) {
             let a = pair[0];
             let b = pair[1];
-            if x >= a.at && x <= b.at {
+            if x >= a.at && x < b.at {
                 if matches!(self.space, GradientSpace::Step) {
                     return a.color;
                 }
@@ -223,16 +259,20 @@ impl ColorGradient {
         last.color
     }
 
-    /// Compiles (or uses cached) expression and samples the gradient directly.
+    /// Compiles (or uses cached) expression and samples the gradient strictly:
+    /// unavailable telemetry (`None`) returns `self.fallback` instead of coloring with stop `0.0`.
     pub fn eval_with(&self, vars: &dyn FormulaVars, compiled: Option<&CompiledExpr>) -> RgbaColor {
         let val = if let Some(expr) = compiled {
-            expr.eval_lenient(vars)
+            expr.eval_strict(vars)
         } else if let Ok(expr) = CompiledExpr::compile(&self.expr) {
-            expr.eval_lenient(vars)
+            expr.eval_strict(vars)
         } else {
             return self.fallback;
         };
-        self.sample_at(val)
+        match val {
+            Some(v) => self.sample_at(v),
+            None => self.fallback,
+        }
     }
 
     /// Ensures stops are finite and sorted ascending by `at`.
@@ -281,6 +321,13 @@ impl ColorSource {
 
     pub fn is_inherit(&self) -> bool {
         matches!(self, Self::Inherit)
+    }
+
+    /// Normalizes any nested formula gradient stops (finite values, ascending order).
+    pub fn sanitize(&mut self) {
+        if let Self::Gradient { gradient } = self {
+            gradient.normalize();
+        }
     }
 }
 
@@ -486,6 +533,7 @@ impl FontChoice {
 #[serde(rename_all = "snake_case")]
 pub enum TextAlign {
     #[default]
+    Inherit,
     Left,
     Center,
     Right,
@@ -532,7 +580,7 @@ impl Default for StyleSpec {
             font_family: FontChoice::Inherit,
             font_size: None,
             label_font_size: None,
-            text_align: TextAlign::Left,
+            text_align: TextAlign::Inherit,
         }
     }
 }
@@ -569,6 +617,40 @@ impl StyleSpec {
         } else {
             1.0
         };
+        for off in &mut self.outline.shadow_offset {
+            *off = if off.is_finite() {
+                off.clamp(-16.0, 16.0)
+            } else {
+                1.0
+            };
+        }
+        self.outline.color.sanitize();
+        self.outline.shadow_color.sanitize();
+        self.border.color.sanitize();
+        self.text_color.sanitize();
+        self.label_color.sanitize();
+        self.unit_color.sanitize();
+        self.accent_color.sanitize();
+        match &mut self.background {
+            FillStyle::Inherit | FillStyle::None => {}
+            FillStyle::Solid { color } => color.sanitize(),
+            FillStyle::LinearGradient { angle_deg, stops } => {
+                *angle_deg = if angle_deg.is_finite() {
+                    angle_deg.rem_euclid(360.0)
+                } else {
+                    0.0
+                };
+                for stop in stops.iter_mut() {
+                    stop.pos = if stop.pos.is_finite() {
+                        stop.pos.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    stop.color.sanitize();
+                }
+                stops.sort_by(|a, b| a.pos.total_cmp(&b.pos));
+            }
+        }
         self.border.width = if self.border.width.is_finite() {
             self.border.width.clamp(0.0, 6.0)
         } else {
@@ -873,13 +955,23 @@ pub fn interpolate_rgba(a: RgbaColor, b: RgbaColor, t: f32, space: GradientSpace
         GradientSpace::Hsv => {
             let (ha, sa, va) = rgb_to_hsv(a.r, a.g, a.b);
             let (hb, sb, vb) = rgb_to_hsv(b.r, b.g, b.b);
-            let mut dh = hb - ha;
-            if dh > 180.0 {
-                dh -= 360.0;
-            } else if dh < -180.0 {
-                dh += 360.0;
-            }
-            let h = (ha + dh * f).rem_euclid(360.0);
+            // Achromatic endpoints (`S ~ 0`) have undefined hue; inherit the chromatic endpoint's
+            // hue so white/grey/black transitions do not sweep across the rainbow.
+            let h = if sa <= 1e-4 && sb <= 1e-4 {
+                0.0
+            } else if sa <= 1e-4 {
+                hb
+            } else if sb <= 1e-4 {
+                ha
+            } else {
+                let mut dh = hb - ha;
+                if dh > 180.0 {
+                    dh -= 360.0;
+                } else if dh < -180.0 {
+                    dh += 360.0;
+                }
+                (ha + dh * f).rem_euclid(360.0)
+            };
             let s = sa + (sb - sa) * f;
             let v = va + (vb - va) * f;
             let [r, g, bl] = hsv_to_rgb(h, s, v);
@@ -1075,5 +1167,25 @@ mod tests {
         };
         assert_eq!(grad.sample_at(4.99), RgbaColor::OK);
         assert_eq!(grad.sample_at(5.0), RgbaColor::DANGER);
+    }
+
+    #[test]
+    fn from_hex_rejects_non_ascii_without_panicking_and_hsv_achromatic_avoids_rainbow() {
+        assert_eq!(RgbaColor::from_hex("#АБВ"), None);
+        assert_eq!(RgbaColor::from_hex("#фбвгде"), None);
+        assert_eq!(RgbaColor::from_hex("💥💥💥💥💥💥"), None);
+
+        // Interpolating from pure white (achromatic) to red in HSV must stay reddish/pinkish,
+        // never swinging through green/cyan.
+        let mid = interpolate_rgba(
+            RgbaColor::rgb(255, 255, 255),
+            RgbaColor::rgb(220, 40, 40),
+            0.5,
+            GradientSpace::Hsv,
+        );
+        assert!(
+            mid.r >= mid.g && mid.r >= mid.b,
+            "unexpected HSV mid: {mid:?}"
+        );
     }
 }

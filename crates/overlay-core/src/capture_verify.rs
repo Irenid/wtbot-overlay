@@ -41,9 +41,12 @@ pub fn horizontal_edge_profile(
         return Vec::new();
     }
     let t2 = threshold * threshold;
-    let margin = width / 10;
-    let start_x = margin;
-    let end_x = width.saturating_sub(margin + step);
+    // War Thunder centers the Tab scoreboard within a 16:9 region on 21:9/32:9 ultrawide displays.
+    let eval_w = ((height * 16) / 9).min(width);
+    let x_pad = width.saturating_sub(eval_w) / 2;
+    let margin = eval_w / 10;
+    let start_x = x_pad + margin;
+    let end_x = (x_pad + eval_w).saturating_sub(margin + step);
     if end_x <= start_x {
         return vec![0; height];
     }
@@ -197,7 +200,8 @@ pub fn looks_like_scoreboard(rgba: &[u8], width: usize, height: usize) -> bool {
     if width < 640 || height < 360 {
         return false;
     }
-    let step = (width / 640).max(2);
+    let eval_w = ((height * 16) / 9).min(width);
+    let step = (eval_w / 640).max(2);
     let profile = horizontal_edge_profile(rgba, width, height, step, 40);
     if profile.is_empty() {
         return false;
@@ -208,7 +212,7 @@ pub fn looks_like_scoreboard(rgba: &[u8], width: usize, height: usize) -> bool {
     let min_h = (height / 240).max(4);
     let max_h = (height / 26).max(24);
     let max_pitch = (height / 14).max(36);
-    let base_floor = u32::try_from((width / 45).max(16)).unwrap_or(u32::MAX);
+    let base_floor = u32::try_from((eval_w / 45).max(16)).unwrap_or(u32::MAX);
 
     // Probe several adaptive thresholds (like scoreboard-image.ts) so high-contrast dark panels
     // pass while high-noise outdoor frames fail the clean-valley + contiguity checks.

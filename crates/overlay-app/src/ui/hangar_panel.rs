@@ -311,7 +311,7 @@ pub(crate) fn render_hangar_panel_contents(
                             actions.push(UiAction::ConfirmOwnLoadout {
                                 decision_id: dec_id.clone(),
                                 vehicle_id: vid.clone(),
-                                ground_rb_br: hints.max_br,
+                                ground_rb_br: None,
                             });
                         }
                         if me_seat.is_reserve

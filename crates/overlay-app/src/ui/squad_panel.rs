@@ -99,8 +99,8 @@ fn render_live_battle_squad_rows(
             let ally = &snap.allies[idx];
             let is_self = is_ally_self(snap, ally);
             let is_hangar = !ally.in_battle;
-            let is_kia = ally.in_battle && !ally.alive && ally.spawned == Some(true);
-            let is_reserve = ally.in_battle && ally.in_spawn_screen && !is_kia;
+            let is_reserve = ally.in_battle && ally.in_spawn_screen && ally.spawned != Some(true);
+            let is_kia = ally.in_battle && !ally.alive && !is_reserve;
             let cls = infer_ally_class(&ally.vehicle_type);
             let route_col = if ally.is_squadmate && is_hangar {
                 COLOR_SQUAD
@@ -359,8 +359,8 @@ pub(crate) fn render_squad_panel_contents(
             let ally = &snap.allies[idx];
             let is_self = is_ally_self(snap, ally);
             let is_hangar = !ally.in_battle;
-            let is_kia = ally.in_battle && !ally.alive && ally.spawned == Some(true);
-            let is_reserve = ally.in_battle && ally.in_spawn_screen && !is_kia;
+            let is_reserve = ally.in_battle && ally.in_spawn_screen && ally.spawned != Some(true);
+            let is_kia = ally.in_battle && !ally.alive && !is_reserve;
             let cls = infer_ally_class(&ally.vehicle_type);
             let route_col = if ally.is_squadmate && is_hangar {
                 COLOR_SQUAD
@@ -395,7 +395,19 @@ pub(crate) fn render_squad_panel_contents(
                         paint_color_swatch(ui, swatch_col, 14.0);
 
                         if is_hangar {
-                            wt_micro_tag(ui, sq.squad_tag, COLOR_SQUAD);
+                            wt_micro_tag(
+                                ui,
+                                if ally.is_squadmate {
+                                    sq.squad_tag
+                                } else {
+                                    sq.hangar_tag
+                                },
+                                if ally.is_squadmate {
+                                    COLOR_SQUAD
+                                } else {
+                                    COLOR_MUTED
+                                },
+                            );
                         } else if is_kia {
                             paint_status_icon(ui, WtStatusIcon::KiaCross, route_col, 11.5);
                         } else if ally.burns {

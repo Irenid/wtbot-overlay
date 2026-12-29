@@ -164,16 +164,16 @@ impl LocalVehicleTelemetry {
 
     /// Classifies vehicle type string (`air`, `heli`, `tank`, `unknown`) for team status bar.
     pub fn resolved_vehicle_kind(&self) -> &'static str {
-        if self.is_helicopter {
-            return "heli";
-        }
         if let Some(army) = self.army.as_deref() {
-            if army.eq_ignore_ascii_case("air") {
-                return "air";
-            }
             if army.eq_ignore_ascii_case("tank") {
                 return "tank";
             }
+            if army.eq_ignore_ascii_case("air") {
+                return if self.is_helicopter { "heli" } else { "air" };
+            }
+        }
+        if self.is_helicopter {
+            return "heli";
         }
         if self.ias_kmh.is_some() || self.altitude_m.is_some() {
             "air"
@@ -352,7 +352,7 @@ fn clean_string(value: Option<&Value>, max_len: usize) -> Option<String> {
 
 fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
     let s = hex.trim().strip_prefix('#')?;
-    if s.len() != 6 {
+    if !s.is_ascii() || s.len() != 6 {
         return None;
     }
     let r = u8::from_str_radix(&s[0..2], 16).ok()?;
@@ -485,13 +485,16 @@ fn parse_rgb_array(val: Option<&Value>) -> Option<[u8; 3]> {
     Some([r, g, b])
 }
 
-/// Extracts the local player's normalized map position (`icon == "Player"`).
+/// Extracts the local player's normalized map position (`icon == "Player"`), including
+/// off-map aircraft positions outside `[0..1]` (`-4.0..=5.0`) so edge arrows work reliably.
 #[allow(clippy::cast_possible_truncation)]
 pub fn extract_player_map_pos(objects: &[LocalMapObject]) -> Option<NormalizedMapPos> {
     for obj in objects {
         if obj.icon.eq_ignore_ascii_case("player")
-            && (0.0..=1.0).contains(&obj.x)
-            && (0.0..=1.0).contains(&obj.y)
+            && obj.x.is_finite()
+            && obj.y.is_finite()
+            && (-4.0..=5.0).contains(&obj.x)
+            && (-4.0..=5.0).contains(&obj.y)
         {
             return Some(NormalizedMapPos {
                 x: obj.x as f32,
@@ -549,7 +552,16 @@ pub fn extract_squadmate_dots(
         if !matches!(obj.kind.as_str(), "aircraft" | "ground_model") {
             continue;
         }
-        if !(0.0..=1.0).contains(&obj.x) || !(0.0..=1.0).contains(&obj.y) {
+        let coord_range = if obj.kind == "aircraft" {
+            -4.0..=5.0
+        } else {
+            0.0..=1.0
+        };
+        if !obj.x.is_finite()
+            || !obj.y.is_finite()
+            || !coord_range.contains(&obj.x)
+            || !coord_range.contains(&obj.y)
+        {
             continue;
         }
         let Some(rgb) = obj.color_rgb.or_else(|| parse_hex_rgb(&obj.color)) else {
@@ -658,14 +670,18 @@ pub fn extract_capture_zones(objects: &[LocalMapObject]) -> Vec<LocalCaptureZone
             && (0.0..=1.0).contains(&obj.x)
             && (0.0..=1.0).contains(&obj.y)
         {
-            let (capturing_side, capture_progress) =
-                parse_capture_zone_rgb(&obj.color, obj.color_rgb);
+            let (color_side, capture_progress) = parse_capture_zone_rgb(&obj.color, obj.color_rgb);
+            // A zone is owned (`side != Unknown`) only when steady (`blink == 0`) and saturated;
+            // while blinking (`blink != 0`), an unsaturated neutral cap is NOT yet owned.
             let side = if obj.blink == 0 && capture_progress >= 0.85 {
-                capturing_side
-            } else if obj.blink == 0 && capture_progress < 0.15 {
+                color_side
+            } else {
+                CaptureZoneSide::Unknown
+            };
+            let capturing_side = if obj.blink == 0 && capture_progress < 0.15 {
                 CaptureZoneSide::Unknown
             } else {
-                capturing_side
+                color_side
             };
             let label = obj.zone_label.clone().or_else(|| {
                 obj.zone_label_code
@@ -731,6 +747,15 @@ fn looks_like_helicopter(
     ind_obj: Option<&serde_json::Map<String, Value>>,
     raw_type: Option<&str>,
 ) -> bool {
+    // Ground vehicles and ships can share substrings like `tiger_` (German Tiger tanks) or
+    // `cobra` (US Jumbo "Cobra King") — never classify `army == "tank"` / `"ship"` as a heli.
+    if ind_obj.is_some_and(|o| {
+        o.get("army")
+            .and_then(Value::as_str)
+            .is_some_and(|a| a.eq_ignore_ascii_case("tank") || a.eq_ignore_ascii_case("ship"))
+    }) {
+        return false;
+    }
     if state_obj.is_some_and(|o| {
         o.contains_key("collective, %")
             || o.contains_key("collective 1, %")
@@ -739,17 +764,33 @@ fn looks_like_helicopter(
         return true;
     }
     if ind_obj.is_some_and(|o| {
-        o.contains_key("prop_pitch")
+        let is_air_army = o
+            .get("army")
+            .and_then(Value::as_str)
+            .is_some_and(|a| a.eq_ignore_ascii_case("air"));
+        // Piston fixed-wing aircraft also report `prop_pitch`, `altitude_hour`, and `rpm_min`;
+        // exclude them when fixed-wing surface/prop indicators are present.
+        let has_fixed_wing_hint = state_obj.is_some_and(|s| {
+            s.contains_key("flaps, %")
+                || s.contains_key("manifold pressure 1, atm")
+                || s.contains_key("prop efficiency 1, %")
+                || s.contains_key("airbrake, %")
+        }) || o.contains_key("manifold_pressure")
+            || o.contains_key("manifold_pressure1")
+            || o.contains_key("wing_sweep_indicator");
+        is_air_army
+            && !has_fixed_wing_hint
+            && o.contains_key("prop_pitch")
             && o.contains_key("altitude_hour")
-            && o.get("army")
-                .and_then(Value::as_str)
-                .is_some_and(|a| a.eq_ignore_ascii_case("air"))
             && o.contains_key("rpm_min")
     }) {
         return true;
     }
     raw_type.is_some_and(|t| {
         let lower = t.to_ascii_lowercase();
+        if lower.starts_with("tankmodels/") {
+            return false;
+        }
         lower.starts_with("ah_")
             || lower.starts_with("ka_")
             || lower.starts_with("mi_")
@@ -924,9 +965,13 @@ pub fn parse_vehicle_telemetry_json(
             .as_deref()
             .is_some_and(|t| t.eq_ignore_ascii_case("dummy_plane"));
         if is_dummy {
-            out.is_dummy_plane = true;
-            out.in_spawn_screen = true;
-            out.valid = false;
+            // Reset stale `/state` telemetry so dead/spawn-screen frames never display old speeds/temps.
+            out = LocalVehicleTelemetry {
+                valid: false,
+                is_dummy_plane: true,
+                in_spawn_screen: true,
+                ..LocalVehicleTelemetry::default()
+            };
         } else {
             out.valid = true;
             out.army = clean_string(obj.get("army"), 32);

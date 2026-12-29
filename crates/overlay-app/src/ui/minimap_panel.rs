@@ -103,28 +103,27 @@ impl MiniMapState {
         }
     }
 
+    /// Drops only the GPU `TextureHandle` bound to a previous `egui::Context` (e.g. during
+    /// Wayland monitor re-anchoring) while keeping zoom, selected horizon, and live ally trails.
+    #[allow(dead_code)]
+    pub(crate) fn invalidate_texture(&mut self) {
+        self.texture = None;
+        self.cached_generation = None;
+    }
+
     /// Synchronizes local `map.img` texture and live ally trail / KIA history once per frame.
     pub(crate) fn sync_battle_state(&mut self, ctx: &egui::Context, snap: &AppSnapshot) {
         let elapsed = snap
             .battle_state
             .as_ref()
             .map_or(0, |bs| bs.battle_elapsed_sec);
-        let self_name = snap
-            .member
-            .as_ref()
-            .and_then(|m| {
-                m.wt_account
-                    .as_ref()
-                    .map(|a| a.nick.as_str())
-                    .or(Some(m.display_name.as_str()))
-            })
-            .or(Some("__self__"));
+        let self_name = resolve_self_trail_key(snap);
         self.trails.update(
             snap.in_battle,
             snap.map_generation,
             elapsed,
             &snap.allies,
-            self_name,
+            Some(self_name),
             snap.telemetry.map_pos,
             snap.telemetry.is_alive(),
         );
@@ -242,12 +241,26 @@ impl MiniMapState {
                 |lvl| format!("{} · {lvl}", mm.title),
             );
 
-        let available_horizons: Vec<u32> = snap
+        let mut available_horizons: Vec<u32> = snap
             .scout_view
             .as_ref()
-            .and_then(|v| v.positions_summary.first())
-            .map(|p| p.horizons.iter().map(|h| h.seconds).collect())
+            .map(|v| {
+                let mut hs: Vec<u32> = v
+                    .positions_summary
+                    .iter()
+                    .flat_map(|p| p.horizons.iter().map(|h| h.seconds))
+                    .collect();
+                hs.sort_unstable();
+                hs.dedup();
+                hs
+            })
             .unwrap_or_default();
+        if !available_horizons.is_empty()
+            && !available_horizons.contains(&self.selected_horizon_sec)
+        {
+            self.selected_horizon_sec = available_horizons[0];
+        }
+        let _ = &mut available_horizons;
 
         wt_panel_header(ui, &title, 0.95, |ui| {
             let zoom_opts = [
@@ -595,112 +608,120 @@ impl MiniMapState {
         if config.squadron.show_positions
             && perms.contains(Capability::ViewPositions)
             && let Some(scout) = &snap.scout_view
-            && let Some(primary_pos) = scout.positions_summary.first()
         {
-            let src_view = primary_pos.view.or_else(|| server_tm.map(|t| t.view));
-            let active_circles = primary_pos
-                .horizons
-                .iter()
-                .find(|h| h.seconds == self.selected_horizon_sec)
-                .map_or(primary_pos.circles.as_slice(), |h| h.circles.as_slice());
+            for (side_idx, pos_summary) in scout.positions_summary.iter().enumerate() {
+                let src_view = pos_summary.view.or_else(|| server_tm.map(|t| t.view));
+                let active_circles = pos_summary
+                    .horizons
+                    .iter()
+                    .find(|h| h.seconds == self.selected_horizon_sec)
+                    .or_else(|| pos_summary.horizons.first())
+                    .map_or(pos_summary.circles.as_slice(), |h| h.circles.as_slice());
 
-            for circle in active_circles {
-                let (vx, vy) = server_to_view(src_view, circle.x, circle.y);
-                if !(-0.05..=1.05).contains(&vx) || !(-0.05..=1.05).contains(&vy) {
-                    continue;
-                }
-                let center = to_screen(vx, vy);
-                let radius_px =
-                    server_rad_to_px(src_view, circle.radius_norm).clamp(8.0, rect.width() * 0.16);
-                let fill_alpha =
-                    (0.14 + circle.probability.clamp(0.0, 1.0) * 0.44).clamp(0.14, 0.58);
-                painter.circle_filled(
-                    center,
-                    radius_px,
-                    with_alpha(Color32::from_rgb(245, 132, 69), fill_alpha),
-                );
-                painter.circle_stroke(
-                    center,
-                    radius_px,
-                    Stroke::new(1.2_f32, rgba_const(255, 191, 141, 225)),
-                );
-                let pct_txt = format!("{:.0}%", (circle.probability * 100.0).min(99.0));
-                if circle.at_least_two >= 0.10 && radius_px >= 14.0 {
-                    paint_hud_text(
-                        &painter,
-                        Pos2::new(center.x, center.y - 4.5),
-                        Align2::CENTER_CENTER,
-                        pct_txt,
-                        font_accent(10.0),
-                        COLOR_TEXT_BRIGHT,
-                    );
-                    paint_hud_text(
-                        &painter,
-                        Pos2::new(center.x, center.y + 5.5),
-                        Align2::CENTER_CENTER,
-                        format!("2+ {:.0}%", (circle.at_least_two * 100.0).min(99.0)),
-                        font_micro(8.5),
-                        COLOR_GOLD,
-                    );
+                let (fill_base, stroke_col) = if side_idx == 0 {
+                    (
+                        Color32::from_rgb(245, 132, 69),
+                        rgba_const(255, 191, 141, 225),
+                    )
                 } else {
-                    paint_hud_text(
-                        &painter,
-                        center,
-                        Align2::CENTER_CENTER,
-                        pct_txt,
-                        font_accent(10.0),
-                        COLOR_TEXT_BRIGHT,
-                    );
-                }
-            }
+                    (
+                        Color32::from_rgb(214, 108, 174),
+                        rgba_const(244, 174, 218, 220),
+                    )
+                };
 
-            // Numbered enemy player opening markers (`#1..#8`) grouped by shared spot
-            if !primary_pos.player_markers.is_empty() {
-                let mut grouped: Vec<(Pos2, Vec<u8>)> = Vec::new();
-                for m in &primary_pos.player_markers {
-                    let (vx, vy) = server_to_view(src_view, m.x, m.y);
-                    if !(0.0..=1.0).contains(&vx) || !(0.0..=1.0).contains(&vy) {
+                for circle in active_circles {
+                    let (vx, vy) = server_to_view(src_view, circle.x, circle.y);
+                    if !(-0.05..=1.05).contains(&vx) || !(-0.05..=1.05).contains(&vy) {
                         continue;
                     }
-                    let pt = to_screen(vx, vy);
-                    if let Some(slot) = grouped
-                        .iter_mut()
-                        .find(|(p, _)| (p.x - pt.x).hypot(p.y - pt.y) <= 8.0)
-                    {
-                        slot.1.push(m.row + 1);
+                    let center = to_screen(vx, vy);
+                    let radius_px = server_rad_to_px(src_view, circle.radius_norm)
+                        .clamp(8.0, rect.width() * 0.16);
+                    let fill_alpha =
+                        (0.14 + circle.probability.clamp(0.0, 1.0) * 0.44).clamp(0.14, 0.58);
+                    painter.circle_filled(center, radius_px, with_alpha(fill_base, fill_alpha));
+                    painter.circle_stroke(center, radius_px, Stroke::new(1.2_f32, stroke_col));
+                    let pct_txt = format!("{:.0}%", (circle.probability * 100.0).min(99.0));
+                    if circle.at_least_two >= 0.10 && radius_px >= 14.0 {
+                        paint_hud_text(
+                            &painter,
+                            Pos2::new(center.x, center.y - 4.5),
+                            Align2::CENTER_CENTER,
+                            pct_txt,
+                            font_accent(10.0),
+                            COLOR_TEXT_BRIGHT,
+                        );
+                        paint_hud_text(
+                            &painter,
+                            Pos2::new(center.x, center.y + 5.5),
+                            Align2::CENTER_CENTER,
+                            format!("2+ {:.0}%", (circle.at_least_two * 100.0).min(99.0)),
+                            font_micro(8.5),
+                            COLOR_GOLD,
+                        );
                     } else {
-                        grouped.push((pt, vec![m.row + 1]));
+                        paint_hud_text(
+                            &painter,
+                            center,
+                            Align2::CENTER_CENTER,
+                            pct_txt,
+                            font_accent(10.0),
+                            COLOR_TEXT_BRIGHT,
+                        );
                     }
                 }
-                for (pt, nums) in grouped {
-                    let tag = nums.iter().map(u8::to_string).collect::<Vec<_>>().join("·");
-                    painter.circle_filled(pt, 3.0, COLOR_OPENING_MARKER);
-                    painter.circle_stroke(
-                        pt,
-                        3.0,
-                        Stroke::new(1.1_f32, Color32::from_rgb(20, 32, 46)),
-                    );
+
+                // Numbered enemy player opening markers (`#1..#8`) grouped by shared spot
+                if !pos_summary.player_markers.is_empty() {
+                    let mut grouped: Vec<(Pos2, Vec<u8>)> = Vec::new();
+                    for m in &pos_summary.player_markers {
+                        let (vx, vy) = server_to_view(src_view, m.x, m.y);
+                        if !(0.0..=1.0).contains(&vx) || !(0.0..=1.0).contains(&vy) {
+                            continue;
+                        }
+                        let pt = to_screen(vx, vy);
+                        if let Some(slot) = grouped
+                            .iter_mut()
+                            .find(|(p, _)| (p.x - pt.x).hypot(p.y - pt.y) <= 8.0)
+                        {
+                            slot.1.push(m.row + 1);
+                        } else {
+                            grouped.push((pt, vec![m.row + 1]));
+                        }
+                    }
+                    for (pt, nums) in grouped {
+                        let tag = nums.iter().map(u8::to_string).collect::<Vec<_>>().join("·");
+                        painter.circle_filled(pt, 3.0, COLOR_OPENING_MARKER);
+                        painter.circle_stroke(
+                            pt,
+                            3.0,
+                            Stroke::new(1.1_f32, Color32::from_rgb(20, 32, 46)),
+                        );
+                        paint_hud_text(
+                            &painter,
+                            pt + Vec2::new(0.0, -9.0),
+                            Align2::CENTER_CENTER,
+                            tag,
+                            font_accent(10.5),
+                            COLOR_OPENING_MARKER,
+                        );
+                    }
+                }
+
+                // Air approach directional badge at top-right of map
+                if let Some(air) = &pos_summary.air_approach {
+                    #[allow(clippy::cast_precision_loss)]
+                    let y_off = 18.0 + side_idx as f32 * 13.0;
                     paint_hud_text(
                         &painter,
-                        pt + Vec2::new(0.0, -9.0),
-                        Align2::CENTER_CENTER,
-                        tag,
-                        font_accent(10.5),
-                        COLOR_OPENING_MARKER,
+                        Pos2::new(rect.max.x - 6.0, rect.min.y + y_off),
+                        Align2::RIGHT_CENTER,
+                        format!("{}: {air}", lang.text().common.air),
+                        font_accent(10.0),
+                        COLOR_ACCENT,
                     );
                 }
-            }
-
-            // Air approach directional badge at top-right of map
-            if let Some(air) = &primary_pos.air_approach {
-                paint_hud_text(
-                    &painter,
-                    Pos2::new(rect.max.x - 6.0, rect.min.y + 18.0),
-                    Align2::RIGHT_CENTER,
-                    format!("{}: {air}", lang.text().common.air),
-                    font_accent(10.0),
-                    COLOR_ACCENT,
-                );
             }
         }
 
@@ -768,20 +789,20 @@ impl MiniMapState {
         }
 
         // 8. Capture Zones (`A`, `B`, `C`) with optional exact capture-circle footprint + timers
-        let zone_timers: HashMap<&str, (bool, Option<u32>)> = snap
+        let server_zones: HashMap<String, (ZoneOwner, bool, Option<u32>)> = snap
             .battle_state
             .as_ref()
             .map(|bs| {
                 bs.zones
                     .iter()
                     .filter_map(|z| {
-                        let lbl = z.label.as_deref()?;
+                        let lbl = z.label.as_deref()?.trim().to_ascii_uppercase();
                         let sec = if z.contested {
                             z.contested_elapsed_sec
                         } else {
                             z.owned_elapsed_sec
                         };
-                        Some((lbl, (z.contested, sec)))
+                        Some((lbl, (z.owner, z.contested, sec)))
                     })
                     .collect()
             })
@@ -798,10 +819,22 @@ impl MiniMapState {
                 .label
                 .clone()
                 .unwrap_or_else(|| format!("{}", (b'A' + u8::try_from(idx).unwrap_or(0)) as char));
-            let col = match z.capturing_side {
-                CaptureZoneSide::Friendly => COLOR_FRIENDLY,
-                CaptureZoneSide::Enemy => COLOR_ENEMY,
-                CaptureZoneSide::Unknown => COLOR_NEUTRAL,
+            let key = label.trim().to_ascii_uppercase();
+            let server_info = server_zones.get(&key).copied();
+            let (owner, contested, timer_sec) = if let Some((owner, contested, sec)) = server_info {
+                (owner, contested, sec)
+            } else {
+                let owner = match z.side {
+                    CaptureZoneSide::Friendly => ZoneOwner::Friendly,
+                    CaptureZoneSide::Enemy => ZoneOwner::Enemy,
+                    CaptureZoneSide::Unknown => ZoneOwner::Neutral,
+                };
+                (owner, z.blink >= 2, None)
+            };
+            let col = match owner {
+                ZoneOwner::Friendly => COLOR_FRIENDLY,
+                ZoneOwner::Enemy => COLOR_ENEMY,
+                ZoneOwner::Neutral => COLOR_NEUTRAL,
             };
 
             // Exact mission capture-zone ground circle when supplied by server `tactical_map`
@@ -825,7 +858,7 @@ impl MiniMapState {
                     Pos2::new(center.x - rad, center.y),
                 ]
             };
-            if z.blink != 0 {
+            if contested {
                 painter.add(egui::Shape::closed_line(
                     diamond(r + 2.5),
                     Stroke::new(1.5_f32, COLOR_WARN),
@@ -840,7 +873,7 @@ impl MiniMapState {
             painter.add(egui::Shape::convex_polygon(
                 diamond(r - 0.8),
                 with_alpha(col, fill_alpha),
-                Stroke::new(1.2_f32, if z.blink != 0 { COLOR_WARN } else { col }),
+                Stroke::new(1.2_f32, if contested { COLOR_WARN } else { col }),
             ));
             paint_shadow_text(
                 &painter,
@@ -850,7 +883,7 @@ impl MiniMapState {
                 font_accent(if compact_overlay { 10.0 } else { 11.0 }),
                 COLOR_TEXT_BRIGHT,
             );
-            if let Some(&(contested, Some(sec))) = zone_timers.get(label.as_str()) {
+            if let Some(sec) = timer_sec {
                 paint_hud_text(
                     &painter,
                     Pos2::new(center.x, center.y + r + 7.0),
@@ -1007,7 +1040,42 @@ impl MiniMapState {
             }
         }
 
-        // 11. Local player directional golden heading arrow
+        // 11. Solo self breadcrumb trail (when offline / not listed in `snap.allies`)
+        let self_trail_key = resolve_self_trail_key(snap);
+        let self_already_rendered = perms.contains(Capability::ViewAllies)
+            && snap.allies.iter().any(|a| a.display_name == self_trail_key);
+        if config.squadron.show_ally_trails
+            && !self_already_rendered
+            && let Some(trail) = self.trails.trail_for(self_trail_key)
+        {
+            if trail.points.len() >= 2 {
+                let screen_pts: Vec<Pos2> = trail
+                    .points
+                    .iter()
+                    .map(|pt| {
+                        let (vx, vy) = map_img_to_view(pt.x, pt.y);
+                        to_screen(vx, vy)
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(
+                    screen_pts.clone(),
+                    Stroke::new(3.4_f32, rgba_const(14, 17, 13, 195)),
+                ));
+                painter.add(egui::Shape::line(
+                    screen_pts.clone(),
+                    Stroke::new(2.0_f32, COLOR_GOLD),
+                ));
+                paint_trail_arrows(&painter, &screen_pts, COLOR_GOLD);
+            }
+            if let Some(death) = trail.death {
+                let (vx, vy) = map_img_to_view(death.x, death.y);
+                if (0.0..=1.0).contains(&vx) && (0.0..=1.0).contains(&vy) {
+                    paint_skull_icon_at(&painter, to_screen(vx, vy), COLOR_GOLD, 6.2);
+                }
+            }
+        }
+
+        // 12. Local player directional golden heading arrow
         if let Some(me) = snap.telemetry.map_pos {
             let (vx, vy) = map_img_to_view(me.x, me.y);
             if (0.0..=1.0).contains(&vx) && (0.0..=1.0).contains(&vy) {
@@ -1079,6 +1147,32 @@ impl MiniMapState {
             );
         }
     }
+}
+
+/// Resolves a canonical trail key for the local player so `self` never duplicates an entry
+/// already tracked in `snap.allies` (matching by `wt_user_id` first, then nick/display name,
+/// and falling back to `"__self__"` in solo/offline mode).
+fn resolve_self_trail_key(snap: &AppSnapshot) -> &str {
+    let own_uid = snap.effective_wt_user_id();
+    let own_display = snap.member.as_ref().map(|m| m.display_name.as_str());
+    let own_nick = snap
+        .member
+        .as_ref()
+        .and_then(|m| m.wt_account.as_ref())
+        .map(|a| a.nick.as_str())
+        .or_else(|| {
+            snap.local_wt_identity
+                .as_ref()
+                .and_then(|id| id.nick.as_deref())
+        });
+    if let Some(ally) = snap.allies.iter().find(|a| {
+        (own_uid.is_some() && a.wt_user_id.as_deref() == own_uid)
+            || own_display.is_some_and(|n| n.eq_ignore_ascii_case(&a.display_name))
+            || own_nick.is_some_and(|n| n.eq_ignore_ascii_case(&a.display_name))
+    }) {
+        return ally.display_name.as_str();
+    }
+    own_nick.or(own_display).unwrap_or("__self__")
 }
 
 /// Paints exact War Thunder grid lattice, alphanumeric `1..` / `a..` labels, and metric scale bar.
@@ -1522,7 +1616,9 @@ fn paint_edit_mode_preview_map(ui: &egui::Ui, rect: Rect, config: &ClientConfig,
             ));
             painter.add(egui::Shape::line(pts.clone(), Stroke::new(2.0_f32, col)));
             paint_trail_arrows(&painter, &pts, col);
-            let last = *pts.last().unwrap();
+            let Some(&last) = pts.last() else {
+                continue;
+            };
             if idx == 1 {
                 // Horvate: repairing amber ring + dwell stop
                 painter.circle_filled(last, 9.5, with_alpha(col, 0.22));

@@ -216,8 +216,8 @@ pub fn build_heartbeat_self_status(t: &LocalVehicleTelemetry) -> HeartbeatSelfSt
         map_pos: t.map_pos.filter(|p| {
             p.x.is_finite()
                 && p.y.is_finite()
-                && (0.0..=1.0).contains(&p.x)
-                && (0.0..=1.0).contains(&p.y)
+                && (-4.0..=5.0).contains(&p.x)
+                && (-4.0..=5.0).contains(&p.y)
         }),
     }
 }
@@ -311,8 +311,8 @@ async fn dispatch_heartbeat(
             .filter(|d| {
                 d.x.is_finite()
                     && d.y.is_finite()
-                    && (0.0..=1.0).contains(&d.x)
-                    && (0.0..=1.0).contains(&d.y)
+                    && (-4.0..=5.0).contains(&d.x)
+                    && (-4.0..=5.0).contains(&d.y)
             })
             .map(|d| HeartbeatSquadmateDot {
                 x: d.x,
@@ -437,6 +437,8 @@ pub async fn run_sync_loop(
     let mut match_started_at_ms: u64 = initial_battle.started_at_ms.unwrap_or_else(now_unix_ms);
     let mut pending_local_map: Option<ScoutLocalMapEvidence> = initial_battle.local_map;
     let mut last_flags_refresh_ms: u64 = 0;
+    let mut hud_retry_attempts: u32 = 0;
+    let mut hud_backoff_until: Option<tokio::time::Instant> = None;
     let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(1));
     heartbeat_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut hud_flush_tick = tokio::time::interval(Duration::from_millis(400));
@@ -452,15 +454,42 @@ pub async fn run_sync_loop(
             _ = shutdown.changed() => return,
             Some(ev) = wt_rx.recv() => {
                 match ev {
-                    Wt8111Event::BattleStarted { map_generation, started_at_ms }
-                    | Wt8111Event::BattleSwitched { map_generation, started_at_ms } => {
+                    Wt8111Event::BattleStarted { map_generation, started_at_ms } => {
                         active_generation = Some(map_generation);
                         match_started_at_ms = started_at_ms;
                         pending_local_map = None;
                         last_flags_refresh_ms = 0;
+                        hud_retry_attempts = 0;
+                        hud_backoff_until = None;
                         batcher.reset();
                         hangar_hb_counter = 0;
+                        // Keep SSE `room_snapshot` battle/scout state on initial `BattleStarted`
+                        // (e.g. joining mid-match or pre-match intel already pushed by SSE).
                         store.update(|s| s.match_fingerprint = None);
+                        let snap = store.load();
+                        dispatch_heartbeat(&client, &config_store, &store, &snap, active_generation, &mut pending_local_map, &on_repaint).await;
+                    }
+                    Wt8111Event::BattleSwitched { map_generation, started_at_ms } => {
+                        active_generation = Some(map_generation);
+                        match_started_at_ms = started_at_ms;
+                        pending_local_map = None;
+                        last_flags_refresh_ms = 0;
+                        hud_retry_attempts = 0;
+                        hud_backoff_until = None;
+                        batcher.reset();
+                        hangar_hb_counter = 0;
+                        store.update(|s| {
+                            s.match_fingerprint = None;
+                            s.scout_state = ScoutState::Needed;
+                            s.scout_submitted_by = None;
+                            s.wants_flags_refresh = false;
+                            s.wants_flags_refresh_reason = None;
+                            s.scout_view = None;
+                            s.battle_state = None;
+                            s.tactical_advice = None;
+                            s.last_commander_ping = None;
+                        });
+                        on_repaint();
                         let snap = store.load();
                         dispatch_heartbeat(&client, &config_store, &store, &snap, active_generation, &mut pending_local_map, &on_repaint).await;
                     }
@@ -468,9 +497,22 @@ pub async fn run_sync_loop(
                         active_generation = None;
                         pending_local_map = None;
                         last_flags_refresh_ms = 0;
+                        hud_retry_attempts = 0;
+                        hud_backoff_until = None;
                         batcher.reset();
                         hangar_hb_counter = 0;
-                        store.update(|s| s.match_fingerprint = None);
+                        store.update(|s| {
+                            s.match_fingerprint = None;
+                            s.scout_state = ScoutState::Needed;
+                            s.scout_submitted_by = None;
+                            s.wants_flags_refresh = false;
+                            s.wants_flags_refresh_reason = None;
+                            s.scout_view = None;
+                            s.battle_state = None;
+                            s.tactical_advice = None;
+                            s.last_commander_ping = None;
+                        });
+                        on_repaint();
                         let snap = store.load();
                         dispatch_heartbeat(&client, &config_store, &store, &snap, None, &mut pending_local_map, &on_repaint).await;
                     }
@@ -568,6 +610,9 @@ pub async fn run_sync_loop(
                                         s.scout_state = ScoutState::Ready;
                                         s.wants_flags_refresh = view.wants_flags_refresh;
                                         s.scout_view = Some(view);
+                                    } else {
+                                        // Accepted asynchronously — prevent duplicate Tab uploads until OCR finishes.
+                                        s.scout_state = ScoutState::Processing;
                                     }
                                     s.status_banner = Some(StatusBanner::ScoreboardScouted {
                                         revision: resp.revision.map(u64::from),
@@ -594,6 +639,9 @@ pub async fn run_sync_loop(
                 }
             }
             _ = hud_flush_tick.tick() => {
+                if hud_backoff_until.is_some_and(|until| tokio::time::Instant::now() < until) {
+                    continue;
+                }
                 let snap = store.load();
                 if !snap.in_battle || !snap.permissions().contains(Capability::SubmitTelemetry) {
                     continue;
@@ -613,8 +661,30 @@ pub async fn run_sync_loop(
                     match_fingerprint: snap.match_fingerprint.clone(),
                     lines: lines.clone(),
                 };
-                if client.send_hudmsg(&batch).await.is_err() {
-                    batcher.requeue_front(lines);
+                match client.send_hudmsg(&batch).await {
+                    Ok(_) => {
+                        hud_retry_attempts = 0;
+                        hud_backoff_until = None;
+                    }
+                    Err(err) => {
+                        // Drop permanent 4xx batches (except 429) so malformed/forbidden requests never spin forever.
+                        let is_permanent_4xx = err.contains("HTTP 400")
+                            || err.contains("HTTP 401")
+                            || err.contains("HTTP 403")
+                            || err.contains("HTTP 404")
+                            || err.contains("HTTP 422");
+                        if is_permanent_4xx || hud_retry_attempts >= 5 {
+                            hud_retry_attempts = 0;
+                            hud_backoff_until = None;
+                        } else {
+                            hud_retry_attempts += 1;
+                            let delay_sec = (1_u64 << hud_retry_attempts.min(5)).min(30);
+                            hud_backoff_until = Some(
+                                tokio::time::Instant::now() + Duration::from_secs(delay_sec),
+                            );
+                            batcher.requeue_front(lines);
+                        }
+                    }
                 }
             }
             _ = heartbeat_tick.tick() => {

@@ -62,6 +62,19 @@ pub(crate) struct UiTabState {
     pub(crate) layout_editor: bool,
 }
 
+/// Complete non-GPU renderer UI state preserved across Wayland monitor re-anchoring
+/// so HUD Studio edits, undo/redo stacks, minimap trails, and sparklines survive seamlessly.
+#[allow(dead_code)]
+pub(crate) struct PreservedRendererState {
+    tabs: UiTabState,
+    studio: HudStudioState,
+    edit_state: EditModeState,
+    commander_bar: CommanderBarState,
+    atomic_runtime: AtomicHudRuntime,
+    minimap: MiniMapState,
+    last_active_layout_preset: Option<HudVehiclePreset>,
+}
+
 /// Output of one rendered overlay frame (interactive hit rects, clicked UI actions,
 /// egui platform output for clipboard/cursor/URL handling, and repaint schedule).
 pub(crate) struct FrameResult {
@@ -251,6 +264,34 @@ impl OverlayRenderer {
         self.tabs = tabs;
     }
 
+    /// Extracts all non-GPU UI state before dropping a Wayland surface during monitor re-anchoring.
+    #[allow(dead_code)]
+    pub(crate) fn take_preserved_state(&mut self) -> PreservedRendererState {
+        let mut minimap = std::mem::take(&mut self.minimap);
+        minimap.invalidate_texture();
+        PreservedRendererState {
+            tabs: self.tabs,
+            studio: std::mem::take(&mut self.studio),
+            edit_state: std::mem::take(&mut self.edit_state),
+            commander_bar: std::mem::take(&mut self.commander_bar),
+            atomic_runtime: std::mem::take(&mut self.atomic_runtime),
+            minimap,
+            last_active_layout_preset: self.last_active_layout_preset,
+        }
+    }
+
+    /// Restores preserved UI state onto a freshly created `OverlayRenderer`.
+    #[allow(dead_code)]
+    pub(crate) fn restore_preserved_state(&mut self, state: PreservedRendererState) {
+        self.tabs = state.tabs;
+        self.studio = state.studio;
+        self.edit_state = state.edit_state;
+        self.commander_bar = state.commander_bar;
+        self.atomic_runtime = state.atomic_runtime;
+        self.minimap = state.minimap;
+        self.last_active_layout_preset = state.last_active_layout_preset;
+    }
+
     pub(crate) fn resize(&mut self, width: u32, height: u32) {
         let w = width.max(1);
         let h = height.max(1);
@@ -280,16 +321,17 @@ impl OverlayRenderer {
 
         let mut result = FrameResult::default();
         let initial_cfg = config_store.load();
-        let mut cfg = (*initial_cfg).clone();
         let initial_hud_ws = config_store.hud_workspace().load();
-        let mut hud_ws = (*initial_hud_ws).clone();
+        let mutable_ui_frame = self.windowed_mode || snap.edit_mode;
+        let mut cfg_edit = mutable_ui_frame.then(|| (*initial_cfg).clone());
+        let mut hud_ws_edit = mutable_ui_frame.then(|| (*initial_hud_ws).clone());
 
         let native_ppp = if native_pixels_per_point.is_finite() {
             native_pixels_per_point.clamp(0.5, 4.0)
         } else {
             1.0
         };
-        let ui_scale = cfg.overlay.ui_scale.clamp(0.75, 2.0);
+        let ui_scale = initial_cfg.overlay.ui_scale.clamp(0.75, 2.0);
         let effective_ppp = native_ppp * ui_scale;
 
         raw_input
@@ -312,17 +354,19 @@ impl OverlayRenderer {
         let should_hide = !self.windowed_mode
             && (snap.capture_hidden
                 || !snap.overlay_visible
-                || (cfg.overlay.hide_when_unfocused && !snap.edit_mode && !snap.wt_focused));
+                || (initial_cfg.overlay.hide_when_unfocused
+                    && !snap.edit_mode
+                    && !snap.wt_focused));
         let active_preset = if snap.edit_mode {
             snap.edit_layout_preset
-        } else if cfg.overlay.per_vehicle_presets && snap.in_battle && snap.telemetry.valid {
+        } else if initial_cfg.overlay.per_vehicle_presets && snap.in_battle && snap.telemetry.valid
+        {
             Some(snap.telemetry.hud_preset())
         } else {
             None
         };
-        let preset_switched = active_preset != self.last_active_layout_preset;
         self.last_active_layout_preset = active_preset;
-        let reset_layout = std::mem::take(&mut self.pending_reset_layout) || preset_switched;
+        self.pending_reset_layout = false;
         if !snap.edit_mode {
             self.edit_state.draft_ui_scale = None;
             self.tabs.layout_editor = false;
@@ -343,23 +387,27 @@ impl OverlayRenderer {
                 return;
             }
             if windowed_mode {
-                render_windowed_workspace(
-                    ctx,
-                    snap,
-                    &mut cfg,
-                    &mut hud_ws,
-                    tabs,
-                    edit_state,
-                    minimap,
-                    commander_bar,
-                    &mut result,
-                );
+                if let (Some(cfg), Some(hud_ws)) = (cfg_edit.as_mut(), hud_ws_edit.as_mut()) {
+                    render_windowed_workspace(
+                        ctx,
+                        snap,
+                        cfg,
+                        hud_ws,
+                        tabs,
+                        edit_state,
+                        minimap,
+                        commander_bar,
+                        &mut result,
+                    );
+                }
             } else {
-                let frame_meta = render_transparent_overlay(
+                let frame_meta = render_transparent_overlay_inner(
                     ctx,
                     snap,
-                    &mut cfg,
-                    &mut hud_ws,
+                    &initial_cfg,
+                    &initial_hud_ws,
+                    cfg_edit.as_mut(),
+                    hud_ws_edit.as_mut(),
                     tabs,
                     edit_state,
                     minimap,
@@ -372,35 +420,47 @@ impl OverlayRenderer {
                 min_ttl_repaint_ms = frame_meta.next_ttl_repaint_ms;
             }
         });
-        let _ = reset_layout;
         result.platform_output = full_output.platform_output;
 
         let mut explicit_save_or_close = false;
+        let mut sync_reset_hud_ws = false;
         result.actions.retain(|action| match action {
             UiAction::ResetLayout => {
-                let defaults = OverlaySection::default();
-                if let Some(preset) = active_preset {
-                    cfg.overlay.clear_preset(preset);
-                } else {
-                    cfg.overlay.hud_pos = defaults.hud_pos;
-                    cfg.overlay.force_bar_pos = defaults.force_bar_pos;
-                    cfg.overlay.scout_pos = defaults.scout_pos;
-                    cfg.overlay.squad_pos = defaults.squad_pos;
-                    cfg.overlay.toast_pos = defaults.toast_pos;
-                    cfg.overlay.minimap_pos = defaults.minimap_pos;
-                    cfg.overlay.minimap_size = defaults.minimap_size;
-                    cfg.overlay.hangar_pos = defaults.hangar_pos;
-                    cfg.overlay.ui_scale = defaults.ui_scale;
-                    cfg.overlay.opacity = defaults.opacity;
-                    self.edit_state.draft_ui_scale = None;
+                if let Some(cfg) = cfg_edit.as_mut() {
+                    let defaults = OverlaySection::default();
+                    if let Some(preset) = active_preset {
+                        cfg.overlay.clear_preset(preset);
+                    } else {
+                        cfg.overlay.hud_pos = defaults.hud_pos;
+                        cfg.overlay.force_bar_pos = defaults.force_bar_pos;
+                        cfg.overlay.scout_pos = defaults.scout_pos;
+                        cfg.overlay.squad_pos = defaults.squad_pos;
+                        cfg.overlay.toast_pos = defaults.toast_pos;
+                        cfg.overlay.minimap_pos = defaults.minimap_pos;
+                        cfg.overlay.minimap_size = defaults.minimap_size;
+                        cfg.overlay.hangar_pos = defaults.hangar_pos;
+                        cfg.overlay.ui_scale = defaults.ui_scale;
+                        cfg.overlay.opacity = defaults.opacity;
+                        self.edit_state.draft_ui_scale = None;
+                    }
                 }
+                sync_reset_hud_ws = true;
                 self.pending_reset_layout = true;
-                false
+                true
             }
             UiAction::ClearVehicleLayoutPreset(preset) => {
-                cfg.overlay.clear_preset(*preset);
+                if let Some(cfg) = cfg_edit.as_mut() {
+                    cfg.overlay.clear_preset(*preset);
+                }
+                if let Some(hud_ws) = hud_ws_edit.as_mut() {
+                    match preset {
+                        HudVehiclePreset::Air => hud_ws.bindings.air_profile_id = None,
+                        HudVehiclePreset::Heli => hud_ws.bindings.heli_profile_id = None,
+                        HudVehiclePreset::Ground => hud_ws.bindings.ground_profile_id = None,
+                    }
+                }
                 self.pending_reset_layout = true;
-                false
+                true
             }
             UiAction::SaveConfig | UiAction::CloseEditMode => {
                 explicit_save_or_close = true;
@@ -409,53 +469,83 @@ impl OverlayRenderer {
             _ => true,
         });
 
-        let server_url_changed = initial_cfg.server.url != cfg.server.url;
-        let non_url_changed = ui_non_url_config_changed(&initial_cfg, &cfg);
-        let changed = server_url_changed || non_url_changed;
-        if changed {
-            config_store.update(|live| {
-                live.server.url.clone_from(&cfg.server.url);
-                live.war_thunder.locale = cfg.war_thunder.locale;
-                live.overlay.language = cfg.overlay.language;
-                live.overlay.display_mode = cfg.overlay.display_mode;
-                live.overlay.monitor.clone_from(&cfg.overlay.monitor);
-                live.overlay.hide_when_unfocused = cfg.overlay.hide_when_unfocused;
-                live.overlay.ui_scale = cfg.overlay.ui_scale;
-                live.overlay.opacity = cfg.overlay.opacity;
-                live.overlay.hud_pos = cfg.overlay.hud_pos;
-                live.overlay.force_bar_pos = cfg.overlay.force_bar_pos;
-                live.overlay.scout_pos = cfg.overlay.scout_pos;
-                live.overlay.squad_pos = cfg.overlay.squad_pos;
-                live.overlay.toast_pos = cfg.overlay.toast_pos;
-                live.overlay.minimap_pos = cfg.overlay.minimap_pos;
-                live.overlay.minimap_size = cfg.overlay.minimap_size;
-                live.overlay.hangar_pos = cfg.overlay.hangar_pos;
-                live.overlay.per_vehicle_presets = cfg.overlay.per_vehicle_presets;
-                live.overlay.air_preset.clone_from(&cfg.overlay.air_preset);
-                live.overlay
-                    .heli_preset
-                    .clone_from(&cfg.overlay.heli_preset);
-                live.overlay
-                    .ground_preset
-                    .clone_from(&cfg.overlay.ground_preset);
-                live.hud = cfg.hud.clone();
-                live.squadron = cfg.squadron.clone();
-                live.audio = cfg.audio.clone();
-                live.capture.auto_capture_tab = cfg.capture.auto_capture_tab;
-                live.capture.tab_hold_ms = cfg.capture.tab_hold_ms;
-                live.capture.wayland_evdev_tab = cfg.capture.wayland_evdev_tab;
-                live.startup.auto_close_with_game = cfg.startup.auto_close_with_game;
-                live.updater.check_on_startup = cfg.updater.check_on_startup;
-                live.updater.check_interval_minutes = cfg.updater.check_interval_minutes;
-                live.updater.auto_apply_in_hangar = cfg.updater.auto_apply_in_hangar;
-            });
-            if non_url_changed {
-                self.pending_autosave_at = Some(Instant::now() + Duration::from_millis(350));
+        if sync_reset_hud_ws && let Some(hud_ws) = hud_ws_edit.as_mut() {
+            let active_id = hud_ws.active_profile_id.clone();
+            let replacement = overlay_core::hud_presets::builtin_templates()
+                .into_iter()
+                .find(|p| p.id == active_id)
+                .unwrap_or_else(|| {
+                    let mut def = overlay_core::hud_presets::preset_default_tactical();
+                    def.id.clone_from(&active_id);
+                    def
+                });
+            if let Some(existing) = hud_ws.profiles.iter_mut().find(|p| p.id == active_id) {
+                *existing = replacement;
+            } else {
+                hud_ws.profiles.push(replacement);
+            }
+            hud_ws.sanitize();
+        }
+
+        if let Some(cfg) = cfg_edit {
+            let server_url_changed = initial_cfg.server.url != cfg.server.url;
+            let non_url_changed = ui_non_url_config_changed(&initial_cfg, &cfg);
+            let changed = server_url_changed || non_url_changed;
+            if changed {
+                config_store.update(|live| {
+                    live.server.url.clone_from(&cfg.server.url);
+                    live.war_thunder
+                        .local_api_url
+                        .clone_from(&cfg.war_thunder.local_api_url);
+                    live.war_thunder.locale = cfg.war_thunder.locale;
+                    live.overlay.language = cfg.overlay.language;
+                    live.overlay.backend = cfg.overlay.backend;
+                    live.overlay.display_mode = cfg.overlay.display_mode;
+                    live.overlay.monitor.clone_from(&cfg.overlay.monitor);
+                    live.overlay.hide_when_unfocused = cfg.overlay.hide_when_unfocused;
+                    live.overlay.ui_scale = cfg.overlay.ui_scale;
+                    live.overlay.opacity = cfg.overlay.opacity;
+                    live.overlay.hud_pos = cfg.overlay.hud_pos;
+                    live.overlay.force_bar_pos = cfg.overlay.force_bar_pos;
+                    live.overlay.scout_pos = cfg.overlay.scout_pos;
+                    live.overlay.squad_pos = cfg.overlay.squad_pos;
+                    live.overlay.toast_pos = cfg.overlay.toast_pos;
+                    live.overlay.minimap_pos = cfg.overlay.minimap_pos;
+                    live.overlay.minimap_size = cfg.overlay.minimap_size;
+                    live.overlay.hangar_pos = cfg.overlay.hangar_pos;
+                    live.overlay.per_vehicle_presets = cfg.overlay.per_vehicle_presets;
+                    live.overlay.air_preset.clone_from(&cfg.overlay.air_preset);
+                    live.overlay
+                        .heli_preset
+                        .clone_from(&cfg.overlay.heli_preset);
+                    live.overlay
+                        .ground_preset
+                        .clone_from(&cfg.overlay.ground_preset);
+                    live.hud = cfg.hud.clone();
+                    live.squadron = cfg.squadron.clone();
+                    live.audio = cfg.audio.clone();
+                    live.hotkeys = cfg.hotkeys.clone();
+                    live.capture.auto_capture_tab = cfg.capture.auto_capture_tab;
+                    live.capture.tab_hold_ms = cfg.capture.tab_hold_ms;
+                    live.capture.wayland_evdev_tab = cfg.capture.wayland_evdev_tab;
+                    live.startup.auto_launch_with_game = cfg.startup.auto_launch_with_game;
+                    live.startup.auto_close_with_game = cfg.startup.auto_close_with_game;
+                    live.updater
+                        .github_repo
+                        .clone_from(&cfg.updater.github_repo);
+                    live.updater.check_on_startup = cfg.updater.check_on_startup;
+                    live.updater.check_interval_minutes = cfg.updater.check_interval_minutes;
+                    live.updater.auto_apply_in_hangar = cfg.updater.auto_apply_in_hangar;
+                });
+                if non_url_changed {
+                    self.pending_autosave_at = Some(Instant::now() + Duration::from_millis(350));
+                }
             }
         }
 
-        let hud_ws_changed = *initial_hud_ws != hud_ws;
-        if hud_ws_changed {
+        if let Some(hud_ws) = hud_ws_edit
+            && *initial_hud_ws != hud_ws
+        {
             config_store.hud_workspace().replace(hud_ws);
             self.pending_hud_autosave_at = Some(Instant::now() + Duration::from_millis(350));
         }
@@ -817,6 +907,7 @@ fn render_windowed_workspace(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn render_transparent_overlay(
     ctx: &egui::Context,
@@ -830,8 +921,43 @@ fn render_transparent_overlay(
     studio: &mut HudStudioState,
     result: &mut FrameResult,
 ) -> atomic_renderer::FrameHitMap {
-    let lang = cfg.effective_language(snap.system_language);
-    let ui_scale = cfg.overlay.ui_scale.clamp(0.75, 2.0);
+    let cfg_ro = cfg.clone();
+    let hud_ws_ro = hud_ws.clone();
+    render_transparent_overlay_inner(
+        ctx,
+        snap,
+        &cfg_ro,
+        &hud_ws_ro,
+        Some(cfg),
+        Some(hud_ws),
+        tabs,
+        edit_state,
+        minimap,
+        atomic_runtime,
+        studio,
+        result,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_transparent_overlay_inner(
+    ctx: &egui::Context,
+    snap: &AppSnapshot,
+    cfg_ro: &ClientConfig,
+    hud_ws_ro: &HudWorkspace,
+    cfg_mut: Option<&mut ClientConfig>,
+    hud_ws_mut: Option<&mut HudWorkspace>,
+    tabs: &mut UiTabState,
+    edit_state: &mut EditModeState,
+    minimap: &mut MiniMapState,
+    atomic_runtime: &mut AtomicHudRuntime,
+    studio: &mut HudStudioState,
+    result: &mut FrameResult,
+) -> atomic_renderer::FrameHitMap {
+    let cfg_ref: &ClientConfig = cfg_mut.as_deref().unwrap_or(cfg_ro);
+    let hud_ws_ref: &HudWorkspace = hud_ws_mut.as_deref().unwrap_or(hud_ws_ro);
+    let lang = cfg_ref.effective_language(snap.system_language);
+    let ui_scale = cfg_ref.overlay.ui_scale.clamp(0.75, 2.0);
     let studio_active = snap.edit_mode && tabs.layout_editor;
 
     let preview_owned;
@@ -850,11 +976,9 @@ fn render_transparent_overlay(
     };
 
     let render_profile = if studio_active {
-        hud_ws.active_profile().clone()
+        hud_ws_ref.active_profile()
     } else {
-        hud_ws
-            .resolve_profile(effective_snap.in_battle, vehicle_preset)
-            .clone()
+        hud_ws_ref.resolve_profile(effective_snap.in_battle, vehicle_preset)
     };
 
     let render_opts = AtomicRenderOptions {
@@ -866,9 +990,9 @@ fn render_transparent_overlay(
 
     let hit_map = render_atomic_profile(
         ctx,
-        &render_profile,
+        render_profile,
         effective_snap,
-        cfg,
+        cfg_ref,
         minimap,
         atomic_runtime,
         lang,
@@ -877,21 +1001,23 @@ fn render_transparent_overlay(
     );
 
     if studio_active {
-        let time_sec = atomic_runtime.start_instant.elapsed().as_secs_f64();
-        let studio_out = render_hud_studio(
-            ctx,
-            effective_snap,
-            hud_ws,
-            lang,
-            &hit_map,
-            &mut atomic_runtime.formula_cache,
-            time_sec,
-            &mut tabs.layout_editor,
-            studio,
-            &mut result.actions,
-        );
-        for r in studio_out.interactive_rects {
-            result.interactive_rects.push(to_logical_rect(r, ui_scale));
+        if let Some(hud_ws) = hud_ws_mut {
+            let time_sec = atomic_runtime.start_instant.elapsed().as_secs_f64();
+            let studio_out = render_hud_studio(
+                ctx,
+                effective_snap,
+                hud_ws,
+                lang,
+                &hit_map,
+                &mut atomic_runtime.formula_cache,
+                time_sec,
+                &mut tabs.layout_editor,
+                studio,
+                &mut result.actions,
+            );
+            for r in studio_out.interactive_rects {
+                result.interactive_rects.push(to_logical_rect(r, ui_scale));
+            }
         }
     } else {
         if !snap.edit_mode
@@ -913,7 +1039,7 @@ fn render_transparent_overlay(
                 .anchor(egui::Align2::CENTER_TOP, [0.0, 12.0])
                 .interactable(false)
                 .show(ctx, |ui| {
-                    let r = panel_frame(cfg.overlay.opacity.max(0.88)).show(ui, |ui| {
+                    let r = panel_frame(cfg_ref.overlay.opacity.max(0.88)).show(ui, |ui| {
                         egui::Frame::new()
                             .fill(egui::Color32::TRANSPARENT)
                             .inner_margin(egui::Margin::symmetric(12, 6))
@@ -938,20 +1064,24 @@ fn render_transparent_overlay(
                     );
                 });
         }
-        let edit_out = edit_mode::render_edit_mode(
-            ctx,
-            snap,
-            cfg,
-            hud_ws,
-            lang,
-            &mut tabs.settings_tab,
-            &mut tabs.layout_editor,
-            true,
-            edit_state,
-            &mut result.actions,
-        );
-        for r in edit_out.interactive_rects {
-            result.interactive_rects.push(to_logical_rect(r, ui_scale));
+        if snap.edit_mode
+            && let (Some(cfg), Some(hud_ws)) = (cfg_mut, hud_ws_mut)
+        {
+            let edit_out = edit_mode::render_edit_mode(
+                ctx,
+                snap,
+                cfg,
+                hud_ws,
+                lang,
+                &mut tabs.settings_tab,
+                &mut tabs.layout_editor,
+                true,
+                edit_state,
+                &mut result.actions,
+            );
+            for r in edit_out.interactive_rects {
+                result.interactive_rects.push(to_logical_rect(r, ui_scale));
+            }
         }
     }
 
@@ -980,8 +1110,10 @@ fn pos_changed(a: [f32; 2], b: [f32; 2]) -> bool {
 }
 
 fn ui_non_url_config_changed(a: &ClientConfig, b: &ClientConfig) -> bool {
-    a.war_thunder.locale != b.war_thunder.locale
+    a.war_thunder.local_api_url != b.war_thunder.local_api_url
+        || a.war_thunder.locale != b.war_thunder.locale
         || a.overlay.language != b.overlay.language
+        || a.overlay.backend != b.overlay.backend
         || a.overlay.display_mode != b.overlay.display_mode
         || a.overlay.monitor != b.overlay.monitor
         || a.overlay.hide_when_unfocused != b.overlay.hide_when_unfocused
@@ -1028,10 +1160,15 @@ fn ui_non_url_config_changed(a: &ClientConfig, b: &ClientConfig) -> bool {
         || a.audio.alert_critical != b.audio.alert_critical
         || a.audio.alert_action != b.audio.alert_action
         || a.audio.alert_commander_ping != b.audio.alert_commander_ping
+        || a.hotkeys.edit_mode != b.hotkeys.edit_mode
+        || a.hotkeys.toggle_visibility != b.hotkeys.toggle_visibility
+        || a.hotkeys.manual_scout_capture != b.hotkeys.manual_scout_capture
         || a.capture.auto_capture_tab != b.capture.auto_capture_tab
         || a.capture.tab_hold_ms != b.capture.tab_hold_ms
         || a.capture.wayland_evdev_tab != b.capture.wayland_evdev_tab
+        || a.startup.auto_launch_with_game != b.startup.auto_launch_with_game
         || a.startup.auto_close_with_game != b.startup.auto_close_with_game
+        || a.updater.github_repo != b.updater.github_repo
         || a.updater.check_on_startup != b.updater.check_on_startup
         || a.updater.check_interval_minutes != b.updater.check_interval_minutes
         || a.updater.auto_apply_in_hangar != b.updater.auto_apply_in_hangar

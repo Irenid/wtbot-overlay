@@ -141,8 +141,9 @@ fn spawn_play_wav(wav: Vec<u8>) {
                 if let Some(mut stdin) = child.stdin.take() {
                     let _ = stdin.write_all(&wav);
                 }
-                let _ = child.wait();
-                return;
+                if child.wait().is_ok_and(|s| s.success()) {
+                    return;
+                }
             }
         }
     });

@@ -8,7 +8,7 @@
 //! `wgpu` swapchain re-anchor live onto the exact target `wl_output` with zero restart.
 
 use std::collections::HashSet;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::os::fd::{AsFd, AsRawFd};
 use std::process::{Command, Stdio};
 use std::ptr::NonNull;
@@ -58,20 +58,69 @@ use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
 
-use crate::platform::wt_detect;
+use crate::platform::{HotkeyChord, HotkeyKey, parse_hotkey_chord, wt_detect};
 use crate::ui::OverlayRenderer;
 use crate::ui::edit_mode::UiAction;
 
-// Layout-independent Linux evdev keycodes so Ctrl+C/V/X/A/Z and Alt+O/H/Shift+Q work in RU/non-Latin layouts.
+// Layout-independent Linux evdev keycodes so shortcuts and Ctrl+C/V/X/A/Z work in non-Latin layouts.
+const RAW_KEY_1: u32 = 2;
+const RAW_KEY_2: u32 = 3;
+const RAW_KEY_3: u32 = 4;
+const RAW_KEY_4: u32 = 5;
+const RAW_KEY_5: u32 = 6;
+const RAW_KEY_6: u32 = 7;
+const RAW_KEY_7: u32 = 8;
+const RAW_KEY_8: u32 = 9;
+const RAW_KEY_9: u32 = 10;
+const RAW_KEY_0: u32 = 11;
+const RAW_KEY_MINUS: u32 = 12;
+const RAW_KEY_EQUAL: u32 = 13;
 const RAW_KEY_Q: u32 = 16;
+const RAW_KEY_W: u32 = 17;
+const RAW_KEY_E: u32 = 18;
+const RAW_KEY_R: u32 = 19;
+const RAW_KEY_T: u32 = 20;
+const RAW_KEY_Y: u32 = 21;
+const RAW_KEY_U: u32 = 22;
+const RAW_KEY_I: u32 = 23;
 const RAW_KEY_O: u32 = 24;
+const RAW_KEY_P: u32 = 25;
 const RAW_KEY_A: u32 = 30;
+const RAW_KEY_S: u32 = 31;
+const RAW_KEY_D: u32 = 32;
+const RAW_KEY_F: u32 = 33;
+const RAW_KEY_G: u32 = 34;
 const RAW_KEY_H: u32 = 35;
+const RAW_KEY_J: u32 = 36;
+const RAW_KEY_K: u32 = 37;
+const RAW_KEY_L: u32 = 38;
 const RAW_KEY_Z: u32 = 44;
 const RAW_KEY_X: u32 = 45;
 const RAW_KEY_C: u32 = 46;
 const RAW_KEY_V: u32 = 47;
+const RAW_KEY_B: u32 = 48;
+const RAW_KEY_N: u32 = 49;
+const RAW_KEY_M: u32 = 50;
+const RAW_KEY_F1: u32 = 59;
+const RAW_KEY_F2: u32 = 60;
+const RAW_KEY_F3: u32 = 61;
+const RAW_KEY_F4: u32 = 62;
+const RAW_KEY_F5: u32 = 63;
+const RAW_KEY_F6: u32 = 64;
+const RAW_KEY_F7: u32 = 65;
+const RAW_KEY_F8: u32 = 66;
 const RAW_KEY_F9: u32 = 67;
+const RAW_KEY_F10: u32 = 68;
+const RAW_KEY_F11: u32 = 87;
+const RAW_KEY_F12: u32 = 88;
+const RAW_KEY_HOME: u32 = 102;
+const RAW_KEY_PAGEUP: u32 = 104;
+const RAW_KEY_END: u32 = 107;
+const RAW_KEY_PAGEDOWN: u32 = 109;
+const RAW_KEY_INSERT: u32 = 110;
+const RAW_KEY_DELETE: u32 = 111;
+const RAW_KEY_PAUSE: u32 = 119;
+const MAX_CLIPBOARD_BYTES: u64 = 2 * 1024 * 1024;
 
 const KEY_REPEAT_DELAY: Duration = Duration::from_millis(400);
 const KEY_REPEAT_INTERVAL: Duration = Duration::from_millis(35);
@@ -112,6 +161,7 @@ impl WaylandFramePacer {
     }
 
     fn note_present_skipped(&mut self) {
+        self.callback_armed = false;
         self.pending_since = None;
     }
 
@@ -298,6 +348,9 @@ struct WaylandOverlayState {
     configured: bool,
     exit: bool,
     evdev_active: bool,
+    hotkey_edit: HotkeyChord,
+    hotkey_visibility: HotkeyChord,
+    hotkey_capture: HotkeyChord,
     applied_edit_mode: Option<bool>,
     focus_phase: EditFocusPhase,
     frame_pacer: WaylandFramePacer,
@@ -310,6 +363,7 @@ struct WaylandOverlayState {
     quit_requested: bool,
     pointer_pos: egui::Pos2,
     pending_events: Vec<egui::Event>,
+    pending_paste_rx: Option<std::sync::mpsc::Receiver<Option<String>>>,
     modifiers: egui::Modifiers,
     held_key: Option<HeldKey>,
     needs_redraw: bool,
@@ -730,6 +784,7 @@ impl KeyboardHandler for WaylandOverlayState {
         _: u32,
     ) {
         self.held_key = None;
+        self.modifiers = egui::Modifiers::NONE;
     }
 
     fn press_key(
@@ -748,42 +803,45 @@ impl KeyboardHandler for WaylandOverlayState {
             && (matches!(event.keysym, Keysym::q | Keysym::Q) || event.raw_code == RAW_KEY_Q)
         {
             self.held_key = None;
+            // Signal quit via UiAction::ExitOverlay so config & HUD workspace are saved before exit.
             self.quit_requested = true;
-            self.exit = true;
             self.needs_redraw = true;
             return;
         }
-        if interactive && event.keysym == Keysym::Escape {
-            self.held_key = None;
-            self.close_edit_requested = true;
-            self.needs_redraw = true;
-            return;
-        }
-        if !self.evdev_active {
-            if interactive
-                && self.modifiers.alt
-                && !self.modifiers.ctrl
-                && (matches!(event.keysym, Keysym::o | Keysym::O) || event.raw_code == RAW_KEY_O)
+        // `Escape` is intentionally NOT intercepted here so HUD Studio's layered Escape
+        // handler (cancel drag -> close popup -> clear selection -> exit Studio -> close Settings)
+        // receives `egui::Key::Escape` cleanly.
+        if !self.evdev_active
+            && interactive
+            && let Some(hk) = map_wayland_hotkey_key(event.keysym, event.raw_code)
+        {
+            if self.hotkey_edit.modifiers_match(
+                self.modifiers.ctrl,
+                self.modifiers.alt,
+                self.modifiers.shift,
+            ) && self.hotkey_edit.key == hk
             {
                 self.held_key = None;
                 self.close_edit_requested = true;
                 self.needs_redraw = true;
                 return;
             }
-            if interactive
-                && self.modifiers.alt
-                && !self.modifiers.ctrl
-                && (matches!(event.keysym, Keysym::h | Keysym::H) || event.raw_code == RAW_KEY_H)
+            if self.hotkey_visibility.modifiers_match(
+                self.modifiers.ctrl,
+                self.modifiers.alt,
+                self.modifiers.shift,
+            ) && self.hotkey_visibility.key == hk
             {
                 self.held_key = None;
                 self.toggle_visibility_requested = true;
                 self.needs_redraw = true;
                 return;
             }
-            if interactive
-                && !self.modifiers.alt
-                && !self.modifiers.ctrl
-                && (event.keysym == Keysym::F9 || event.raw_code == RAW_KEY_F9)
+            if self.hotkey_capture.modifiers_match(
+                self.modifiers.ctrl,
+                self.modifiers.alt,
+                self.modifiers.shift,
+            ) && self.hotkey_capture.key == hk
             {
                 self.held_key = None;
                 self.manual_capture_requested = true;
@@ -792,12 +850,16 @@ impl KeyboardHandler for WaylandOverlayState {
             }
         }
 
-        if self.modifiers.ctrl {
+        if self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.shift {
             if matches!(event.keysym, Keysym::v | Keysym::V) || event.raw_code == RAW_KEY_V {
-                if let Some(pasted) = read_wayland_clipboard() {
-                    self.pending_events.push(egui::Event::Paste(pasted));
-                    self.needs_redraw = true;
-                }
+                // Read Wayland clipboard off the main render/event thread so a stalled clipboard
+                // owner can never freeze Wayland dispatch or frame pacing.
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(read_wayland_clipboard());
+                });
+                self.pending_paste_rx = Some(rx);
+                self.needs_redraw = true;
                 return;
             }
             if matches!(event.keysym, Keysym::c | Keysym::C) || event.raw_code == RAW_KEY_C {
@@ -1107,6 +1169,87 @@ const fn map_linux_button(button: u32) -> Option<egui::PointerButton> {
     }
 }
 
+const fn map_wayland_hotkey_key(sym: Keysym, raw_code: u32) -> Option<HotkeyKey> {
+    match raw_code {
+        RAW_KEY_A => return Some(HotkeyKey::Letter(b'A')),
+        RAW_KEY_B => return Some(HotkeyKey::Letter(b'B')),
+        RAW_KEY_C => return Some(HotkeyKey::Letter(b'C')),
+        RAW_KEY_D => return Some(HotkeyKey::Letter(b'D')),
+        RAW_KEY_E => return Some(HotkeyKey::Letter(b'E')),
+        RAW_KEY_F => return Some(HotkeyKey::Letter(b'F')),
+        RAW_KEY_G => return Some(HotkeyKey::Letter(b'G')),
+        RAW_KEY_H => return Some(HotkeyKey::Letter(b'H')),
+        RAW_KEY_I => return Some(HotkeyKey::Letter(b'I')),
+        RAW_KEY_J => return Some(HotkeyKey::Letter(b'J')),
+        RAW_KEY_K => return Some(HotkeyKey::Letter(b'K')),
+        RAW_KEY_L => return Some(HotkeyKey::Letter(b'L')),
+        RAW_KEY_M => return Some(HotkeyKey::Letter(b'M')),
+        RAW_KEY_N => return Some(HotkeyKey::Letter(b'N')),
+        RAW_KEY_O => return Some(HotkeyKey::Letter(b'O')),
+        RAW_KEY_P => return Some(HotkeyKey::Letter(b'P')),
+        RAW_KEY_Q => return Some(HotkeyKey::Letter(b'Q')),
+        RAW_KEY_R => return Some(HotkeyKey::Letter(b'R')),
+        RAW_KEY_S => return Some(HotkeyKey::Letter(b'S')),
+        RAW_KEY_T => return Some(HotkeyKey::Letter(b'T')),
+        RAW_KEY_U => return Some(HotkeyKey::Letter(b'U')),
+        RAW_KEY_V => return Some(HotkeyKey::Letter(b'V')),
+        RAW_KEY_W => return Some(HotkeyKey::Letter(b'W')),
+        RAW_KEY_X => return Some(HotkeyKey::Letter(b'X')),
+        RAW_KEY_Y => return Some(HotkeyKey::Letter(b'Y')),
+        RAW_KEY_Z => return Some(HotkeyKey::Letter(b'Z')),
+        RAW_KEY_0 => return Some(HotkeyKey::Digit(b'0')),
+        RAW_KEY_1 => return Some(HotkeyKey::Digit(b'1')),
+        RAW_KEY_2 => return Some(HotkeyKey::Digit(b'2')),
+        RAW_KEY_3 => return Some(HotkeyKey::Digit(b'3')),
+        RAW_KEY_4 => return Some(HotkeyKey::Digit(b'4')),
+        RAW_KEY_5 => return Some(HotkeyKey::Digit(b'5')),
+        RAW_KEY_6 => return Some(HotkeyKey::Digit(b'6')),
+        RAW_KEY_7 => return Some(HotkeyKey::Digit(b'7')),
+        RAW_KEY_8 => return Some(HotkeyKey::Digit(b'8')),
+        RAW_KEY_9 => return Some(HotkeyKey::Digit(b'9')),
+        RAW_KEY_F1 => return Some(HotkeyKey::Fn(1)),
+        RAW_KEY_F2 => return Some(HotkeyKey::Fn(2)),
+        RAW_KEY_F3 => return Some(HotkeyKey::Fn(3)),
+        RAW_KEY_F4 => return Some(HotkeyKey::Fn(4)),
+        RAW_KEY_F5 => return Some(HotkeyKey::Fn(5)),
+        RAW_KEY_F6 => return Some(HotkeyKey::Fn(6)),
+        RAW_KEY_F7 => return Some(HotkeyKey::Fn(7)),
+        RAW_KEY_F8 => return Some(HotkeyKey::Fn(8)),
+        RAW_KEY_F9 => return Some(HotkeyKey::Fn(9)),
+        RAW_KEY_F10 => return Some(HotkeyKey::Fn(10)),
+        RAW_KEY_F11 => return Some(HotkeyKey::Fn(11)),
+        RAW_KEY_F12 => return Some(HotkeyKey::Fn(12)),
+        RAW_KEY_INSERT => return Some(HotkeyKey::Insert),
+        RAW_KEY_HOME => return Some(HotkeyKey::Home),
+        RAW_KEY_END => return Some(HotkeyKey::End),
+        RAW_KEY_PAGEUP => return Some(HotkeyKey::PageUp),
+        RAW_KEY_PAGEDOWN => return Some(HotkeyKey::PageDown),
+        RAW_KEY_PAUSE => return Some(HotkeyKey::Pause),
+        _ => {}
+    }
+    match sym {
+        Keysym::F1 => Some(HotkeyKey::Fn(1)),
+        Keysym::F2 => Some(HotkeyKey::Fn(2)),
+        Keysym::F3 => Some(HotkeyKey::Fn(3)),
+        Keysym::F4 => Some(HotkeyKey::Fn(4)),
+        Keysym::F5 => Some(HotkeyKey::Fn(5)),
+        Keysym::F6 => Some(HotkeyKey::Fn(6)),
+        Keysym::F7 => Some(HotkeyKey::Fn(7)),
+        Keysym::F8 => Some(HotkeyKey::Fn(8)),
+        Keysym::F9 => Some(HotkeyKey::Fn(9)),
+        Keysym::F10 => Some(HotkeyKey::Fn(10)),
+        Keysym::F11 => Some(HotkeyKey::Fn(11)),
+        Keysym::F12 => Some(HotkeyKey::Fn(12)),
+        Keysym::Insert => Some(HotkeyKey::Insert),
+        Keysym::Home => Some(HotkeyKey::Home),
+        Keysym::End => Some(HotkeyKey::End),
+        Keysym::Page_Up => Some(HotkeyKey::PageUp),
+        Keysym::Page_Down => Some(HotkeyKey::PageDown),
+        Keysym::Pause => Some(HotkeyKey::Pause),
+        _ => None,
+    }
+}
+
 const fn map_keysym_or_raw(sym: Keysym, raw_code: u32) -> Option<egui::Key> {
     match sym {
         Keysym::BackSpace => Some(egui::Key::Backspace),
@@ -1120,23 +1263,125 @@ const fn map_keysym_or_raw(sym: Keysym, raw_code: u32) -> Option<egui::Key> {
         Keysym::Down => Some(egui::Key::ArrowDown),
         Keysym::Home => Some(egui::Key::Home),
         Keysym::End => Some(egui::Key::End),
+        Keysym::Page_Up => Some(egui::Key::PageUp),
+        Keysym::Page_Down => Some(egui::Key::PageDown),
+        Keysym::Insert => Some(egui::Key::Insert),
         Keysym::Delete => Some(egui::Key::Delete),
+        Keysym::minus | Keysym::KP_Subtract => Some(egui::Key::Minus),
+        Keysym::plus | Keysym::KP_Add => Some(egui::Key::Plus),
+        Keysym::equal => Some(egui::Key::Equals),
         Keysym::a | Keysym::A => Some(egui::Key::A),
+        Keysym::b | Keysym::B => Some(egui::Key::B),
         Keysym::c | Keysym::C => Some(egui::Key::C),
+        Keysym::d | Keysym::D => Some(egui::Key::D),
+        Keysym::e | Keysym::E => Some(egui::Key::E),
+        Keysym::f | Keysym::F => Some(egui::Key::F),
+        Keysym::g | Keysym::G => Some(egui::Key::G),
+        Keysym::h | Keysym::H => Some(egui::Key::H),
+        Keysym::i | Keysym::I => Some(egui::Key::I),
+        Keysym::j | Keysym::J => Some(egui::Key::J),
+        Keysym::k | Keysym::K => Some(egui::Key::K),
+        Keysym::l | Keysym::L => Some(egui::Key::L),
+        Keysym::m | Keysym::M => Some(egui::Key::M),
+        Keysym::n | Keysym::N => Some(egui::Key::N),
+        Keysym::o | Keysym::O => Some(egui::Key::O),
+        Keysym::p | Keysym::P => Some(egui::Key::P),
+        Keysym::q | Keysym::Q => Some(egui::Key::Q),
+        Keysym::r | Keysym::R => Some(egui::Key::R),
+        Keysym::s | Keysym::S => Some(egui::Key::S),
+        Keysym::t | Keysym::T => Some(egui::Key::T),
+        Keysym::u | Keysym::U => Some(egui::Key::U),
         Keysym::v | Keysym::V => Some(egui::Key::V),
+        Keysym::w | Keysym::W => Some(egui::Key::W),
         Keysym::x | Keysym::X => Some(egui::Key::X),
+        Keysym::y | Keysym::Y => Some(egui::Key::Y),
         Keysym::z | Keysym::Z => Some(egui::Key::Z),
+        Keysym::_0 | Keysym::KP_0 => Some(egui::Key::Num0),
+        Keysym::_1 | Keysym::KP_1 => Some(egui::Key::Num1),
+        Keysym::_2 | Keysym::KP_2 => Some(egui::Key::Num2),
+        Keysym::_3 | Keysym::KP_3 => Some(egui::Key::Num3),
+        Keysym::_4 | Keysym::KP_4 => Some(egui::Key::Num4),
+        Keysym::_5 | Keysym::KP_5 => Some(egui::Key::Num5),
+        Keysym::_6 | Keysym::KP_6 => Some(egui::Key::Num6),
+        Keysym::_7 | Keysym::KP_7 => Some(egui::Key::Num7),
+        Keysym::_8 | Keysym::KP_8 => Some(egui::Key::Num8),
+        Keysym::_9 | Keysym::KP_9 => Some(egui::Key::Num9),
+        Keysym::F1 => Some(egui::Key::F1),
+        Keysym::F2 => Some(egui::Key::F2),
+        Keysym::F3 => Some(egui::Key::F3),
+        Keysym::F4 => Some(egui::Key::F4),
+        Keysym::F5 => Some(egui::Key::F5),
+        Keysym::F6 => Some(egui::Key::F6),
+        Keysym::F7 => Some(egui::Key::F7),
+        Keysym::F8 => Some(egui::Key::F8),
+        Keysym::F9 => Some(egui::Key::F9),
+        Keysym::F10 => Some(egui::Key::F10),
+        Keysym::F11 => Some(egui::Key::F11),
+        Keysym::F12 => Some(egui::Key::F12),
         _ => match raw_code {
             RAW_KEY_A => Some(egui::Key::A),
+            RAW_KEY_B => Some(egui::Key::B),
             RAW_KEY_C => Some(egui::Key::C),
+            RAW_KEY_D => Some(egui::Key::D),
+            RAW_KEY_E => Some(egui::Key::E),
+            RAW_KEY_F => Some(egui::Key::F),
+            RAW_KEY_G => Some(egui::Key::G),
+            RAW_KEY_H => Some(egui::Key::H),
+            RAW_KEY_I => Some(egui::Key::I),
+            RAW_KEY_J => Some(egui::Key::J),
+            RAW_KEY_K => Some(egui::Key::K),
+            RAW_KEY_L => Some(egui::Key::L),
+            RAW_KEY_M => Some(egui::Key::M),
+            RAW_KEY_N => Some(egui::Key::N),
+            RAW_KEY_O => Some(egui::Key::O),
+            RAW_KEY_P => Some(egui::Key::P),
+            RAW_KEY_Q => Some(egui::Key::Q),
+            RAW_KEY_R => Some(egui::Key::R),
+            RAW_KEY_S => Some(egui::Key::S),
+            RAW_KEY_T => Some(egui::Key::T),
+            RAW_KEY_U => Some(egui::Key::U),
             RAW_KEY_V => Some(egui::Key::V),
+            RAW_KEY_W => Some(egui::Key::W),
             RAW_KEY_X => Some(egui::Key::X),
+            RAW_KEY_Y => Some(egui::Key::Y),
             RAW_KEY_Z => Some(egui::Key::Z),
+            RAW_KEY_0 => Some(egui::Key::Num0),
+            RAW_KEY_1 => Some(egui::Key::Num1),
+            RAW_KEY_2 => Some(egui::Key::Num2),
+            RAW_KEY_3 => Some(egui::Key::Num3),
+            RAW_KEY_4 => Some(egui::Key::Num4),
+            RAW_KEY_5 => Some(egui::Key::Num5),
+            RAW_KEY_6 => Some(egui::Key::Num6),
+            RAW_KEY_7 => Some(egui::Key::Num7),
+            RAW_KEY_8 => Some(egui::Key::Num8),
+            RAW_KEY_9 => Some(egui::Key::Num9),
+            RAW_KEY_MINUS => Some(egui::Key::Minus),
+            RAW_KEY_EQUAL => Some(egui::Key::Equals),
+            RAW_KEY_F1 => Some(egui::Key::F1),
+            RAW_KEY_F2 => Some(egui::Key::F2),
+            RAW_KEY_F3 => Some(egui::Key::F3),
+            RAW_KEY_F4 => Some(egui::Key::F4),
+            RAW_KEY_F5 => Some(egui::Key::F5),
+            RAW_KEY_F6 => Some(egui::Key::F6),
+            RAW_KEY_F7 => Some(egui::Key::F7),
+            RAW_KEY_F8 => Some(egui::Key::F8),
+            RAW_KEY_F9 => Some(egui::Key::F9),
+            RAW_KEY_F10 => Some(egui::Key::F10),
+            RAW_KEY_F11 => Some(egui::Key::F11),
+            RAW_KEY_F12 => Some(egui::Key::F12),
+            RAW_KEY_HOME => Some(egui::Key::Home),
+            RAW_KEY_PAGEUP => Some(egui::Key::PageUp),
+            RAW_KEY_END => Some(egui::Key::End),
+            RAW_KEY_PAGEDOWN => Some(egui::Key::PageDown),
+            RAW_KEY_INSERT => Some(egui::Key::Insert),
+            RAW_KEY_DELETE => Some(egui::Key::Delete),
             _ => None,
         },
     }
 }
 
+/// Reads `wl-paste` output concurrently on a helper thread (capped at 2 MiB) so clipboards larger
+/// than the 64 KiB OS pipe buffer (such as HUD profile JSON) never deadlock `try_wait()`.
 fn run_wl_paste_bounded(args: &[&str]) -> Option<String> {
     let mut child = Command::new("wl-paste")
         .args(args)
@@ -1146,28 +1391,43 @@ fn run_wl_paste_bounded(args: &[&str]) -> Option<String> {
         .spawn()
         .ok()?;
 
-    let deadline = Instant::now() + Duration::from_millis(300);
-    loop {
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take(MAX_CLIPBOARD_BYTES).read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+
+    let Ok(bytes) = rx.recv_timeout(Duration::from_millis(300)) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let wait_deadline = Instant::now() + Duration::from_millis(150);
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let out = child.wait_with_output().ok()?;
-                let text = String::from_utf8(out.stdout).ok()?;
-                return if text.is_empty() { None } else { Some(text) };
-            }
+            Ok(Some(st)) => break st,
             Ok(None) => {
-                if Instant::now() >= deadline {
+                if Instant::now() >= wait_deadline {
                     let _ = child.kill();
                     let _ = child.wait();
                     return None;
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(5));
             }
-            Err(_) => return None,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
         }
+    };
+    if !status.success() {
+        return None;
     }
+    let text = String::from_utf8(bytes).ok()?;
+    if text.is_empty() { None } else { Some(text) }
 }
 
 fn read_wayland_clipboard() -> Option<String> {
@@ -1200,12 +1460,15 @@ fn handle_wayland_platform_output(output: egui::PlatformOutput) {
             egui::OutputCommand::OpenUrl(open_url) => {
                 let url = open_url.url;
                 std::thread::spawn(move || {
-                    let _ = Command::new("xdg-open")
+                    if let Ok(mut child) = Command::new("xdg-open")
                         .arg(&url)
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
-                        .spawn();
+                        .spawn()
+                    {
+                        let _ = child.wait();
+                    }
                 });
             }
             _ => {}
@@ -1618,7 +1881,53 @@ fn query_compositor_wt_state_sync() -> CompositorWtState {
         );
     }
 
+    if is_kde_wayland_session()
+        && let Some(focused) = query_kwin_active_wt_focus()
+    {
+        return CompositorWtState {
+            wt_focused: Some(focused),
+            wt_monitor_name: None,
+        };
+    }
+
     CompositorWtState::default()
+}
+
+fn is_kde_wayland_session() -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.to_ascii_lowercase().contains("kde"))
+        || std::env::var_os("KDE_SESSION_VERSION").is_some()
+}
+
+fn query_kwin_active_wt_focus() -> Option<bool> {
+    let class_out = Command::new("kdotool")
+        .args(["getactivewindow", "getwindowclassname"])
+        .output()
+        .ok()?;
+    if !class_out.status.success() {
+        return None;
+    }
+    let class = String::from_utf8_lossy(&class_out.stdout).trim().to_owned();
+    let title = Command::new("kdotool")
+        .args(["getactivewindow", "getwindowname"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default();
+    let pid = Command::new("kdotool")
+        .args(["getactivewindow", "getwindowpid"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<u32>()
+                .ok()
+        })
+        .filter(|&p| p > 0);
+    let verified = pid.and_then(wt_detect::check_linux_pid_is_war_thunder);
+    Some(wt_detect::war_thunder_window_score(&class, "", &title, verified) > 0)
 }
 
 async fn query_compositor_wt_state_async() -> CompositorWtState {
@@ -1709,7 +2018,16 @@ pub(crate) async fn run_wayland_compositor_watcher(
                                 store.update(|s| s.wt_focused = focused);
                                 on_repaint();
                             }
-                            focused || class.trim().is_empty()
+                            let lower_cls = class.trim().to_ascii_lowercase();
+                            let is_generic_wrapper = lower_cls.is_empty()
+                                || lower_cls.starts_with("steam_app_")
+                                || lower_cls.contains("gamescope")
+                                || lower_cls.contains("wine")
+                                || lower_cls.contains("proton")
+                                || std::path::Path::new(&lower_cls)
+                                    .extension()
+                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+                            focused || is_generic_wrapper
                         } else {
                             line.starts_with("openwindow>>")
                                 || line.starts_with("closewindow>>")
@@ -1736,7 +2054,15 @@ pub(crate) async fn run_wayland_compositor_watcher(
         }
     }
 
-    if std::env::var_os("SWAYSOCK").is_some() || std::env::var_os("NIRI_SOCKET").is_some() {
+    if std::env::var_os("SWAYSOCK").is_some()
+        || std::env::var_os("NIRI_SOCKET").is_some()
+        || (is_kde_wayland_session()
+            && tokio::task::spawn_blocking(query_kwin_active_wt_focus)
+                .await
+                .ok()
+                .flatten()
+                .is_some())
+    {
         let mut interval = tokio::time::interval(Duration::from_millis(1_500));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -1754,14 +2080,39 @@ pub(crate) async fn run_wayland_compositor_watcher(
     }
 }
 
+fn hotkey_chord_to_xdg_trigger(chord: HotkeyChord) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if chord.ctrl {
+        parts.push("CTRL".to_owned());
+    }
+    if chord.alt {
+        parts.push("ALT".to_owned());
+    }
+    if chord.shift {
+        parts.push("SHIFT".to_owned());
+    }
+    match chord.key {
+        HotkeyKey::Letter(b) => parts.push((b as char).to_ascii_lowercase().to_string()),
+        HotkeyKey::Digit(d) => parts.push((d as char).to_string()),
+        HotkeyKey::Fn(n) => parts.push(format!("F{n}")),
+        HotkeyKey::Insert => parts.push("Insert".to_owned()),
+        HotkeyKey::Home => parts.push("Home".to_owned()),
+        HotkeyKey::End => parts.push("End".to_owned()),
+        HotkeyKey::PageUp => parts.push("Page_Up".to_owned()),
+        HotkeyKey::PageDown => parts.push("Page_Down".to_owned()),
+        HotkeyKey::Pause => parts.push("Pause".to_owned()),
+    }
+    parts.join("+")
+}
+
 /// Registers native Wayland XDG Desktop Portal `GlobalShortcuts` (`Alt+O`, `F9`, `Alt+H`)
 /// on supporting compositors (Hyprland `xdg-desktop-portal-hyprland`, KDE Plasma `KWin`)
 /// without requiring `input`-group permissions. Gracefully no-ops if unavailable.
 pub(crate) async fn run_xdg_global_shortcuts(
+    config_store: Arc<ConfigStore>,
     store: Arc<StateStore>,
     on_repaint: Arc<dyn Fn() + Send + Sync>,
     action_tx: mpsc::Sender<UiAction>,
-    lang: overlay_core::i18n::UiLanguage,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let Ok(portal) = GlobalShortcuts::new().await else {
@@ -1771,19 +2122,42 @@ pub(crate) async fn run_xdg_global_shortcuts(
         return;
     };
 
-    let existing_count = portal
+    let existing_ids: std::collections::HashSet<String> = portal
         .list_shortcuts(&session)
         .await
         .ok()
         .and_then(|req| req.response().ok())
-        .map_or(0, |list| list.shortcuts().len());
-    if existing_count < 4 {
+        .map(|list| list.shortcuts().iter().map(|s| s.id().to_owned()).collect())
+        .unwrap_or_default();
+    let required_ids = [
+        "toggle_edit",
+        "capture_tab",
+        "toggle_visibility",
+        "quit_overlay",
+    ];
+    if !required_ids.iter().all(|id| existing_ids.contains(*id)) {
+        let cfg = config_store.load();
+        let lang = cfg.effective_language(store.load().system_language);
         let sc = &lang.text().tray;
+        let trig_edit = hotkey_chord_to_xdg_trigger(parse_hotkey_chord(
+            &cfg.hotkeys.edit_mode,
+            HotkeyChord::new(false, true, false, HotkeyKey::Letter(b'O')),
+        ));
+        let trig_cap = hotkey_chord_to_xdg_trigger(parse_hotkey_chord(
+            &cfg.hotkeys.manual_scout_capture,
+            HotkeyChord::new(false, false, false, HotkeyKey::Fn(9)),
+        ));
+        let trig_vis = hotkey_chord_to_xdg_trigger(parse_hotkey_chord(
+            &cfg.hotkeys.toggle_visibility,
+            HotkeyChord::new(false, true, false, HotkeyKey::Letter(b'H')),
+        ));
         let shortcuts = [
-            NewShortcut::new("toggle_edit", sc.xdg_toggle_edit).preferred_trigger("ALT+o"),
-            NewShortcut::new("capture_tab", sc.xdg_capture_tab).preferred_trigger("F9"),
+            NewShortcut::new("toggle_edit", sc.xdg_toggle_edit)
+                .preferred_trigger(trig_edit.as_str()),
+            NewShortcut::new("capture_tab", sc.xdg_capture_tab)
+                .preferred_trigger(trig_cap.as_str()),
             NewShortcut::new("toggle_visibility", sc.xdg_toggle_visibility)
-                .preferred_trigger("ALT+h"),
+                .preferred_trigger(trig_vis.as_str()),
             NewShortcut::new("quit_overlay", sc.xdg_quit_overlay).preferred_trigger("ALT+SHIFT+q"),
         ];
         if let Ok(req) = portal.bind_shortcuts(&session, &shortcuts, None).await {
@@ -1917,6 +2291,17 @@ fn build_layer_and_renderer(
     if state.exit || exit_flag.load(Ordering::Acquire) {
         return Ok(None);
     }
+    if !state.configured {
+        // Per wlr-layer-shell protocol, attaching/committing a buffer before the first configure
+        // event is a fatal protocol error. Clean up the unconfigured surface and let the caller retry.
+        state.viewport = None;
+        state.fractional_scale = None;
+        state.layer_surface = None;
+        return Err(
+            "Wayland layer surface did not receive initial configure event within timeout"
+                .to_owned(),
+        );
+    }
 
     if !state.entered_outputs.is_empty() {
         state.refresh_entered_output_scale();
@@ -2045,6 +2430,18 @@ pub(crate) fn run_wayland_overlay(
         configured: false,
         exit: false,
         evdev_active,
+        hotkey_edit: parse_hotkey_chord(
+            &initial_cfg.hotkeys.edit_mode,
+            HotkeyChord::new(false, true, false, HotkeyKey::Letter(b'O')),
+        ),
+        hotkey_visibility: parse_hotkey_chord(
+            &initial_cfg.hotkeys.toggle_visibility,
+            HotkeyChord::new(false, true, false, HotkeyKey::Letter(b'H')),
+        ),
+        hotkey_capture: parse_hotkey_chord(
+            &initial_cfg.hotkeys.manual_scout_capture,
+            HotkeyChord::new(false, false, false, HotkeyKey::Fn(9)),
+        ),
         applied_edit_mode: None,
         focus_phase: EditFocusPhase::ClickThrough,
         frame_pacer: WaylandFramePacer::default(),
@@ -2057,6 +2454,7 @@ pub(crate) fn run_wayland_overlay(
         quit_requested: false,
         pointer_pos: egui::Pos2::ZERO,
         pending_events: Vec::new(),
+        pending_paste_rx: None,
         modifiers: egui::Modifiers::NONE,
         held_key: None,
         needs_redraw: true,
@@ -2089,7 +2487,7 @@ pub(crate) fn run_wayland_overlay(
         ..Default::default()
     });
 
-    let Some(mut renderer) = build_layer_and_renderer(
+    let mut renderer: Option<OverlayRenderer> = match build_layer_and_renderer(
         &conn,
         &qh,
         &layer_shell,
@@ -2099,10 +2497,18 @@ pub(crate) fn run_wayland_overlay(
         initial_target_output.as_ref(),
         exit_flag,
         initial_scale,
-    )?
-    else {
-        return Ok(());
+    ) {
+        Ok(Some(r)) => Some(r),
+        Ok(None) => return Ok(()),
+        Err(err) => {
+            eprintln!("[wayland] initial layer surface configure deferred (retrying): {err}");
+            None
+        }
     };
+    let mut preserved_renderer_state = None;
+    let mut next_reanchor_retry: Option<Instant> = renderer
+        .is_none()
+        .then(|| Instant::now() + Duration::from_secs(1));
 
     let mut anchored_output_name: Option<String> =
         state.current_entered_output_name().or_else(|| {
@@ -2148,21 +2554,88 @@ pub(crate) fn run_wayland_overlay(
         // Live dynamic re-anchoring: whenever War Thunder starts on or moves to another monitor
         // (or the user picks a different monitor in Settings), move the layer surface seamlessly.
         let cfg_now = config_store.load();
+        state.hotkey_edit = parse_hotkey_chord(
+            &cfg_now.hotkeys.edit_mode,
+            HotkeyChord::new(false, true, false, HotkeyKey::Letter(b'O')),
+        );
+        state.hotkey_visibility = parse_hotkey_chord(
+            &cfg_now.hotkeys.toggle_visibility,
+            HotkeyChord::new(false, true, false, HotkeyKey::Letter(b'H')),
+        );
+        state.hotkey_capture = parse_hotkey_chord(
+            &cfg_now.hotkeys.manual_scout_capture,
+            HotkeyChord::new(false, false, false, HotkeyKey::Fn(9)),
+        );
         let snap_for_anchor = store.load();
         let desired_output_name: Option<&str> = if cfg_now.overlay.monitor.trim().is_empty() {
             snap_for_anchor.wt_monitor_name.as_deref()
         } else {
             Some(cfg_now.overlay.monitor.trim())
         };
+        // Drain any completed background `wl-paste` request without blocking the event loop.
+        if let Some(rx) = state.pending_paste_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(Some(pasted)) => {
+                    state.pending_events.push(egui::Event::Paste(pasted));
+                    state.needs_redraw = true;
+                    state.pending_paste_rx = None;
+                }
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    state.pending_paste_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // Retry creating the layer surface if a previous configure/re-anchor transiently failed
+        // (e.g. DPMS off, VT switch, or monitor hotplug).
+        if renderer.is_none() && next_reanchor_retry.is_none_or(|t| Instant::now() >= t) {
+            let retry_output = desired_output_name.and_then(|d| state.find_output_by_name(d));
+            let ui_scale_now = cfg_now.overlay.ui_scale;
+            match build_layer_and_renderer(
+                &conn,
+                &qh,
+                &layer_shell,
+                &instance,
+                &mut event_queue,
+                &mut state,
+                retry_output.as_ref(),
+                exit_flag,
+                ui_scale_now,
+            ) {
+                Ok(Some(mut new_renderer)) => {
+                    if let Some(saved) = preserved_renderer_state.take() {
+                        new_renderer.restore_preserved_state(saved);
+                    }
+                    renderer = Some(new_renderer);
+                    next_reanchor_retry = None;
+                    let resolved = state
+                        .current_entered_output_name()
+                        .or_else(|| desired_output_name.map(str::to_owned));
+                    anchored_output_name.clone_from(&resolved);
+                    store.update(|s| s.active_monitor_name = resolved);
+                    next_egui_repaint = Some(Instant::now());
+                }
+                Ok(None) => return Ok(()),
+                Err(err) => {
+                    eprintln!("[wayland] layer surface recovery attempt deferred: {err}");
+                    next_reanchor_retry = Some(Instant::now() + Duration::from_secs(1));
+                }
+            }
+        }
+
         if let Some(desired) = desired_output_name
             && !anchored_output_name
                 .as_deref()
                 .is_some_and(|cur| cur.eq_ignore_ascii_case(desired))
             && let Some(new_output) = state.find_output_by_name(desired)
+            && next_reanchor_retry.is_none_or(|t| Instant::now() >= t)
         {
-            let saved_tabs = renderer.tabs();
+            if let Some(mut old_renderer) = renderer.take() {
+                preserved_renderer_state = Some(old_renderer.take_preserved_state());
+                drop(old_renderer);
+            }
             let ui_scale_now = cfg_now.overlay.ui_scale;
-            drop(renderer);
             match build_layer_and_renderer(
                 &conn,
                 &qh,
@@ -2175,8 +2648,11 @@ pub(crate) fn run_wayland_overlay(
                 ui_scale_now,
             ) {
                 Ok(Some(mut new_renderer)) => {
-                    new_renderer.set_tabs(saved_tabs);
-                    renderer = new_renderer;
+                    if let Some(saved) = preserved_renderer_state.take() {
+                        new_renderer.restore_preserved_state(saved);
+                    }
+                    renderer = Some(new_renderer);
+                    next_reanchor_retry = None;
                     let resolved = state
                         .current_entered_output_name()
                         .unwrap_or_else(|| desired.to_owned());
@@ -2187,9 +2663,11 @@ pub(crate) fn run_wayland_overlay(
                 }
                 Ok(None) => return Ok(()),
                 Err(err) => {
-                    return Err(format!(
-                        "Wayland monitor re-anchor to {desired} failed: {err}"
-                    ));
+                    // Recover gracefully with backoff instead of crashing the overlay process.
+                    eprintln!(
+                        "[wayland] transient monitor re-anchor to {desired} failed (retrying): {err}"
+                    );
+                    next_reanchor_retry = Some(Instant::now() + Duration::from_secs(1));
                 }
             }
         }
@@ -2237,13 +2715,16 @@ pub(crate) fn run_wayland_overlay(
         let has_pending_work =
             state.needs_redraw || egui_due || repaint_flag.load(Ordering::Acquire);
 
-        if has_pending_work && state.frame_pacer.can_present(now) {
+        if let Some(active_renderer) = renderer.as_mut()
+            && has_pending_work
+            && state.frame_pacer.can_present(now)
+        {
             repaint_flag.store(false, Ordering::Release);
             state.needs_redraw = false;
             state.sync_input_mode(&conn, effective_edit_mode);
 
             let geom = state.sync_surface_geometry();
-            renderer.resize(geom.phys_w, geom.phys_h);
+            active_renderer.resize(geom.phys_w, geom.phys_h);
 
             if state.frame_pacer.should_request_callback() {
                 if let Some(ls) = &state.layer_surface {
@@ -2262,7 +2743,7 @@ pub(crate) fn run_wayland_overlay(
                 ..Default::default()
             };
 
-            match renderer.render(raw_input, geom.native_ppp, &snap, config_store) {
+            match active_renderer.render(raw_input, geom.native_ppp, &snap, config_store) {
                 Ok(frame) => {
                     if !frame.presented {
                         state.frame_pacer.note_present_skipped();

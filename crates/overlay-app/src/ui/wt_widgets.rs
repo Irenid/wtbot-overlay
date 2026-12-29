@@ -1104,7 +1104,20 @@ pub(crate) fn wt_slider_f32(
     let min = *range.start();
     let max = *range.end();
     let span = (max - min).max(f32::EPSILON);
-    let desired = Vec2::new(width.max(120.0), 22.0);
+
+    let galley_measure =
+        ui.painter()
+            .layout_no_wrap(value_label.to_owned(), font_mono(11.5), COLOR_LABEL);
+    let has_label = !value_label.is_empty();
+    let val_col_w = if has_label {
+        galley_measure.size().x.max(36.0)
+    } else {
+        0.0
+    };
+    let gap = if has_label { 8.0_f32 } else { 0.0 };
+    let pad_x = 3.0_f32;
+    let min_total_w = (val_col_w + gap + pad_x * 2.0 + 36.0).max(52.0);
+    let desired = Vec2::new(width.max(min_total_w), 22.0);
     let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click_and_drag());
     if resp.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -1112,10 +1125,7 @@ pub(crate) fn wt_slider_f32(
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
 
-    let val_col_w = 46.0_f32;
-    let gap = 8.0_f32;
-    let pad_x = 3.0_f32;
-    let bar_w = (rect.width() - val_col_w - gap - pad_x * 2.0).max(52.0);
+    let bar_w = (rect.width() - val_col_w - gap - pad_x * 2.0).max(28.0);
     let bar_h = 3.0_f32;
     let bar_rect = Rect::from_min_size(
         Pos2::new(rect.min.x + pad_x, rect.center().y - bar_h * 0.5),
@@ -1280,7 +1290,7 @@ pub(crate) fn wt_dropdown<T: PartialEq + Clone>(
         ui,
         popup_id,
         &resp,
-        egui::PopupCloseBehavior::CloseOnClick,
+        egui::PopupCloseBehavior::CloseOnClickOutside,
         |ui| {
             ui.set_min_width(desired.x);
             let frame_resp = egui::Frame::new()

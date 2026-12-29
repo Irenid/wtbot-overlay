@@ -271,12 +271,12 @@ fn render_frameless_ground_alerts(
                     let lbl = z.label.clone().unwrap_or_else(|| {
                         format!("{}", (b'A' + u8::try_from(idx).unwrap_or(0)) as char)
                     });
-                    let owner = match z.capturing_side {
+                    let owner = match z.side {
                         CaptureZoneSide::Friendly => ZoneOwner::Friendly,
                         CaptureZoneSide::Enemy => ZoneOwner::Enemy,
                         CaptureZoneSide::Unknown => ZoneOwner::Neutral,
                     };
-                    paint_capture_diamond(ui, &lbl, owner, z.capture_progress, z.blink != 0, None);
+                    paint_capture_diamond(ui, &lbl, owner, z.capture_progress, z.blink >= 2, None);
                 }
             });
         }
@@ -635,12 +635,12 @@ fn render_telemetry_metrics_grid(
                 let lbl = z.label.clone().unwrap_or_else(|| {
                     format!("{}", (b'A' + u8::try_from(idx).unwrap_or(0)) as char)
                 });
-                let owner = match z.capturing_side {
+                let owner = match z.side {
                     CaptureZoneSide::Friendly => ZoneOwner::Friendly,
                     CaptureZoneSide::Enemy => ZoneOwner::Enemy,
                     CaptureZoneSide::Unknown => ZoneOwner::Neutral,
                 };
-                paint_capture_diamond(ui, &lbl, owner, z.capture_progress, z.blink != 0, None);
+                paint_capture_diamond(ui, &lbl, owner, z.capture_progress, z.blink >= 2, None);
             }
         });
     }

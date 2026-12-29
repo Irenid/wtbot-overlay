@@ -6,7 +6,8 @@ pub mod types;
 
 pub use map_evidence::{
     LocalAirfield, MapBounds, MapGrid, MapSpawnKind, MapSpawnPoint, MapSpawnSide, MapZonePoint,
-    ScoutLocalMapEvidence, build_local_map_evidence, extract_airfields,
+    ScoutLocalMapEvidence, build_local_map_evidence, build_local_map_evidence_with_hues,
+    extract_airfields, extract_airfields_with_hues,
 };
 pub use match_detector::{MatchDetector, MatchTransition};
 pub use types::{

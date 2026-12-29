@@ -311,8 +311,10 @@ impl UiLanguage {
     }
 
     /// Formats a compass bearing with localized cardinal direction (`284° W` / `284° З`).
+    #[allow(clippy::cast_possible_truncation)]
     pub fn format_compass(self, deg: f32) -> String {
         let norm = deg.rem_euclid(360.0);
+        let deg_int = (norm.round() as i32).rem_euclid(360);
         let idx = match norm {
             d if !(22.5..337.5).contains(&d) => 0,
             d if d < 67.5 => 1,
@@ -323,7 +325,7 @@ impl UiLanguage {
             d if d < 292.5 => 6,
             _ => 7,
         };
-        format!("{norm:03.0}° {}", self.cardinal(idx))
+        format!("{deg_int:03}° {}", self.cardinal(idx))
     }
 
     /// Formats a numeric HUD value using compact specifiers while localizing compass cardinals.
@@ -1044,6 +1046,12 @@ pub struct SettingsText {
     pub status_local_waiting: &'static str,
     pub room_status: &'static str,
     pub room_status_tip: &'static str,
+    pub auth_label: &'static str,
+    pub logout_btn: &'static str,
+    pub wt_verify_btn: &'static str,
+    pub discord_oauth_btn: &'static str,
+    pub link_code_label: &'static str,
+    pub wt_irc_label: &'static str,
     pub reconnect: &'static str,
     pub reconnect_tip: &'static str,
     pub detected_wt: &'static str,
@@ -1470,6 +1478,7 @@ pub struct StudioText {
     pub show_hide_tip: &'static str,
     pub lock_unlock_tip: &'static str,
     pub move_up_tip: &'static str,
+    pub move_down_tip: &'static str,
     pub unparent_tip: &'static str,
     pub group_tag_prefix: &'static str,
     pub free_drag_tag: &'static str,

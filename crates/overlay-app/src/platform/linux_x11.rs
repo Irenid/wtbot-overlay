@@ -7,6 +7,7 @@
 //!   selected in Settings);
 //! - passive `XQueryKeymap` global hotkeys (`Alt+O`, `Alt+H`, `F9`, `Esc`) and `Tab` hold detection.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -29,14 +30,20 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::rust_connection::RustConnection;
 
-use crate::platform::wt_detect;
+use crate::platform::{HotkeyChord, HotkeyKey, parse_hotkey_chord, wt_detect};
 use crate::ui::OverlayRenderer;
 use crate::ui::edit_mode::UiAction;
 
 // X11 keysyms used to resolve keycodes via `get_keyboard_mapping`.
 const XK_TAB: u32 = 0xff09;
-const XK_ESCAPE: u32 = 0xff1b;
-const XK_F9: u32 = 0xffc6;
+const XK_PAUSE: u32 = 0xff13;
+const XK_HOME: u32 = 0xff50;
+const XK_PAGE_UP: u32 = 0xff55;
+const XK_PAGE_DOWN: u32 = 0xff56;
+const XK_END: u32 = 0xff57;
+const XK_INSERT: u32 = 0xff63;
+const XK_F1: u32 = 0xffbe;
+const XK_F12: u32 = 0xffc9;
 const XK_ALT_L: u32 = 0xffe9;
 const XK_ALT_R: u32 = 0xffea;
 const XK_SHIFT_L: u32 = 0xffe1;
@@ -45,21 +52,94 @@ const XK_CTRL_L: u32 = 0xffe3;
 const XK_CTRL_R: u32 = 0xffe4;
 const XK_SUPER_L: u32 = 0xffeb;
 const XK_SUPER_R: u32 = 0xffec;
-const XK_O_LOWER: u32 = 0x006f;
-const XK_H_LOWER: u32 = 0x0068;
-const XK_Q_LOWER: u32 = 0x0071;
+
+/// Standard Linux X11 (evdev + 8) fallback keycode when a keymap omits Latin keysyms
+/// (e.g. a non-Latin single-group layout).
+const fn fallback_evdev_x11_keycode(key: HotkeyKey) -> Option<u8> {
+    let evdev: u8 = match key {
+        HotkeyKey::Digit(b'1') => 2,
+        HotkeyKey::Digit(b'2') => 3,
+        HotkeyKey::Digit(b'3') => 4,
+        HotkeyKey::Digit(b'4') => 5,
+        HotkeyKey::Digit(b'5') => 6,
+        HotkeyKey::Digit(b'6') => 7,
+        HotkeyKey::Digit(b'7') => 8,
+        HotkeyKey::Digit(b'8') => 9,
+        HotkeyKey::Digit(b'9') => 10,
+        HotkeyKey::Digit(b'0') => 11,
+        HotkeyKey::Letter(b'Q') => 16,
+        HotkeyKey::Letter(b'W') => 17,
+        HotkeyKey::Letter(b'E') => 18,
+        HotkeyKey::Letter(b'R') => 19,
+        HotkeyKey::Letter(b'T') => 20,
+        HotkeyKey::Letter(b'Y') => 21,
+        HotkeyKey::Letter(b'U') => 22,
+        HotkeyKey::Letter(b'I') => 23,
+        HotkeyKey::Letter(b'O') => 24,
+        HotkeyKey::Letter(b'P') => 25,
+        HotkeyKey::Letter(b'A') => 30,
+        HotkeyKey::Letter(b'S') => 31,
+        HotkeyKey::Letter(b'D') => 32,
+        HotkeyKey::Letter(b'F') => 33,
+        HotkeyKey::Letter(b'G') => 34,
+        HotkeyKey::Letter(b'H') => 35,
+        HotkeyKey::Letter(b'J') => 36,
+        HotkeyKey::Letter(b'K') => 37,
+        HotkeyKey::Letter(b'L') => 38,
+        HotkeyKey::Letter(b'Z') => 44,
+        HotkeyKey::Letter(b'X') => 45,
+        HotkeyKey::Letter(b'C') => 46,
+        HotkeyKey::Letter(b'V') => 47,
+        HotkeyKey::Letter(b'B') => 48,
+        HotkeyKey::Letter(b'N') => 49,
+        HotkeyKey::Letter(b'M') => 50,
+        HotkeyKey::Fn(1) => 59,
+        HotkeyKey::Fn(2) => 60,
+        HotkeyKey::Fn(3) => 61,
+        HotkeyKey::Fn(4) => 62,
+        HotkeyKey::Fn(5) => 63,
+        HotkeyKey::Fn(6) => 64,
+        HotkeyKey::Fn(7) => 65,
+        HotkeyKey::Fn(8) => 66,
+        HotkeyKey::Fn(9) => 67,
+        HotkeyKey::Fn(10) => 68,
+        HotkeyKey::Fn(11) => 87,
+        HotkeyKey::Fn(12) => 88,
+        HotkeyKey::Home => 102,
+        HotkeyKey::PageUp => 104,
+        HotkeyKey::End => 107,
+        HotkeyKey::PageDown => 109,
+        HotkeyKey::Insert => 110,
+        HotkeyKey::Pause => 119,
+        _ => return None,
+    };
+    Some(evdev + 8)
+}
+
+const fn keysym_to_hotkey_key(sym: u32) -> Option<HotkeyKey> {
+    #[allow(clippy::cast_possible_truncation)]
+    match sym {
+        0x0061..=0x007a => Some(HotkeyKey::Letter((sym as u8).to_ascii_uppercase())),
+        0x0041..=0x005a => Some(HotkeyKey::Letter(sym as u8)),
+        0x0030..=0x0039 => Some(HotkeyKey::Digit(sym as u8)),
+        XK_F1..=XK_F12 => Some(HotkeyKey::Fn((sym - XK_F1) as u8 + 1)),
+        XK_INSERT => Some(HotkeyKey::Insert),
+        XK_HOME => Some(HotkeyKey::Home),
+        XK_END => Some(HotkeyKey::End),
+        XK_PAGE_UP => Some(HotkeyKey::PageUp),
+        XK_PAGE_DOWN => Some(HotkeyKey::PageDown),
+        XK_PAUSE => Some(HotkeyKey::Pause),
+        _ => None,
+    }
+}
 
 struct X11Keycodes {
     tab: Vec<u8>,
-    escape: Vec<u8>,
-    f9: Vec<u8>,
     alt: Vec<u8>,
     shift: Vec<u8>,
     ctrl: Vec<u8>,
     super_key: Vec<u8>,
-    key_o: Vec<u8>,
-    key_h: Vec<u8>,
-    key_q: Vec<u8>,
+    keys: HashMap<HotkeyKey, Vec<u8>>,
 }
 
 impl X11Keycodes {
@@ -71,15 +151,11 @@ impl X11Keycodes {
 
         let mut codes = Self {
             tab: Vec::new(),
-            escape: Vec::new(),
-            f9: Vec::new(),
             alt: Vec::new(),
             shift: Vec::new(),
             ctrl: Vec::new(),
             super_key: Vec::new(),
-            key_o: Vec::new(),
-            key_h: Vec::new(),
-            key_q: Vec::new(),
+            keys: HashMap::new(),
         };
 
         let Ok(cookie) = conn.get_keyboard_mapping(min_kc, count) else {
@@ -96,23 +172,33 @@ impl X11Keycodes {
             let Some(kc) = min_kc.checked_add(u8::try_from(idx).unwrap_or(u8::MAX)) else {
                 break;
             };
-            for &sym in chunk.iter().take(4) {
+            // Scan ALL XKB groups/levels (not just the first 4 columns) so multi-layout
+            // configs (e.g. Russian primary + English secondary) still resolve Latin keysyms.
+            for &sym in chunk {
                 match sym {
                     XK_TAB => push_unique(&mut codes.tab, kc),
-                    XK_ESCAPE => push_unique(&mut codes.escape, kc),
-                    XK_F9 => push_unique(&mut codes.f9, kc),
                     XK_ALT_L | XK_ALT_R => push_unique(&mut codes.alt, kc),
                     XK_SHIFT_L | XK_SHIFT_R => push_unique(&mut codes.shift, kc),
                     XK_CTRL_L | XK_CTRL_R => push_unique(&mut codes.ctrl, kc),
                     XK_SUPER_L | XK_SUPER_R => push_unique(&mut codes.super_key, kc),
-                    XK_O_LOWER => push_unique(&mut codes.key_o, kc),
-                    XK_H_LOWER => push_unique(&mut codes.key_h, kc),
-                    XK_Q_LOWER => push_unique(&mut codes.key_q, kc),
-                    _ => {}
+                    _ => {
+                        if let Some(hk) = keysym_to_hotkey_key(sym) {
+                            push_unique(codes.keys.entry(hk).or_default(), kc);
+                        }
+                    }
                 }
             }
         }
         codes
+    }
+
+    fn is_hotkey_down(&self, keymap: &[u8; 32], key: HotkeyKey) -> bool {
+        if let Some(list) = self.keys.get(&key)
+            && !list.is_empty()
+        {
+            return any_keycode_down(keymap, list);
+        }
+        fallback_evdev_x11_keycode(key).is_some_and(|kc| any_keycode_down(keymap, &[kc]))
     }
 }
 
@@ -455,7 +541,6 @@ struct X11OverlayApp {
     prev_alt_h: bool,
     prev_alt_shift_q: bool,
     prev_f9: bool,
-    prev_esc: bool,
     tab_held_since: Option<Instant>,
     tab_fired: bool,
     init_error: Option<String>,
@@ -557,8 +642,24 @@ impl X11OverlayApp {
         let ctrl = any_keycode_down(&keymap, &x11.keycodes.ctrl);
         let sup = any_keycode_down(&keymap, &x11.keycodes.super_key);
 
-        let alt_o = alt && !ctrl && any_keycode_down(&keymap, &x11.keycodes.key_o);
-        if alt_o && !self.prev_alt_o {
+        let cfg = self.config_store.load();
+        let hk_edit = parse_hotkey_chord(
+            &cfg.hotkeys.edit_mode,
+            HotkeyChord::new(false, true, false, HotkeyKey::Letter(b'O')),
+        );
+        let hk_vis = parse_hotkey_chord(
+            &cfg.hotkeys.toggle_visibility,
+            HotkeyChord::new(false, true, false, HotkeyKey::Letter(b'H')),
+        );
+        let hk_cap = parse_hotkey_chord(
+            &cfg.hotkeys.manual_scout_capture,
+            HotkeyChord::new(false, false, false, HotkeyKey::Fn(9)),
+        );
+
+        let edit_down = !sup
+            && hk_edit.modifiers_match(ctrl, alt, shift)
+            && x11.keycodes.is_hotkey_down(&keymap, hk_edit.key);
+        if edit_down && !self.prev_alt_o {
             let opening = !self.store.load().edit_mode;
             self.store.update(|s| {
                 s.edit_mode = opening;
@@ -571,24 +672,34 @@ impl X11OverlayApp {
             }
             self.repaint_flag.store(true, Ordering::Release);
         }
-        self.prev_alt_o = alt_o;
+        self.prev_alt_o = edit_down;
 
-        let alt_h = alt && !ctrl && any_keycode_down(&keymap, &x11.keycodes.key_h);
-        if alt_h && !self.prev_alt_h {
+        let vis_down = !sup
+            && hk_vis.modifiers_match(ctrl, alt, shift)
+            && x11.keycodes.is_hotkey_down(&keymap, hk_vis.key);
+        if vis_down && !self.prev_alt_h {
             self.store
                 .update(|s| s.overlay_visible = !s.overlay_visible);
             self.repaint_flag.store(true, Ordering::Release);
         }
-        self.prev_alt_h = alt_h;
+        self.prev_alt_h = vis_down;
 
-        let alt_shift_q = alt && shift && !ctrl && any_keycode_down(&keymap, &x11.keycodes.key_q);
+        let alt_shift_q = !sup
+            && alt
+            && shift
+            && !ctrl
+            && x11
+                .keycodes
+                .is_hotkey_down(&keymap, HotkeyKey::Letter(b'Q'));
         if alt_shift_q && !self.prev_alt_shift_q {
             let _ = self.action_tx.try_send(UiAction::ExitOverlay);
         }
         self.prev_alt_shift_q = alt_shift_q;
 
-        let f9 = !alt && !ctrl && any_keycode_down(&keymap, &x11.keycodes.f9);
-        if f9 && !self.prev_f9 {
+        let cap_down = !sup
+            && hk_cap.modifiers_match(ctrl, alt, shift)
+            && x11.keycodes.is_hotkey_down(&keymap, hk_cap.key);
+        if cap_down && !self.prev_f9 {
             let snap = self.store.load();
             let force = snap.scout_state != ScoutState::Needed
                 && snap.permissions().contains(Capability::ForceRescout);
@@ -596,19 +707,12 @@ impl X11OverlayApp {
                 force_refresh: force,
             });
         }
-        self.prev_f9 = f9;
-
-        let esc = any_keycode_down(&keymap, &x11.keycodes.escape);
-        if esc && !self.prev_esc && self.store.load().edit_mode {
-            self.store.update(|s| s.edit_mode = false);
-            let _ = self.action_tx.try_send(UiAction::CloseEditMode);
-            self.repaint_flag.store(true, Ordering::Release);
-        }
-        self.prev_esc = esc;
+        self.prev_f9 = cap_down;
+        // `Escape` is intentionally NOT intercepted globally so HUD Studio's layered Escape
+        // handler and other desktop apps continue receiving Escape normally.
 
         let tab_down = !alt && !ctrl && !sup && any_keycode_down(&keymap, &x11.keycodes.tab);
         let snap = self.store.load();
-        let cfg = self.config_store.load();
         if tab_down && snap.wt_focused && snap.in_battle && cfg.capture.auto_capture_tab {
             let since = *self.tab_held_since.get_or_insert_with(Instant::now);
             let hold = Duration::from_millis(cfg.capture.tab_hold_ms.clamp(100, 1_500));
@@ -759,29 +863,39 @@ impl ApplicationHandler for X11OverlayApp {
                 let raw_input = egui_state.take_egui_input(win);
                 #[allow(clippy::cast_possible_truncation)]
                 let ppp = win.scale_factor() as f32;
-                if let Ok(frame) = renderer.render(raw_input, ppp, &snap, &self.config_store) {
-                    egui_state.handle_platform_output(win, frame.platform_output);
-                    self.next_egui_repaint = if frame.repaint_after == Duration::MAX {
-                        None
-                    } else {
-                        Some(Instant::now() + frame.repaint_after.min(Duration::from_millis(250)))
-                    };
-                    let mut closed_edit = false;
-                    for action in frame.actions {
-                        if matches!(action, UiAction::CloseEditMode) {
-                            self.store.update(|s| s.edit_mode = false);
-                            let _ = self.action_tx.try_send(UiAction::CloseEditMode);
-                            closed_edit = true;
+                match renderer.render(raw_input, ppp, &snap, &self.config_store) {
+                    Ok(frame) => {
+                        egui_state.handle_platform_output(win, frame.platform_output);
+                        self.next_egui_repaint = if frame.repaint_after == Duration::MAX {
+                            None
                         } else {
-                            let _ = self.action_tx.try_send(action);
+                            Some(
+                                Instant::now()
+                                    + frame.repaint_after.min(Duration::from_millis(250)),
+                            )
+                        };
+                        let mut closed_edit = false;
+                        for action in frame.actions {
+                            if matches!(action, UiAction::CloseEditMode) {
+                                self.store.update(|s| s.edit_mode = false);
+                                let _ = self.action_tx.try_send(UiAction::CloseEditMode);
+                                closed_edit = true;
+                            } else {
+                                let _ = self.action_tx.try_send(action);
+                            }
+                        }
+                        if closed_edit {
+                            self.sync_click_through(false, size.width, size.height);
+                            self.repaint_flag.store(true, Ordering::Release);
+                            if let Some(w) = self.window.as_ref() {
+                                w.request_redraw();
+                            }
                         }
                     }
-                    if closed_edit {
-                        self.sync_click_through(false, size.width, size.height);
+                    Err(err) => {
+                        eprintln!("[x11] transient render error (retrying): {err}");
                         self.repaint_flag.store(true, Ordering::Release);
-                        if let Some(w) = self.window.as_ref() {
-                            w.request_redraw();
-                        }
+                        self.next_egui_repaint = Some(Instant::now() + Duration::from_millis(100));
                     }
                 }
             }
@@ -863,7 +977,6 @@ pub(crate) fn run_x11_overlay(
         prev_alt_h: false,
         prev_alt_shift_q: false,
         prev_f9: false,
-        prev_esc: false,
         tab_held_since: None,
         tab_fired: false,
         init_error: None,

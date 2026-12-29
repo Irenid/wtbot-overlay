@@ -114,7 +114,9 @@ pub(crate) fn default_egui_font_definitions() -> FontDefinitions {
     defs.families
         .insert(FontFamily::Name(FONT_FAMILY_UI.into()), ui_chain.clone());
     defs.families
-        .insert(FontFamily::Name(FONT_FAMILY_MICRO.into()), ui_chain);
+        .insert(FontFamily::Name(FONT_FAMILY_MICRO.into()), ui_chain.clone());
+    defs.families
+        .insert(FontFamily::Name(FONT_KEY_SYMBOLS.into()), ui_chain);
     defs
 }
 
@@ -210,8 +212,18 @@ impl LoadedWtFonts {
             .cloned()
             .unwrap_or_default();
 
-        // Body UI (`Proportional`): Fira Sans Condensed Light -> Regular -> PT Sans -> egui defaults.
-        let mut prop_chain = vec![FONT_KEY_SYMBOLS.to_owned()];
+        // Dedicated family for War Thunder custom symbol glyphs (clan frames / icons).
+        defs.families.insert(
+            FontFamily::Name("wt_symbols".into()),
+            vec![FONT_KEY_SYMBOLS.to_owned()],
+        );
+
+        // Place `symbols_skyquake.ttf` LAST as a fallback in standard UI chains so it never
+        // hijacks normal Unicode symbols (`²`, `▸`, `●`, `→`, `←`, `↓`, `◆`, `◇`, `►`) while
+        // still rendering War Thunder PUA / special clan-frame codepoints absent from Latin fonts.
+
+        // Body UI (`Proportional`): Fira Sans Condensed Light -> Regular -> PT Sans -> egui defaults -> WT symbols.
+        let mut prop_chain = Vec::new();
         if self.condensed_light.is_some() {
             prop_chain.push(FONT_KEY_CONDENSED_LIGHT.to_owned());
         }
@@ -222,10 +234,11 @@ impl LoadedWtFonts {
             prop_chain.push(FONT_KEY_SANS.to_owned());
         }
         prop_chain.extend(base_prop.iter().cloned());
+        prop_chain.push(FONT_KEY_SYMBOLS.to_owned());
         defs.families.insert(FontFamily::Proportional, prop_chain);
 
-        // Accented headings / buttons / tabs (`wt_accent`): Fira Sans Condensed Regular -> Light -> PT Sans.
-        let mut accent_chain = vec![FONT_KEY_SYMBOLS.to_owned()];
+        // Accented headings / buttons / tabs (`wt_accent`): Fira Sans Condensed Regular -> Light -> PT Sans -> WT symbols.
+        let mut accent_chain = Vec::new();
         if self.condensed_regular.is_some() {
             accent_chain.push(FONT_KEY_CONDENSED_REGULAR.to_owned());
         }
@@ -236,11 +249,12 @@ impl LoadedWtFonts {
             accent_chain.push(FONT_KEY_SANS.to_owned());
         }
         accent_chain.extend(base_prop.iter().cloned());
+        accent_chain.push(FONT_KEY_SYMBOLS.to_owned());
         defs.families
             .insert(FontFamily::Name(FONT_FAMILY_ACCENT.into()), accent_chain);
 
-        // Micro labels (`wt_micro`): PT Sans ReducedHeight -> Fira Sans Condensed -> egui defaults.
-        let mut micro_chain = vec![FONT_KEY_SYMBOLS.to_owned()];
+        // Micro labels (`wt_micro`): PT Sans ReducedHeight -> Fira Sans Condensed -> egui defaults -> WT symbols.
+        let mut micro_chain = Vec::new();
         if self.sans.is_some() {
             micro_chain.push(FONT_KEY_SANS.to_owned());
         }
@@ -251,12 +265,13 @@ impl LoadedWtFonts {
             micro_chain.push(FONT_KEY_CONDENSED_LIGHT.to_owned());
         }
         micro_chain.extend(base_prop.iter().cloned());
+        micro_chain.push(FONT_KEY_SYMBOLS.to_owned());
         defs.families
             .insert(FontFamily::Name(FONT_FAMILY_MICRO.into()), micro_chain);
 
         // Settings & Modal UI (`wt_ui`): crisp normal-width Regular (`PT Sans` -> system Regular
-        // -> `Fira Sans Condensed Regular`) so dialogs never feel thin or overly condensed.
-        let mut ui_chain = vec![FONT_KEY_SYMBOLS.to_owned()];
+        // -> `Fira Sans Condensed Regular` -> egui defaults -> WT symbols).
+        let mut ui_chain = Vec::new();
         if self.sans.is_some() {
             ui_chain.push(FONT_KEY_SANS.to_owned());
         }
@@ -271,22 +286,22 @@ impl LoadedWtFonts {
             ui_chain.push(FONT_KEY_CONDENSED_REGULAR.to_owned());
         }
         ui_chain.extend(base_prop);
+        ui_chain.push(FONT_KEY_SYMBOLS.to_owned());
         defs.families
             .insert(FontFamily::Name(FONT_FAMILY_UI.into()), ui_chain);
 
-        // Tabular telemetry counters (`Monospace`): symbols -> JetBrains Mono NL -> Hack -> PT Sans.
+        // Tabular telemetry counters (`Monospace`): JetBrains Mono NL -> Hack -> PT Sans -> WT symbols.
         if let Some(mono) = defs.families.get_mut(&FontFamily::Monospace) {
-            let mut prefix = vec![FONT_KEY_SYMBOLS.to_owned()];
             if self.mono.is_some() {
-                prefix.push(FONT_KEY_MONO.to_owned());
+                mono.insert(0, FONT_KEY_MONO.to_owned());
             }
-            mono.splice(0..0, prefix);
-            let fallback_idx = mono.len().min(if self.mono.is_some() { 3 } else { 2 });
+            let fallback_idx = mono.len().min(if self.mono.is_some() { 2 } else { 1 });
             if self.sans.is_some() {
                 mono.insert(fallback_idx, FONT_KEY_SANS.to_owned());
             } else if self.condensed_regular.is_some() {
                 mono.insert(fallback_idx, FONT_KEY_CONDENSED_REGULAR.to_owned());
             }
+            mono.push(FONT_KEY_SYMBOLS.to_owned());
         }
 
         defs
@@ -688,7 +703,7 @@ mod tests {
     }
 
     #[test]
-    fn egui_font_definitions_put_wt_symbols_first_and_preserve_monospace_alignment() {
+    fn egui_font_definitions_put_wt_symbols_last_and_preserve_monospace_alignment() {
         let sfnt = build_synthetic_sfnt();
         let loaded = LoadedWtFonts {
             symbols: sfnt.clone(),
@@ -704,50 +719,56 @@ mod tests {
             .families
             .get(&FontFamily::Proportional)
             .expect("proportional family");
-        assert_eq!(prop.first().map(String::as_str), Some(FONT_KEY_SYMBOLS));
         assert_eq!(
-            prop.get(1).map(String::as_str),
+            prop.first().map(String::as_str),
             Some(FONT_KEY_CONDENSED_LIGHT)
         );
         assert_eq!(
-            prop.get(2).map(String::as_str),
+            prop.get(1).map(String::as_str),
             Some(FONT_KEY_CONDENSED_REGULAR)
         );
-        assert_eq!(prop.get(3).map(String::as_str), Some(FONT_KEY_SANS));
+        assert_eq!(prop.get(2).map(String::as_str), Some(FONT_KEY_SANS));
+        assert_eq!(prop.last().map(String::as_str), Some(FONT_KEY_SYMBOLS));
         assert!(prop.iter().any(|f| f == "Ubuntu-Light"));
 
         let accent = defs
             .families
             .get(&FontFamily::Name(FONT_FAMILY_ACCENT.into()))
             .expect("accent family");
-        assert_eq!(accent.first().map(String::as_str), Some(FONT_KEY_SYMBOLS));
         assert_eq!(
-            accent.get(1).map(String::as_str),
+            accent.first().map(String::as_str),
             Some(FONT_KEY_CONDENSED_REGULAR)
         );
+        assert_eq!(accent.last().map(String::as_str), Some(FONT_KEY_SYMBOLS));
 
         let micro = defs
             .families
             .get(&FontFamily::Name(FONT_FAMILY_MICRO.into()))
             .expect("micro family");
-        assert_eq!(micro.first().map(String::as_str), Some(FONT_KEY_SYMBOLS));
-        assert_eq!(micro.get(1).map(String::as_str), Some(FONT_KEY_SANS));
+        assert_eq!(micro.first().map(String::as_str), Some(FONT_KEY_SANS));
+        assert_eq!(micro.last().map(String::as_str), Some(FONT_KEY_SYMBOLS));
 
         let ui_fam = defs
             .families
             .get(&FontFamily::Name(FONT_FAMILY_UI.into()))
             .expect("ui family");
-        assert_eq!(ui_fam.first().map(String::as_str), Some(FONT_KEY_SYMBOLS));
-        assert_eq!(ui_fam.get(1).map(String::as_str), Some(FONT_KEY_SANS));
+        assert_eq!(ui_fam.first().map(String::as_str), Some(FONT_KEY_SANS));
+        assert_eq!(ui_fam.last().map(String::as_str), Some(FONT_KEY_SYMBOLS));
+
+        let sym_fam = defs
+            .families
+            .get(&FontFamily::Name(FONT_KEY_SYMBOLS.into()))
+            .expect("dedicated symbols family");
+        assert_eq!(sym_fam.first().map(String::as_str), Some(FONT_KEY_SYMBOLS));
 
         let mono = defs
             .families
             .get(&FontFamily::Monospace)
             .expect("monospace family");
-        assert_eq!(mono.first().map(String::as_str), Some(FONT_KEY_SYMBOLS));
-        assert_eq!(mono.get(1).map(String::as_str), Some(FONT_KEY_MONO));
-        assert_eq!(mono.get(2).map(String::as_str), Some("Hack"));
-        assert_eq!(mono.get(3).map(String::as_str), Some(FONT_KEY_SANS));
+        assert_eq!(mono.first().map(String::as_str), Some(FONT_KEY_MONO));
+        assert_eq!(mono.get(1).map(String::as_str), Some("Hack"));
+        assert_eq!(mono.get(2).map(String::as_str), Some(FONT_KEY_SANS));
+        assert_eq!(mono.last().map(String::as_str), Some(FONT_KEY_SYMBOLS));
     }
 
     #[tokio::test]

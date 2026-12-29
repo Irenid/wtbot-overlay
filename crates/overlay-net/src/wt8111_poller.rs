@@ -8,16 +8,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use overlay_core::config::{ConfigStore, DisplayMode, OverlayBackend};
+use overlay_core::hud_schema::{NodeContent, WidgetKind};
 use overlay_core::i18n::StatusBanner;
 use overlay_core::state::StateStore;
 use overlay_core::wt_identity::SquadPaletteHues;
 use overlay_core::wt8111::{
     LocalAirfield, LocalCaptureZone, LocalHudMessage, LocalMapInfo, LocalSquadmateDot,
     LocalVehicleTelemetry, MatchDetector, MatchTransition, ScoutLocalMapEvidence,
-    build_local_map_evidence, compute_specific_excess_power_ms, extract_airfields,
-    extract_capture_zones, extract_player_map_pos, extract_squadmate_dots, is_squad_chat_mode,
-    parse_gamechat_json, parse_hudmsg_json, parse_map_info_json, parse_map_objects_json,
-    parse_mission_json, parse_vehicle_telemetry_json,
+    build_local_map_evidence, build_local_map_evidence_with_hues, compute_specific_excess_power_ms,
+    extract_airfields_with_hues, extract_capture_zones, extract_player_map_pos,
+    extract_squadmate_dots, is_squad_chat_mode, parse_gamechat_json, parse_hudmsg_json,
+    parse_map_info_json, parse_map_objects_json, parse_mission_json, parse_vehicle_telemetry_json,
 };
 use reqwest::{Client, Url};
 use tokio::sync::mpsc;
@@ -354,6 +355,10 @@ impl KinematicsTracker {
     }
 
     fn enrich(&mut self, t: &mut LocalVehicleTelemetry, now: Instant) {
+        if !t.is_alive() || t.in_spawn_screen {
+            self.reset();
+            return;
+        }
         if t.vehicle_name.is_some() && self.vehicle_name != t.vehicle_name {
             self.reset();
             self.vehicle_name.clone_from(&t.vehicle_name);
@@ -478,8 +483,8 @@ pub async fn run_wt8111_poller(
     on_repaint: Arc<dyn Fn() + Send + Sync>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    let initial_url = config_store.load().war_thunder.local_api_url.clone();
-    let candidate_bases = match fallback_wt_urls(&initial_url) {
+    let mut configured_url = config_store.load().war_thunder.local_api_url.clone();
+    let mut candidate_bases = match fallback_wt_urls(&configured_url) {
         Ok(bases) => bases,
         Err(err) => {
             eprintln!("[wt8111] {err}");
@@ -507,6 +512,7 @@ pub async fn run_wt8111_poller(
     let mut last_chat_id: Option<u64> = None;
     let mut sent_map_gen: Option<u64> = None;
     let mut fetched_map_img_gen: Option<u64> = None;
+    let mut last_map_img_attempt: Option<Instant> = None;
     let mut slow_tick: u64 = 0;
     let mut cached_map_pos = None;
     let mut cached_objective: Option<String> = None;
@@ -526,6 +532,16 @@ pub async fn run_wt8111_poller(
     loop {
         if *shutdown.borrow() {
             return;
+        }
+
+        // React to live `local_api_url` edits in Settings without requiring an overlay restart.
+        let latest_url = config_store.load().war_thunder.local_api_url.clone();
+        if latest_url != configured_url
+            && let Ok(new_bases) = fallback_wt_urls(&latest_url)
+        {
+            configured_url = latest_url;
+            active_base.clone_from(&new_bases[0]);
+            candidate_bases = new_bases;
         }
 
         let in_battle_before = detector.in_battle();
@@ -565,6 +581,8 @@ pub async fn run_wt8111_poller(
                         last_chat_id = None;
                         sent_map_gen = None;
                         fetched_map_img_gen = None;
+                        last_map_img_attempt = None;
+                        cached_map_pos = None;
                         cached_objective = None;
                         cached_map_info = None;
                         cached_local_map = None;
@@ -589,6 +607,8 @@ pub async fn run_wt8111_poller(
                         last_chat_id = None;
                         sent_map_gen = None;
                         fetched_map_img_gen = None;
+                        last_map_img_attempt = None;
+                        cached_map_pos = None;
                         cached_objective = None;
                         cached_map_info = None;
                         cached_local_map = None;
@@ -602,6 +622,10 @@ pub async fn run_wt8111_poller(
                         degraded_hud_streak = 0;
                         last_map_obj_empty = false;
                         kinematics.reset();
+                        store.update(|s| {
+                            s.map_image_bytes = None;
+                            s.map_image_generation = None;
+                        });
                         pending_transition_ev = Some(Wt8111Event::BattleSwitched {
                             map_generation: current,
                             started_at_ms: now_unix_ms(),
@@ -649,12 +673,16 @@ pub async fn run_wt8111_poller(
                             .as_ref()
                             .map_or_else(SquadPaletteHues::default, |id| id.squad_hues);
                         cached_squadmate_dots = extract_squadmate_dots(&objects, squad_hues);
-                        cached_airfields = extract_airfields(&objects);
+                        cached_airfields = extract_airfields_with_hues(&objects, squad_hues);
                         cached_map_pos = extract_player_map_pos(&objects);
                         if sent_map_gen != Some(info.map_generation)
                             && !objects.is_empty()
-                            && let Some(ev) =
-                                build_local_map_evidence(&info, &objects, now_unix_ms())
+                            && let Some(ev) = build_local_map_evidence_with_hues(
+                                &info,
+                                &objects,
+                                now_unix_ms(),
+                                squad_hues,
+                            )
                             && (!ev.zones.is_empty() || !ev.spawns.is_empty())
                         {
                             sent_map_gen = Some(info.map_generation);
@@ -669,18 +697,42 @@ pub async fn run_wt8111_poller(
                         cached_objective =
                             parse_mission_json(&m_raw).and_then(|m| m.primary_objective);
                     }
-                    // Fetch local `/map.img` once per generation whenever TacticalMiniMap is active
-                    // (in either Windowed workspace or floating Overlay mode).
+                    // Fetch local `/map.img` whenever TacticalMiniMap is active in either legacy settings,
+                    // Windowed mode, or any enabled `TacticalMap` widget in the active Atomic HUD workspace.
+                    // Retry with a 2 s cooldown on transient failures rather than leaving the map black all match.
                     let cfg_now = config_store.load();
+                    let hud_has_map =
+                        config_store
+                            .hud_workspace()
+                            .load()
+                            .profiles
+                            .iter()
+                            .any(|p| {
+                                p.nodes.iter().any(|n| {
+                                    n.enabled
+                                        && matches!(
+                                            n.content,
+                                            NodeContent::Widget(WidgetKind::TacticalMap(_))
+                                        )
+                                })
+                            });
                     let wants_map_img = cfg_now.squadron.show_minimap
+                        || hud_has_map
                         || matches!(cfg_now.overlay.display_mode, DisplayMode::Windowed)
                         || matches!(cfg_now.overlay.backend, OverlayBackend::Windowed);
-                    if wants_map_img && fetched_map_img_gen != Some(info.map_generation) {
-                        fetched_map_img_gen = Some(info.map_generation);
+                    let map_img_retry_ready =
+                        last_map_img_attempt.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+                    if wants_map_img
+                        && fetched_map_img_gen != Some(info.map_generation)
+                        && map_img_retry_ready
+                    {
+                        last_map_img_attempt = Some(Instant::now());
                         let img_url = format!("{active_base}/map.img?gen={}", info.map_generation);
                         if let Some(bytes) =
                             fetch_bytes_capped(&http, &img_url, MAX_MAP_IMAGE_BYTES).await
+                            && !bytes.is_empty()
                         {
+                            fetched_map_img_gen = Some(info.map_generation);
                             store.update(|s| {
                                 s.map_image_generation = Some(info.map_generation);
                                 s.map_image_bytes = Some(Arc::new(bytes));
@@ -953,7 +1005,7 @@ fn stabilize_telemetry(
             *partial_streak = partial_streak.saturating_add(1);
             if !state_received {
                 // `/state` timed out while `/indicators` succeeded: keep flight metrics intact.
-                if prev.ias_kmh.is_some() {
+                if parsed.ias_kmh.is_none() {
                     parsed.ias_kmh = prev.ias_kmh;
                 }
                 if parsed.tas_kmh.is_none() {
@@ -1036,7 +1088,9 @@ fn stabilize_telemetry(
                 }
                 return (parsed, false);
             }
-            // `/indicators` timed out while `/state` succeeded: preserve identity & Heli preset.
+            // `/indicators` timed out while `/state` succeeded: preserve identity, Heli preset,
+            // attitude, and all ground-vehicle `/indicators` telemetry so one transient glitch
+            // never flashes alerts or drops LWS/fire/repair/crew/damage state.
             if parsed.army.is_none() {
                 parsed.army.clone_from(&prev.army);
             }
@@ -1054,6 +1108,99 @@ fn stabilize_telemetry(
             }
             if parsed.has_speed_warning.is_none() {
                 parsed.has_speed_warning = prev.has_speed_warning;
+            }
+            if parsed.ground_speed_kmh.is_none() {
+                parsed.ground_speed_kmh = prev.ground_speed_kmh;
+            }
+            if parsed.pitch_deg.is_none() {
+                parsed.pitch_deg = prev.pitch_deg;
+            }
+            if parsed.roll_deg.is_none() {
+                parsed.roll_deg = prev.roll_deg;
+            }
+            if parsed.rpm.is_none() {
+                parsed.rpm = prev.rpm;
+            }
+            if parsed.gear.is_none() {
+                parsed.gear = prev.gear;
+            }
+            if parsed.crew_current.is_none() {
+                parsed.crew_current = prev.crew_current;
+            }
+            if parsed.crew_total.is_none() {
+                parsed.crew_total = prev.crew_total;
+            }
+            if parsed.crew_heal_sec.is_none() {
+                parsed.crew_heal_sec = prev.crew_heal_sec;
+            }
+            if prev.gunner_down {
+                parsed.gunner_down = true;
+            }
+            if parsed.gunner_time_sec.is_none() {
+                parsed.gunner_time_sec = prev.gunner_time_sec;
+            }
+            if prev.driver_down {
+                parsed.driver_down = true;
+            }
+            if parsed.driver_time_sec.is_none() {
+                parsed.driver_time_sec = prev.driver_time_sec;
+            }
+            if parsed.first_stage_ammo.is_none() {
+                parsed.first_stage_ammo = prev.first_stage_ammo;
+            }
+            if parsed.stabilizer.is_none() {
+                parsed.stabilizer = prev.stabilizer;
+            }
+            if parsed.lws.is_none() {
+                parsed.lws = prev.lws;
+            }
+            if parsed.ircm.is_none() {
+                parsed.ircm = prev.ircm;
+            }
+            if prev.burns {
+                parsed.burns = true;
+            }
+            if prev.is_repairing {
+                parsed.is_repairing = true;
+            }
+            if parsed.repair_time_sec.is_none() {
+                parsed.repair_time_sec = prev.repair_time_sec;
+            }
+            if parsed.damaged_modules.is_empty() && !prev.damaged_modules.is_empty() {
+                parsed.damaged_modules.clone_from(&prev.damaged_modules);
+            }
+            if prev.dmg_barrel {
+                parsed.dmg_barrel = true;
+            }
+            if prev.dmg_breech {
+                parsed.dmg_breech = true;
+            }
+            if prev.dmg_engine {
+                parsed.dmg_engine = true;
+            }
+            if prev.dmg_transmission {
+                parsed.dmg_transmission = true;
+            }
+            if prev.dmg_track {
+                parsed.dmg_track = true;
+            }
+            if prev.dmg_h_drive {
+                parsed.dmg_h_drive = true;
+            }
+            if prev.dmg_v_drive {
+                parsed.dmg_v_drive = true;
+            }
+            if prev.dmg_rocket_launcher {
+                parsed.dmg_rocket_launcher = true;
+            }
+            if parsed.cruise_control.is_none() {
+                parsed.cruise_control = prev.cruise_control;
+            }
+            if parsed.roll_indicator_angle.is_none() {
+                parsed.roll_indicator_angle = prev.roll_indicator_angle;
+            }
+            if prev.roll_indicator_critical {
+                parsed.roll_indicator_critical = true;
             }
             return (parsed, true);
         }
@@ -1249,5 +1396,74 @@ mod tests {
         );
         assert!(!spawn.valid);
         assert!(spawn.in_spawn_screen);
+    }
+
+    #[test]
+    fn stabilize_telemetry_keeps_fresh_ias_and_preserves_ground_indicators_on_glitch() {
+        let prev = LocalVehicleTelemetry {
+            valid: true,
+            army: Some("tank".to_owned()),
+            vehicle_name: Some("t_90m".to_owned()),
+            ias_kmh: Some(410.0),
+            ground_speed_kmh: Some(48.0),
+            pitch_deg: Some(4.5),
+            roll_deg: Some(-2.0),
+            gear: Some(5),
+            crew_current: Some(2),
+            crew_total: Some(3),
+            first_stage_ammo: Some(14),
+            lws: Some(true),
+            burns: true,
+            is_repairing: true,
+            repair_time_sec: Some(12.0),
+            damaged_modules: vec!["barrel".to_owned()],
+            dmg_barrel: true,
+            ..LocalVehicleTelemetry::default()
+        };
+        let mut invalid_streak = 0;
+        let mut partial_streak = 0;
+
+        // `/state` missed while `/indicators` provided a fresh `ias_kmh`: must NOT overwrite with old `prev.ias_kmh`.
+        let ind_only = LocalVehicleTelemetry {
+            valid: true,
+            ias_kmh: Some(525.0),
+            ..LocalVehicleTelemetry::default()
+        };
+        let (merged_ind, _) = stabilize_telemetry(
+            ind_only,
+            false,
+            true,
+            &prev,
+            &mut invalid_streak,
+            &mut partial_streak,
+        );
+        assert_eq!(merged_ind.ias_kmh, Some(525.0));
+
+        // `/indicators` missed while `/state` responded: must keep ground speed, crew, LWS, fire, repair, pitch/roll.
+        partial_streak = 0;
+        let state_only = LocalVehicleTelemetry {
+            valid: true,
+            ..LocalVehicleTelemetry::default()
+        };
+        let (merged_state, _) = stabilize_telemetry(
+            state_only,
+            true,
+            false,
+            &prev,
+            &mut invalid_streak,
+            &mut partial_streak,
+        );
+        assert_eq!(merged_state.ground_speed_kmh, Some(48.0));
+        assert_eq!(merged_state.gear, Some(5));
+        assert_eq!(merged_state.crew_current, Some(2));
+        assert_eq!(merged_state.crew_total, Some(3));
+        assert_eq!(merged_state.first_stage_ammo, Some(14));
+        assert_eq!(merged_state.lws, Some(true));
+        assert!(merged_state.burns);
+        assert!(merged_state.is_repairing);
+        assert_eq!(merged_state.repair_time_sec, Some(12.0));
+        assert_eq!(merged_state.pitch_deg, Some(4.5));
+        assert_eq!(merged_state.roll_deg, Some(-2.0));
+        assert!(merged_state.dmg_barrel);
     }
 }
