@@ -11,8 +11,8 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HGDIOBJ,
     ReleaseDC, SRCCOPY, SelectObject,
 };
-use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
-use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, PW_CLIENTONLY, PW_RENDERFULLCONTENT};
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PW_CLIENTONLY, PrintWindow};
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, PW_RENDERFULLCONTENT};
 
 use crate::platform::win32::find_war_thunder_hwnd;
 
@@ -90,7 +90,7 @@ pub(crate) fn capture_windows_rgba(require_wt_focus: bool) -> Result<(u32, u32, 
         let printed = PrintWindow(
             hwnd,
             hdc_mem,
-            PRINT_WINDOW_FLAGS(PW_CLIENTONLY | PW_RENDERFULLCONTENT),
+            PRINT_WINDOW_FLAGS(PW_CLIENTONLY.0 | PW_RENDERFULLCONTENT),
         )
         .as_bool();
         let _ = SelectObject(hdc_mem, old);

@@ -45,10 +45,10 @@ use crate::platform::{HotkeyChord, HotkeyKey, parse_hotkey_chord, wt_detect};
 use crate::ui::OverlayRenderer;
 use crate::ui::edit_mode::UiAction;
 
-const fn hotkey_key_to_vk(key: HotkeyKey) -> Option<u16> {
+fn hotkey_key_to_vk(key: HotkeyKey) -> Option<u16> {
     Some(match key {
-        HotkeyKey::Letter(b) if b.is_ascii_uppercase() => b as u16,
-        HotkeyKey::Digit(b) if b.is_ascii_digit() => b as u16,
+        HotkeyKey::Letter(b) if b.is_ascii_uppercase() => u16::from(b),
+        HotkeyKey::Digit(b) if b.is_ascii_digit() => u16::from(b),
         HotkeyKey::Fn(1) => VK_F1.0,
         HotkeyKey::Fn(2) => VK_F2.0,
         HotkeyKey::Fn(3) => VK_F3.0,
