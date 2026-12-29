@@ -109,6 +109,8 @@ pub struct AppSnapshot {
     /// True while the user is actively recording a keybind in Settings -> Hotkeys.
     /// Global hotkey dispatchers pause while recording so existing shortcuts can be re-captured.
     pub hotkey_recording: bool,
+    /// Live preview of keys accumulated during an in-progress multi-key recording gesture.
+    pub recording_hotkey_preview: Option<HotkeyChord>,
     /// Raw chord captured by the active OS input backend while `hotkey_recording` is active.
     pub recorded_hotkey_chord: Option<HotkeyChord>,
     /// True when the user pressed `Escape` during raw key recording to cancel capture.
@@ -180,6 +182,7 @@ impl Default for AppSnapshot {
             audio_muted: false,
             hud_studio_toggle_seq: 0,
             hotkey_recording: false,
+            recording_hotkey_preview: None,
             recorded_hotkey_chord: None,
             recorded_hotkey_cancelled: false,
         }

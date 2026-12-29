@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use overlay_core::config::ConfigStore;
-use overlay_core::hotkeys::{HotkeyAction, HotkeyChord, HotkeyContext, HotkeyDispatch};
+use overlay_core::hotkeys::{HotkeyAction, HotkeyContext, HotkeyDispatch, RecorderStep};
 use overlay_core::hud_schema::{NodeContent, WidgetKind};
 use overlay_core::permissions::Capability;
 use overlay_core::protocol::ScoutState;
@@ -37,30 +37,44 @@ pub(crate) const fn hotkey_context_from_snap(snap: &AppSnapshot) -> HotkeyContex
     }
 }
 
-/// Publishes a raw physical chord captured by an OS host while `snap.hotkey_recording == true`.
-pub(crate) fn publish_recorded_chord(
+/// Publishes a live multi-key [`RecorderStep`] emitted by [`overlay_core::hotkeys::HotkeyRecorder`]
+/// while `snap.hotkey_recording == true`.
+pub(crate) fn publish_recorder_step(
     store: &StateStore,
     on_repaint: &(dyn Fn() + Send + Sync),
-    chord: HotkeyChord,
+    step: RecorderStep,
 ) {
-    store.update(|s| {
-        if s.hotkey_recording {
-            s.recorded_hotkey_chord = Some(chord);
-            s.recorded_hotkey_cancelled = false;
+    match step {
+        RecorderStep::NoChange => {}
+        RecorderStep::PreviewChanged(preview) => {
+            store.update(|s| {
+                if s.hotkey_recording {
+                    s.recording_hotkey_preview = preview;
+                }
+            });
+            on_repaint();
         }
-    });
-    on_repaint();
-}
-
-/// Publishes a raw `Escape` cancellation captured while `snap.hotkey_recording == true`.
-pub(crate) fn publish_recorded_cancel(store: &StateStore, on_repaint: &(dyn Fn() + Send + Sync)) {
-    store.update(|s| {
-        if s.hotkey_recording {
-            s.recorded_hotkey_chord = None;
-            s.recorded_hotkey_cancelled = true;
+        RecorderStep::Cancelled => {
+            store.update(|s| {
+                if s.hotkey_recording {
+                    s.recording_hotkey_preview = None;
+                    s.recorded_hotkey_chord = None;
+                    s.recorded_hotkey_cancelled = true;
+                }
+            });
+            on_repaint();
         }
-    });
-    on_repaint();
+        RecorderStep::Committed(chord) => {
+            store.update(|s| {
+                if s.hotkey_recording {
+                    s.recording_hotkey_preview = None;
+                    s.recorded_hotkey_chord = Some(chord);
+                    s.recorded_hotkey_cancelled = false;
+                }
+            });
+            on_repaint();
+        }
+    }
 }
 
 /// Executes a batch of [`HotkeyDispatch`] events emitted by [`overlay_core::hotkeys::HotkeyEngine`].

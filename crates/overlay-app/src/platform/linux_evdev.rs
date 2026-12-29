@@ -12,14 +12,13 @@ use std::time::{Duration, Instant};
 use evdev::{Device, EventSummary, KeyCode};
 use overlay_core::config::ConfigStore;
 use overlay_core::hotkeys::{
-    HotkeyChord, HotkeyEngine, HotkeyKey, HotkeyModifiers, has_mouse_binding,
+    HotkeyEngine, HotkeyKey, HotkeyModifiers, HotkeyRecorder, has_mouse_binding,
 };
 use overlay_core::state::StateStore;
 use tokio::sync::mpsc;
 
 use crate::platform::hotkey_dispatch::{
-    HoldRevertMap, dispatch_hotkey_events, hotkey_context_from_snap, publish_recorded_cancel,
-    publish_recorded_chord,
+    HoldRevertMap, dispatch_hotkey_events, hotkey_context_from_snap, publish_recorder_step,
 };
 use crate::ui::edit_mode::UiAction;
 
@@ -35,7 +34,9 @@ fn is_supported_keyboard(dev: &Device) -> bool {
 
 fn is_supported_mouse(dev: &Device) -> bool {
     dev.supported_keys().is_some_and(|keys| {
-        keys.contains(KeyCode::BTN_MIDDLE)
+        keys.contains(KeyCode::BTN_LEFT)
+            || keys.contains(KeyCode::BTN_RIGHT)
+            || keys.contains(KeyCode::BTN_MIDDLE)
             || keys.contains(KeyCode::BTN_SIDE)
             || keys.contains(KeyCode::BTN_EXTRA)
     })
@@ -136,6 +137,7 @@ const fn evdev_to_hotkey_key(code: KeyCode) -> Option<HotkeyKey> {
         KeyCode::KEY_KPSLASH => HotkeyKey::NumDivide,
         KeyCode::KEY_KPDOT => HotkeyKey::NumDecimal,
         KeyCode::KEY_KPENTER => HotkeyKey::NumEnter,
+        KeyCode::KEY_NUMLOCK => HotkeyKey::NumLock,
         KeyCode::KEY_INSERT => HotkeyKey::Insert,
         KeyCode::KEY_DELETE => HotkeyKey::Delete,
         KeyCode::KEY_HOME => HotkeyKey::Home,
@@ -154,6 +156,7 @@ const fn evdev_to_hotkey_key(code: KeyCode) -> Option<HotkeyKey> {
         KeyCode::KEY_SYSRQ => HotkeyKey::PrintScreen,
         KeyCode::KEY_SCROLLLOCK => HotkeyKey::ScrollLock,
         KeyCode::KEY_CAPSLOCK => HotkeyKey::CapsLock,
+        KeyCode::KEY_COMPOSE => HotkeyKey::Menu,
         KeyCode::KEY_GRAVE => HotkeyKey::Backquote,
         KeyCode::KEY_MINUS => HotkeyKey::Minus,
         KeyCode::KEY_EQUAL => HotkeyKey::Equal,
@@ -165,6 +168,8 @@ const fn evdev_to_hotkey_key(code: KeyCode) -> Option<HotkeyKey> {
         KeyCode::KEY_COMMA => HotkeyKey::Comma,
         KeyCode::KEY_DOT => HotkeyKey::Period,
         KeyCode::KEY_SLASH => HotkeyKey::Slash,
+        KeyCode::BTN_LEFT => HotkeyKey::MouseLeft,
+        KeyCode::BTN_RIGHT => HotkeyKey::MouseRight,
         KeyCode::BTN_MIDDLE => HotkeyKey::MouseMiddle,
         KeyCode::BTN_SIDE => HotkeyKey::MouseBack,
         KeyCode::BTN_EXTRA => HotkeyKey::MouseForward,
@@ -203,8 +208,10 @@ pub(crate) fn spawn_evdev_watcher(
         let mut r_ctrl = false;
         let mut l_meta = false;
         let mut r_meta = false;
+        let mut esc_down = false;
         let mut pressed_keys: HashSet<HotkeyKey> = HashSet::new();
         let mut engine = HotkeyEngine::new();
+        let mut recorder = HotkeyRecorder::new();
         let mut hold_memory = HoldRevertMap::default();
 
         while !exit_flag.load(Ordering::Acquire) {
@@ -298,9 +305,7 @@ pub(crate) fn spawn_evdev_watcher(
                                     }
                                 }
                                 KeyCode::KEY_ESC => {
-                                    if is_down && snap.hotkey_recording {
-                                        publish_recorded_cancel(&store, on_repaint.as_ref());
-                                    }
+                                    esc_down = val != 0;
                                 }
                                 _ => {
                                     if code == KeyCode::KEY_TAB {
@@ -320,20 +325,6 @@ pub(crate) fn spawn_evdev_watcher(
                                     if let Some(hk) = evdev_to_hotkey_key(code) {
                                         if is_down {
                                             pressed_keys.insert(hk);
-                                            if handle_global_hotkeys && snap.hotkey_recording {
-                                                let chord = HotkeyChord::new(
-                                                    l_ctrl || r_ctrl,
-                                                    l_alt || r_alt,
-                                                    l_shift || r_shift,
-                                                    l_meta || r_meta,
-                                                    hk,
-                                                );
-                                                publish_recorded_chord(
-                                                    &store,
-                                                    on_repaint.as_ref(),
-                                                    chord,
-                                                );
-                                            }
                                         } else if is_up {
                                             pressed_keys.remove(&hk);
                                         }
@@ -362,6 +353,7 @@ pub(crate) fn spawn_evdev_watcher(
                 r_ctrl = false;
                 l_meta = false;
                 r_meta = false;
+                esc_down = false;
                 pressed_keys.clear();
                 force_rescan = true;
             }
@@ -375,6 +367,12 @@ pub(crate) fn spawn_evdev_watcher(
 
             let snap_now = store.load();
             if handle_global_hotkeys {
+                if snap_now.hotkey_recording || recorder.is_active() {
+                    let mut live_keys: Vec<HotkeyKey> = pressed_keys.iter().copied().collect();
+                    mods.push_keys(&mut live_keys);
+                    let step = recorder.update(snap_now.hotkey_recording, &live_keys, esc_down);
+                    publish_recorder_step(&store, on_repaint.as_ref(), step);
+                }
                 let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 let dispatches = engine.poll(
                     &cfg.hotkeys.bindings,

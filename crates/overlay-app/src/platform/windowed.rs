@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use overlay_core::config::ConfigStore;
-use overlay_core::hotkeys::{HotkeyChord, HotkeyEngine, HotkeyKey, HotkeyModifiers};
+use overlay_core::hotkeys::{HotkeyEngine, HotkeyKey, HotkeyModifiers, HotkeyRecorder};
 use overlay_core::i18n::UiLanguage;
 use overlay_core::state::StateStore;
 use tokio::sync::mpsc;
@@ -22,14 +22,17 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::platform::hotkey_dispatch::{
-    HoldRevertMap, dispatch_hotkey_events, hotkey_context_from_snap, publish_recorded_cancel,
-    publish_recorded_chord,
+    HoldRevertMap, dispatch_hotkey_events, hotkey_context_from_snap, publish_recorder_step,
 };
 use crate::ui::OverlayRenderer;
 use crate::ui::edit_mode::UiAction;
 
 pub(crate) const fn winit_keycode_to_hotkey_key(code: KeyCode) -> Option<HotkeyKey> {
     Some(match code {
+        KeyCode::ControlLeft | KeyCode::ControlRight => HotkeyKey::Ctrl,
+        KeyCode::AltLeft | KeyCode::AltRight => HotkeyKey::Alt,
+        KeyCode::ShiftLeft | KeyCode::ShiftRight => HotkeyKey::Shift,
+        KeyCode::SuperLeft | KeyCode::SuperRight => HotkeyKey::Super,
         KeyCode::KeyA => HotkeyKey::Letter(b'A'),
         KeyCode::KeyB => HotkeyKey::Letter(b'B'),
         KeyCode::KeyC => HotkeyKey::Letter(b'C'),
@@ -106,6 +109,7 @@ pub(crate) const fn winit_keycode_to_hotkey_key(code: KeyCode) -> Option<HotkeyK
         KeyCode::NumpadDivide => HotkeyKey::NumDivide,
         KeyCode::NumpadDecimal => HotkeyKey::NumDecimal,
         KeyCode::NumpadEnter => HotkeyKey::NumEnter,
+        KeyCode::NumLock => HotkeyKey::NumLock,
         KeyCode::Insert => HotkeyKey::Insert,
         KeyCode::Delete => HotkeyKey::Delete,
         KeyCode::Home => HotkeyKey::Home,
@@ -124,6 +128,7 @@ pub(crate) const fn winit_keycode_to_hotkey_key(code: KeyCode) -> Option<HotkeyK
         KeyCode::PrintScreen => HotkeyKey::PrintScreen,
         KeyCode::ScrollLock => HotkeyKey::ScrollLock,
         KeyCode::CapsLock => HotkeyKey::CapsLock,
+        KeyCode::ContextMenu => HotkeyKey::Menu,
         KeyCode::Backquote => HotkeyKey::Backquote,
         KeyCode::Minus => HotkeyKey::Minus,
         KeyCode::Equal => HotkeyKey::Equal,
@@ -141,10 +146,12 @@ pub(crate) const fn winit_keycode_to_hotkey_key(code: KeyCode) -> Option<HotkeyK
 
 pub(crate) const fn winit_mouse_to_hotkey_key(button: MouseButton) -> Option<HotkeyKey> {
     match button {
+        MouseButton::Left => Some(HotkeyKey::MouseLeft),
+        MouseButton::Right => Some(HotkeyKey::MouseRight),
         MouseButton::Middle => Some(HotkeyKey::MouseMiddle),
         MouseButton::Back => Some(HotkeyKey::MouseBack),
         MouseButton::Forward => Some(HotkeyKey::MouseForward),
-        _ => None,
+        MouseButton::Other(_) => None,
     }
 }
 
@@ -162,7 +169,9 @@ struct WindowedHostApp {
     window: Option<Arc<Window>>,
     modifiers: winit::keyboard::ModifiersState,
     pressed_keys: HashSet<HotkeyKey>,
+    esc_down: bool,
     hotkey_engine: HotkeyEngine,
+    hotkey_recorder: HotkeyRecorder,
     hold_memory: HoldRevertMap,
     next_egui_repaint: Option<Instant>,
     last_title_lang: Option<UiLanguage>,
@@ -179,7 +188,26 @@ impl WindowedHostApp {
         }
     }
 
+    fn poll_recorder(&mut self) {
+        let recording = self.store.load().hotkey_recording;
+        if !recording && !self.hotkey_recorder.is_active() {
+            return;
+        }
+        let mut live_keys: Vec<HotkeyKey> = self.pressed_keys.iter().copied().collect();
+        self.current_mods().push_keys(&mut live_keys);
+        let step = self
+            .hotkey_recorder
+            .update(recording, &live_keys, self.esc_down);
+        let rf = self.repaint_flag.clone();
+        publish_recorder_step(
+            &self.store,
+            &move || rf.store(true, Ordering::Release),
+            step,
+        );
+    }
+
     fn poll_hotkeys(&mut self) {
+        self.poll_recorder();
         let cfg = self.config_store.load();
         let snap = self.store.load();
         let now_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -279,46 +307,35 @@ impl ApplicationHandler for WindowedHostApp {
             }
             WindowEvent::Focused(false) => {
                 self.pressed_keys.clear();
+                self.esc_down = false;
                 self.modifiers = winit::keyboard::ModifiersState::empty();
                 self.poll_hotkeys();
             }
             WindowEvent::KeyboardInput { event: key_ev, .. } => {
                 let recording = self.store.load().hotkey_recording;
                 if let PhysicalKey::Code(code) = key_ev.physical_key {
-                    if code == KeyCode::Escape
-                        && key_ev.state == ElementState::Pressed
-                        && !key_ev.repeat
-                        && recording
-                    {
-                        let rf = self.repaint_flag.clone();
-                        publish_recorded_cancel(&self.store, &move || {
-                            rf.store(true, Ordering::Release);
-                        });
-                        consumed_by_recorder = true;
+                    if code == KeyCode::Escape {
+                        self.esc_down = key_ev.state == ElementState::Pressed;
+                        if recording {
+                            consumed_by_recorder = true;
+                        }
+                        self.poll_hotkeys();
                     } else if let Some(hk) = winit_keycode_to_hotkey_key(code) {
                         match key_ev.state {
-                            ElementState::Pressed if !key_ev.repeat => {
+                            ElementState::Pressed => {
                                 self.pressed_keys.insert(hk);
                                 if recording {
-                                    let m = self.current_mods();
-                                    let chord =
-                                        HotkeyChord::new(m.ctrl, m.alt, m.shift, m.super_key, hk);
-                                    let rf = self.repaint_flag.clone();
-                                    publish_recorded_chord(
-                                        &self.store,
-                                        &move || rf.store(true, Ordering::Release),
-                                        chord,
-                                    );
                                     consumed_by_recorder = true;
-                                } else {
-                                    self.poll_hotkeys();
                                 }
+                                self.poll_hotkeys();
                             }
                             ElementState::Released => {
                                 self.pressed_keys.remove(&hk);
+                                if recording {
+                                    consumed_by_recorder = true;
+                                }
                                 self.poll_hotkeys();
                             }
-                            ElementState::Pressed => {}
                         }
                     }
                 }
@@ -329,23 +346,16 @@ impl ApplicationHandler for WindowedHostApp {
                     match state {
                         ElementState::Pressed => {
                             self.pressed_keys.insert(hk);
-                            if recording {
-                                let m = self.current_mods();
-                                let chord =
-                                    HotkeyChord::new(m.ctrl, m.alt, m.shift, m.super_key, hk);
-                                let rf = self.repaint_flag.clone();
-                                publish_recorded_chord(
-                                    &self.store,
-                                    &move || rf.store(true, Ordering::Release),
-                                    chord,
-                                );
+                            if recording && hk.is_recordable_live() {
                                 consumed_by_recorder = true;
-                            } else {
-                                self.poll_hotkeys();
                             }
+                            self.poll_hotkeys();
                         }
                         ElementState::Released => {
                             self.pressed_keys.remove(&hk);
+                            if recording && hk.is_recordable_live() {
+                                consumed_by_recorder = true;
+                            }
                             self.poll_hotkeys();
                         }
                     }
@@ -454,7 +464,10 @@ impl ApplicationHandler for WindowedHostApp {
             event_loop.exit();
             return;
         }
-        if !self.pressed_keys.is_empty() {
+        if !self.pressed_keys.is_empty()
+            || self.store.load().hotkey_recording
+            || self.hotkey_recorder.is_active()
+        {
             self.poll_hotkeys();
         }
         let due = self.next_egui_repaint.is_some_and(|t| Instant::now() >= t);
@@ -501,7 +514,9 @@ pub(crate) fn run_windowed_host(
         egui_winit: None,
         modifiers: winit::keyboard::ModifiersState::empty(),
         pressed_keys: HashSet::new(),
+        esc_down: false,
         hotkey_engine: HotkeyEngine::new(),
+        hotkey_recorder: HotkeyRecorder::new(),
         hold_memory: HoldRevertMap::default(),
         next_egui_repaint: None,
         last_title_lang: None,

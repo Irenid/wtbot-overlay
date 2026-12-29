@@ -14,8 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::hotkeys::{
     CORE_ID_CAPTURE_SCOREBOARD, CORE_ID_EDIT_MODE, CORE_ID_QUIT_OVERLAY, CORE_ID_TOGGLE_VISIBILITY,
     DEFAULT_CHORD_CAPTURE_SCOREBOARD, DEFAULT_CHORD_EDIT_MODE, DEFAULT_CHORD_QUIT_OVERLAY,
-    DEFAULT_CHORD_TOGGLE_VISIBILITY, HotkeyAction, HotkeyBinding, HotkeyChord,
-    default_core_bindings,
+    DEFAULT_CHORD_TOGGLE_VISIBILITY, HotkeyAction, HotkeyBinding, default_core_bindings,
 };
 use crate::hud_schema::{HudWorkspace, HudWorkspaceStore};
 use crate::i18n::{UiLanguage, UiLanguageSetting};
@@ -515,12 +514,12 @@ impl HotkeysSection {
             .iter()
             .find(|b| b.id == core_id && b.enabled && b.parsed_chord().is_some())
         {
-            return b.parsed_chord().map(HotkeyChord::format_canonical);
+            return b.parsed_chord().map(|c| c.format_canonical());
         }
         self.bindings
             .iter()
             .find(|b| b.enabled && predicate(&b.action) && b.parsed_chord().is_some())
-            .and_then(|b| b.parsed_chord().map(HotkeyChord::format_canonical))
+            .and_then(|b| b.parsed_chord().map(|c| c.format_canonical()))
     }
 
     /// Returns the display label of the primary shortcut bound to a core action (if any).
@@ -1040,6 +1039,7 @@ toggle_visibility = "Alt+V"
             id: "custom_1".to_owned(),
             enabled: true,
             chord: "Super+Mouse4".to_owned(),
+            extra_chords: vec!["J+K".to_owned(), "Ctrl+Shift+A+S".to_owned()],
             trigger: HotkeyTrigger::WhileHeld,
             scope: HotkeyScope::InBattle,
             action: HotkeyAction::SwitchHudProfile {
@@ -1058,6 +1058,10 @@ toggle_visibility = "Alt+V"
         assert_eq!(reparsed.hotkeys.display_edit_mode(), None);
         assert_eq!(reparsed.hotkeys.bindings.len(), 5);
         assert_eq!(reparsed.hotkeys.bindings[4].chord, "Super+Mouse4");
+        assert_eq!(
+            reparsed.hotkeys.bindings[4].extra_chords,
+            vec!["J+K".to_owned(), "Ctrl+Shift+A+S".to_owned()]
+        );
         assert_eq!(
             reparsed.hotkeys.bindings[4].trigger,
             HotkeyTrigger::WhileHeld

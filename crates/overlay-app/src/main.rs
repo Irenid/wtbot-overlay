@@ -2172,6 +2172,7 @@ async fn run_coordinator(
                         store.update(|s| {
                             s.edit_mode = false;
                             s.hotkey_recording = false;
+                            s.recording_hotkey_preview = None;
                             s.recorded_hotkey_chord = None;
                             s.recorded_hotkey_cancelled = false;
                         });
@@ -2187,6 +2188,7 @@ async fn run_coordinator(
                         store.update(|s| {
                             s.hotkey_recording = active;
                             if !active {
+                                s.recording_hotkey_preview = None;
                                 s.recorded_hotkey_chord = None;
                                 s.recorded_hotkey_cancelled = false;
                             }
@@ -2195,6 +2197,7 @@ async fn run_coordinator(
                     }
                     UiAction::ClearRecordedHotkey => {
                         store.update(|s| {
+                            s.recording_hotkey_preview = None;
                             s.recorded_hotkey_chord = None;
                             s.recorded_hotkey_cancelled = false;
                         });

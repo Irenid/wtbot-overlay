@@ -379,9 +379,15 @@ impl OverlayRenderer {
         if !snap.edit_mode {
             self.edit_state.draft_ui_scale = None;
             self.tabs.layout_editor = false;
-            if self.edit_state.hotkeys.recording_binding_id.is_some() {
-                self.edit_state.hotkeys.recording_binding_id = None;
-                result.actions.push(UiAction::SetHotkeyRecording(false));
+            if self.edit_state.hotkeys.recording_binding_id.is_some()
+                || self.edit_state.hotkeys.picker.is_some()
+                || self.edit_state.hotkeys.renaming.is_some()
+            {
+                let was_rec = self.edit_state.hotkeys.recording_binding_id.is_some();
+                self.edit_state.hotkeys.cancel_transient_modes();
+                if was_rec {
+                    result.actions.push(UiAction::SetHotkeyRecording(false));
+                }
             }
         }
 
@@ -2738,8 +2744,24 @@ mod tests {
                 SettingsTab::Updates,
             ] {
                 if tab == SettingsTab::Hotkeys {
+                    if let Some(b) = cfg.hotkeys.bindings.first_mut() {
+                        b.extra_chords = vec!["J+K".to_owned(), "Ctrl+Shift+A+S".to_owned()];
+                    }
                     edit_state.hotkeys.expanded_binding_id =
                         Some(overlay_core::hotkeys::CORE_ID_EDIT_MODE.to_owned());
+                    edit_state.hotkeys.renaming = Some((
+                        overlay_core::hotkeys::CORE_ID_TOGGLE_VISIBILITY.to_owned(),
+                        "Custom Visibility".to_owned(),
+                        false,
+                    ));
+                    edit_state.hotkeys.picker = Some(hotkeys_tab::KeyPickerState {
+                        binding_id: overlay_core::hotkeys::CORE_ID_EDIT_MODE.to_owned(),
+                        slot: 1,
+                        manual_draft: "J+K".to_owned(),
+                        tab: hotkeys_tab::PickerKeyTab::Letters,
+                        anchor_pos: egui::pos2(600.0, 260.0),
+                        just_opened: true,
+                    });
                 }
                 let mut tabs = UiTabState {
                     settings_tab: tab,

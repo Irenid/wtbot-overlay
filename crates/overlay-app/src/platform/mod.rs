@@ -352,13 +352,16 @@ mod tests {
     fn parses_hotkey_chords_with_modifiers_and_fallback() {
         let def = HotkeyChord::new(false, true, false, false, HotkeyKey::Letter(b'O'));
         assert_eq!(
-            HotkeyChord::parse_or_default("Ctrl+Shift+H", def),
+            HotkeyChord::parse_or_default("Ctrl+Shift+H", def.clone()),
             HotkeyChord::new(true, false, true, false, HotkeyKey::Letter(b'H'))
         );
         assert_eq!(
-            HotkeyChord::parse_or_default("F9", def),
+            HotkeyChord::parse_or_default("F9", def.clone()),
             HotkeyChord::new(false, false, false, false, HotkeyKey::Fn(9))
         );
-        assert_eq!(HotkeyChord::parse_or_default("invalid_key", def), def);
+        assert_eq!(
+            HotkeyChord::parse_or_default("invalid_key", def.clone()),
+            def
+        );
     }
 }

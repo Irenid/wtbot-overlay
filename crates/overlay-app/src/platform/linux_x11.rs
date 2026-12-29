@@ -7,14 +7,14 @@
 //!   selected in Settings);
 //! - passive `XQueryKeymap` global hotkeys (`Alt+O`, `Alt+H`, `F9`, `Esc`) and `Tab` hold detection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use overlay_core::config::ConfigStore;
 use overlay_core::hotkeys::{
-    HotkeyChord, HotkeyEngine, HotkeyKey, HotkeyModifiers, has_mouse_binding,
+    HotkeyEngine, HotkeyKey, HotkeyModifiers, HotkeyRecorder, has_mouse_binding,
 };
 use overlay_core::state::{MonitorChoice, StateStore};
 use tokio::sync::mpsc;
@@ -22,7 +22,6 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
 use x11rb::connection::Connection as _;
@@ -33,10 +32,9 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 
 use crate::platform::hotkey_dispatch::{
-    HoldRevertMap, dispatch_hotkey_events, hotkey_context_from_snap, publish_recorded_cancel,
-    publish_recorded_chord,
+    HoldRevertMap, dispatch_hotkey_events, hotkey_context_from_snap, publish_recorder_step,
 };
-use crate::platform::windowed::{winit_keycode_to_hotkey_key, winit_mouse_to_hotkey_key};
+use crate::platform::windowed::winit_mouse_to_hotkey_key;
 use crate::platform::wt_detect;
 use crate::ui::OverlayRenderer;
 use crate::ui::edit_mode::UiAction;
@@ -47,6 +45,7 @@ const XK_TAB: u32 = 0xff09;
 const XK_RETURN: u32 = 0xff0d;
 const XK_PAUSE: u32 = 0xff13;
 const XK_SCROLL_LOCK: u32 = 0xff14;
+const XK_ESCAPE: u32 = 0xff1b;
 const XK_HOME: u32 = 0xff50;
 const XK_LEFT: u32 = 0xff51;
 const XK_UP: u32 = 0xff52;
@@ -57,6 +56,8 @@ const XK_PAGE_DOWN: u32 = 0xff56;
 const XK_END: u32 = 0xff57;
 const XK_PRINT: u32 = 0xff61;
 const XK_INSERT: u32 = 0xff63;
+const XK_MENU: u32 = 0xff67;
+const XK_NUM_LOCK: u32 = 0xff7f;
 const XK_KP_ENTER: u32 = 0xff8d;
 const XK_KP_MULTIPLY: u32 = 0xffaa;
 const XK_KP_ADD: u32 = 0xffab;
@@ -145,6 +146,7 @@ const fn fallback_evdev_x11_keycode(key: HotkeyKey) -> Option<u8> {
         HotkeyKey::Fn(8) => 66,
         HotkeyKey::Fn(9) => 67,
         HotkeyKey::Fn(10) => 68,
+        HotkeyKey::NumLock => 69,
         HotkeyKey::ScrollLock => 70,
         HotkeyKey::Numpad(7) => 71,
         HotkeyKey::Numpad(8) => 72,
@@ -175,6 +177,7 @@ const fn fallback_evdev_x11_keycode(key: HotkeyKey) -> Option<u8> {
         HotkeyKey::Insert => 110,
         HotkeyKey::Delete => 111,
         HotkeyKey::Pause => 119,
+        HotkeyKey::Menu => 127,
         HotkeyKey::Fn(13) => 183,
         HotkeyKey::Fn(14) => 184,
         HotkeyKey::Fn(15) => 185,
@@ -206,6 +209,7 @@ const fn keysym_to_hotkey_key(sym: u32) -> Option<HotkeyKey> {
         XK_KP_DIVIDE => Some(HotkeyKey::NumDivide),
         XK_KP_DECIMAL => Some(HotkeyKey::NumDecimal),
         XK_KP_ENTER => Some(HotkeyKey::NumEnter),
+        XK_NUM_LOCK => Some(HotkeyKey::NumLock),
         XK_INSERT => Some(HotkeyKey::Insert),
         XK_DELETE => Some(HotkeyKey::Delete),
         XK_HOME => Some(HotkeyKey::Home),
@@ -224,6 +228,7 @@ const fn keysym_to_hotkey_key(sym: u32) -> Option<HotkeyKey> {
         XK_PRINT => Some(HotkeyKey::PrintScreen),
         XK_SCROLL_LOCK => Some(HotkeyKey::ScrollLock),
         XK_CAPS_LOCK => Some(HotkeyKey::CapsLock),
+        XK_MENU => Some(HotkeyKey::Menu),
         0x0060 => Some(HotkeyKey::Backquote),
         0x002d => Some(HotkeyKey::Minus),
         0x003d => Some(HotkeyKey::Equal),
@@ -241,6 +246,7 @@ const fn keysym_to_hotkey_key(sym: u32) -> Option<HotkeyKey> {
 
 struct X11Keycodes {
     tab: Vec<u8>,
+    esc: Vec<u8>,
     alt: Vec<u8>,
     shift: Vec<u8>,
     ctrl: Vec<u8>,
@@ -257,6 +263,7 @@ impl X11Keycodes {
 
         let mut codes = Self {
             tab: Vec::new(),
+            esc: Vec::new(),
             alt: Vec::new(),
             shift: Vec::new(),
             ctrl: Vec::new(),
@@ -283,6 +290,7 @@ impl X11Keycodes {
             for &sym in chunk {
                 match sym {
                     XK_TAB => push_unique(&mut codes.tab, kc),
+                    XK_ESCAPE => push_unique(&mut codes.esc, kc),
                     XK_ALT_L | XK_ALT_R => push_unique(&mut codes.alt, kc),
                     XK_SHIFT_L | XK_SHIFT_R => push_unique(&mut codes.shift, kc),
                     XK_CTRL_L | XK_CTRL_R => push_unique(&mut codes.ctrl, kc),
@@ -298,7 +306,21 @@ impl X11Keycodes {
         codes
     }
 
+    fn is_esc_down(&self, keymap: &[u8; 32]) -> bool {
+        if !self.esc.is_empty() {
+            return any_keycode_down(keymap, &self.esc);
+        }
+        any_keycode_down(keymap, &[9])
+    }
+
     fn is_hotkey_down(&self, keymap: &[u8; 32], key: HotkeyKey) -> bool {
+        match key {
+            HotkeyKey::Ctrl => return any_keycode_down(keymap, &self.ctrl),
+            HotkeyKey::Alt => return any_keycode_down(keymap, &self.alt),
+            HotkeyKey::Shift => return any_keycode_down(keymap, &self.shift),
+            HotkeyKey::Super => return any_keycode_down(keymap, &self.super_key),
+            _ => {}
+        }
         if let Some(list) = self.keys.get(&key)
             && !list.is_empty()
         {
@@ -643,8 +665,9 @@ struct X11OverlayApp {
     last_applied_rect: Option<(i32, i32, u32, u32)>,
     last_shape_state: Option<(bool, u32, u32)>,
     next_egui_repaint: Option<Instant>,
-    winit_modifiers: winit::keyboard::ModifiersState,
+    winit_mouse_pressed: HashSet<HotkeyKey>,
     hotkey_engine: HotkeyEngine,
+    hotkey_recorder: HotkeyRecorder,
     hold_memory: HoldRevertMap,
     tab_held_since: Option<Instant>,
     tab_fired: bool,
@@ -755,13 +778,50 @@ impl X11OverlayApp {
             shift,
             super_key: sup,
         };
-        let middle_down = has_mouse_binding(&cfg.hotkeys.bindings)
-            && x11
-                .conn
+        let need_pointer = snap.hotkey_recording
+            || self.hotkey_recorder.is_active()
+            || has_mouse_binding(&cfg.hotkeys.bindings);
+        let pointer_mask = if need_pointer {
+            x11.conn
                 .query_pointer(x11.root)
                 .ok()
                 .and_then(|c| c.reply().ok())
-                .is_some_and(|r| r.mask.contains(KeyButMask::BUTTON2));
+                .map_or(KeyButMask::from(0_u16), |r| r.mask)
+        } else {
+            KeyButMask::from(0_u16)
+        };
+        let left_down = pointer_mask.contains(KeyButMask::BUTTON1);
+        let middle_down = pointer_mask.contains(KeyButMask::BUTTON2);
+        let right_down = pointer_mask.contains(KeyButMask::BUTTON3);
+
+        if snap.hotkey_recording || self.hotkey_recorder.is_active() {
+            let mut live_keys: Vec<HotkeyKey> = Vec::new();
+            for &k in HotkeyKey::ALL_KEYS {
+                if !k.is_recordable_live() {
+                    continue;
+                }
+                let down = match k {
+                    HotkeyKey::MouseMiddle => middle_down || self.winit_mouse_pressed.contains(&k),
+                    HotkeyKey::MouseBack | HotkeyKey::MouseForward => {
+                        self.winit_mouse_pressed.contains(&k)
+                    }
+                    other => x11.keycodes.is_hotkey_down(&keymap, other),
+                };
+                if down {
+                    live_keys.push(k);
+                }
+            }
+            let esc_down = x11.keycodes.is_esc_down(&keymap);
+            let step = self
+                .hotkey_recorder
+                .update(snap.hotkey_recording, &live_keys, esc_down);
+            let rf = self.repaint_flag.clone();
+            publish_recorder_step(
+                &self.store,
+                &move || rf.store(true, Ordering::Release),
+                step,
+            );
+        }
 
         let now_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let dispatches = self.hotkey_engine.poll(
@@ -769,8 +829,12 @@ impl X11OverlayApp {
             hotkey_context_from_snap(&snap),
             mods,
             |k| match k {
-                HotkeyKey::MouseMiddle => middle_down,
-                HotkeyKey::MouseBack | HotkeyKey::MouseForward => false,
+                HotkeyKey::MouseLeft => left_down,
+                HotkeyKey::MouseRight => right_down,
+                HotkeyKey::MouseMiddle => middle_down || self.winit_mouse_pressed.contains(&k),
+                HotkeyKey::MouseBack | HotkeyKey::MouseForward => {
+                    self.winit_mouse_pressed.contains(&k)
+                }
                 other => x11.keycodes.is_hotkey_down(&keymap, other),
             },
             now_ms,
@@ -914,59 +978,27 @@ impl ApplicationHandler for X11OverlayApp {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let mut consumed_by_recorder = false;
+        let recording = self.store.load().hotkey_recording;
         match &event {
-            WindowEvent::ModifiersChanged(mods) => {
-                self.winit_modifiers = mods.state();
+            WindowEvent::Focused(false) => {
+                self.winit_mouse_pressed.clear();
             }
-            WindowEvent::KeyboardInput { event: key_ev, .. }
-                if key_ev.state == ElementState::Pressed
-                    && !key_ev.repeat
-                    && self.store.load().hotkey_recording =>
-            {
-                if let PhysicalKey::Code(code) = key_ev.physical_key {
-                    let rf = self.repaint_flag.clone();
-                    if code == KeyCode::Escape {
-                        publish_recorded_cancel(&self.store, &move || {
-                            rf.store(true, Ordering::Release);
-                        });
-                        consumed_by_recorder = true;
-                    } else if let Some(hk) = winit_keycode_to_hotkey_key(code) {
-                        let chord = HotkeyChord::new(
-                            self.winit_modifiers.control_key(),
-                            self.winit_modifiers.alt_key(),
-                            self.winit_modifiers.shift_key(),
-                            self.winit_modifiers.super_key(),
-                            hk,
-                        );
-                        publish_recorded_chord(
-                            &self.store,
-                            &move || rf.store(true, Ordering::Release),
-                            chord,
-                        );
+            WindowEvent::KeyboardInput { .. } if recording => {
+                consumed_by_recorder = true;
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if let Some(hk) = winit_mouse_to_hotkey_key(*button) {
+                    match state {
+                        ElementState::Pressed => {
+                            self.winit_mouse_pressed.insert(hk);
+                        }
+                        ElementState::Released => {
+                            self.winit_mouse_pressed.remove(&hk);
+                        }
+                    }
+                    if recording && hk.is_recordable_live() {
                         consumed_by_recorder = true;
                     }
-                }
-            }
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button,
-                ..
-            } if self.store.load().hotkey_recording => {
-                if let Some(hk) = winit_mouse_to_hotkey_key(*button) {
-                    let rf = self.repaint_flag.clone();
-                    let chord = HotkeyChord::new(
-                        self.winit_modifiers.control_key(),
-                        self.winit_modifiers.alt_key(),
-                        self.winit_modifiers.shift_key(),
-                        self.winit_modifiers.super_key(),
-                        hk,
-                    );
-                    publish_recorded_chord(
-                        &self.store,
-                        &move || rf.store(true, Ordering::Release),
-                        chord,
-                    );
-                    consumed_by_recorder = true;
                 }
             }
             _ => {}
@@ -1118,8 +1150,9 @@ pub(crate) fn run_x11_overlay(
         last_applied_rect: None,
         last_shape_state: None,
         next_egui_repaint: None,
-        winit_modifiers: winit::keyboard::ModifiersState::empty(),
+        winit_mouse_pressed: HashSet::new(),
         hotkey_engine: HotkeyEngine::new(),
+        hotkey_recorder: HotkeyRecorder::new(),
         hold_memory: HoldRevertMap::default(),
         tab_held_since: None,
         tab_fired: false,

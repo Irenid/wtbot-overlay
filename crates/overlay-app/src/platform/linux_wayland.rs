@@ -22,6 +22,7 @@ use overlay_core::config::ConfigStore;
 use overlay_core::hotkeys::{
     DEFAULT_CHORD_CAPTURE_SCOREBOARD, DEFAULT_CHORD_EDIT_MODE, DEFAULT_CHORD_QUIT_OVERLAY,
     DEFAULT_CHORD_TOGGLE_VISIBILITY, HotkeyChord, HotkeyEngine, HotkeyKey, HotkeyModifiers,
+    HotkeyRecorder,
 };
 use overlay_core::permissions::Capability as OverlayCapability;
 use overlay_core::protocol::ScoutState;
@@ -63,8 +64,7 @@ use wayland_protocols::wp::viewporter::client::{
 };
 
 use crate::platform::hotkey_dispatch::{
-    HoldRevertMap, dispatch_hotkey_events, hotkey_context_from_snap, publish_recorded_cancel,
-    publish_recorded_chord,
+    HoldRevertMap, dispatch_hotkey_events, hotkey_context_from_snap, publish_recorder_step,
 };
 use crate::platform::wt_detect;
 use crate::ui::OverlayRenderer;
@@ -135,6 +135,7 @@ const RAW_KEY_F7: u32 = 65;
 const RAW_KEY_F8: u32 = 66;
 const RAW_KEY_F9: u32 = 67;
 const RAW_KEY_F10: u32 = 68;
+const RAW_KEY_NUMLOCK: u32 = 69;
 const RAW_KEY_SCROLLLOCK: u32 = 70;
 const RAW_KEY_KP7: u32 = 71;
 const RAW_KEY_KP8: u32 = 72;
@@ -165,6 +166,7 @@ const RAW_KEY_PAGEDOWN: u32 = 109;
 const RAW_KEY_INSERT: u32 = 110;
 const RAW_KEY_DELETE: u32 = 111;
 const RAW_KEY_PAUSE: u32 = 119;
+const RAW_KEY_COMPOSE: u32 = 127;
 const RAW_KEY_F13: u32 = 183;
 const RAW_KEY_F14: u32 = 184;
 const RAW_KEY_F15: u32 = 185;
@@ -406,8 +408,7 @@ struct WaylandOverlayState {
     exit: bool,
     evdev_active: bool,
     hotkey_recording: bool,
-    recorded_chord: Option<HotkeyChord>,
-    recorded_cancel: bool,
+    esc_down: bool,
     super_key: bool,
     pressed_keys: HashSet<HotkeyKey>,
     applied_edit_mode: Option<bool>,
@@ -841,6 +842,7 @@ impl KeyboardHandler for WaylandOverlayState {
         self.held_key = None;
         self.modifiers = egui::Modifiers::NONE;
         self.super_key = false;
+        self.esc_down = false;
         self.pressed_keys.clear();
     }
 
@@ -853,22 +855,10 @@ impl KeyboardHandler for WaylandOverlayState {
         event: KeyEvent,
     ) {
         let interactive = self.applied_edit_mode == Some(true);
-        if interactive && self.hotkey_recording {
-            if matches!(event.keysym, Keysym::Escape) || event.raw_code == RAW_KEY_ESC {
+        if matches!(event.keysym, Keysym::Escape) || event.raw_code == RAW_KEY_ESC {
+            self.esc_down = true;
+            if interactive && self.hotkey_recording {
                 self.held_key = None;
-                self.recorded_cancel = true;
-                self.needs_redraw = true;
-                return;
-            }
-            if let Some(hk) = map_wayland_hotkey_key(event.keysym, event.raw_code) {
-                self.held_key = None;
-                self.recorded_chord = Some(HotkeyChord::new(
-                    self.modifiers.ctrl,
-                    self.modifiers.alt,
-                    self.modifiers.shift,
-                    self.super_key,
-                    hk,
-                ));
                 self.needs_redraw = true;
                 return;
             }
@@ -876,9 +866,17 @@ impl KeyboardHandler for WaylandOverlayState {
 
         if let Some(hk) = map_wayland_hotkey_key(event.keysym, event.raw_code) {
             self.pressed_keys.insert(hk);
+            if interactive && self.hotkey_recording {
+                self.held_key = None;
+                self.needs_redraw = true;
+                return;
+            }
             if !self.evdev_active && interactive {
                 self.needs_redraw = true;
             }
+        } else if interactive && self.hotkey_recording {
+            self.held_key = None;
+            return;
         }
 
         if self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.shift {
@@ -947,8 +945,15 @@ impl KeyboardHandler for WaylandOverlayState {
         _: u32,
         event: KeyEvent,
     ) {
+        if matches!(event.keysym, Keysym::Escape) || event.raw_code == RAW_KEY_ESC {
+            self.esc_down = false;
+        }
         if let Some(hk) = map_wayland_hotkey_key(event.keysym, event.raw_code) {
             self.pressed_keys.remove(&hk);
+        }
+        if self.applied_edit_mode == Some(true) && self.hotkey_recording {
+            self.held_key = None;
+            return;
         }
         if self
             .held_key
@@ -1026,14 +1031,7 @@ impl PointerHandler for WaylandOverlayState {
                 PointerEventKind::Press { button, .. } => {
                     if let Some(hk) = map_linux_button_hotkey(button) {
                         self.pressed_keys.insert(hk);
-                        if self.hotkey_recording {
-                            self.recorded_chord = Some(HotkeyChord::new(
-                                self.modifiers.ctrl,
-                                self.modifiers.alt,
-                                self.modifiers.shift,
-                                self.super_key,
-                                hk,
-                            ));
+                        if self.hotkey_recording && hk.is_recordable_live() {
                             self.needs_redraw = true;
                             continue;
                         }
@@ -1051,6 +1049,10 @@ impl PointerHandler for WaylandOverlayState {
                 PointerEventKind::Release { button, .. } => {
                     if let Some(hk) = map_linux_button_hotkey(button) {
                         self.pressed_keys.remove(&hk);
+                        if self.hotkey_recording && hk.is_recordable_live() {
+                            self.needs_redraw = true;
+                            continue;
+                        }
                     }
                     if let Some(btn) = map_linux_button(button) {
                         self.pending_events.push(egui::Event::PointerButton {
@@ -1225,6 +1227,8 @@ const fn map_linux_button(button: u32) -> Option<egui::PointerButton> {
 
 const fn map_linux_button_hotkey(button: u32) -> Option<HotkeyKey> {
     match button {
+        0x110 => Some(HotkeyKey::MouseLeft),
+        0x111 => Some(HotkeyKey::MouseRight),
         0x112 => Some(HotkeyKey::MouseMiddle),
         0x113 => Some(HotkeyKey::MouseBack),
         0x114 => Some(HotkeyKey::MouseForward),
@@ -1310,6 +1314,7 @@ const fn map_wayland_hotkey_key(sym: Keysym, raw_code: u32) -> Option<HotkeyKey>
         RAW_KEY_KPSLASH => return Some(HotkeyKey::NumDivide),
         RAW_KEY_KPDOT => return Some(HotkeyKey::NumDecimal),
         RAW_KEY_KPENTER => return Some(HotkeyKey::NumEnter),
+        RAW_KEY_NUMLOCK => return Some(HotkeyKey::NumLock),
         RAW_KEY_INSERT => return Some(HotkeyKey::Insert),
         RAW_KEY_DELETE => return Some(HotkeyKey::Delete),
         RAW_KEY_HOME => return Some(HotkeyKey::Home),
@@ -1328,6 +1333,7 @@ const fn map_wayland_hotkey_key(sym: Keysym, raw_code: u32) -> Option<HotkeyKey>
         RAW_KEY_SYSRQ => return Some(HotkeyKey::PrintScreen),
         RAW_KEY_SCROLLLOCK => return Some(HotkeyKey::ScrollLock),
         RAW_KEY_CAPSLOCK => return Some(HotkeyKey::CapsLock),
+        RAW_KEY_COMPOSE => return Some(HotkeyKey::Menu),
         RAW_KEY_GRAVE => return Some(HotkeyKey::Backquote),
         RAW_KEY_MINUS => return Some(HotkeyKey::Minus),
         RAW_KEY_EQUAL => return Some(HotkeyKey::Equal),
@@ -1361,6 +1367,8 @@ const fn map_wayland_hotkey_key(sym: Keysym, raw_code: u32) -> Option<HotkeyKey>
         Keysym::Page_Up => Some(HotkeyKey::PageUp),
         Keysym::Page_Down => Some(HotkeyKey::PageDown),
         Keysym::Pause => Some(HotkeyKey::Pause),
+        Keysym::Num_Lock => Some(HotkeyKey::NumLock),
+        Keysym::Menu => Some(HotkeyKey::Menu),
         _ => None,
     }
 }
@@ -2197,8 +2205,8 @@ pub(crate) async fn run_wayland_compositor_watcher(
 
 fn xdg_trigger_or_default(raw: Option<String>, fallback_chord: &str) -> String {
     raw.and_then(|s| HotkeyChord::parse(&s))
-        .and_then(HotkeyChord::to_xdg_trigger)
-        .or_else(|| HotkeyChord::parse(fallback_chord).and_then(HotkeyChord::to_xdg_trigger))
+        .and_then(|c| c.to_xdg_trigger())
+        .or_else(|| HotkeyChord::parse(fallback_chord).and_then(|c| c.to_xdg_trigger()))
         .unwrap_or_default()
 }
 
@@ -2532,8 +2540,7 @@ pub(crate) fn run_wayland_overlay(
         exit: false,
         evdev_active,
         hotkey_recording: false,
-        recorded_chord: None,
-        recorded_cancel: false,
+        esc_down: false,
         super_key: false,
         pressed_keys: HashSet::new(),
         applied_edit_mode: None,
@@ -2614,6 +2621,7 @@ pub(crate) fn run_wayland_overlay(
 
     let started = Instant::now();
     let mut hotkey_engine = HotkeyEngine::new();
+    let mut hotkey_recorder = HotkeyRecorder::new();
     let mut hold_memory = HoldRevertMap::default();
     let mut next_egui_repaint: Option<Instant> = Some(Instant::now());
     let wayland_fd = conn.as_fd().as_raw_fd();
@@ -2753,18 +2761,20 @@ pub(crate) fn run_wayland_overlay(
             }
         }
 
-        if state.recorded_cancel {
-            state.recorded_cancel = false;
-            publish_recorded_cancel(store, &|| repaint_flag.store(true, Ordering::Release));
-            state.needs_redraw = true;
-        }
-        if let Some(chord) = state.recorded_chord.take() {
-            publish_recorded_chord(
-                store,
-                &|| repaint_flag.store(true, Ordering::Release),
-                chord,
-            );
-            state.needs_redraw = true;
+        if !state.evdev_active && (state.hotkey_recording || hotkey_recorder.is_active()) {
+            let mods = HotkeyModifiers {
+                ctrl: state.modifiers.ctrl,
+                alt: state.modifiers.alt,
+                shift: state.modifiers.shift,
+                super_key: state.super_key,
+            };
+            let mut live_keys: Vec<HotkeyKey> = state.pressed_keys.iter().copied().collect();
+            mods.push_keys(&mut live_keys);
+            let step = hotkey_recorder.update(state.hotkey_recording, &live_keys, state.esc_down);
+            if !matches!(step, overlay_core::hotkeys::RecorderStep::NoChange) {
+                publish_recorder_step(store, &|| repaint_flag.store(true, Ordering::Release), step);
+                state.needs_redraw = true;
+            }
         }
 
         if !state.evdev_active && state.applied_edit_mode == Some(true) {
