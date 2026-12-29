@@ -212,6 +212,12 @@ pub fn build_local_map_evidence_with_hues(
                 .zone_label
                 .as_deref()
                 .and_then(single_zone_char)
+                .or_else(|| {
+                    obj.zone_label_code
+                        .and_then(|c| u32::try_from(c).ok().and_then(char::from_u32))
+                        .filter(char::is_ascii_alphanumeric)
+                        .map(|c| c.to_ascii_uppercase().to_string())
+                })
                 .or_else(|| zone_label_from_icon(&obj.icon));
             if zones.len() < 32 {
                 zones.push(MapZonePoint { label, x, z });

@@ -301,6 +301,10 @@ pub(crate) fn render_squad_panel_contents(
     lang: UiLanguage,
     opacity: f32,
 ) {
+    let perms = snap.permissions();
+    if snap.member.is_some() && !perms.contains(Capability::ViewAllies) {
+        return;
+    }
     let cmn = &lang.text().common;
     let sq = &lang.text().squad;
     let squadmate_count = snap.allies.iter().filter(|a| a.is_squadmate).count();

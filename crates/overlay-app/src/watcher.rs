@@ -153,9 +153,23 @@ fn spawn_gui_child(
     if let Some(cfg) = custom_config_path {
         cmd.arg("--config").arg(cfg);
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.stdin(Stdio::null());
+    #[cfg(unix)]
+    {
+        // Preserve stdout/stderr when running under systemd journald (or redirected to a log file)
+        // so GUI crashes, wgpu errors, and capture diagnostics remain inspectable via journalctl.
+        if std::env::var_os("JOURNAL_STREAM").is_some()
+            || !std::io::IsTerminal::is_terminal(&std::io::stderr())
+        {
+            cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        } else {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    }
 
     #[cfg(target_os = "linux")]
     {

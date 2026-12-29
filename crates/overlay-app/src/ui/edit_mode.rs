@@ -705,6 +705,18 @@ pub(crate) fn render_edit_mode(
         }
     }
 
+    // Pressing `Escape` inside the Settings modal closes it cleanly when no text input,
+    // hotkey recorder, or inline rename is actively consuming keyboard events.
+    let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    if esc_pressed
+        && !ctx.wants_keyboard_input()
+        && state.hotkeys.recording_binding_id.is_none()
+        && state.hotkeys.renaming.is_none()
+        && !snap.hotkey_recording
+    {
+        actions.push(UiAction::CloseEditMode);
+    }
+
     output.interactive_rects.push(area.response.rect);
     output
 }
@@ -1056,15 +1068,19 @@ fn render_hud_layout_tab(
                     .on_hover_text(st.reset_active_tip)
                     .clicked()
                 {
-                    let cur_id = workspace.active_profile().id.clone();
-                    let replacement = builtin_templates()
+                    let cur = workspace.active_profile().clone();
+                    let origin_id = cur
+                        .source_template_id
+                        .clone()
+                        .unwrap_or_else(|| cur.id.clone());
+                    let mut replacement = builtin_templates()
                         .into_iter()
-                        .find(|p| p.id == cur_id)
-                        .unwrap_or_else(|| {
-                            let mut def = overlay_core::hud_presets::preset_default_tactical();
-                            def.id = cur_id;
-                            def
-                        });
+                        .find(|p| p.id == origin_id || p.id == cur.id)
+                        .unwrap_or_else(overlay_core::hud_presets::preset_default_tactical);
+                    let matched_tpl_id = replacement.id.clone();
+                    replacement.id = cur.id;
+                    replacement.name = cur.name;
+                    replacement.source_template_id = Some(matched_tpl_id);
                     *workspace.active_profile_mut() = replacement;
                     actions.push(UiAction::SaveHudWorkspaceQuiet);
                 }
@@ -1093,17 +1109,26 @@ fn render_hud_layout_tab(
     let active_label = lang
         .template_meta(&active_prof.id)
         .map_or_else(|| active_prof.name.clone(), |(n, _)| n.to_owned());
+    let can_delete_profile = workspace.profiles.len() > 1;
+    let mut delete_active_profile = false;
     wt_flat_row(
         ui,
         st.active_hud_profile,
         Some(st.active_hud_profile_tip),
-        220.0,
+        250.0,
         |ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            if wt_small_button_enabled(ui, can_delete_profile, "X", WtButtonTone::GhostDanger)
+                .on_hover_text(st.delete_profile_tip)
+                .clicked()
+            {
+                delete_active_profile = true;
+            }
             let (changed, popup_r) = wt_dropdown(
                 ui,
                 "active_hud_profile_dropdown",
                 &active_label,
-                220.0,
+                214.0,
                 &mut workspace.active_profile_id,
                 &profile_options,
             );
@@ -1115,6 +1140,12 @@ fn render_hud_layout_tab(
             }
         },
     );
+    if delete_active_profile && workspace.profiles.len() > 1 {
+        let remove_id = workspace.active_profile_id.clone();
+        workspace.profiles.retain(|p| p.id != remove_id);
+        workspace.sanitize();
+        actions.push(UiAction::SaveHudWorkspaceQuiet);
+    }
     wt_flat_row(
         ui,
         st.new_clone_profile,
@@ -1148,18 +1179,15 @@ fn render_hud_layout_tab(
         |ui| {
             let prof = workspace.active_profile_mut();
             let lbl = format!("{:.0}%", prof.master_opacity * 100.0);
-            if wt_slider_f32(
+            // Debounced 350 ms autosave in `OverlayRenderer` persists changes after dragging stops.
+            wt_slider_f32(
                 ui,
                 &mut prof.master_opacity,
                 0.10..=1.0,
                 Some(0.01),
                 &lbl,
                 210.0,
-            )
-            .changed()
-            {
-                actions.push(UiAction::SaveHudWorkspaceQuiet);
-            }
+            );
         },
     );
 
@@ -1329,7 +1357,7 @@ fn render_hud_layout_tab(
                 });
             });
         if let Some(tmpl) = load_tmpl {
-            workspace.apply_template_as_new_profile(&tmpl);
+            workspace.switch_or_instantiate_template(&tmpl);
             actions.push(UiAction::SaveHudWorkspaceQuiet);
         }
         if let Some(id) = delete_tmpl_id {
@@ -1349,13 +1377,23 @@ fn render_hud_layout_tab(
                     let (t_name, t_desc) = lang
                         .template_meta(&tmpl.id)
                         .unwrap_or((tmpl.name.as_str(), tmpl.description.as_str()));
-                    if wt_small_button(ui, t_name, WtButtonTone::Standard)
-                        .on_hover_text(t_desc)
-                        .clicked()
-                    {
-                        workspace.apply_template_as_new_profile(&tmpl);
-                        actions.push(UiAction::SaveHudWorkspaceQuiet);
-                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if wt_small_button(ui, t_name, WtButtonTone::Standard)
+                            .on_hover_text(t_desc)
+                            .clicked()
+                        {
+                            workspace.switch_or_instantiate_template(&tmpl);
+                            actions.push(UiAction::SaveHudWorkspaceQuiet);
+                        }
+                        if wt_small_button(ui, "+", WtButtonTone::Standard)
+                            .on_hover_text(st.duplicate_template_tip)
+                            .clicked()
+                        {
+                            workspace.apply_template_as_new_profile(&tmpl);
+                            actions.push(UiAction::SaveHudWorkspaceQuiet);
+                        }
+                    });
                 }
             });
         });
@@ -1442,7 +1480,11 @@ fn render_battle_audio_tab(
             |ui| {
                 #[allow(clippy::cast_precision_loss)]
                 let mut ms_f = config.capture.tab_hold_ms as f32;
-                let lbl = format!("{} ms", config.capture.tab_hold_ms);
+                let lbl = format!(
+                    "{} {}",
+                    config.capture.tab_hold_ms,
+                    lang.text().hotkeys.ms_unit
+                );
                 if wt_slider_f32(ui, &mut ms_f, 100.0..=1_500.0, Some(20.0), &lbl, 210.0).changed()
                 {
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -1729,20 +1771,29 @@ fn render_updates_tab(
     wt_flat_row(ui, st.status_label, None, 290.0, |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         if let Some(ver) = &snap.available_update_version {
-            let lbl = if snap.in_battle {
-                st.wait_for_hangar.to_owned()
+            if snap.manual_update_required {
+                if wt_small_button(ui, st.open_releases_page, WtButtonTone::PrimaryBlue)
+                    .on_hover_text(st.manual_update_note)
+                    .clicked()
+                {
+                    actions.push(UiAction::OpenReleasesPage);
+                }
             } else {
-                format!("{} v{ver}", st.install_prefix)
-            };
-            if wt_small_button_enabled(
-                ui,
-                !busy && !snap.in_battle,
-                &lbl,
-                WtButtonTone::PrimaryBlue,
-            )
-            .clicked()
-            {
-                actions.push(UiAction::ApplyUpdate);
+                let lbl = if snap.in_battle {
+                    st.wait_for_hangar.to_owned()
+                } else {
+                    format!("{} v{ver}", st.install_prefix)
+                };
+                if wt_small_button_enabled(
+                    ui,
+                    !busy && !snap.in_battle,
+                    &lbl,
+                    WtButtonTone::PrimaryBlue,
+                )
+                .clicked()
+                {
+                    actions.push(UiAction::ApplyUpdate);
+                }
             }
         }
         let now_ms = SystemTime::now()

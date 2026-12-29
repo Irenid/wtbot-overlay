@@ -398,6 +398,9 @@ pub(crate) fn render_scout_panel_contents(
     lang: UiLanguage,
 ) {
     let perms = snap.permissions();
+    if snap.member.is_some() && !perms.contains(Capability::ViewScout) {
+        return;
+    }
     let opacity = config.overlay.opacity;
     let cmn = &lang.text().common;
     let sc = &lang.text().scout;
@@ -407,7 +410,11 @@ pub(crate) fn render_scout_panel_contents(
         .map(|bs| bs.enemies.iter().map(|e| (e.user_id.as_str(), e)).collect())
         .unwrap_or_default();
 
-    match &snap.scout_view {
+    let scout_view = perms
+        .contains(Capability::ViewScout)
+        .then_some(snap.scout_view.as_ref())
+        .flatten();
+    match scout_view {
         None => {
             wt_panel_header(ui, sc.enemy_intel, opacity, |ui| {
                 if snap.member.is_some() {

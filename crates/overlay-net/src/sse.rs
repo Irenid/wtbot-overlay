@@ -281,9 +281,7 @@ pub fn apply_sse_frame_with_alerts(
                         if snap.hangar_checklist.is_some() {
                             s.hangar_checklist = snap.hangar_checklist;
                         }
-                        if snap.setup_hints.is_some() {
-                            s.setup_hints = snap.setup_hints;
-                        }
+                        s.setup_hints = snap.setup_hints;
                         if let Some(member) = s.member.as_mut() {
                             member.permissions = perms;
                             member.access_blocked_reason = None;
@@ -532,9 +530,10 @@ pub async fn run_sse_loop(
                 let can_connect = member
                     .permissions
                     .contains(overlay_core::permissions::Capability::Connect);
-                let update_required = crate::updater::parse_semver(crate::updater::CURRENT_VERSION)
-                    .zip(crate::updater::parse_semver(&me.min_client_version))
-                    .is_some_and(|(cur, min)| cur < min);
+                let update_required =
+                    crate::updater::parse_semver_full(crate::updater::CURRENT_VERSION)
+                        .zip(crate::updater::parse_semver_full(&me.min_client_version))
+                        .is_some_and(|(cur, min)| cur < min);
                 let blocked = member.access_blocked_reason.clone();
                 store.update(|s| {
                     s.member = Some(member);
@@ -715,9 +714,11 @@ pub async fn run_sse_loop(
                 }
             }
             Ok(resp) if resp.status().as_u16() == 429 => {
+                let banner = StatusBanner::TooManyStreams;
+                last_conn_error = Some(banner.clone());
                 store.update(|s| {
                     s.connection = ConnectionState::Disconnected;
-                    s.status_banner = Some(StatusBanner::TooManyStreams);
+                    s.status_banner = Some(banner);
                 });
                 on_repaint();
                 tokio::select! {

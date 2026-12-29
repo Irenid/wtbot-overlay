@@ -108,6 +108,8 @@ After=graphical-session.target\n\
 \n\
 [Service]\n\
 Type=simple\n\
+EnvironmentFile=-/etc/locale.conf\n\
+EnvironmentFile=-%h/.config/locale.conf\n\
 ExecStart={exec_line}\n\
 Restart=on-failure\n\
 RestartSec=5\n\
@@ -244,8 +246,12 @@ fn sync_linux_autostart(
                 .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
         }
         let desktop_body = build_xdg_desktop_entry(exe_path, custom_config_path);
-        std::fs::write(&xdg_path, desktop_body)
-            .map_err(|err| format!("failed to write {}: {err}", xdg_path.display()))?;
+        let desktop_matches =
+            std::fs::read_to_string(&xdg_path).is_ok_and(|existing| existing == desktop_body);
+        if !desktop_matches {
+            std::fs::write(&xdg_path, desktop_body)
+                .map_err(|err| format!("failed to write {}: {err}", xdg_path.display()))?;
+        }
 
         let mut systemd_ok = false;
         if let Some(unit) = unit_path
@@ -255,7 +261,19 @@ fn sync_linux_autostart(
                 let _ = std::fs::create_dir_all(parent);
             }
             let unit_body = build_systemd_user_unit(exe_path, custom_config_path);
-            if std::fs::write(&unit, unit_body).is_ok() {
+            let unit_matches =
+                std::fs::read_to_string(&unit).is_ok_and(|existing| existing == unit_body);
+            let already_enabled = unit_matches
+                && Command::new("systemctl")
+                    .args(["--user", "is-enabled", "wtbot-overlay.service"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+            if already_enabled {
+                systemd_ok = true;
+            } else if unit_matches || std::fs::write(&unit, unit_body).is_ok() {
                 let _ = Command::new("systemctl")
                     .args(["--user", "daemon-reload"])
                     .stdin(Stdio::null())

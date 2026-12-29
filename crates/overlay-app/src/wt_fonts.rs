@@ -426,19 +426,51 @@ async fn sync_fonts_from_server_into(
             .as_ref()
             .is_some_and(|bytes| !expected_sha.is_empty() && sha256_hex(bytes) == expected_sha);
 
+        let is_required = entry.id == "symbols";
         let bytes = if up_to_date {
             existing.unwrap_or_default()
         } else {
-            let fetched = client.download_font(&entry.id, &expected_sha).await?;
-            if !is_valid_sfnt_font(&fetched) {
-                return Err(format!(
-                    "server returned invalid SFNT font data for '{}'",
-                    entry.id
-                ));
+            match client.download_font(&entry.id, &expected_sha).await {
+                Ok(fetched) if is_valid_sfnt_font(&fetched) => {
+                    if let Err(err) = write_atomic(&target_path, &fetched) {
+                        if is_required {
+                            return Err(err);
+                        }
+                        eprintln!(
+                            "[fonts] non-fatal cache write error for '{}': {err}",
+                            entry.id
+                        );
+                    }
+                    downloaded_any = true;
+                    fetched
+                }
+                Ok(_) => {
+                    let msg = format!("server returned invalid SFNT font data for '{}'", entry.id);
+                    if is_required {
+                        return Err(msg);
+                    }
+                    eprintln!("[fonts] {msg}; continuing with fallback");
+                    if let Some(prev) = existing {
+                        prev
+                    } else {
+                        continue;
+                    }
+                }
+                Err(err) => {
+                    if is_required {
+                        return Err(err);
+                    }
+                    eprintln!(
+                        "[fonts] optional font '{}' download failed ({err}); continuing",
+                        entry.id
+                    );
+                    if let Some(prev) = existing {
+                        prev
+                    } else {
+                        continue;
+                    }
+                }
             }
-            write_atomic(&target_path, &fetched)?;
-            downloaded_any = true;
-            fetched
         };
 
         match entry.id.as_str() {

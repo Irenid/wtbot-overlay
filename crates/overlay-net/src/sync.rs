@@ -264,18 +264,19 @@ async fn dispatch_heartbeat(
     }
     let cfg = config_store.load();
     client.set_language(cfg.effective_language(snap.system_language));
-    let self_status = if snap.in_battle && cfg.squadron.share_self_telemetry {
+    let effective_in_battle = snap.in_battle && !snap.is_replay_or_test_drive;
+    let self_status = if effective_in_battle && cfg.squadron.share_self_telemetry {
         Some(build_heartbeat_self_status(&snap.telemetry))
     } else {
         None
     };
-    let map_to_send = if snap.in_battle {
+    let map_to_send = if effective_in_battle {
         pending_local_map.clone()
     } else {
         None
     };
     let sent_map_gen = map_to_send.as_ref().map(|m| m.generation);
-    let capture_zones = if snap.in_battle {
+    let capture_zones = if effective_in_battle {
         build_heartbeat_capture_zones(&snap.capture_zones)
     } else {
         None
@@ -303,7 +304,7 @@ async fn dispatch_heartbeat(
             });
             (Some(id.wt_user_id.clone()), Some(id.verified_live), recent)
         });
-    let squadmate_dots = if snap.in_battle && !snap.squadmate_dots.is_empty() {
+    let squadmate_dots = if effective_in_battle && !snap.squadmate_dots.is_empty() {
         let dots: Vec<HeartbeatSquadmateDot> = snap
             .squadmate_dots
             .iter()
@@ -324,7 +325,7 @@ async fn dispatch_heartbeat(
     } else {
         None
     };
-    let squad_chat_senders = if snap.in_battle && !snap.squad_chat_senders.is_empty() {
+    let squad_chat_senders = if effective_in_battle && !snap.squad_chat_senders.is_empty() {
         Some(
             snap.squad_chat_senders
                 .iter()
@@ -336,13 +337,13 @@ async fn dispatch_heartbeat(
         None
     };
     let payload = HeartbeatPayload {
-        in_battle: snap.in_battle,
-        map_generation: if snap.in_battle {
+        in_battle: effective_in_battle,
+        map_generation: if effective_in_battle {
             active_generation.or(snap.map_generation)
         } else {
             None
         },
-        mission: if snap.in_battle {
+        mission: if effective_in_battle {
             snap.mission_objective
                 .as_deref()
                 .map(|m| truncate_chars(m, 200))
@@ -351,7 +352,7 @@ async fn dispatch_heartbeat(
         },
         locale: cfg.war_thunder.locale,
         observed_at: now_unix_sec(),
-        match_fingerprint: if snap.in_battle && map_to_send.is_none() {
+        match_fingerprint: if effective_in_battle && map_to_send.is_none() {
             snap.match_fingerprint
                 .as_deref()
                 .filter(|fp| !fp.is_empty() && *fp != "primary")
@@ -378,7 +379,7 @@ async fn dispatch_heartbeat(
         }
         let next_fp = if resp.match_fingerprint.is_some() {
             resp.match_fingerprint
-        } else if !snap.in_battle {
+        } else if !effective_in_battle {
             None
         } else {
             snap.match_fingerprint.clone()
@@ -391,19 +392,27 @@ async fn dispatch_heartbeat(
                         || cur.in_roster != Some(acct.in_roster))
             })
         });
-        let changed = snap.match_fingerprint != next_fp
-            || snap.wants_flags_refresh != resp.wants_flags_refresh
-            || snap.scout_state != resp.scout_state
+        let latest = store.load();
+        // Never downgrade local `Ready`/`Processing` scout state back to `Needed` or wipe `scout_view`
+        // from a stale heartbeat reply that raced with an upload or SSE `scout_report`.
+        let next_scout_state = match (latest.scout_state, resp.scout_state) {
+            (ScoutState::Ready | ScoutState::Processing, ScoutState::Needed)
+                if effective_in_battle =>
+            {
+                latest.scout_state
+            }
+            (_, server_state) => server_state,
+        };
+        let changed = latest.match_fingerprint != next_fp
+            || latest.wants_flags_refresh != resp.wants_flags_refresh
+            || latest.scout_state != next_scout_state
             || detected_enriched;
         if changed {
             let detected_acct = resp.detected_wt_account;
             store.update(|s| {
                 s.match_fingerprint = next_fp;
                 s.wants_flags_refresh = resp.wants_flags_refresh;
-                s.scout_state = resp.scout_state;
-                if matches!(resp.scout_state, ScoutState::Needed) {
-                    s.scout_view = None;
-                }
+                s.scout_state = next_scout_state;
                 if let Some(acct) = detected_acct
                     && let Some(cur) = s.local_wt_identity.as_mut()
                     && cur.wt_user_id == acct.wt_user_id
@@ -439,6 +448,8 @@ pub async fn run_sync_loop(
     let mut last_flags_refresh_ms: u64 = 0;
     let mut hud_retry_attempts: u32 = 0;
     let mut hud_backoff_until: Option<tokio::time::Instant> = None;
+    let mut in_flight_upload: Option<tokio::task::JoinHandle<()>> = None;
+    let mut event_backlog: VecDeque<Wt8111Event> = VecDeque::new();
     let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(1));
     heartbeat_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut hud_flush_tick = tokio::time::interval(Duration::from_millis(400));
@@ -450,11 +461,57 @@ pub async fn run_sync_loop(
     client.set_language(last_sent_ui_lang);
 
     loop {
+        if let Some(ev) = event_backlog.pop_front() {
+            match ev {
+                Wt8111Event::LocalMapReady(map) => {
+                    pending_local_map = Some(map);
+                    let snap = store.load();
+                    if snap.in_battle && !snap.is_replay_or_test_drive {
+                        dispatch_heartbeat(
+                            &client,
+                            &config_store,
+                            &store,
+                            &snap,
+                            active_generation,
+                            &mut pending_local_map,
+                            &on_repaint,
+                        )
+                        .await;
+                    }
+                }
+                Wt8111Event::HudMessages { messages, .. } => {
+                    for msg in messages {
+                        batcher.push(msg.stream, msg.id, &msg.msg);
+                    }
+                }
+                other => {
+                    // Re-process lifecycle event cleanly via the main match below by placing it back only if needed.
+                    event_backlog.push_front(other);
+                }
+            }
+            if event_backlog.is_empty() {
+                continue;
+            }
+        }
         tokio::select! {
-            _ = shutdown.changed() => return,
-            Some(ev) = wt_rx.recv() => {
+            _ = shutdown.changed() => {
+                if let Some(handle) = in_flight_upload.take() {
+                    handle.abort();
+                }
+                return;
+            }
+            Some(ev) = async {
+                if let Some(queued) = event_backlog.pop_front() {
+                    Some(queued)
+                } else {
+                    wt_rx.recv().await
+                }
+            } => {
                 match ev {
                     Wt8111Event::BattleStarted { map_generation, started_at_ms } => {
+                        if let Some(handle) = in_flight_upload.take() {
+                            handle.abort();
+                        }
                         active_generation = Some(map_generation);
                         match_started_at_ms = started_at_ms;
                         pending_local_map = None;
@@ -463,6 +520,15 @@ pub async fn run_sync_loop(
                         hud_backoff_until = None;
                         batcher.reset();
                         hangar_hb_counter = 0;
+                        // Coalesce an immediately queued `LocalMapReady` from the same poller tick
+                        // so the first heartbeat carries full geometry instead of landing in `"primary"`.
+                        while let Ok(next_ev) = wt_rx.try_recv() {
+                            if let Wt8111Event::LocalMapReady(map) = next_ev {
+                                pending_local_map = Some(map);
+                                break;
+                            }
+                            event_backlog.push_back(next_ev);
+                        }
                         // Keep SSE `room_snapshot` battle/scout state on initial `BattleStarted`
                         // (e.g. joining mid-match or pre-match intel already pushed by SSE).
                         store.update(|s| s.match_fingerprint = None);
@@ -470,6 +536,9 @@ pub async fn run_sync_loop(
                         dispatch_heartbeat(&client, &config_store, &store, &snap, active_generation, &mut pending_local_map, &on_repaint).await;
                     }
                     Wt8111Event::BattleSwitched { map_generation, started_at_ms } => {
+                        if let Some(handle) = in_flight_upload.take() {
+                            handle.abort();
+                        }
                         active_generation = Some(map_generation);
                         match_started_at_ms = started_at_ms;
                         pending_local_map = None;
@@ -478,6 +547,13 @@ pub async fn run_sync_loop(
                         hud_backoff_until = None;
                         batcher.reset();
                         hangar_hb_counter = 0;
+                        while let Ok(next_ev) = wt_rx.try_recv() {
+                            if let Wt8111Event::LocalMapReady(map) = next_ev {
+                                pending_local_map = Some(map);
+                                break;
+                            }
+                            event_backlog.push_back(next_ev);
+                        }
                         store.update(|s| {
                             s.match_fingerprint = None;
                             s.scout_state = ScoutState::Needed;
@@ -494,6 +570,9 @@ pub async fn run_sync_loop(
                         dispatch_heartbeat(&client, &config_store, &store, &snap, active_generation, &mut pending_local_map, &on_repaint).await;
                     }
                     Wt8111Event::BattleEnded => {
+                        if let Some(handle) = in_flight_upload.take() {
+                            handle.abort();
+                        }
                         active_generation = None;
                         pending_local_map = None;
                         last_flags_refresh_ms = 0;
@@ -519,7 +598,7 @@ pub async fn run_sync_loop(
                     Wt8111Event::LocalMapReady(map) => {
                         pending_local_map = Some(map);
                         let snap = store.load();
-                        if snap.in_battle {
+                        if snap.in_battle && !snap.is_replay_or_test_drive {
                             dispatch_heartbeat(&client, &config_store, &store, &snap, active_generation, &mut pending_local_map, &on_repaint).await;
                         }
                     }
@@ -533,6 +612,7 @@ pub async fn run_sync_loop(
             Some(job) = upload_rx.recv() => {
                 let snap = store.load();
                 let perms = snap.permissions();
+                let effective_in_battle = snap.in_battle && !snap.is_replay_or_test_drive;
                 let Some(map_generation) = active_generation.or(snap.map_generation) else {
                     if job.manual {
                         store.update(|s| {
@@ -552,11 +632,16 @@ pub async fn run_sync_loop(
                     match_fingerprint: snap.match_fingerprint.clone(),
                 };
 
+                // Prune finished background upload handles before checking concurrency.
+                if in_flight_upload.as_ref().is_some_and(tokio::task::JoinHandle::is_finished) {
+                    in_flight_upload = None;
+                }
+
                 match job.kind {
                     TabUploadKind::FlagsRefresh => {
                         let now_ms = now_unix_ms();
                         if !should_attempt_flags_refresh(
-                            snap.in_battle,
+                            effective_in_battle,
                             snap.scout_state,
                             snap.wants_flags_refresh,
                             perms,
@@ -565,10 +650,27 @@ pub async fn run_sync_loop(
                         ) {
                             continue;
                         }
+                        if in_flight_upload.is_some() {
+                            continue;
+                        }
                         last_flags_refresh_ms = now_ms;
-                        match client.upload_flags_refresh_png(job.png_bytes, &meta).await {
-                            Ok(resp) if resp.accepted => {
-                                store.update(|s| {
+                        let client_bg = client.clone();
+                        let store_bg = store.clone();
+                        let repaint_bg = on_repaint.clone();
+                        let png_bytes = job.png_bytes;
+                        in_flight_upload = Some(tokio::spawn(async move {
+                            let res = client_bg.upload_flags_refresh_png(png_bytes, &meta).await;
+                            let cur = store_bg.load();
+                            if !cur.in_battle
+                                || cur.is_replay_or_test_drive
+                                || cur.map_generation != Some(map_generation)
+                            {
+                                return;
+                            }
+                            if let Ok(resp) = res
+                                && resp.accepted
+                            {
+                                store_bg.update(|s| {
                                     s.wants_flags_refresh = false;
                                     if let Some(view) = resp.scout {
                                         s.scout_view = Some(view);
@@ -582,14 +684,18 @@ pub async fn run_sync_loop(
                                     }
                                 });
                             }
-                            Ok(_) | Err(_) => {}
-                        }
-                        on_repaint();
+                            repaint_bg();
+                        }));
                     }
                     TabUploadKind::FullScout => {
-                        if !should_attempt_tab_capture(snap.in_battle, snap.scout_state, perms, job.force_refresh) {
+                        if !should_attempt_tab_capture(
+                            effective_in_battle,
+                            snap.scout_state,
+                            perms,
+                            job.force_refresh,
+                        ) {
                             if job.manual {
-                                let banner = if !snap.in_battle {
+                                let banner = if !effective_in_battle {
                                     StatusBanner::ScoreboardNotInBattle
                                 } else if !perms.contains(Capability::SubmitScoutImage) {
                                     StatusBanner::MissingUploadPermission
@@ -603,38 +709,81 @@ pub async fn run_sync_loop(
                             }
                             continue;
                         }
-                        match client.upload_scout_png(job.png_bytes, &meta).await {
-                            Ok(resp) if resp.accepted => {
-                                store.update(|s| {
-                                    if let Some(view) = resp.scout {
-                                        s.scout_state = ScoutState::Ready;
-                                        s.wants_flags_refresh = view.wants_flags_refresh;
-                                        s.scout_view = Some(view);
-                                    } else {
-                                        // Accepted asynchronously — prevent duplicate Tab uploads until OCR finishes.
-                                        s.scout_state = ScoutState::Processing;
-                                    }
-                                    s.status_banner = Some(StatusBanner::ScoreboardScouted {
-                                        revision: resp.revision.map(u64::from),
-                                    });
-                                });
+                        if let Some(prev) = in_flight_upload.take() {
+                            if job.force_refresh {
+                                prev.abort();
+                            } else {
+                                in_flight_upload = Some(prev);
+                                continue;
                             }
-                            Ok(resp) => {
-                                if job.manual || resp.reason.as_deref() != Some("already_scouted") {
-                                    let reason = resp.reason.as_deref().unwrap_or("rejected");
-                                    store.update(|s| {
-                                        s.status_banner =
-                                            Some(StatusBanner::ScoreboardNotAccepted(reason.to_owned()));
+                        }
+                        // Mark processing immediately so concurrent auto-Tab ticks don't double-upload
+                        // while the OCR request runs off the sync loop.
+                        store.update(|s| {
+                            if matches!(s.scout_state, ScoutState::Needed) {
+                                s.scout_state = ScoutState::Processing;
+                            }
+                        });
+                        on_repaint();
+                        let client_bg = client.clone();
+                        let store_bg = store.clone();
+                        let repaint_bg = on_repaint.clone();
+                        let png_bytes = job.png_bytes;
+                        let manual = job.manual;
+                        in_flight_upload = Some(tokio::spawn(async move {
+                            let res = client_bg.upload_scout_png(png_bytes, &meta).await;
+                            let cur = store_bg.load();
+                            if !cur.in_battle
+                                || cur.is_replay_or_test_drive
+                                || cur.map_generation != Some(map_generation)
+                            {
+                                return;
+                            }
+                            match res {
+                                Ok(resp) if resp.accepted => {
+                                    store_bg.update(|s| {
+                                        if let Some(view) = resp.scout {
+                                            s.scout_state = ScoutState::Ready;
+                                            s.wants_flags_refresh = view.wants_flags_refresh;
+                                            s.scout_view = Some(view);
+                                        } else {
+                                            s.scout_state = ScoutState::Processing;
+                                        }
+                                        s.status_banner = Some(StatusBanner::ScoreboardScouted {
+                                            revision: resp.revision.map(u64::from),
+                                        });
+                                    });
+                                }
+                                Ok(resp) => {
+                                    store_bg.update(|s| {
+                                        if matches!(s.scout_state, ScoutState::Processing)
+                                            && s.scout_view.is_none()
+                                            && resp.reason.as_deref() != Some("already_scouted")
+                                        {
+                                            s.scout_state = ScoutState::Needed;
+                                        }
+                                        if manual || resp.reason.as_deref() != Some("already_scouted")
+                                        {
+                                            let reason = resp.reason.as_deref().unwrap_or("rejected");
+                                            s.status_banner = Some(
+                                                StatusBanner::ScoreboardNotAccepted(reason.to_owned()),
+                                            );
+                                        }
+                                    });
+                                }
+                                Err(err) => {
+                                    store_bg.update(|s| {
+                                        if matches!(s.scout_state, ScoutState::Processing)
+                                            && s.scout_view.is_none()
+                                        {
+                                            s.scout_state = ScoutState::Needed;
+                                        }
+                                        s.status_banner = Some(StatusBanner::TabUploadFailed(err));
                                     });
                                 }
                             }
-                            Err(err) => {
-                                store.update(|s| {
-                                    s.status_banner = Some(StatusBanner::TabUploadFailed(err));
-                                });
-                            }
-                        }
-                        on_repaint();
+                            repaint_bg();
+                        }));
                     }
                 }
             }
@@ -643,7 +792,10 @@ pub async fn run_sync_loop(
                     continue;
                 }
                 let snap = store.load();
-                if !snap.in_battle || !snap.permissions().contains(Capability::SubmitTelemetry) {
+                if !snap.in_battle
+                    || snap.is_replay_or_test_drive
+                    || !snap.permissions().contains(Capability::SubmitTelemetry)
+                {
                     continue;
                 }
                 let Some(map_generation) = active_generation.or(snap.map_generation) else {

@@ -47,6 +47,9 @@ pub struct AppSnapshot {
     pub webui_hud_degraded: bool,
     pub local_wt_identity: Option<LocalWtIdentity>,
     pub in_battle: bool,
+    /// True when local `8111` battle session is a client replay or Test Drive/Flight/Sail
+    /// (local telemetry/minimap stay active, live squadron sync & auto-Tab capture are paused).
+    pub is_replay_or_test_drive: bool,
     pub map_generation: Option<u64>,
     pub mission_objective: Option<String>,
     pub map_info: Option<LocalMapInfo>,
@@ -87,6 +90,9 @@ pub struct AppSnapshot {
     pub available_update_notes: Option<String>,
     pub server_min_client_version: Option<String>,
     pub update_required: bool,
+    /// True when the running binary cannot be replaced in-place (e.g. read-only `/usr/bin`
+    /// or unsupported package format) and requires a manual download from GitHub Releases.
+    pub manual_update_required: bool,
     pub update_check_in_progress: bool,
     pub update_apply_in_progress: bool,
     pub last_update_check_ms: Option<u64>,
@@ -125,6 +131,7 @@ impl Default for AppSnapshot {
             webui_hud_degraded: false,
             local_wt_identity: None,
             in_battle: false,
+            is_replay_or_test_drive: false,
             map_generation: None,
             mission_objective: None,
             map_info: None,
@@ -164,6 +171,7 @@ impl Default for AppSnapshot {
             available_update_notes: None,
             server_min_client_version: None,
             update_required: false,
+            manual_update_required: false,
             update_check_in_progress: false,
             update_apply_in_progress: false,
             last_update_check_ms: None,

@@ -23,6 +23,8 @@ mod instance;
 mod platform;
 #[cfg(target_os = "linux")]
 mod tray;
+#[cfg(target_os = "windows")]
+mod tray_win32;
 mod ui;
 mod watcher;
 mod web_fallback;
@@ -237,6 +239,75 @@ fn attach_parent_console_if_cli(opts: &CliOptions) {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn windows_log_path(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(std::env::temp_dir, Path::to_path_buf)
+        .join("overlay.log")
+}
+
+#[cfg(target_os = "windows")]
+fn init_windows_log(config_path: &Path, line: &str) {
+    let path = windows_log_path(config_path);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, format!("{line}\n"));
+}
+
+#[cfg(target_os = "windows")]
+fn append_windows_log(config_path: &Path, line: &str) {
+    use std::io::Write as _;
+    let path = windows_log_path(config_path);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn show_windows_error_dialog(title: &str, message: &str) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::PCWSTR;
+
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let msg_w: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: Null-terminated UTF-16 buffers stay alive for the synchronous `MessageBoxW` call.
+    unsafe {
+        let _ = MessageBoxW(
+            HWND::default(),
+            PCWSTR(msg_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StartupEditContext {
+    start_edit_mode: bool,
+    managed_by_watcher: bool,
+    has_duration: bool,
+    backend: OverlayBackend,
+    config_existed: bool,
+    is_windows: bool,
+    wt_already_running: bool,
+}
+
+const fn should_auto_open_edit(ctx: StartupEditContext) -> bool {
+    ctx.start_edit_mode
+        || (!ctx.managed_by_watcher
+            && !ctx.has_duration
+            && !matches!(ctx.backend, OverlayBackend::NoOverlay)
+            && (!ctx.config_existed || (ctx.is_windows && !ctx.wt_already_running)))
+}
+
 fn default_config_path() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
@@ -268,9 +339,15 @@ fn default_config_path() -> PathBuf {
 }
 
 fn device_hostname() -> String {
-    std::env::var("HOSTNAME")
+    let raw = std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_else(|_| format!("wtbot-overlay-{}", std::env::consts::OS))
+        .unwrap_or_else(|_| format!("wtbot-overlay-{}", std::env::consts::OS));
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        format!("wtbot-overlay-{}", std::env::consts::OS)
+    } else {
+        trimmed.chars().take(64).collect()
+    }
 }
 
 fn now_unix_ms() -> u64 {
@@ -501,7 +578,9 @@ async fn establish_open_session(
         .filter(|id| !id.not_logged_in);
     let req = OpenAuthRequest {
         wt_user_id: local_id.map(|id| id.wt_user_id.clone()),
-        wt_nick: local_id.and_then(|id| id.nick.clone()),
+        wt_nick: local_id
+            .and_then(|id| id.nick.as_deref())
+            .map(|n| n.trim().chars().take(64).collect()),
         verified_live: local_id.map(|id| id.verified_live),
         device_name: device_hostname(),
     };
@@ -576,40 +655,45 @@ async fn attempt_capture_and_queue(
     let snap = store.load();
     let perms = snap.permissions();
     let now_ms = now_unix_ms();
+    let effective_in_battle = snap.in_battle && !snap.is_replay_or_test_drive;
 
-    let upload_kind =
-        if should_attempt_tab_capture(snap.in_battle, snap.scout_state, perms, force_refresh) {
-            TabUploadKind::FullScout
-        } else if !force_refresh
-            && should_attempt_flags_refresh(
-                snap.in_battle,
-                snap.scout_state,
-                snap.wants_flags_refresh,
-                perms,
-                last_flags_refresh_ms.load(Ordering::Acquire),
-                now_ms,
-            )
-        {
-            TabUploadKind::FlagsRefresh
-        } else if !require_wt_focus {
-            // Manual F9 capture must still respect battle state & RBAC when connected so it never
-            // hides the overlay or captures the desktop in hangar / without `submit_scout_image`.
-            if snap.member.is_some() {
-                if !snap.in_battle
-                    || !perms.contains(overlay_core::permissions::Capability::SubmitScoutImage)
-                {
-                    return;
-                }
-                if snap.scout_state != overlay_core::protocol::ScoutState::Needed
-                    && !perms.contains(overlay_core::permissions::Capability::ForceRescout)
-                {
-                    return;
-                }
+    let upload_kind = if should_attempt_tab_capture(
+        effective_in_battle,
+        snap.scout_state,
+        perms,
+        force_refresh,
+    ) {
+        TabUploadKind::FullScout
+    } else if !force_refresh
+        && should_attempt_flags_refresh(
+            effective_in_battle,
+            snap.scout_state,
+            snap.wants_flags_refresh,
+            perms,
+            last_flags_refresh_ms.load(Ordering::Acquire),
+            now_ms,
+        )
+    {
+        TabUploadKind::FlagsRefresh
+    } else if !require_wt_focus {
+        // Manual F9 capture must still respect battle state & RBAC when connected so it never
+        // hides the overlay or captures the desktop in hangar / without `submit_scout_image`.
+        if snap.member.is_some() {
+            if !effective_in_battle
+                || !perms.contains(overlay_core::permissions::Capability::SubmitScoutImage)
+            {
+                return;
             }
-            TabUploadKind::FullScout
-        } else {
-            return;
-        };
+            if snap.scout_state != overlay_core::protocol::ScoutState::Needed
+                && !perms.contains(overlay_core::permissions::Capability::ForceRescout)
+            {
+                return;
+            }
+        }
+        TabUploadKind::FullScout
+    } else {
+        return;
+    };
 
     store.update(|s| {
         s.capture_hidden = true;
@@ -619,11 +703,16 @@ async fn attempt_capture_and_queue(
     tokio::time::sleep(Duration::from_millis(85)).await;
 
     let cfg_snapshot = config_store.load();
-    let capture_res =
-        capture::capture_war_thunder_png(backend, &cfg_snapshot, require_wt_focus, false).await;
+    let raw_res = capture::capture_raw_frame(backend, &cfg_snapshot, require_wt_focus).await;
 
+    // Unhide overlay IMMEDIATELY after raw screenshot grab, BEFORE PNG decode/verify/re-encode.
     store.update(|s| s.capture_hidden = false);
     on_repaint();
+
+    let capture_res = match raw_res {
+        Ok(raw) => capture::verify_and_encode_raw_frame(raw, false).await,
+        Err(err) => Err(err),
+    };
 
     match capture_res {
         Ok(frame) => {
@@ -703,6 +792,7 @@ fn spawn_apply_verified_update(
     exit_flag: Arc<AtomicBool>,
     pending_relaunch: Arc<StdMutex<Option<PendingRelaunch>>>,
     reopen_edit: bool,
+    manual_trigger: bool,
 ) {
     if store.load().in_battle {
         store.update(|s| {
@@ -741,8 +831,26 @@ fn spawn_apply_verified_update(
     tokio::spawn(async move {
         match fetch_signed_manifest(&repo, &pubkey).await {
             Ok(manifest) => {
+                // Reject downgrade or re-applying the same version even on manual click.
+                let is_newer = overlay_net::updater::parse_semver_full(&manifest.version)
+                    .zip(overlay_net::updater::parse_semver_full(CURRENT_VERSION))
+                    .is_some_and(|(latest, cur)| latest > cur);
+                if !is_newer {
+                    store.update(|s| {
+                        s.update_apply_in_progress = false;
+                        s.available_update_version = None;
+                        s.available_update_notes = None;
+                        s.manual_update_required = false;
+                        s.status_banner = Some(StatusBanner::UpToDate(CURRENT_VERSION.to_owned()));
+                    });
+                    update_in_flight.store(false, Ordering::Release);
+                    on_repaint();
+                    return;
+                }
+                let writable =
+                    resolve_replaceable_binary_path().is_ok_and(|p| is_install_dir_writable(&p));
                 let target = current_target_key();
-                if let Some(asset) = manifest.targets.get(target) {
+                if writable && let Some(asset) = manifest.targets.get(target) {
                     let battle_check_store = store.clone();
                     match download_and_replace_binary(asset, move || {
                         battle_check_store.load().in_battle
@@ -765,6 +873,7 @@ fn spawn_apply_verified_update(
                                 s.available_update_version = None;
                                 s.available_update_notes = None;
                                 s.update_required = false;
+                                s.manual_update_required = false;
                                 s.status_banner = Some(StatusBanner::UpdatedRestarting(version));
                             });
                             on_repaint();
@@ -778,19 +887,23 @@ fn spawn_apply_verified_update(
                             });
                         }
                     }
-                } else if overlay_net::updater::is_appimage_runtime() {
-                    // Release manifest has no dedicated AppImage bundle: open Releases page
-                    // instead of surfacing a cryptic asset-missing failure.
-                    let page = github_releases_page_url(&repo);
-                    let _ = open::that_detached(&page);
+                } else if !writable || overlay_net::updater::is_appimage_runtime() {
+                    // Unwritable install dir or AppImage without dedicated bundle: never pop a
+                    // browser unexpectedly from a background auto-update timer; only open on click.
+                    if manual_trigger {
+                        let page = github_releases_page_url(&repo);
+                        let _ = open::that_detached(&page);
+                    }
                     store.update(|s| {
                         s.update_apply_in_progress = false;
+                        s.manual_update_required = true;
                         s.status_banner =
                             Some(StatusBanner::UpdateAvailable(manifest.version.clone()));
                     });
                 } else {
                     store.update(|s| {
                         s.update_apply_in_progress = false;
+                        s.manual_update_required = true;
                         s.status_banner = Some(StatusBanner::NoReleaseAsset(target.to_owned()));
                     });
                 }
@@ -851,12 +964,13 @@ async fn check_for_updates_once(
                 resolve_replaceable_binary_path().is_ok_and(|p| is_install_dir_writable(&p));
             let snap = store.load();
             let notes = (!manifest.notes.trim().is_empty()).then_some(manifest.notes.clone());
+            let has_asset = manifest.targets.contains_key(current_target_key());
             match evaluate_update(
                 CURRENT_VERSION,
                 &manifest.version,
                 snap.server_min_client_version.as_deref(),
                 snap.in_battle,
-                writable,
+                writable && has_asset,
             ) {
                 UpdateDecision::ReadyToApply {
                     target_version,
@@ -867,6 +981,7 @@ async fn check_for_updates_once(
                         s.last_update_check_ms = Some(checked_ms);
                         s.available_update_version = Some(target_version.clone());
                         s.available_update_notes = notes;
+                        s.manual_update_required = false;
                         if mandatory {
                             s.update_required = true;
                         }
@@ -886,14 +1001,11 @@ async fn check_for_updates_once(
                             exit_flag.clone(),
                             pending_relaunch.clone(),
                             reopen_edit,
+                            false,
                         );
                     }
                 }
                 UpdateDecision::DeferredUntilHangar {
-                    target_version,
-                    mandatory,
-                }
-                | UpdateDecision::ManualUpdateRequired {
                     target_version,
                     mandatory,
                 } => {
@@ -902,6 +1014,26 @@ async fn check_for_updates_once(
                         s.last_update_check_ms = Some(checked_ms);
                         s.available_update_version = Some(target_version.clone());
                         s.available_update_notes = notes;
+                        s.manual_update_required = false;
+                        if mandatory {
+                            s.update_required = true;
+                        }
+                        if manual_feedback {
+                            s.status_banner = Some(StatusBanner::UpdateAvailable(target_version));
+                        }
+                    });
+                    on_repaint();
+                }
+                UpdateDecision::ManualUpdateRequired {
+                    target_version,
+                    mandatory,
+                } => {
+                    store.update(|s| {
+                        s.update_check_in_progress = false;
+                        s.last_update_check_ms = Some(checked_ms);
+                        s.available_update_version = Some(target_version.clone());
+                        s.available_update_notes = notes;
+                        s.manual_update_required = true;
                         if mandatory {
                             s.update_required = true;
                         }
@@ -917,6 +1049,7 @@ async fn check_for_updates_once(
                         s.last_update_check_ms = Some(checked_ms);
                         s.available_update_version = None;
                         s.available_update_notes = None;
+                        s.manual_update_required = false;
                         if manual_feedback {
                             s.status_banner =
                                 Some(StatusBanner::UpToDate(CURRENT_VERSION.to_owned()));
@@ -1029,12 +1162,29 @@ async fn run_coordinator(
                     .filter(|id| !id.not_logged_in)
                     .map(|id| id.wt_user_id.clone());
 
+                let server_bound_uid = snap
+                    .member
+                    .as_ref()
+                    .and_then(|m| m.wt_account.as_ref())
+                    .map(|a| a.wt_user_id.as_str())
+                    .filter(|s| !s.is_empty());
+
                 let (has_session, is_open_session, needs_uid_upgrade) = {
-                    let guard = ac_slot.lock().await;
-                    match guard.as_ref() {
+                    let mut guard = ac_slot.lock().await;
+                    match guard.as_mut() {
                         None => (false, false, false),
                         Some(active) => {
+                            // Adopt the already-bound WT account from `/me` on startup so a saved
+                            // `wto_open_` session is not torn down needlessly on boot.
+                            if active.is_open_session
+                                && active.bound_wt_user_id.is_none()
+                                && let Some(srv_uid) = server_bound_uid
+                            {
+                                active.bound_wt_user_id = Some(srv_uid.to_owned());
+                            }
                             let upgrade = active.is_open_session
+                                && !snap.in_battle
+                                && !matches!(snap.connection, ConnectionState::Connecting)
                                 && current_uid.is_some()
                                 && active.bound_wt_user_id != current_uid;
                             (true, active.is_open_session, upgrade)
@@ -1109,7 +1259,19 @@ async fn run_coordinator(
                     }
                     Err(err) => {
                         fail_streak = fail_streak.saturating_add(1);
-                        if err.contains("403") || err.contains("open_access_disabled") {
+                        let lower_err = err.to_ascii_lowercase();
+                        if lower_err.contains("banned") {
+                            open_auth_blocked = true;
+                            ac_store.update(|s| {
+                                s.connection = ConnectionState::Revoked {
+                                    reason: "banned".to_owned(),
+                                };
+                                s.status_banner =
+                                    Some(StatusBanner::AccessRevoked("banned".to_owned()));
+                            });
+                            ac_repaint();
+                        } else if err.contains("403") || lower_err.contains("open_access_disabled")
+                        {
                             // Server requires Discord login — stop hammering `/auth/open`.
                             open_auth_blocked = true;
                             ac_store.update(|s| {
@@ -1147,6 +1309,7 @@ async fn run_coordinator(
             const PERIODIC_SYNC_INTERVAL: Duration = Duration::from_secs(6 * 3_600);
             const WATCH_TICK: Duration = Duration::from_secs(15);
             let mut last_attempt_at: Option<Instant> = None;
+            let mut fail_streak: u8 = 0;
             let mut last_synced_url: Option<String> = None;
             let mut last_synced_version: Option<String> =
                 wt_fonts::current_snapshot().version.clone();
@@ -1166,21 +1329,39 @@ async fn run_coordinator(
                             continue;
                         };
                         let url_changed = last_synced_url.as_deref() != Some(desired_url.as_str());
-                        let version_changed = snap
-                            .server_fonts_version
-                            .as_ref()
-                            .is_some_and(|v| last_synced_version.as_deref() != Some(v.as_str()));
+                        if url_changed {
+                            fail_streak = 0;
+                        }
+                        if snap.in_battle && last_synced_version.is_some() && !url_changed {
+                            continue;
+                        }
+                        let backoff = match fail_streak {
+                            0 => Duration::from_secs(60),
+                            1 => Duration::from_secs(180),
+                            _ => Duration::from_secs(600),
+                        };
+                        let version_changed = !snap.in_battle
+                            && snap
+                                .server_fonts_version
+                                .as_ref()
+                                .is_some_and(|v| last_synced_version.as_deref() != Some(v.as_str()));
                         let periodic_due = !snap.in_battle
                             && last_attempt_at.is_none_or(|t| t.elapsed() >= PERIODIC_SYNC_INTERVAL);
                         let initial_retry = last_synced_version.is_none()
-                            && last_attempt_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+                            && last_attempt_at.is_none_or(|t| t.elapsed() >= backoff);
 
                         if !(url_changed || version_changed || periodic_due || initial_retry) {
+                            continue;
+                        }
+                        if fail_streak > 0
+                            && last_attempt_at.is_some_and(|t| t.elapsed() < backoff)
+                        {
                             continue;
                         }
                         last_attempt_at = Some(Instant::now());
                         match wt_fonts::sync_fonts_from_server(&desired_url, &font_path).await {
                             Ok(Some(loaded)) => {
+                                fail_streak = 0;
                                 last_synced_version.clone_from(&loaded.version);
                                 last_synced_url = Some(desired_url);
                                 wt_fonts::publish_fonts(loaded);
@@ -1188,12 +1369,14 @@ async fn run_coordinator(
                                 font_repaint();
                             }
                             Ok(None) => {
+                                fail_streak = 0;
                                 last_synced_url = Some(desired_url);
                                 if let Some(v) = snap.server_fonts_version.clone() {
                                     last_synced_version = Some(v);
                                 }
                             }
                             Err(err) => {
+                                fail_streak = fail_streak.saturating_add(1);
                                 eprintln!("[fonts] War Thunder font sync deferred ({desired_url}): {err}");
                             }
                         }
@@ -1293,6 +1476,57 @@ async fn run_coordinator(
     }
 
     let mut active_auth_task: Option<tokio::task::JoinHandle<()>> = None;
+    // Coalesced off-thread HUD workspace persistence so large `hud_layout.json` writes never
+    // stall the async coordinator loop.
+    let hud_save_notify = Arc::new(Notify::new());
+    let hud_save_announce = Arc::new(AtomicBool::new(false));
+    {
+        let hs_cfg = config_store.clone();
+        let hs_path = HudWorkspace::path_for_config(&config_path);
+        let hs_store = store.clone();
+        let hs_repaint = on_repaint.clone();
+        let hs_notify = hud_save_notify.clone();
+        let hs_announce = hud_save_announce.clone();
+        let mut hs_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = hs_shutdown.changed() => return,
+                    () = hs_notify.notified() => {
+                        let announce = hs_announce.swap(false, Ordering::AcqRel);
+                        let ws = hs_cfg.hud_workspace().load();
+                        let path = hs_path.clone();
+                        let res = tokio::task::spawn_blocking(move || ws.save(&path)).await;
+                        match res {
+                            Ok(Ok(())) => {
+                                if announce {
+                                    hs_store.update(|s| {
+                                        s.status_banner = Some(StatusBanner::HudSaved(
+                                            hs_path.display().to_string(),
+                                        ));
+                                    });
+                                    hs_repaint();
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                hs_store.update(|s| {
+                                    s.status_banner = Some(StatusBanner::HudSaveFailed(err));
+                                });
+                                hs_repaint();
+                            }
+                            Err(err) => {
+                                hs_store.update(|s| {
+                                    s.status_banner =
+                                        Some(StatusBanner::HudSaveFailed(err.to_string()));
+                                });
+                                hs_repaint();
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     loop {
         tokio::select! {
@@ -1311,6 +1545,7 @@ async fn run_coordinator(
                     match &ev {
                         Wt8111Event::BattleStarted { map_generation, started_at_ms }
                         | Wt8111Event::BattleSwitched { map_generation, started_at_ms } => {
+                            pending_idle_close.store(false, Ordering::Release);
                             ctx.map_generation = Some(*map_generation);
                             ctx.started_at_ms = Some(*started_at_ms);
                             ctx.local_map = None;
@@ -1323,6 +1558,7 @@ async fn run_coordinator(
                             let snap_now = store.load();
                             if cfg_now.updater.auto_apply_in_hangar
                                 && snap_now.available_update_version.is_some()
+                                && !snap_now.manual_update_required
                             {
                                 spawn_apply_verified_update(
                                     &config_store,
@@ -1332,6 +1568,7 @@ async fn run_coordinator(
                                     exit_flag.clone(),
                                     pending_relaunch.clone(),
                                     snap_now.edit_mode,
+                                    false,
                                 );
                             } else if cfg_now.updater.check_on_startup {
                                 let interval_ms =
@@ -1407,14 +1644,33 @@ async fn run_coordinator(
                         if let Some(prev) = session_slot.lock().await.take() {
                             let _ = prev.shutdown_tx.send(true);
                         }
-                        config_store.update(|c| c.server.session_token.clear());
+                        let existing_tok = config_store.load().session_token().map(str::to_owned);
+                        let is_discord_token = existing_tok
+                            .as_deref()
+                            .is_some_and(|t| !t.is_empty() && !t.starts_with("wto_open_"));
+                        if !is_discord_token {
+                            config_store.update(|c| c.server.session_token.clear());
+                        }
                         store.update(|s| {
                             s.auth_in_progress = false;
                             s.connection = ConnectionState::Connecting;
                             s.status_banner = Some(StatusBanner::ConnectingToServer);
                         });
                         on_repaint();
-                        reconnect_notify.notify_one();
+                        if is_discord_token {
+                            let seed = battle_ctx.lock().await.clone();
+                            let mut guard = session_slot.lock().await;
+                            *guard = spawn_session_tasks(
+                                config_store.clone(),
+                                store.clone(),
+                                on_repaint.clone(),
+                                on_audio.clone(),
+                                seed,
+                                None,
+                            );
+                        } else {
+                            reconnect_notify.notify_one();
+                        }
                     }
                     UiAction::StartDiscordOAuth => {
                         if let Some(handle) = active_auth_task.take() {
@@ -1791,7 +2047,7 @@ async fn run_coordinator(
                                     wt_user_id: None,
                                     subrole,
                                     hold_started_at: now_sec,
-                                    observed_at: None,
+                                    observed_at: Some(now_sec),
                                     released_at: None,
                                     reason,
                                     propensity: None,
@@ -1824,23 +2080,42 @@ async fn run_coordinator(
                         on_repaint();
                     }
                     UiAction::ToggleOverlayVisibility => {
-                        store.update(|s| s.overlay_visible = !s.overlay_visible);
+                        store.update(|s| {
+                            s.overlay_visible = !s.overlay_visible;
+                            if !s.overlay_visible {
+                                s.hotkey_recording = false;
+                                s.recording_hotkey_preview = None;
+                                s.recorded_hotkey_chord = None;
+                                s.recorded_hotkey_cancelled = false;
+                            }
+                        });
                         on_repaint();
                     }
                     UiAction::ToggleEditMode => {
                         let closing = store.load().edit_mode;
                         store.update(|s| {
                             s.edit_mode = !closing;
-                            if !closing {
+                            if closing {
+                                s.hotkey_recording = false;
+                                s.recording_hotkey_preview = None;
+                                s.recorded_hotkey_chord = None;
+                                s.recorded_hotkey_cancelled = false;
+                            } else {
                                 s.overlay_visible = true;
                             }
                         });
                         if closing {
                             let _ = config_store.load().save(&config_path);
-                            let hud_path = HudWorkspace::path_for_config(&config_path);
-                            let _ = config_store.hud_workspace().load().save(&hud_path);
+                            hud_save_notify.notify_one();
                             if pending_idle_close.swap(false, Ordering::AcqRel) {
-                                exit_flag.store(true, Ordering::Release);
+                                let snap_now = store.load();
+                                let local_url = config_store.load().war_thunder.local_api_url.clone();
+                                if !snap_now.wt_connected && !snap_now.in_battle {
+                                    let wt = platform::wt_detect::detect_war_thunder_running(&local_url).await;
+                                    if !wt.running {
+                                        exit_flag.store(true, Ordering::Release);
+                                    }
+                                }
                             }
                         }
                         on_repaint();
@@ -2050,31 +2325,11 @@ async fn run_coordinator(
                         }
                     }
                     UiAction::SaveHudWorkspace => {
-                        let hud_path = HudWorkspace::path_for_config(&config_path);
-                        match config_store.hud_workspace().load().save(&hud_path) {
-                            Ok(()) => {
-                                store.update(|s| {
-                                    s.status_banner = Some(StatusBanner::HudSaved(
-                                        hud_path.display().to_string(),
-                                    ));
-                                });
-                            }
-                            Err(err) => {
-                                store.update(|s| {
-                                    s.status_banner = Some(StatusBanner::HudSaveFailed(err));
-                                });
-                            }
-                        }
-                        on_repaint();
+                        hud_save_announce.store(true, Ordering::Release);
+                        hud_save_notify.notify_one();
                     }
                     UiAction::SaveHudWorkspaceQuiet => {
-                        let hud_path = HudWorkspace::path_for_config(&config_path);
-                        if let Err(err) = config_store.hud_workspace().load().save(&hud_path) {
-                            store.update(|s| {
-                                s.status_banner = Some(StatusBanner::HudSaveFailed(err));
-                            });
-                            on_repaint();
-                        }
+                        hud_save_notify.notify_one();
                     }
                     UiAction::CheckForUpdates => {
                         store.update(|s| {
@@ -2111,6 +2366,7 @@ async fn run_coordinator(
                             exit_flag.clone(),
                             pending_relaunch.clone(),
                             reopen_edit,
+                            true,
                         );
                     }
                     UiAction::OpenReleasesPage => {
@@ -2120,37 +2376,30 @@ async fn run_coordinator(
                     }
                     UiAction::ResetLayout => {
                         let hud_ws = config_store.hud_workspace();
-                        let updated = hud_ws.update(|ws| {
-                            let active_id = ws.active_profile_id.clone();
-                            let replacement = builtin_templates()
+                        hud_ws.update(|ws| {
+                            let active = ws.active_profile().clone();
+                            let origin_id = active
+                                .source_template_id
+                                .clone()
+                                .unwrap_or_else(|| active.id.clone());
+                            let mut replacement = builtin_templates()
                                 .into_iter()
-                                .find(|p| p.id == active_id)
-                                .unwrap_or_else(|| {
-                                    let mut def = preset_default_tactical();
-                                    def.id.clone_from(&active_id);
-                                    def
-                                });
-                            if let Some(existing) =
-                                ws.profiles.iter_mut().find(|p| p.id == active_id)
-                            {
-                                *existing = replacement;
-                            } else {
-                                ws.profiles.push(replacement);
-                            }
+                                .find(|p| p.id == origin_id || p.id == active.id)
+                                .unwrap_or_else(preset_default_tactical);
+                            let matched_tpl_id = replacement.id.clone();
+                            replacement.id = active.id;
+                            replacement.name = active.name;
+                            replacement.source_template_id = Some(matched_tpl_id);
+                            *ws.active_profile_mut() = replacement;
                             ws.sanitize();
                         });
-                        let hud_path = HudWorkspace::path_for_config(&config_path);
-                        let _ = updated.save(&hud_path);
-                        store.update(|s| {
-                            s.status_banner = Some(StatusBanner::HudSaved(
-                                hud_path.display().to_string(),
-                            ));
-                        });
+                        hud_save_announce.store(true, Ordering::Release);
+                        hud_save_notify.notify_one();
                         on_repaint();
                     }
                     UiAction::ClearVehicleLayoutPreset(preset) => {
                         let hud_ws = config_store.hud_workspace();
-                        let updated = hud_ws.update(|ws| {
+                        hud_ws.update(|ws| {
                             match preset {
                                 overlay_core::wt8111::HudVehiclePreset::Air => {
                                     ws.bindings.air_profile_id = None;
@@ -2164,8 +2413,7 @@ async fn run_coordinator(
                             }
                             ws.sanitize();
                         });
-                        let hud_path = HudWorkspace::path_for_config(&config_path);
-                        let _ = updated.save(&hud_path);
+                        hud_save_notify.notify_one();
                         on_repaint();
                     }
                     UiAction::CloseEditMode => {
@@ -2177,10 +2425,17 @@ async fn run_coordinator(
                             s.recorded_hotkey_cancelled = false;
                         });
                         let _ = config_store.load().save(&config_path);
-                        let hud_path = HudWorkspace::path_for_config(&config_path);
-                        let _ = config_store.hud_workspace().load().save(&hud_path);
+                        hud_save_notify.notify_one();
                         if pending_idle_close.swap(false, Ordering::AcqRel) {
-                            exit_flag.store(true, Ordering::Release);
+                            let snap_now = store.load();
+                            let local_url = config_store.load().war_thunder.local_api_url.clone();
+                            if !snap_now.wt_connected && !snap_now.in_battle {
+                                let wt = platform::wt_detect::detect_war_thunder_running(&local_url)
+                                    .await;
+                                if !wt.running {
+                                    exit_flag.store(true, Ordering::Release);
+                                }
+                            }
                         }
                         on_repaint();
                     }
@@ -2348,10 +2603,13 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    let config_existed = config_path.exists();
     let mut config = match ClientConfig::load_or_default(&config_path) {
         Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("error loading config: {err}");
+            #[cfg(target_os = "windows")]
+            show_windows_error_dialog("wtbot-overlay", &format!("Failed to load config:\n{err}"));
             return ExitCode::FAILURE;
         }
     };
@@ -2459,19 +2717,19 @@ fn main() -> ExitCode {
         }
     }
 
-    // Keep OS login autostart path & background watcher in sync if user enabled auto-launch.
+    // Keep OS login autostart path & background watcher in sync if user enabled auto-launch
+    // (skip redundant systemd daemon-reload work when already launched by the watcher).
     if config.startup.auto_launch_with_game
         && opts.duration_secs.is_none()
+        && !opts.managed_by_watcher
         && let Ok(exe) = resolve_replaceable_binary_path()
     {
         let _ = autostart::sync_autostart(true, &exe, custom_config_path.as_deref());
-        if !opts.managed_by_watcher {
-            let _ = autostart::ensure_background_watcher_running(
-                &exe,
-                &config_path,
-                custom_config_path.as_deref(),
-            );
-        }
+        let _ = autostart::ensure_background_watcher_running(
+            &exe,
+            &config_path,
+            custom_config_path.as_deref(),
+        );
     }
 
     let autostart_status = autostart::query_autostart_status();
@@ -2491,7 +2749,23 @@ fn main() -> ExitCode {
     };
     let config_store = Arc::new(ConfigStore::new_with_hud_workspace(config, hud_workspace));
 
-    let auto_open_edit = opts.start_edit_mode;
+    let wt_already_running = !opts.start_edit_mode
+        && !opts.managed_by_watcher
+        && opts.duration_secs.is_none()
+        && !matches!(resolved_backend, OverlayBackend::NoOverlay)
+        && platform::wt_detect::find_running_war_thunder_pid().is_some();
+    // Open Settings automatically on first launch (no saved config yet), and on Windows when
+    // manually launched while War Thunder is not running, so double-clicking the `.exe` always
+    // shows immediate UI feedback instead of starting silently in the tray.
+    let auto_open_edit = should_auto_open_edit(StartupEditContext {
+        start_edit_mode: opts.start_edit_mode,
+        managed_by_watcher: opts.managed_by_watcher,
+        has_duration: opts.duration_secs.is_some(),
+        backend: resolved_backend,
+        config_existed,
+        is_windows: cfg!(target_os = "windows"),
+        wt_already_running,
+    });
 
     let wt_fonts_loaded = if let Some(cached_fonts) = wt_fonts::load_cached_fonts(&config_path) {
         wt_fonts::publish_fonts(cached_fonts);
@@ -2615,6 +2889,16 @@ fn main() -> ExitCode {
             shutdown_rx.clone(),
         ));
     }
+    #[cfg(target_os = "windows")]
+    if opts.duration_secs.is_none() && !matches!(resolved_backend, OverlayBackend::NoOverlay) {
+        tray_win32::spawn_windows_tray(
+            config_store.clone(),
+            store.clone(),
+            on_repaint.clone(),
+            action_tx.clone(),
+            exit_flag.clone(),
+        );
+    }
 
     rt.spawn(run_coordinator(
         config_store.clone(),
@@ -2704,7 +2988,15 @@ fn main() -> ExitCode {
                         });
                     }
                     _ = hup.recv() => {
-                        sig_store.update(|s| s.overlay_visible = !s.overlay_visible);
+                        sig_store.update(|s| {
+                            s.overlay_visible = !s.overlay_visible;
+                            if !s.overlay_visible {
+                                s.hotkey_recording = false;
+                                s.recording_hotkey_preview = None;
+                                s.recorded_hotkey_chord = None;
+                                s.recorded_hotkey_cancelled = false;
+                            }
+                        });
                         sig_repaint();
                     }
                 }
@@ -2768,6 +3060,13 @@ fn main() -> ExitCode {
                 "Wayland controls: System Tray, XDG GlobalShortcuts (Alt+O / F9 / Alt+H / Alt+Shift+Q), CLI (--settings / --toggle / --quit / --quit-all), or SIGUSR1/SIGUSR2/SIGHUP"
             );
         }
+        #[cfg(target_os = "windows")]
+        init_windows_log(
+            &config_path,
+            &format!(
+                "wtbot-overlay {CURRENT_VERSION} starting (backend={resolved_backend:?}, edit_mode={auto_open_edit})"
+            ),
+        );
         platform::run_overlay_host(
             resolved_backend,
             config_store,
@@ -2797,12 +3096,13 @@ fn main() -> ExitCode {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
     if let Some(relaunch) = scheduled_relaunch {
+        // Notify any active background watcher to reload onto the newly replaced binary,
+        // even when `managed_by_watcher` (covers orphaned GUI after a prior watcher reload).
+        let _ = instance::request_watcher_relaunch_updated(&config_path);
         if opts.managed_by_watcher {
             // Hand off cleanly to `--watch-game` supervisor so BOTH watcher and GUI upgrade!
             return ExitCode::from(watcher::EXIT_CODE_RELAUNCH_UPDATED);
         }
-        // If a standalone background watcher is also active, ask it to reload onto the new binary.
-        let _ = instance::request_watcher_relaunch_updated(&config_path);
         let extra: &[&str] = if relaunch.reopen_edit {
             &["--edit"]
         } else {
@@ -2819,7 +3119,78 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("overlay runtime error: {err}");
+            #[cfg(target_os = "windows")]
+            {
+                append_windows_log(&config_path, &format!("overlay runtime error: {err}"));
+                if !matches!(resolved_backend, OverlayBackend::NoOverlay) {
+                    let log_file = windows_log_path(&config_path);
+                    show_windows_error_dialog(
+                        "wtbot-overlay — Startup Error",
+                        &format!(
+                            "Overlay failed to start:\n{err}\n\n\
+                             Tip: You can also launch with --windowed for a standard desktop window.\n\
+                             Diagnostic log: {}",
+                            log_file.display()
+                        ),
+                    );
+                }
+            }
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_open_edit_shows_settings_on_first_run_and_windows_idle_launch() {
+        let base = |override_fn: fn(&mut StartupEditContext)| {
+            let mut ctx = StartupEditContext {
+                start_edit_mode: false,
+                managed_by_watcher: false,
+                has_duration: false,
+                backend: OverlayBackend::Win32,
+                config_existed: true,
+                is_windows: true,
+                wt_already_running: true,
+            };
+            override_fn(&mut ctx);
+            should_auto_open_edit(ctx)
+        };
+        // Explicit `--edit` always opens Settings.
+        assert!(base(|c| {
+            c.start_edit_mode = true;
+            c.managed_by_watcher = true;
+            c.has_duration = true;
+        }));
+        // First-ever launch (no config.toml yet) opens Settings on all platforms.
+        assert!(base(|c| c.config_existed = false));
+        assert!(base(|c| {
+            c.backend = OverlayBackend::LinuxWayland;
+            c.is_windows = false;
+            c.config_existed = false;
+        }));
+        // Manual Windows launch when War Thunder is not running opens Settings for immediate UX.
+        assert!(base(|c| c.wt_already_running = false));
+        // Manual Windows launch when War Thunder IS already running starts cleanly in HUD mode.
+        assert!(!base(|_| {}));
+        // Watcher-managed launches, smoke tests (`--duration`), and `--no-overlay` stay quiet.
+        assert!(!base(|c| {
+            c.managed_by_watcher = true;
+            c.config_existed = false;
+            c.wt_already_running = false;
+        }));
+        assert!(!base(|c| {
+            c.has_duration = true;
+            c.config_existed = false;
+            c.wt_already_running = false;
+        }));
+        assert!(!base(|c| {
+            c.backend = OverlayBackend::NoOverlay;
+            c.config_existed = false;
+            c.wt_already_running = false;
+        }));
     }
 }

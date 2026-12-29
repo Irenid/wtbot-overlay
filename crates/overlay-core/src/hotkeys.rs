@@ -734,11 +734,14 @@ fn tokenize_chord_string(raw: &str) -> Option<Vec<String>> {
         let mut matched_num_plus: Option<usize> = None;
         for prefix in ["num+", "kp+"] {
             if rest.len() >= prefix.len()
-                && rest[..prefix.len()].eq_ignore_ascii_case(prefix)
-                && rest[prefix.len()..]
-                    .bytes()
-                    .next()
-                    .is_none_or(|b| b == b'+' || b.is_ascii_whitespace())
+                && rest
+                    .as_bytes()
+                    .get(..prefix.len())
+                    .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
+                && rest
+                    .as_bytes()
+                    .get(prefix.len())
+                    .is_none_or(|b| *b == b'+' || b.is_ascii_whitespace())
             {
                 matched_num_plus = Some(prefix.len());
                 break;
@@ -1300,9 +1303,24 @@ impl HotkeyBinding {
         }
     }
 
+    pub fn default_action_for_core(&self) -> Option<HotkeyAction> {
+        match self.id.as_str() {
+            CORE_ID_EDIT_MODE => Some(HotkeyAction::ToggleEditMode),
+            CORE_ID_TOGGLE_VISIBILITY => Some(HotkeyAction::ToggleVisibility),
+            CORE_ID_CAPTURE_SCOREBOARD => Some(HotkeyAction::CaptureScoreboard {
+                force_refresh: false,
+            }),
+            CORE_ID_QUIT_OVERLAY => Some(HotkeyAction::QuitOverlay),
+            _ => None,
+        }
+    }
+
     pub fn clamp(&mut self) {
         self.trigger = self.trigger.clamp();
         self.action.clamp();
+        if matches!(self.trigger, HotkeyTrigger::WhileHeld) && !self.action.supports_while_held() {
+            self.trigger = HotkeyTrigger::OnPress;
+        }
 
         let mut normalized: Vec<String> = Vec::with_capacity(1 + self.extra_chords.len());
         let mut seen_parsed: HashSet<HotkeyChord> = HashSet::new();

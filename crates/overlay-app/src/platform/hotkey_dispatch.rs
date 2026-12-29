@@ -24,7 +24,26 @@ pub(crate) struct HoldRevertMap {
     profile_id: HashMap<String, String>,
     edit_mode: HashMap<String, bool>,
     audio_muted: HashMap<String, bool>,
-    node_states: HashMap<String, Vec<(String, bool)>>,
+    auto_switch: HashMap<String, bool>,
+    hide_when_unfocused: HashMap<String, bool>,
+    audio_enabled: HashMap<String, bool>,
+    /// Stores `(profile_id, node_id, prev_enabled)` so `HoldEnd` restores the exact profile mutated.
+    node_states: HashMap<String, Vec<(String, String, bool)>>,
+}
+
+fn live_vehicle_preset(snap: &AppSnapshot) -> Option<overlay_core::wt8111::HudVehiclePreset> {
+    if snap.in_battle && snap.telemetry.valid {
+        Some(snap.telemetry.hud_preset())
+    } else {
+        None
+    }
+}
+
+fn clear_hotkey_recording_fields(s: &mut AppSnapshot) {
+    s.hotkey_recording = false;
+    s.recording_hotkey_preview = None;
+    s.recorded_hotkey_chord = None;
+    s.recorded_hotkey_cancelled = false;
 }
 
 /// Builds a [`HotkeyContext`] from the current [`AppSnapshot`].
@@ -147,7 +166,12 @@ fn execute_one_shot(
             on_repaint();
         }
         HotkeyAction::ToggleVisibility => {
-            store.update(|s| s.overlay_visible = !s.overlay_visible);
+            store.update(|s| {
+                s.overlay_visible = !s.overlay_visible;
+                if !s.overlay_visible {
+                    clear_hotkey_recording_fields(s);
+                }
+            });
             on_repaint();
         }
         HotkeyAction::ShowOverlay => {
@@ -155,7 +179,10 @@ fn execute_one_shot(
             on_repaint();
         }
         HotkeyAction::HideOverlay => {
-            store.update(|s| s.overlay_visible = false);
+            store.update(|s| {
+                s.overlay_visible = false;
+                clear_hotkey_recording_fields(s);
+            });
             on_repaint();
         }
         HotkeyAction::CaptureScoreboard { force_refresh } => {
@@ -207,8 +234,10 @@ fn execute_one_shot(
         }
         HotkeyAction::AdjustHudOpacity { delta_pct } => {
             let delta = f32::from(*delta_pct) / 100.0;
+            let snap = store.load();
+            let veh = live_vehicle_preset(&snap);
             config_store.hud_workspace().update(|ws| {
-                let prof = ws.active_profile_mut();
+                let prof = ws.resolve_profile_mut(snap.in_battle, veh);
                 prof.master_opacity = (prof.master_opacity + delta).clamp(0.10, 1.0);
             });
             config_store.update(|c| {
@@ -227,10 +256,12 @@ fn execute_one_shot(
         }
         HotkeyAction::ToggleAtomicNode { node_id } => {
             if !node_id.is_empty() {
+                let snap = store.load();
+                let veh = live_vehicle_preset(&snap);
                 let mut changed = false;
                 config_store.hud_workspace().update(|ws| {
                     if let Some(node) = ws
-                        .active_profile_mut()
+                        .resolve_profile_mut(snap.in_battle, veh)
                         .nodes
                         .iter_mut()
                         .find(|n| n.id == *node_id)
@@ -248,6 +279,7 @@ fn execute_one_shot(
         HotkeyAction::ToggleLocalTelemetryHud => {
             toggle_module_group(
                 config_store,
+                store,
                 ModuleGroup::Telemetry,
                 true,
                 action_tx,
@@ -257,6 +289,7 @@ fn execute_one_shot(
         HotkeyAction::ToggleMinimap => {
             toggle_module_group(
                 config_store,
+                store,
                 ModuleGroup::Minimap,
                 true,
                 action_tx,
@@ -266,6 +299,7 @@ fn execute_one_shot(
         HotkeyAction::ToggleScoutPanel => {
             toggle_module_group(
                 config_store,
+                store,
                 ModuleGroup::Scout,
                 true,
                 action_tx,
@@ -275,6 +309,7 @@ fn execute_one_shot(
         HotkeyAction::ToggleForceBar => {
             toggle_module_group(
                 config_store,
+                store,
                 ModuleGroup::ForceBar,
                 true,
                 action_tx,
@@ -284,6 +319,7 @@ fn execute_one_shot(
         HotkeyAction::ToggleAllyBar => {
             toggle_module_group(
                 config_store,
+                store,
                 ModuleGroup::AllyBar,
                 true,
                 action_tx,
@@ -293,6 +329,7 @@ fn execute_one_shot(
         HotkeyAction::ToggleTacticalToasts => {
             toggle_module_group(
                 config_store,
+                store,
                 ModuleGroup::Toasts,
                 true,
                 action_tx,
@@ -302,6 +339,7 @@ fn execute_one_shot(
         HotkeyAction::ToggleHangarPanel => {
             toggle_module_group(
                 config_store,
+                store,
                 ModuleGroup::Hangar,
                 true,
                 action_tx,
@@ -362,7 +400,12 @@ fn execute_hold_start(
         HotkeyAction::ToggleVisibility => {
             let prev = store.load().overlay_visible;
             hold_memory.visibility.insert(binding_id.to_owned(), prev);
-            store.update(|s| s.overlay_visible = !prev);
+            store.update(|s| {
+                s.overlay_visible = !prev;
+                if !s.overlay_visible {
+                    clear_hotkey_recording_fields(s);
+                }
+            });
             on_repaint();
         }
         HotkeyAction::ShowOverlay => {
@@ -374,7 +417,36 @@ fn execute_hold_start(
         HotkeyAction::HideOverlay => {
             let prev = store.load().overlay_visible;
             hold_memory.visibility.insert(binding_id.to_owned(), prev);
-            store.update(|s| s.overlay_visible = false);
+            store.update(|s| {
+                s.overlay_visible = false;
+                clear_hotkey_recording_fields(s);
+            });
+            on_repaint();
+        }
+        HotkeyAction::ToggleAutoSwitchProfiles => {
+            let prev = config_store.hud_workspace().load().bindings.enabled;
+            hold_memory.auto_switch.insert(binding_id.to_owned(), prev);
+            config_store.hud_workspace().update(|ws| {
+                ws.bindings.enabled = !prev;
+            });
+            on_repaint();
+        }
+        HotkeyAction::ToggleHideWhenUnfocused => {
+            let prev = config_store.load().overlay.hide_when_unfocused;
+            hold_memory
+                .hide_when_unfocused
+                .insert(binding_id.to_owned(), prev);
+            config_store.update(|c| {
+                c.overlay.hide_when_unfocused = !prev;
+            });
+            on_repaint();
+        }
+        HotkeyAction::ToggleAudioEnabled => {
+            let prev = config_store.load().audio.enabled;
+            hold_memory
+                .audio_enabled
+                .insert(binding_id.to_owned(), prev);
+            config_store.update(|c| c.audio.enabled = !prev);
             on_repaint();
         }
         HotkeyAction::SwitchHudProfile { profile_id } => {
@@ -401,15 +473,14 @@ fn execute_hold_start(
         }
         HotkeyAction::ToggleAtomicNode { node_id } => {
             if !node_id.is_empty() {
+                let snap = store.load();
+                let veh = live_vehicle_preset(&snap);
                 let mut saved = Vec::new();
                 config_store.hud_workspace().update(|ws| {
-                    if let Some(node) = ws
-                        .active_profile_mut()
-                        .nodes
-                        .iter_mut()
-                        .find(|n| n.id == *node_id)
-                    {
-                        saved.push((node.id.clone(), node.enabled));
+                    let prof = ws.resolve_profile_mut(snap.in_battle, veh);
+                    let prof_id = prof.id.clone();
+                    if let Some(node) = prof.nodes.iter_mut().find(|n| n.id == *node_id) {
+                        saved.push((prof_id, node.id.clone(), node.enabled));
                         node.enabled = !node.enabled;
                     }
                 });
@@ -426,37 +497,39 @@ fn execute_hold_start(
             on_repaint();
         }
         HotkeyAction::ToggleLocalTelemetryHud => {
-            let saved = snapshot_and_toggle_module_group(config_store, ModuleGroup::Telemetry);
+            let saved =
+                snapshot_and_toggle_module_group(config_store, store, ModuleGroup::Telemetry);
             hold_memory.node_states.insert(binding_id.to_owned(), saved);
             on_repaint();
         }
         HotkeyAction::ToggleMinimap => {
-            let saved = snapshot_and_toggle_module_group(config_store, ModuleGroup::Minimap);
+            let saved = snapshot_and_toggle_module_group(config_store, store, ModuleGroup::Minimap);
             hold_memory.node_states.insert(binding_id.to_owned(), saved);
             on_repaint();
         }
         HotkeyAction::ToggleScoutPanel => {
-            let saved = snapshot_and_toggle_module_group(config_store, ModuleGroup::Scout);
+            let saved = snapshot_and_toggle_module_group(config_store, store, ModuleGroup::Scout);
             hold_memory.node_states.insert(binding_id.to_owned(), saved);
             on_repaint();
         }
         HotkeyAction::ToggleForceBar => {
-            let saved = snapshot_and_toggle_module_group(config_store, ModuleGroup::ForceBar);
+            let saved =
+                snapshot_and_toggle_module_group(config_store, store, ModuleGroup::ForceBar);
             hold_memory.node_states.insert(binding_id.to_owned(), saved);
             on_repaint();
         }
         HotkeyAction::ToggleAllyBar => {
-            let saved = snapshot_and_toggle_module_group(config_store, ModuleGroup::AllyBar);
+            let saved = snapshot_and_toggle_module_group(config_store, store, ModuleGroup::AllyBar);
             hold_memory.node_states.insert(binding_id.to_owned(), saved);
             on_repaint();
         }
         HotkeyAction::ToggleTacticalToasts => {
-            let saved = snapshot_and_toggle_module_group(config_store, ModuleGroup::Toasts);
+            let saved = snapshot_and_toggle_module_group(config_store, store, ModuleGroup::Toasts);
             hold_memory.node_states.insert(binding_id.to_owned(), saved);
             on_repaint();
         }
         HotkeyAction::ToggleHangarPanel => {
-            let saved = snapshot_and_toggle_module_group(config_store, ModuleGroup::Hangar);
+            let saved = snapshot_and_toggle_module_group(config_store, store, ModuleGroup::Hangar);
             hold_memory.node_states.insert(binding_id.to_owned(), saved);
             on_repaint();
         }
@@ -509,20 +582,26 @@ fn execute_hold_end(
             }
         }
         HotkeyAction::ToggleAutoSwitchProfiles => {
-            config_store.hud_workspace().update(|ws| {
-                ws.bindings.enabled = !ws.bindings.enabled;
-            });
-            on_repaint();
+            if let Some(prev) = hold_memory.auto_switch.remove(binding_id) {
+                config_store.hud_workspace().update(|ws| {
+                    ws.bindings.enabled = prev;
+                });
+                on_repaint();
+            }
         }
         HotkeyAction::ToggleHideWhenUnfocused => {
-            config_store.update(|c| {
-                c.overlay.hide_when_unfocused = !c.overlay.hide_when_unfocused;
-            });
-            on_repaint();
+            if let Some(prev) = hold_memory.hide_when_unfocused.remove(binding_id) {
+                config_store.update(|c| {
+                    c.overlay.hide_when_unfocused = prev;
+                });
+                on_repaint();
+            }
         }
         HotkeyAction::ToggleAudioEnabled => {
-            config_store.update(|c| c.audio.enabled = !c.audio.enabled);
-            on_repaint();
+            if let Some(prev) = hold_memory.audio_enabled.remove(binding_id) {
+                config_store.update(|c| c.audio.enabled = prev);
+                on_repaint();
+            }
         }
         HotkeyAction::ToggleAtomicNode { .. } => {
             if let Some(saved) = hold_memory.node_states.remove(binding_id) {
@@ -666,12 +745,16 @@ fn flip_legacy_module_flag(config_store: &ConfigStore, group: ModuleGroup) {
 
 fn snapshot_and_toggle_module_group(
     config_store: &ConfigStore,
+    store: &StateStore,
     group: ModuleGroup,
-) -> Vec<(String, bool)> {
+) -> Vec<(String, String, bool)> {
     flip_legacy_module_flag(config_store, group);
+    let snap = store.load();
+    let veh = live_vehicle_preset(&snap);
     let mut saved = Vec::new();
     config_store.hud_workspace().update(|ws| {
-        let prof = ws.active_profile_mut();
+        let prof = ws.resolve_profile_mut(snap.in_battle, veh);
+        let prof_id = prof.id.clone();
         let any_enabled = prof.nodes.iter().any(|n| {
             matches!(&n.content, NodeContent::Widget(w) if widget_matches_module_group(w, group))
                 && n.enabled
@@ -680,7 +763,7 @@ fn snapshot_and_toggle_module_group(
         for node in &mut prof.nodes {
             if matches!(&node.content, NodeContent::Widget(w) if widget_matches_module_group(w, group))
             {
-                saved.push((node.id.clone(), node.enabled));
+                saved.push((prof_id.clone(), node.id.clone(), node.enabled));
                 node.enabled = target;
             }
         }
@@ -690,12 +773,13 @@ fn snapshot_and_toggle_module_group(
 
 fn toggle_module_group(
     config_store: &ConfigStore,
+    store: &StateStore,
     group: ModuleGroup,
     persist: bool,
     action_tx: &mpsc::Sender<UiAction>,
     on_repaint: &(dyn Fn() + Send + Sync),
 ) {
-    let _ = snapshot_and_toggle_module_group(config_store, group);
+    let _ = snapshot_and_toggle_module_group(config_store, store, group);
     if persist {
         let _ = action_tx.try_send(UiAction::SaveConfigQuiet);
         let _ = action_tx.try_send(UiAction::SaveHudWorkspaceQuiet);
@@ -703,11 +787,12 @@ fn toggle_module_group(
     on_repaint();
 }
 
-fn restore_node_states(config_store: &ConfigStore, saved: &[(String, bool)]) {
+fn restore_node_states(config_store: &ConfigStore, saved: &[(String, String, bool)]) {
     config_store.hud_workspace().update(|ws| {
-        let prof = ws.active_profile_mut();
-        for (id, prev_enabled) in saved {
-            if let Some(node) = prof.nodes.iter_mut().find(|n| n.id == *id) {
+        for (prof_id, node_id, prev_enabled) in saved {
+            if let Some(prof) = ws.profiles.iter_mut().find(|p| p.id == *prof_id)
+                && let Some(node) = prof.nodes.iter_mut().find(|n| n.id == *node_id)
+            {
                 node.enabled = *prev_enabled;
             }
         }

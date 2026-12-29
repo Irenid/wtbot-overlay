@@ -147,16 +147,25 @@ impl MiniMapState {
         widget_cfg: &overlay_core::hud_schema::TacticalMapWidgetConfig,
         lang: UiLanguage,
         preview_mode: bool,
+        master_alpha: f32,
     ) {
         let mut effective_cfg = base_config.clone();
         effective_cfg.squadron.show_ally_trails = widget_cfg.show_ally_trails;
         effective_cfg.squadron.show_detection_zones = widget_cfg.show_detection_zones;
         effective_cfg.squadron.show_spaa_rings = widget_cfg.show_spaa_rings;
         effective_cfg.squadron.show_positions = widget_cfg.show_positions;
-        effective_cfg.overlay.opacity = widget_cfg.texture_opacity.clamp(0.0, 0.95);
+        effective_cfg.overlay.opacity = widget_cfg.texture_opacity.clamp(0.0, 1.0);
+        let alpha_mul = master_alpha.clamp(0.0, 1.0);
 
         if preview_mode && !snap.in_battle {
-            paint_edit_mode_preview_map(ui, rect, &effective_cfg, lang);
+            paint_edit_mode_preview_map(
+                ui,
+                rect,
+                &effective_cfg,
+                lang,
+                widget_cfg.show_grid,
+                alpha_mul,
+            );
             return;
         }
         let prev_zoom = self.zoom;
@@ -177,6 +186,8 @@ impl MiniMapState {
             lang,
             true,
             None,
+            widget_cfg.show_grid,
+            alpha_mul,
         );
         self.zoom = prev_zoom;
         self.selected_horizon_sec = prev_horizon;
@@ -197,21 +208,19 @@ impl MiniMapState {
         let Some(bytes) = snap.map_image_bytes.as_ref() else {
             return;
         };
-        self.cached_generation = Some(map_gen);
-        match image::load_from_memory(bytes) {
-            Ok(img) => {
-                let rgba = img.to_rgba8();
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                self.texture = Some(ctx.load_texture(
-                    format!("wt_map_img_{map_gen}"),
-                    color_image,
-                    TextureOptions::LINEAR,
-                ));
-            }
-            Err(_) => {
-                self.texture = None;
-            }
+        if let Ok(img) = image::load_from_memory(bytes) {
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            self.texture = Some(ctx.load_texture(
+                format!("wt_map_img_{map_gen}"),
+                color_image,
+                TextureOptions::LINEAR,
+            ));
+            self.cached_generation = Some(map_gen);
+        } else {
+            self.texture = None;
+            self.cached_generation = None;
         }
     }
 
@@ -286,19 +295,14 @@ impl MiniMapState {
                     wt_toggle_chip(ui, &mut config.squadron.show_spaa_rings, mm.toggle_spaa);
                     if available_horizons.len() > 1 {
                         ui.add_space(4.0);
-                        let lbl_60 = format!("60{sec_unit}");
-                        let lbl_90 = format!("90{sec_unit}");
-                        let lbl_120 = format!("120{sec_unit}");
-                        let mut h_opts: Vec<(u32, &str, bool)> = Vec::new();
-                        for &sec in &available_horizons {
-                            let lbl = match sec {
-                                60 => lbl_60.as_str(),
-                                90 => lbl_90.as_str(),
-                                120 => lbl_120.as_str(),
-                                _ => continue,
-                            };
-                            h_opts.push((sec, lbl, false));
-                        }
+                        let h_labels: Vec<(u32, String)> = available_horizons
+                            .iter()
+                            .map(|&sec| (sec, format!("{sec}{sec_unit}")))
+                            .collect();
+                        let h_opts: Vec<(u32, &str, bool)> = h_labels
+                            .iter()
+                            .map(|(sec, lbl)| (*sec, lbl.as_str(), false))
+                            .collect();
                         if !h_opts.is_empty() {
                             wt_segmented_control(ui, &mut self.selected_horizon_sec, &h_opts);
                         }
@@ -328,6 +332,8 @@ impl MiniMapState {
                     lang,
                     false,
                     resp.hover_pos(),
+                    true,
+                    1.0,
                 );
 
                 // Compact legend strip inspired by wtbot's tactical heatmap panel
@@ -388,7 +394,7 @@ impl MiniMapState {
                             let (rect, _) =
                                 ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
                             if show_preview {
-                                paint_edit_mode_preview_map(ui, rect, config, lang);
+                                paint_edit_mode_preview_map(ui, rect, config, lang, true, 1.0);
                             } else {
                                 let proj = active_projection(snap, self.zoom);
                                 self.paint_map_canvas(
@@ -400,6 +406,8 @@ impl MiniMapState {
                                     lang,
                                     true,
                                     None,
+                                    true,
+                                    1.0,
                                 );
                             }
                         });
@@ -427,6 +435,8 @@ impl MiniMapState {
                             lang,
                             true,
                             None,
+                            true,
+                            1.0,
                         );
                     });
             }
@@ -435,7 +445,7 @@ impl MiniMapState {
         Some(area.response.rect)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
     fn paint_map_canvas(
         &self,
         ui: &egui::Ui,
@@ -446,9 +456,12 @@ impl MiniMapState {
         lang: UiLanguage,
         compact_overlay: bool,
         hover_pos: Option<Pos2>,
+        show_grid: bool,
+        alpha_mul: f32,
     ) {
         let painter = ui.painter_at(rect);
         let perms = snap.permissions();
+        let alpha_mul = alpha_mul.clamp(0.0, 1.0);
         let server_tm = snap
             .scout_view
             .as_ref()
@@ -461,10 +474,10 @@ impl MiniMapState {
                 TacticalMapProjection::texture_uv_rect,
             );
             let tint = if compact_overlay {
-                let a = (0.72 + config.overlay.opacity * 0.28).clamp(0.72, 1.0);
+                let a = (config.overlay.opacity.clamp(0.05, 1.0) * alpha_mul).clamp(0.0, 1.0);
                 with_alpha(Color32::from_gray(236), a)
             } else {
-                Color32::from_gray(238)
+                with_alpha(Color32::from_gray(238), alpha_mul)
             };
             painter.image(
                 tex.id(),
@@ -479,10 +492,10 @@ impl MiniMapState {
             let bg = if compact_overlay {
                 with_alpha(
                     BG_OBSIDIAN,
-                    (0.68 + config.overlay.opacity * 0.25).min(0.92),
+                    (config.overlay.opacity.clamp(0.05, 1.0) * 0.92 * alpha_mul).clamp(0.0, 1.0),
                 )
             } else {
-                BG_OBSIDIAN
+                with_alpha(BG_OBSIDIAN, alpha_mul)
             };
             painter.rect_filled(rect, CornerRadius::ZERO, bg);
         }
@@ -512,7 +525,16 @@ impl MiniMapState {
         }
 
         // 3. Exact War Thunder grid lattice + cell labels (`1..N`, `a..Z`) + metric scale bar
-        paint_grid_and_scale(&painter, rect, proj, self.texture.is_some());
+        if show_grid {
+            paint_grid_and_scale(
+                &painter,
+                rect,
+                proj,
+                self.texture.is_some(),
+                lang,
+                alpha_mul,
+            );
+        }
 
         // 4. Static spawn detection zone rings (`t1_killarea` / `t2_killarea`, dashed blue/red)
         if config.squadron.show_detection_zones
@@ -558,6 +580,7 @@ impl MiniMapState {
 
         if let Some(tm) = server_tm
             && !tm.spawns.is_empty()
+            && (tm.own_team.is_some() || snap.local_map.is_none())
         {
             for sp in &tm.spawns {
                 let (vx, vy) = server_to_view(Some(tm.view), sp.x, sp.y);
@@ -685,9 +708,9 @@ impl MiniMapState {
                             .iter_mut()
                             .find(|(p, _)| (p.x - pt.x).hypot(p.y - pt.y) <= 8.0)
                         {
-                            slot.1.push(m.row + 1);
+                            slot.1.push(m.row.saturating_add(1));
                         } else {
-                            grouped.push((pt, vec![m.row + 1]));
+                            grouped.push((pt, vec![m.row.saturating_add(1)]));
                         }
                     }
                     for (pt, nums) in grouped {
@@ -1132,7 +1155,7 @@ impl MiniMapState {
         painter.rect_stroke(
             rect,
             CornerRadius::ZERO,
-            Stroke::new(1.0_f32, with_alpha(BORDER_PANEL, 0.72)),
+            Stroke::new(1.0_f32, with_alpha(BORDER_PANEL, 0.72 * alpha_mul)),
             egui::StrokeKind::Inside,
         );
 
@@ -1181,20 +1204,29 @@ fn paint_grid_and_scale(
     rect: Rect,
     proj: Option<&TacticalMapProjection>,
     has_texture: bool,
+    lang: UiLanguage,
+    alpha_mul: f32,
 ) {
+    let alpha_mul = alpha_mul.clamp(0.0, 1.0);
     let grid_stroke = Stroke::new(
         0.9_f32,
-        if has_texture {
-            rgba_const(0, 0, 0, 92)
-        } else {
-            rgba_const(135, 152, 168, 56)
-        },
+        with_alpha(
+            if has_texture {
+                rgba_const(0, 0, 0, 92)
+            } else {
+                rgba_const(135, 152, 168, 56)
+            },
+            alpha_mul,
+        ),
     );
-    let label_col = if has_texture {
-        Color32::from_rgb(236, 240, 244)
-    } else {
-        with_alpha(COLOR_NEUTRAL, 0.85)
-    };
+    let label_col = with_alpha(
+        if has_texture {
+            Color32::from_rgb(236, 240, 244)
+        } else {
+            with_alpha(COLOR_NEUTRAL, 0.85)
+        },
+        alpha_mul,
+    );
 
     if let Some(p) = proj {
         let (xs, ys) = p.grid_lines();
@@ -1234,24 +1266,26 @@ fn paint_grid_and_scale(
             );
         }
         if let Some(bar) = p.scale_bar() {
+            let units = &lang.text().common.units;
+            let bar_lbl = bar.format_localized(units.m, units.km);
             let x0 = rect.min.x + bar.x0_norm * rect.width();
             let x1 = rect.min.x + bar.x1_norm * rect.width();
             let y = rect.max.y - 4.0;
             painter.line_segment(
                 [Pos2::new(x0, y), Pos2::new(x1, y)],
-                Stroke::new(3.2_f32, rgba_const(10, 12, 14, 195)),
+                Stroke::new(3.2_f32, with_alpha(rgba_const(10, 12, 14, 195), alpha_mul)),
             );
             painter.line_segment(
                 [Pos2::new(x0, y), Pos2::new(x1, y)],
-                Stroke::new(1.6_f32, COLOR_TEXT_BRIGHT),
+                Stroke::new(1.6_f32, with_alpha(COLOR_TEXT_BRIGHT, alpha_mul)),
             );
             paint_hud_text(
                 painter,
                 Pos2::new(f32::midpoint(x0, x1), y - 3.0),
                 Align2::CENTER_BOTTOM,
-                bar.label,
+                bar_lbl,
                 font_micro(9.5),
-                COLOR_TEXT_BRIGHT,
+                with_alpha(COLOR_TEXT_BRIGHT, alpha_mul),
             );
         }
     } else {
@@ -1481,9 +1515,24 @@ fn paint_edge_arrow(painter: &egui::Painter, rect: Rect, vx: f32, vy: f32, color
 }
 
 /// Realistic Image-1-inspired Tactical Map preview rendered inside `--edit` Layout Editor mode.
-fn paint_edit_mode_preview_map(ui: &egui::Ui, rect: Rect, config: &ClientConfig, lang: UiLanguage) {
+fn paint_edit_mode_preview_map(
+    ui: &egui::Ui,
+    rect: Rect,
+    config: &ClientConfig,
+    lang: UiLanguage,
+    show_grid: bool,
+    alpha_mul: f32,
+) {
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, CornerRadius::ZERO, rgba_const(24, 29, 25, 225));
+    let alpha_mul = alpha_mul.clamp(0.0, 1.0);
+    painter.rect_filled(
+        rect,
+        CornerRadius::ZERO,
+        with_alpha(
+            rgba_const(24, 29, 25, 225),
+            config.overlay.opacity.clamp(0.05, 1.0) * alpha_mul,
+        ),
+    );
 
     // Preview projection: 7×7 grid (`225 m` cells)
     let preview_info = overlay_core::wt8111::LocalMapInfo {
@@ -1496,7 +1545,9 @@ fn paint_edit_mode_preview_map(ui: &egui::Ui, rect: Rect, config: &ClientConfig,
         grid_steps: (225.0, 225.0),
     };
     let proj = TacticalMapProjection::from_map_info(&preview_info, MapViewZoom::BattleArea);
-    paint_grid_and_scale(&painter, rect, proj.as_ref(), false);
+    if show_grid {
+        paint_grid_and_scale(&painter, rect, proj.as_ref(), false, lang, alpha_mul);
+    }
 
     let pt = |nx: f32, ny: f32| -> Pos2 {
         Pos2::new(

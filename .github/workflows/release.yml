@@ -102,16 +102,13 @@ jobs:
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libxkbcommon-dev libwayland-dev libx11-dev lld
-      - name: Tune Windows runner (Defender exclusions & lld-link)
+      - name: Tune Windows runner (Defender exclusions, standard MSVC link.exe)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           try {
             Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup" -ErrorAction SilentlyContinue
           } catch {}
-          if (Get-Command lld-link -ErrorAction SilentlyContinue) {
-            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          }
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -120,6 +117,7 @@ jobs:
       - name: Build release binary
         env:
           CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_RELEASE_STRIP: ${{ runner.os == 'Linux' && 'symbols' || 'none' }}
           RUSTFLAGS: ${{ runner.os == 'Linux' && '-C link-arg=-fuse-ld=lld' || '' }}
         run: |
           cargo build --release -p wtbot-overlay

@@ -859,6 +859,7 @@ impl X11OverlayApp {
         if tab_down
             && snap.wt_focused
             && snap.in_battle
+            && !snap.is_replay_or_test_drive
             && !snap.hotkey_recording
             && cfg.capture.auto_capture_tab
         {
@@ -888,6 +889,7 @@ impl ApplicationHandler for X11OverlayApp {
             .with_title("wtbot-overlay")
             .with_decorations(false)
             .with_transparent(true)
+            .with_visible(false)
             .with_window_level(WindowLevel::AlwaysOnTop);
 
         if !configured_mon.is_empty()
@@ -974,6 +976,9 @@ impl ApplicationHandler for X11OverlayApp {
         let snap = self.store.load();
         let interactive = snap.edit_mode && snap.overlay_visible && !snap.capture_hidden;
         self.sync_click_through(interactive, size.width, size.height);
+        if let Some(win) = self.window.as_ref() {
+            win.set_visible(true);
+        }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -983,7 +988,7 @@ impl ApplicationHandler for X11OverlayApp {
             WindowEvent::Focused(false) => {
                 self.winit_mouse_pressed.clear();
             }
-            WindowEvent::KeyboardInput { .. } if recording => {
+            WindowEvent::KeyboardInput { .. } | WindowEvent::ModifiersChanged(_) if recording => {
                 consumed_by_recorder = true;
             }
             WindowEvent::MouseInput { state, button, .. } => {

@@ -70,6 +70,8 @@ pub(crate) struct HotkeysTabState {
     pub(crate) recording_binding_id: Option<String>,
     pub(crate) recording_slot: usize,
     pub(crate) recording_slot_added: bool,
+    /// Binding ID currently displaying a transient `+` add-chord pill before a key is committed.
+    pub(crate) pending_new_chord_binding: Option<String>,
     pub(crate) expanded_binding_id: Option<String>,
     /// Inline click-to-rename state `(binding_id, draft_text, needs_focus_select)`.
     pub(crate) renaming: Option<(String, String, bool)>,
@@ -85,6 +87,7 @@ impl HotkeysTabState {
         self.recording_binding_id = None;
         self.recording_slot = 0;
         self.recording_slot_added = false;
+        self.pending_new_chord_binding = None;
         self.renaming = None;
         self.fallback_recorder.reset();
         self.fallback_down.clear();
@@ -92,28 +95,21 @@ impl HotkeysTabState {
     }
 
     fn start_recording(&mut self, binding_id: String, slot: usize, added_new_slot: bool) {
-        self.recording_binding_id = Some(binding_id);
+        self.recording_binding_id = Some(binding_id.clone());
         self.recording_slot = slot;
         self.recording_slot_added = added_new_slot;
+        self.pending_new_chord_binding = added_new_slot.then_some(binding_id);
         self.renaming = None;
         self.fallback_recorder.reset();
         self.fallback_down.clear();
         self.fallback_preview = None;
     }
 
-    fn stop_recording(&mut self, config: &mut ClientConfig, cancelled: bool) {
-        if cancelled
-            && self.recording_slot_added
-            && let Some(id) = &self.recording_binding_id
-            && let Some(b) = config.hotkeys.bindings.iter_mut().find(|b| b.id == *id)
-            && b.chord_at(self.recording_slot)
-                .is_some_and(|s| s.trim().is_empty())
-        {
-            b.remove_chord_at(self.recording_slot);
-        }
+    fn stop_recording(&mut self, _config: &mut ClientConfig, _cancelled: bool) {
         self.recording_binding_id = None;
         self.recording_slot = 0;
         self.recording_slot_added = false;
+        self.pending_new_chord_binding = None;
         self.fallback_recorder.reset();
         self.fallback_down.clear();
         self.fallback_preview = None;
@@ -251,7 +247,7 @@ fn format_default_action_name(
         HotkeyAction::CaptureScoreboard {
             force_refresh: true,
         } => {
-            format!("{base} (Force)")
+            format!("{base} ({})", lang.text().hotkeys.force_tag)
         }
         HotkeyAction::CommanderPing { action, sector, .. } => {
             let cmd_t = &lang.text().commander;
@@ -295,7 +291,9 @@ fn trigger_short_badge(trigger: HotkeyTrigger, lang: UiLanguage) -> Option<Strin
     match trigger {
         HotkeyTrigger::OnPress => None,
         HotkeyTrigger::OnRelease => Some(ht.trigger_rel_short.to_owned()),
-        HotkeyTrigger::Hold { hold_ms } => Some(format!("{} {hold_ms}ms", ht.trigger_hold_short)),
+        HotkeyTrigger::Hold { hold_ms } => {
+            Some(format!("{} {hold_ms}{}", ht.trigger_hold_short, ht.ms_unit))
+        }
         HotkeyTrigger::DoubleTap { .. } => Some(ht.trigger_dt_short.to_owned()),
         HotkeyTrigger::WhileHeld => Some(ht.trigger_wh_short.to_owned()),
     }
@@ -512,6 +510,15 @@ fn poll_live_recorder(
         return;
     }
 
+    // Do not run the egui fallback recorder concurrently when an authoritative OS recorder
+    // (`evdev` or active raw host preview) is already capturing physical keys.
+    if snap.evdev_active || snap.recording_hotkey_preview.is_some() {
+        state.fallback_recorder.reset();
+        state.fallback_down.clear();
+        state.fallback_preview = None;
+        return;
+    }
+
     // 2. Fallback: capture multi-key chords directly from `egui` events (headless tests / generic hosts).
     let mut esc_down = false;
     let mut live_mods = egui::Modifiers::NONE;
@@ -612,7 +619,7 @@ fn apply_recorded_chord(
         .iter_mut()
         .find(|b| b.id == binding_id)
     {
-        if b.chord_count() == 0 {
+        if b.chord_count() == 0 || slot >= b.chord_count() {
             b.add_chord(&canonical);
         } else {
             b.set_chord_at(slot, &canonical);
@@ -1037,15 +1044,16 @@ pub(crate) fn render_hotkeys_tab(
                                 .on_hover_text(ht.add_chord_tip)
                                 .clicked()
                             {
-                                let new_slot = config.hotkeys.bindings[idx].add_chord("");
-                                state.start_recording(binding_id.clone(), new_slot, true);
+                                let next_slot = config.hotkeys.bindings[idx].chord_count();
+                                state.start_recording(binding_id.clone(), next_slot, true);
                                 actions.push(UiAction::SetHotkeyRecording(true));
-                                mut_dirty = true;
                             }
 
                             // Inline wrapping cluster of ALL trigger chord pills for this binding
                             let pills_w = (right_w - 56.0).max(96.0);
                             let raw_slots = config.hotkeys.bindings[idx].all_chords_raw();
+                            let has_pending_new = state.pending_new_chord_binding.as_deref()
+                                == Some(binding_id.as_str());
                             let mut remove_slot: Option<usize> = None;
 
                             ui.allocate_ui_with_layout(
@@ -1056,7 +1064,26 @@ pub(crate) fn render_hotkeys_tab(
                                     ui.set_max_width(pills_w);
                                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
 
-                                    if raw_slots.is_empty() {
+                                    if has_pending_new {
+                                        let pending_slot = raw_slots.len();
+                                        let act = chord_keycap_pill(
+                                            ui,
+                                            (&binding_id, pending_slot),
+                                            &live_preview_text,
+                                            true,
+                                            false,
+                                            false,
+                                            true,
+                                            ht.press_keys_tip,
+                                            ht.remove_chord_tip,
+                                        );
+                                        if act.clicked_body || act.clicked_remove {
+                                            state.stop_recording(config, true);
+                                            actions.push(UiAction::SetHotkeyRecording(false));
+                                        }
+                                    }
+
+                                    if raw_slots.is_empty() && !has_pending_new {
                                         let rec_here =
                                             is_recording_binding && state.recording_slot == 0;
                                         let text = if rec_here {
@@ -1281,6 +1308,11 @@ fn render_binding_drawer(
                         node_id.clone_from(&first.id);
                     }
                     binding.action = next;
+                    if !binding.action.supports_while_held()
+                        && matches!(binding.trigger, HotkeyTrigger::WhileHeld)
+                    {
+                        binding.trigger = HotkeyTrigger::OnPress;
+                    }
                     changed = true;
                 }
             });
@@ -1328,14 +1360,14 @@ fn render_binding_drawer(
                 }
                 HotkeyAction::ToggleAtomicNode { node_id } => {
                     let active_nodes = &workspace.active_profile().nodes;
+                    let grp_prefix = lang.text().studio.group_tag_prefix;
                     let node_opts: Vec<(String, String)> = active_nodes
                         .iter()
-                        .map(|n| {
-                            let prefix = match &n.content {
-                                NodeContent::Group(_) => "[Group] ",
-                                NodeContent::Widget(_) => "",
-                            };
-                            (n.id.clone(), format!("{prefix}{}", n.name))
+                        .map(|n| match &n.content {
+                            NodeContent::Group(_) => {
+                                (n.id.clone(), format!("{grp_prefix} {}", n.name))
+                            }
+                            NodeContent::Widget(_) => (n.id.clone(), n.name.clone()),
                         })
                         .collect();
                     let cur_lbl = active_nodes
@@ -1439,26 +1471,30 @@ fn render_binding_drawer(
                 _ => {}
             }
 
-            // 3. Trigger Mode Selector
+            // 3. Trigger Mode Selector (omit WhileHeld for actions that do not support revert)
+            if !binding.action.supports_while_held()
+                && matches!(binding.trigger, HotkeyTrigger::WhileHeld)
+            {
+                binding.trigger = HotkeyTrigger::OnPress;
+                changed = true;
+            }
             let mut trig_idx = binding.trigger.discriminant_index();
-            let trig_opts = [
+            let mut trig_opts = vec![
                 (0_u8, ht.trigger_press, false),
                 (1, ht.trigger_release, false),
                 (2, ht.trigger_hold, false),
                 (3, ht.trigger_double_tap, false),
-                (
-                    4,
-                    ht.trigger_while_held,
-                    !binding.action.supports_while_held(),
-                ),
             ];
+            if binding.action.supports_while_held() {
+                trig_opts.push((4, ht.trigger_while_held, false));
+            }
             wt_flat_row(ui, ht.trigger_label, None, 286.0, |ui| {
                 if wt_segmented_control(ui, &mut trig_idx, &trig_opts) {
                     binding.trigger = match trig_idx {
                         1 => HotkeyTrigger::OnRelease,
                         2 => HotkeyTrigger::Hold { hold_ms: 350 },
                         3 => HotkeyTrigger::DoubleTap { window_ms: 300 },
-                        4 => HotkeyTrigger::WhileHeld,
+                        4 if binding.action.supports_while_held() => HotkeyTrigger::WhileHeld,
                         _ => HotkeyTrigger::OnPress,
                     };
                     changed = true;
@@ -1470,7 +1506,7 @@ fn render_binding_drawer(
                     wt_flat_row(ui, ht.hold_duration_label, None, 210.0, |ui| {
                         #[allow(clippy::cast_precision_loss)]
                         let mut ms_f = *hold_ms as f32;
-                        let lbl = format!("{hold_ms} ms");
+                        let lbl = format!("{hold_ms} {}", ht.ms_unit);
                         if wt_slider_f32(ui, &mut ms_f, 100.0..=3_000.0, Some(50.0), &lbl, 210.0)
                             .changed()
                         {
@@ -1486,7 +1522,7 @@ fn render_binding_drawer(
                     wt_flat_row(ui, ht.double_tap_window_label, None, 210.0, |ui| {
                         #[allow(clippy::cast_precision_loss)]
                         let mut ms_f = *window_ms as f32;
-                        let lbl = format!("{window_ms} ms");
+                        let lbl = format!("{window_ms} {}", ht.ms_unit);
                         if wt_slider_f32(ui, &mut ms_f, 150.0..=800.0, Some(25.0), &lbl, 210.0)
                             .changed()
                         {
@@ -1534,6 +1570,10 @@ fn render_binding_drawer(
                 {
                     def_chord.clone_into(&mut binding.chord);
                     binding.extra_chords.clear();
+                    if let Some(def_action) = binding.default_action_for_core() {
+                        binding.action = def_action;
+                    }
+                    binding.label.clear();
                     binding.trigger = HotkeyTrigger::OnPress;
                     binding.scope = HotkeyScope::Global;
                     binding.enabled = true;

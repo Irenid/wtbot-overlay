@@ -309,7 +309,10 @@ pub fn preset_default_tactical() -> HudProfile {
                 background: FillStyle::None,
                 ..StyleSpec::default()
             },
-            visibility: VisibilityRule::ground_only(),
+            visibility: VisibilityRule {
+                in_heli: true,
+                ..VisibilityRule::ground_only()
+            },
             content: NodeContent::Widget(WidgetKind::StatusBadge {
                 badge: StatusBadgeKind::Lws,
                 custom_label: String::new(),
@@ -1196,6 +1199,7 @@ pub fn preset_default_tactical() -> HudProfile {
         id: "default_tactical".to_owned(),
         name: "War Thunder Tactical".to_owned(),
         description: "Full modular tactical HUD with smooth telemetry gradients".to_owned(),
+        source_template_id: Some("default_tactical".to_owned()),
         master_opacity: 1.0,
         snap: SnapConfig::default(),
         nodes,
@@ -1692,6 +1696,7 @@ pub fn preset_air_rb_pro() -> HudProfile {
         description:
             "Aviator cockpit HUD with crosshair flanks, G-dial, SEP graph & cross-field gradients"
                 .to_owned(),
+        source_template_id: Some("air_rb_pro".to_owned()),
         master_opacity: 1.0,
         snap: SnapConfig::default(),
         nodes,
@@ -1707,6 +1712,7 @@ pub fn preset_ground_minimal() -> HudProfile {
     "Ground RB Combat Minimal".clone_into(&mut base.name);
     "Center-screen LWS/Fire/Repair/Ammo alerts + clean tactical battle intel"
         .clone_into(&mut base.description);
+    base.source_template_id = Some("ground_minimal".to_owned());
 
     // Move critical tank alerts directly beneath crosshair (`Center` + offset `[0, 140]`)
     if let Some(grp) = base.node_mut("grp_telemetry") {
@@ -1752,6 +1758,7 @@ pub fn preset_squadron_commander() -> HudProfile {
     "Squadron Commander".clone_into(&mut base.name);
     "Expanded tactical map, live kill feed, full enemy & ally rosters"
         .clone_into(&mut base.description);
+    base.source_template_id = Some("squadron_commander".to_owned());
 
     if let Some(map) = base.node_mut("w_tactical_map") {
         map.size = [Some(390.0), Some(390.0)];
@@ -1763,8 +1770,8 @@ pub fn preset_squadron_commander() -> HudProfile {
     base.nodes.push(HudNode {
         id: "cmd_killfeed".to_owned(),
         name: "Kill Feed Log".to_owned(),
-        anchor: Anchor9::BottomLeft,
-        offset: [18.0, -24.0],
+        anchor: Anchor9::BottomCenter,
+        offset: [0.0, -24.0],
         size: [Some(380.0), None],
         style: StyleSpec {
             background: FillStyle::Solid {
@@ -1793,6 +1800,7 @@ pub fn preset_blank_canvas() -> HudProfile {
         name: "Blank Canvas".to_owned(),
         description: "Empty canvas — add atomic widgets from the palette to build your own UI"
             .to_owned(),
+        source_template_id: Some("blank_canvas".to_owned()),
         master_opacity: 1.0,
         snap: SnapConfig::default(),
         nodes: Vec::new(),
@@ -2441,7 +2449,10 @@ pub fn widget_catalog() -> &'static [CatalogEntry] {
                     background: FillStyle::None,
                     ..StyleSpec::default()
                 },
-                visibility: VisibilityRule::ground_only(),
+                visibility: VisibilityRule {
+                    in_heli: true,
+                    ..VisibilityRule::ground_only()
+                },
                 content: NodeContent::Widget(WidgetKind::StatusBadge {
                     badge: StatusBadgeKind::Lws,
                     custom_label: String::new(),

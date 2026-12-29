@@ -13,6 +13,7 @@ use overlay_core::config::ClientConfig;
 use serde::Deserialize;
 use tokio::process::Command;
 
+use crate::platform::linux_wayland::discover_hyprland_signature;
 use crate::platform::wt_detect;
 
 fn de_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -21,35 +22,6 @@ where
     T: Default + Deserialize<'de>,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
-
-/// Discovers the active Hyprland instance signature from env or `$XDG_RUNTIME_DIR/hypr/*`
-/// (ensures Tab capture works even when launched from `systemd --user` `--watch-game`).
-fn discover_hyprland_signature() -> Option<String> {
-    if let Ok(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
-        && !sig.trim().is_empty()
-    {
-        return Some(sig);
-    }
-    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok()?;
-    let hypr_dir = std::path::Path::new(&runtime_dir).join("hypr");
-    let entries = std::fs::read_dir(hypr_dir).ok()?;
-    let mut best: Option<(std::time::SystemTime, String)> = None;
-    for entry in entries.flatten() {
-        let sock2 = entry.path().join(".socket2.sock");
-        if sock2.exists()
-            && let Some(name) = entry.file_name().to_str()
-            && !name.is_empty()
-        {
-            let mtime = std::fs::metadata(&sock2)
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
-                best = Some((mtime, name.to_owned()));
-            }
-        }
-    }
-    best.map(|(_, sig)| sig)
 }
 
 #[derive(Debug, Deserialize)]

@@ -661,16 +661,78 @@ pub fn parse_gamechat_json(raw: &str, last_id: &mut Option<u64>) -> Vec<LocalGam
     out
 }
 
+fn zone_label_from_icon(icon: &str) -> Option<String> {
+    let trimmed = icon.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let suffix = trimmed.rsplit(['_', ' ', '-']).next()?;
+    let mut chars = suffix.chars();
+    let ch = chars.next()?;
+    if chars.next().is_none() && ch.is_ascii_alphanumeric() {
+        Some(ch.to_ascii_uppercase().to_string())
+    } else {
+        None
+    }
+}
+
+/// Parses capture-zone RGB with optional custom `machine.blk` ally/enemy HUD hues.
+pub fn parse_capture_zone_rgb_with_hues(
+    hex_color: &str,
+    rgb_fallback: Option<[u8; 3]>,
+    hues: SquadPaletteHues,
+) -> (CaptureZoneSide, f32) {
+    if hues.ally_hue_deg.is_none() && hues.enemy_hue_deg.is_none() {
+        return parse_capture_zone_rgb(hex_color, rgb_fallback);
+    }
+    let Some(rgb) = parse_hex_rgb(hex_color).or(rgb_fallback) else {
+        return (CaptureZoneSide::Unknown, 0.0);
+    };
+    let (h, s, v) = rgb_to_hsv(rgb);
+    // Near-white neutral zone (`#ffFFFA`) has very low saturation.
+    if s < 0.04 || v < 0.15 {
+        return (CaptureZoneSide::Unknown, 0.0);
+    }
+    let ally_hue = hues.ally_hue_deg.map_or(220.0_f32, f32::from);
+    let enemy_hue = hues.enemy_hue_deg.map_or(0.0_f32, f32::from);
+    let d_ally = circular_hue_dist_deg(h, ally_hue);
+    let d_enemy = circular_hue_dist_deg(h, enemy_hue);
+    let side = if d_ally < d_enemy && d_ally <= 55.0 {
+        CaptureZoneSide::Friendly
+    } else if d_enemy < d_ally && d_enemy <= 55.0 {
+        CaptureZoneSide::Enemy
+    } else {
+        CaptureZoneSide::Unknown
+    };
+    let progress = if side == CaptureZoneSide::Unknown {
+        0.0
+    } else {
+        (s / 0.90).clamp(0.0, 1.0)
+    };
+    (side, progress)
+}
+
 /// Extracts normalized `capture_zone` states (`color`, continuous RGB progress, `blink`, `zone_label`)
-/// from `/map_obj.json`.
+/// from `/map_obj.json` using default team hues.
 pub fn extract_capture_zones(objects: &[LocalMapObject]) -> Vec<LocalCaptureZone> {
+    extract_capture_zones_with_hues(objects, SquadPaletteHues::default())
+}
+
+/// Extracts normalized `capture_zone` states honoring custom `machine.blk` HUD hues (`hueAlly`/`hueEnemy`).
+pub fn extract_capture_zones_with_hues(
+    objects: &[LocalMapObject],
+    hues: SquadPaletteHues,
+) -> Vec<LocalCaptureZone> {
     let mut zones = Vec::new();
     for obj in objects {
-        if (obj.kind == "capture_zone" || obj.icon.eq_ignore_ascii_case("capture_zone"))
+        if (obj.kind == "capture_zone"
+            || obj.icon.eq_ignore_ascii_case("capture_zone")
+            || obj.icon.to_ascii_lowercase().starts_with("capture_zone_"))
             && (0.0..=1.0).contains(&obj.x)
             && (0.0..=1.0).contains(&obj.y)
         {
-            let (color_side, capture_progress) = parse_capture_zone_rgb(&obj.color, obj.color_rgb);
+            let (color_side, capture_progress) =
+                parse_capture_zone_rgb_with_hues(&obj.color, obj.color_rgb, hues);
             // A zone is owned (`side != Unknown`) only when steady (`blink == 0`) and saturated;
             // while blinking (`blink != 0`), an unsaturated neutral cap is NOT yet owned.
             let side = if obj.blink == 0 && capture_progress >= 0.85 {
@@ -683,12 +745,16 @@ pub fn extract_capture_zones(objects: &[LocalMapObject]) -> Vec<LocalCaptureZone
             } else {
                 color_side
             };
-            let label = obj.zone_label.clone().or_else(|| {
-                obj.zone_label_code
-                    .and_then(|c| u32::try_from(c).ok().and_then(char::from_u32))
-                    .filter(char::is_ascii_alphanumeric)
-                    .map(|c| c.to_ascii_uppercase().to_string())
-            });
+            let label = obj
+                .zone_label
+                .clone()
+                .or_else(|| {
+                    obj.zone_label_code
+                        .and_then(|c| u32::try_from(c).ok().and_then(char::from_u32))
+                        .filter(char::is_ascii_alphanumeric)
+                        .map(|c| c.to_ascii_uppercase().to_string())
+                })
+                .or_else(|| zone_label_from_icon(&obj.icon));
             zones.push(LocalCaptureZone {
                 zone_id: obj.zone_id,
                 label,
@@ -1013,8 +1079,15 @@ pub fn parse_vehicle_telemetry_json(
             if out.prop_pitch_deg.is_none() {
                 out.prop_pitch_deg = as_f32(obj.get("prop_pitch"));
             }
-            out.crew_current = as_f64(obj.get("crew_current")).map(|v| v.clamp(0.0, 32.0) as u8);
-            out.crew_total = as_f64(obj.get("crew_total")).map(|v| v.clamp(0.0, 32.0) as u8);
+            // War Thunder emits `-1` sentinels in `/indicators` for unequipped/not-applicable
+            // gauges (`first_stage_ammo`, `crew_current`, `crew_total`). Filter `< 0` out so `-1`
+            // never clamps to `0` (which would falsely report KIA or empty ready-rack).
+            out.crew_current = as_f64(obj.get("crew_current"))
+                .filter(|v| *v >= 0.0)
+                .map(|v| v.clamp(0.0, 32.0) as u8);
+            out.crew_total = as_f64(obj.get("crew_total"))
+                .filter(|v| *v >= 0.0)
+                .map(|v| v.clamp(0.0, 32.0) as u8);
             out.crew_heal_sec = as_f32(obj.get("crew_time_to_heal")).filter(|v| *v > 0.0);
             out.gunner_down = as_f64(obj.get("gunner_state")).is_some_and(|v| v > 0.5);
             out.gunner_time_sec = as_f32(obj.get("gunner_time_to_take_place"))
@@ -1022,8 +1095,9 @@ pub fn parse_vehicle_telemetry_json(
                 .filter(|v| *v > 0.0);
             out.driver_down = as_f64(obj.get("driver_state")).is_some_and(|v| v > 0.5);
             out.driver_time_sec = as_f32(obj.get("driver_time_to_take_place")).filter(|v| *v > 0.0);
-            out.first_stage_ammo =
-                as_f64(obj.get("first_stage_ammo")).map(|v| v.clamp(0.0, 9999.0).round() as u16);
+            out.first_stage_ammo = as_f64(obj.get("first_stage_ammo"))
+                .filter(|v| *v >= 0.0)
+                .map(|v| v.clamp(0.0, 9999.0).round() as u16);
             out.stabilizer = indicator_flag(obj, "stabilizer");
             out.lws = indicator_flag(obj, "lws");
             out.ircm = indicator_flag(obj, "ircm");

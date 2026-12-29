@@ -98,7 +98,7 @@ fn find_war_thunder_x11_window(
         return Err("War Thunder is not the active X11 window".to_owned());
     }
 
-    let mut best: Option<(u8, u32)> = None;
+    let mut best: Option<(u8, u64, u32)> = None;
     if let Some(clients_atom) = atom_clients
         && let Ok(cookie) = conn.get_property(false, root, clients_atom, AtomEnum::WINDOW, 0, 1_024)
         && let Ok(reply) = cookie.reply()
@@ -116,6 +116,13 @@ fn find_war_thunder_x11_window(
             if !viewable {
                 continue;
             }
+            let Some(geom) = conn.get_geometry(win).ok().and_then(|c| c.reply().ok()) else {
+                continue;
+            };
+            if geom.width < 320 || geom.height < 240 {
+                continue;
+            }
+            let area = u64::from(geom.width) * u64::from(geom.height);
             let score = score_x11_war_thunder_window(
                 conn,
                 win,
@@ -123,13 +130,17 @@ fn find_war_thunder_x11_window(
                 atom_utf8_string,
                 atom_net_wm_pid,
             );
-            if score > 0 && best.is_none_or(|(best_score, _)| score > best_score) {
-                best = Some((score, win));
+            if score > 0
+                && best.is_none_or(|(best_score, best_area, _)| {
+                    (score, area) > (best_score, best_area)
+                })
+            {
+                best = Some((score, area, win));
             }
         }
     }
 
-    if let Some((_, win)) = best {
+    if let Some((_, _, win)) = best {
         return Ok(win);
     }
 

@@ -25,9 +25,10 @@ use std::time::{Duration, Instant};
 use egui::{Stroke, ViewportId};
 use egui_wgpu::ScreenDescriptor;
 use overlay_core::config::{ClientConfig, ConfigStore, HudLayoutPreset, OverlaySection};
-use overlay_core::hud_schema::HudWorkspace;
+use overlay_core::hud_schema::{HudWorkspace, NodeContent, WidgetKind};
 #[cfg(test)]
 use overlay_core::i18n::UiLanguage;
+use overlay_core::permissions::Capability;
 use overlay_core::state::AppSnapshot;
 use overlay_core::wt8111::HudVehiclePreset;
 
@@ -74,6 +75,10 @@ pub(crate) struct PreservedRendererState {
     atomic_runtime: AtomicHudRuntime,
     minimap: MiniMapState,
     last_active_layout_preset: Option<HudVehiclePreset>,
+    last_studio_toggle_seq: u64,
+    pending_autosave_at: Option<Instant>,
+    pending_hud_autosave_at: Option<Instant>,
+    prev_edit_mode: bool,
 }
 
 /// Output of one rendered overlay frame (interactive hit rects, clicked UI actions,
@@ -100,16 +105,42 @@ impl Default for FrameResult {
     }
 }
 
+enum RenderOutput {
+    WgpuSurface {
+        surface: wgpu::Surface<'static>,
+        config: wgpu::SurfaceConfiguration,
+    },
+    #[cfg(target_os = "windows")]
+    Win32DirectComp(crate::platform::win32_dcomp::DirectCompPresenter),
+}
+
+impl RenderOutput {
+    const fn width(&self) -> u32 {
+        match self {
+            Self::WgpuSurface { config, .. } => config.width,
+            #[cfg(target_os = "windows")]
+            Self::Win32DirectComp(dcomp) => dcomp.width(),
+        }
+    }
+
+    const fn height(&self) -> u32 {
+        match self {
+            Self::WgpuSurface { config, .. } => config.height,
+            #[cfg(target_os = "windows")]
+            Self::Win32DirectComp(dcomp) => dcomp.height(),
+        }
+    }
+}
+
 /// Shared `wgpu` + `egui` renderer bound to a transparent overlay or opaque companion window.
 ///
-/// Field drop order is intentional: `egui_renderer` -> `surface` -> `queue` -> `device`
-/// so all GPU resources release cleanly before the underlying display surface is destroyed.
+/// Field drop order is intentional: `egui_renderer` -> `output` -> `queue` -> `device`
+/// so all GPU resources and swapchains release cleanly before the underlying device is destroyed.
 pub(crate) struct OverlayRenderer {
     egui_renderer: egui_wgpu::Renderer,
-    surface: wgpu::Surface<'static>,
+    output: RenderOutput,
     queue: wgpu::Queue,
     device: wgpu::Device,
-    surface_config: wgpu::SurfaceConfiguration,
     egui_ctx: egui::Context,
     windowed_mode: bool,
     minimap: MiniMapState,
@@ -123,6 +154,7 @@ pub(crate) struct OverlayRenderer {
     last_studio_toggle_seq: u64,
     pending_autosave_at: Option<Instant>,
     pending_hud_autosave_at: Option<Instant>,
+    prev_edit_mode: bool,
     applied_font_generation: u64,
 }
 
@@ -137,12 +169,8 @@ impl OverlayRenderer {
         initial_ui_scale: f32,
         windowed_mode: bool,
     ) -> Result<Self, String> {
-        let adapter = block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-        }))
-        .ok_or_else(|| "no compatible GPU adapter found for overlay".to_owned())?;
+        let adapter = request_best_adapter(instance, Some(&surface))
+            .ok_or_else(|| "no compatible GPU adapter found for overlay".to_owned())?;
 
         let (device, queue) = block_on_simple(adapter.request_device(
             &wgpu::DeviceDescriptor {
@@ -216,6 +244,82 @@ impl OverlayRenderer {
         };
         surface.configure(&device, &surface_config);
 
+        Ok(Self::from_parts(
+            device,
+            queue,
+            RenderOutput::WgpuSurface {
+                surface,
+                config: surface_config,
+            },
+            format,
+            initial_ui_scale,
+            windowed_mode,
+        ))
+    }
+
+    /// Initializes a Windows DX12 + DirectComposition transparent overlay renderer using
+    /// `DXGI_ALPHA_MODE_PREMULTIPLIED` so DWM composites per-pixel alpha cleanly with zero
+    /// black-screen fallback.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn new_win32_direct_comp(
+        hwnd: windows::Win32::Foundation::HWND,
+        width: u32,
+        height: u32,
+        initial_ui_scale: f32,
+    ) -> Result<Self, String> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12,
+            ..Default::default()
+        });
+        let adapter = request_best_adapter(&instance, None).ok_or_else(|| {
+            "no DirectX 12 GPU adapter (hardware or WARP) found for transparent overlay".to_owned()
+        })?;
+        let (device, queue) = block_on_simple(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("wtbot-overlay-dx12-device"),
+                required_features: wgpu::Features::empty(),
+                required_limits:
+                    wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+            },
+            None,
+        ))
+        .map_err(|err| format!("DX12 wgpu request_device failed: {err}"))?;
+
+        // SAFETY: `device` is a live DX12 wgpu device; cloning `ID3D12CommandQueue` increments
+        // its COM refcount safely.
+        let raw_queue = unsafe {
+            device.as_hal::<wgpu::hal::api::Dx12, _, _>(|hal_dev| {
+                hal_dev.map(|d| d.raw_queue().clone())
+            })
+        }
+        .ok_or_else(|| "wgpu DX12 HAL device was unavailable".to_owned())?;
+
+        let presenter = crate::platform::win32_dcomp::DirectCompPresenter::new(
+            hwnd,
+            &raw_queue,
+            width.max(1),
+            height.max(1),
+        )?;
+
+        Ok(Self::from_parts(
+            device,
+            queue,
+            RenderOutput::Win32DirectComp(presenter),
+            wgpu::TextureFormat::Bgra8Unorm,
+            initial_ui_scale,
+            false,
+        ))
+    }
+
+    fn from_parts(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        output: RenderOutput,
+        format: wgpu::TextureFormat,
+        initial_ui_scale: f32,
+        windowed_mode: bool,
+    ) -> Self {
         let egui_ctx = egui::Context::default();
         theme::apply_hud_visuals(&egui_ctx);
         let font_snap = crate::wt_fonts::current_snapshot();
@@ -229,11 +333,10 @@ impl OverlayRenderer {
         egui_ctx.set_zoom_factor(initial_ui_scale.clamp(0.75, 2.0));
         let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
 
-        Ok(Self {
+        Self {
             device,
             queue,
-            surface,
-            surface_config,
+            output,
             egui_ctx,
             egui_renderer,
             windowed_mode,
@@ -248,8 +351,9 @@ impl OverlayRenderer {
             last_studio_toggle_seq: 0,
             pending_autosave_at: None,
             pending_hud_autosave_at: None,
+            prev_edit_mode: false,
             applied_font_generation,
-        })
+        }
     }
 
     #[allow(dead_code)]
@@ -280,6 +384,10 @@ impl OverlayRenderer {
             atomic_runtime: std::mem::take(&mut self.atomic_runtime),
             minimap,
             last_active_layout_preset: self.last_active_layout_preset,
+            last_studio_toggle_seq: self.last_studio_toggle_seq,
+            pending_autosave_at: self.pending_autosave_at,
+            pending_hud_autosave_at: self.pending_hud_autosave_at,
+            prev_edit_mode: self.prev_edit_mode,
         }
     }
 
@@ -293,17 +401,31 @@ impl OverlayRenderer {
         self.atomic_runtime = state.atomic_runtime;
         self.minimap = state.minimap;
         self.last_active_layout_preset = state.last_active_layout_preset;
+        self.last_studio_toggle_seq = state.last_studio_toggle_seq;
+        self.pending_autosave_at = state.pending_autosave_at;
+        self.pending_hud_autosave_at = state.pending_hud_autosave_at;
+        self.prev_edit_mode = state.prev_edit_mode;
     }
 
     pub(crate) fn resize(&mut self, width: u32, height: u32) {
         let w = width.max(1);
         let h = height.max(1);
-        if self.surface_config.width == w && self.surface_config.height == h {
-            return;
+        match &mut self.output {
+            RenderOutput::WgpuSurface { surface, config } => {
+                if config.width == w && config.height == h {
+                    return;
+                }
+                config.width = w;
+                config.height = h;
+                surface.configure(&self.device, config);
+            }
+            #[cfg(target_os = "windows")]
+            RenderOutput::Win32DirectComp(dcomp) => {
+                if let Err(err) = dcomp.resize(&self.device, w, h) {
+                    eprintln!("[win32] DirectComposition resize error: {err}");
+                }
+            }
         }
-        self.surface_config.width = w;
-        self.surface_config.height = h;
-        self.surface.configure(&self.device, &self.surface_config);
     }
 
     /// Renders one frame of the overlay HUD or windowed companion workspace.
@@ -347,8 +469,8 @@ impl OverlayRenderer {
             raw_input.screen_rect = Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(
-                    self.surface_config.width as f32 / effective_ppp,
-                    self.surface_config.height as f32 / effective_ppp,
+                    self.output.width() as f32 / effective_ppp,
+                    self.output.height() as f32 / effective_ppp,
                 ),
             ));
         }
@@ -372,21 +494,27 @@ impl OverlayRenderer {
         self.pending_reset_layout = false;
         if snap.hud_studio_toggle_seq != self.last_studio_toggle_seq {
             self.last_studio_toggle_seq = snap.hud_studio_toggle_seq;
-            if !self.windowed_mode && snap.edit_mode {
+            if self.windowed_mode {
+                if self.prev_edit_mode && snap.edit_mode {
+                    result.actions.push(UiAction::CloseEditMode);
+                }
+            } else if snap.edit_mode {
                 self.tabs.layout_editor = !self.tabs.layout_editor;
             }
         }
+        self.prev_edit_mode = snap.edit_mode;
         if !snap.edit_mode {
             self.edit_state.draft_ui_scale = None;
             self.tabs.layout_editor = false;
-            if self.edit_state.hotkeys.recording_binding_id.is_some()
-                || self.edit_state.hotkeys.renaming.is_some()
-            {
-                let was_rec = self.edit_state.hotkeys.recording_binding_id.is_some();
-                self.edit_state.hotkeys.cancel_transient_modes();
-                if was_rec {
-                    result.actions.push(UiAction::SetHotkeyRecording(false));
-                }
+        }
+        if (!snap.edit_mode || !snap.overlay_visible)
+            && (self.edit_state.hotkeys.recording_binding_id.is_some()
+                || self.edit_state.hotkeys.renaming.is_some())
+        {
+            let was_rec = self.edit_state.hotkeys.recording_binding_id.is_some();
+            self.edit_state.hotkeys.cancel_transient_modes();
+            if was_rec {
+                result.actions.push(UiAction::SetHotkeyRecording(false));
             }
         }
 
@@ -489,14 +617,24 @@ impl OverlayRenderer {
 
         if sync_reset_hud_ws && let Some(hud_ws) = hud_ws_edit.as_mut() {
             let active_id = hud_ws.active_profile_id.clone();
-            let replacement = overlay_core::hud_presets::builtin_templates()
-                .into_iter()
+            let (active_name, source_tpl) = hud_ws
+                .profiles
+                .iter()
                 .find(|p| p.id == active_id)
-                .unwrap_or_else(|| {
-                    let mut def = overlay_core::hud_presets::preset_default_tactical();
-                    def.id.clone_from(&active_id);
-                    def
-                });
+                .map_or_else(
+                    || (String::new(), None),
+                    |p| (p.name.clone(), p.source_template_id.clone()),
+                );
+            let lookup_id = source_tpl.as_deref().unwrap_or(active_id.as_str());
+            let mut replacement = overlay_core::hud_presets::builtin_templates()
+                .into_iter()
+                .find(|p| p.id == lookup_id)
+                .unwrap_or_else(overlay_core::hud_presets::preset_default_tactical);
+            replacement.source_template_id = Some(replacement.id.clone());
+            replacement.id.clone_from(&active_id);
+            if !active_name.is_empty() {
+                replacement.name = active_name;
+            }
             if let Some(existing) = hud_ws.profiles.iter_mut().find(|p| p.id == active_id) {
                 *existing = replacement;
             } else {
@@ -617,54 +755,18 @@ impl OverlayRenderer {
             .egui_ctx
             .tessellate(full_output.shapes, full_output.pixels_per_point);
 
-        let frame = match self.surface.get_current_texture() {
-            Ok(tex) => tex,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                self.surface.configure(&self.device, &self.surface_config);
-                match self.surface.get_current_texture() {
-                    Ok(tex) => tex,
-                    Err(
-                        wgpu::SurfaceError::Lost
-                        | wgpu::SurfaceError::Outdated
-                        | wgpu::SurfaceError::Timeout,
-                    ) => {
-                        result.repaint_after = Duration::ZERO;
-                        return Ok(result);
-                    }
-                    Err(err) => {
-                        return Err(format!("surface acquire failed after reconfigure: {err}"));
-                    }
-                }
-            }
-            Err(wgpu::SurfaceError::Timeout) => return Ok(result),
-            Err(err) => return Err(format!("surface acquire failed: {err}")),
-        };
-
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("wtbot-overlay-encoder"),
-            });
-
-        let screen = ScreenDescriptor {
-            size_in_pixels: [self.surface_config.width, self.surface_config.height],
-            pixels_per_point: full_output.pixels_per_point,
-        };
-
+        // Apply egui texture uploads unconditionally BEFORE acquiring the swapchain surface so a
+        // transient `Timeout`/`Lost`/`Outdated` frame never drops font-atlas or minimap deltas
+        // (which egui will not re-emit on the next frame).
         for (id, delta) in &full_output.textures_delta.set {
             self.egui_renderer
                 .update_texture(&self.device, &self.queue, *id, delta);
         }
-        self.egui_renderer.update_buffers(
-            &self.device,
-            &self.queue,
-            &mut encoder,
-            &clipped,
-            &screen,
-        );
+
+        let screen = ScreenDescriptor {
+            size_in_pixels: [self.output.width(), self.output.height()],
+            pixels_per_point: full_output.pixels_per_point,
+        };
 
         let clear_color = if self.windowed_mode {
             wgpu::Color {
@@ -677,33 +779,182 @@ impl OverlayRenderer {
             wgpu::Color::TRANSPARENT
         };
 
-        {
-            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("wtbot-overlay-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            let mut pass = pass.forget_lifetime();
-            self.egui_renderer.render(&mut pass, &clipped, &screen);
-        }
+        match &mut self.output {
+            RenderOutput::WgpuSurface { surface, config } => {
+                let frame = match surface.get_current_texture() {
+                    Ok(tex) => tex,
+                    Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                        surface.configure(&self.device, config);
+                        match surface.get_current_texture() {
+                            Ok(tex) => tex,
+                            Err(
+                                wgpu::SurfaceError::Lost
+                                | wgpu::SurfaceError::Outdated
+                                | wgpu::SurfaceError::Timeout,
+                            ) => {
+                                for id in &full_output.textures_delta.free {
+                                    self.egui_renderer.free_texture(id);
+                                }
+                                result.repaint_after = Duration::ZERO;
+                                return Ok(result);
+                            }
+                            Err(err) => {
+                                for id in &full_output.textures_delta.free {
+                                    self.egui_renderer.free_texture(id);
+                                }
+                                return Err(format!(
+                                    "surface acquire failed after reconfigure: {err}"
+                                ));
+                            }
+                        }
+                    }
+                    Err(wgpu::SurfaceError::Timeout) => {
+                        for id in &full_output.textures_delta.free {
+                            self.egui_renderer.free_texture(id);
+                        }
+                        result.repaint_after = Duration::ZERO;
+                        return Ok(result);
+                    }
+                    Err(err) => {
+                        for id in &full_output.textures_delta.free {
+                            self.egui_renderer.free_texture(id);
+                        }
+                        return Err(format!("surface acquire failed: {err}"));
+                    }
+                };
 
-        self.queue.submit(std::iter::once(encoder.finish()));
-        for id in &full_output.textures_delta.free {
-            self.egui_renderer.free_texture(id);
+                let view = frame
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+                let mut encoder =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("wtbot-overlay-encoder"),
+                        });
+
+                self.egui_renderer.update_buffers(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    &clipped,
+                    &screen,
+                );
+
+                {
+                    let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("wtbot-overlay-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(clear_color),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    let mut pass = pass.forget_lifetime();
+                    self.egui_renderer.render(&mut pass, &clipped, &screen);
+                }
+
+                self.queue.submit(std::iter::once(encoder.finish()));
+                for id in &full_output.textures_delta.free {
+                    self.egui_renderer.free_texture(id);
+                }
+                frame.present();
+            }
+            #[cfg(target_os = "windows")]
+            RenderOutput::Win32DirectComp(dcomp) => {
+                let (wgpu_tex, backbuffer) = match dcomp.acquire_frame_texture(&self.device) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        for id in &full_output.textures_delta.free {
+                            self.egui_renderer.free_texture(id);
+                        }
+                        return Err(err);
+                    }
+                };
+                let view = wgpu_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let mut encoder =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("wtbot-overlay-dcomp-encoder"),
+                        });
+
+                self.egui_renderer.update_buffers(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    &clipped,
+                    &screen,
+                );
+
+                {
+                    let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("wtbot-overlay-dcomp-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(clear_color),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    let mut pass = pass.forget_lifetime();
+                    self.egui_renderer.render(&mut pass, &clipped, &screen);
+                }
+
+                let present_cmd = dcomp.encode_present_barrier(&self.device, &backbuffer);
+                self.queue.submit([encoder.finish(), present_cmd]);
+                for id in &full_output.textures_delta.free {
+                    self.egui_renderer.free_texture(id);
+                }
+                let present_res = dcomp.present();
+                drop(view);
+                wgpu_tex.destroy();
+                drop(wgpu_tex);
+                drop(backbuffer);
+                present_res?;
+            }
         }
-        frame.present();
         result.presented = true;
         Ok(result)
     }
+}
+
+impl Drop for OverlayRenderer {
+    fn drop(&mut self) {
+        self.device.poll(wgpu::Maintain::Wait);
+        self.device.poll(wgpu::Maintain::Poll);
+    }
+}
+
+fn request_best_adapter(
+    instance: &wgpu::Instance,
+    compatible_surface: Option<&wgpu::Surface<'_>>,
+) -> Option<wgpu::Adapter> {
+    for (power_preference, force_fallback_adapter) in [
+        (wgpu::PowerPreference::LowPower, false),
+        (wgpu::PowerPreference::HighPerformance, false),
+        (wgpu::PowerPreference::None, true),
+    ] {
+        if let Some(adapter) =
+            block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference,
+                compatible_surface,
+                force_fallback_adapter,
+            }))
+        {
+            return Some(adapter);
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -781,7 +1032,9 @@ fn render_windowed_workspace(
                         result.actions.push(UiAction::ToggleEditMode);
                     }
                     if let Some(ver) = &snap.available_update_version {
-                        let upd_lbl = if snap.in_battle {
+                        let upd_lbl = if snap.manual_update_required {
+                            format!("{} v{ver}", lang.text().settings.open_releases_page)
+                        } else if snap.in_battle {
                             format!("v{ver} {}", wt.update_hangar_suffix)
                         } else if snap.update_required {
                             format!("{} v{ver}", wt.update_required_prefix)
@@ -793,10 +1046,13 @@ fn render_windowed_workspace(
                         } else {
                             WtButtonTone::PrimaryBlue
                         };
-                        if wt_widgets::wt_button_enabled(ui, !snap.in_battle, &upd_lbl, tone)
-                            .clicked()
-                        {
-                            result.actions.push(UiAction::ApplyUpdate);
+                        let can_click = snap.manual_update_required || !snap.in_battle;
+                        if wt_widgets::wt_button_enabled(ui, can_click, &upd_lbl, tone).clicked() {
+                            if snap.manual_update_required {
+                                result.actions.push(UiAction::OpenReleasesPage);
+                            } else {
+                                result.actions.push(UiAction::ApplyUpdate);
+                            }
                         }
                     }
                     let (mute_lbl, mute_tone) = if snap.audio_muted {
@@ -823,6 +1079,9 @@ fn render_windowed_workspace(
         .frame(body_frame)
         .show(ctx, |ui| match tabs.workspace_tab {
             WorkspaceTab::Battle => {
+                let perms = snap.permissions();
+                let show_allies = snap.member.is_none() || perms.contains(Capability::ViewAllies);
+                let show_scout = snap.member.is_none() || perms.contains(Capability::ViewScout);
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.columns(2, |cols| {
                         cols[0].vertical(|ui| {
@@ -830,20 +1089,24 @@ fn render_windowed_workspace(
                                 minimap.render(ui, snap, cfg, lang);
                             });
                             paint_panel_chrome(ui.painter(), r.response.rect, false, None);
-                            ui.add_space(10.0);
-                            let r = workspace_panel_frame().show(ui, |ui| {
-                                squad_panel::render_squad_panel_contents(
-                                    ui, snap, minimap, lang, 0.95,
-                                );
-                            });
-                            paint_panel_chrome(ui.painter(), r.response.rect, false, None);
+                            if show_allies {
+                                ui.add_space(10.0);
+                                let r = workspace_panel_frame().show(ui, |ui| {
+                                    squad_panel::render_squad_panel_contents(
+                                        ui, snap, minimap, lang, 0.95,
+                                    );
+                                });
+                                paint_panel_chrome(ui.painter(), r.response.rect, false, None);
+                            }
                         });
                         cols[1].vertical(|ui| {
-                            let r = workspace_panel_frame().show(ui, |ui| {
-                                scout_panel::render_scout_panel_contents(ui, snap, cfg, lang);
-                            });
-                            paint_panel_chrome(ui.painter(), r.response.rect, false, None);
-                            ui.add_space(10.0);
+                            if show_scout {
+                                let r = workspace_panel_frame().show(ui, |ui| {
+                                    scout_panel::render_scout_panel_contents(ui, snap, cfg, lang);
+                                });
+                                paint_panel_chrome(ui.painter(), r.response.rect, false, None);
+                                ui.add_space(10.0);
+                            }
                             tactical_toast::render_tactical_toast_contents(
                                 ui, snap, lang, 0.95, true,
                             );
@@ -853,7 +1116,9 @@ fn render_windowed_workspace(
             }
             WorkspaceTab::HangarSetup => {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    if !snap.allies.is_empty() {
+                    if !snap.allies.is_empty()
+                        && snap.permissions().contains(Capability::ViewAllies)
+                    {
                         let r = workspace_panel_frame().show(ui, |ui| {
                             squad_panel::render_squad_panel_contents(ui, snap, minimap, lang, 0.95);
                         });
@@ -985,7 +1250,10 @@ fn render_transparent_overlay_inner(
     } else {
         snap
     };
-    minimap.sync_battle_state(ctx, effective_snap);
+    // Always synchronize the minimap's GPU texture and live ally trail tracker from the REAL
+    // snapshot so toggling HUD Studio preview presets (Hangar/Air/Ground) never clears or pollutes
+    // live match history.
+    minimap.sync_battle_state(ctx, snap);
 
     let vehicle_preset = if effective_snap.in_battle && effective_snap.telemetry.valid {
         Some(effective_snap.telemetry.hud_preset())
@@ -1017,6 +1285,22 @@ fn render_transparent_overlay_inner(
         &render_opts,
         &mut result.actions,
     );
+
+    if render_opts.interactive_widgets && !studio_active {
+        for node in &render_profile.nodes {
+            if matches!(
+                node.content,
+                NodeContent::Widget(
+                    WidgetKind::PreBattleSetupTable { .. } | WidgetKind::PostBattleDebrief { .. }
+                )
+            ) && let Some(&rect) = hit_map.rects.get(&node.id)
+            {
+                result
+                    .interactive_rects
+                    .push(to_logical_rect(rect, ui_scale));
+            }
+        }
+    }
 
     if studio_active {
         if let Some(hud_ws) = hud_ws_mut {
@@ -1065,12 +1349,10 @@ fn render_transparent_overlay_inner(
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     ui.label(rt_accent(text, 12.0, color));
-                                    let edit_hk = cfg_ref
-                                        .hotkeys
-                                        .display_edit_mode()
-                                        .unwrap_or_else(|| "Alt+O".to_owned());
-                                    wt_keycap_badge(ui, &edit_hk, true, color);
-                                    wt_widgets::paint_right_chevron(ui, COLOR_MUTED);
+                                    if let Some(edit_hk) = cfg_ref.hotkeys.display_edit_mode() {
+                                        wt_keycap_badge(ui, &edit_hk, true, color);
+                                        wt_widgets::paint_right_chevron(ui, COLOR_MUTED);
+                                    }
                                     ui.label(rt_body(st.tab_updates, 11.5, COLOR_MUTED));
                                 });
                             });

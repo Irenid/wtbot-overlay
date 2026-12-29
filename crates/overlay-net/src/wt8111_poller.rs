@@ -10,15 +10,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use overlay_core::config::{ConfigStore, DisplayMode, OverlayBackend};
 use overlay_core::hud_schema::{NodeContent, WidgetKind};
 use overlay_core::i18n::StatusBanner;
+use overlay_core::protocol::ScoutState;
 use overlay_core::state::StateStore;
 use overlay_core::wt_identity::SquadPaletteHues;
 use overlay_core::wt8111::{
     LocalAirfield, LocalCaptureZone, LocalHudMessage, LocalMapInfo, LocalSquadmateDot,
     LocalVehicleTelemetry, MatchDetector, MatchTransition, ScoutLocalMapEvidence,
     build_local_map_evidence, build_local_map_evidence_with_hues, compute_specific_excess_power_ms,
-    extract_airfields_with_hues, extract_capture_zones, extract_player_map_pos,
-    extract_squadmate_dots, is_squad_chat_mode, parse_gamechat_json, parse_hudmsg_json,
-    parse_map_info_json, parse_map_objects_json, parse_mission_json, parse_vehicle_telemetry_json,
+    extract_airfields_with_hues, extract_capture_zones, extract_capture_zones_with_hues,
+    extract_player_map_pos, extract_squadmate_dots, is_squad_chat_mode, parse_gamechat_json,
+    parse_hudmsg_json, parse_map_info_json, parse_map_objects_json, parse_mission_json,
+    parse_vehicle_telemetry_json,
 };
 use reqwest::{Client, Url};
 use tokio::sync::mpsc;
@@ -215,7 +217,9 @@ pub async fn probe_once(local_api_url: &str) -> Result<Wt8111ProbeSnapshot, Stri
 
     let mut found: Option<(String, String)> = None;
     for candidate in candidates {
-        if let Some(raw) = fetch_text(&http, &format!("{candidate}/map_info.json")).await {
+        if let Some(raw) = fetch_text(&http, &format!("{candidate}/map_info.json")).await
+            && is_valid_wt_map_info_json(&raw)
+        {
             found = Some((candidate, raw));
             break;
         }
@@ -288,6 +292,61 @@ pub async fn probe_once(local_api_url: &str) -> Result<Wt8111ProbeSnapshot, Stri
     })
 }
 
+fn is_valid_wt_map_info_json(raw: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| v.as_object()?.get("valid")?.as_bool())
+        .is_some()
+}
+
+fn is_valid_map_image_bytes(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+}
+
+async fn fetch_replay_active(client: &Client, base: &str) -> bool {
+    let Some(raw) = fetch_text(client, &format!("{base}/replay/status")).await else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    if obj
+        .get("isPlaying")
+        .or_else(|| obj.get("playing"))
+        .or_else(|| obj.get("active"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+    if let Some(status) = obj.get("status").and_then(serde_json::Value::as_str) {
+        let low = status.trim().to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "playing" | "paused" | "loading" | "running" | "replay"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_test_drive_objective(objective: Option<&str>) -> bool {
+    let Some(obj) = objective else {
+        return false;
+    };
+    let low = obj.to_lowercase();
+    low.contains("test flight")
+        || low.contains("test drive")
+        || low.contains("test sail")
+        || low.contains("пробный вылет")
+        || low.contains("пробный выезд")
+        || low.contains("пробный выход")
+}
+
 async fn fetch_text(client: &Client, url: &str) -> Option<String> {
     let resp = client.get(url).send().await.ok()?;
     if !resp.status().is_success() {
@@ -308,7 +367,7 @@ async fn fetch_bytes_capped(client: &Client, url: &str, max_bytes: usize) -> Opt
         return None;
     }
     let bytes = resp.bytes().await.ok()?;
-    if bytes.len() <= max_bytes && bytes.len() >= 64 {
+    if bytes.len() <= max_bytes && bytes.len() >= 64 && is_valid_map_image_bytes(&bytes) {
         Some(bytes.to_vec())
     } else {
         None
@@ -527,6 +586,8 @@ pub async fn run_wt8111_poller(
     let mut partial_telemetry_streak: u8 = 0;
     let mut degraded_hud_streak: u8 = 0;
     let mut last_map_obj_empty = false;
+    let mut cached_replay_active = false;
+    let mut live_battle_announced = false;
     let mut kinematics = KinematicsTracker::default();
 
     loop {
@@ -551,7 +612,9 @@ pub async fn run_wt8111_poller(
         let mut pending_local_map_ev: Option<ScoutLocalMapEvidence> = None;
 
         if should_poll_map {
-            let mut map_info_raw = fetch_text(&http, &format!("{active_base}/map_info.json")).await;
+            let mut map_info_raw = fetch_text(&http, &format!("{active_base}/map_info.json"))
+                .await
+                .filter(|raw| is_valid_wt_map_info_json(raw));
             if map_info_raw.is_none() {
                 for candidate in &candidate_bases {
                     if candidate == &active_base {
@@ -559,6 +622,7 @@ pub async fn run_wt8111_poller(
                     }
                     if let Some(raw) =
                         fetch_text(&http, &format!("{candidate}/map_info.json")).await
+                        && is_valid_wt_map_info_json(&raw)
                     {
                         active_base.clone_from(candidate);
                         map_info_raw = Some(raw);
@@ -595,6 +659,7 @@ pub async fn run_wt8111_poller(
                         partial_telemetry_streak = 0;
                         degraded_hud_streak = 0;
                         last_map_obj_empty = false;
+                        cached_replay_active = fetch_replay_active(&http, &active_base).await;
                         kinematics.reset();
                         pending_transition_ev = Some(Wt8111Event::BattleStarted {
                             map_generation,
@@ -621,10 +686,20 @@ pub async fn run_wt8111_poller(
                         partial_telemetry_streak = 0;
                         degraded_hud_streak = 0;
                         last_map_obj_empty = false;
+                        cached_replay_active = fetch_replay_active(&http, &active_base).await;
                         kinematics.reset();
                         store.update(|s| {
                             s.map_image_bytes = None;
                             s.map_image_generation = None;
+                            s.match_fingerprint = None;
+                            s.scout_state = ScoutState::Needed;
+                            s.scout_submitted_by = None;
+                            s.wants_flags_refresh = false;
+                            s.wants_flags_refresh_reason = None;
+                            s.scout_view = None;
+                            s.battle_state = None;
+                            s.tactical_advice = None;
+                            s.last_commander_ping = None;
                         });
                         pending_transition_ev = Some(Wt8111Event::BattleSwitched {
                             map_generation: current,
@@ -650,10 +725,15 @@ pub async fn run_wt8111_poller(
                         partial_telemetry_streak = 0;
                         degraded_hud_streak = 0;
                         last_map_obj_empty = false;
+                        cached_replay_active = false;
                         kinematics.reset();
                         pending_transition_ev = Some(Wt8111Event::BattleEnded);
                     }
-                    MatchTransition::None => {}
+                    MatchTransition::None => {
+                        if detector.in_battle() && slow_tick.is_multiple_of(40) {
+                            cached_replay_active = fetch_replay_active(&http, &active_base).await;
+                        }
+                    }
                 }
 
                 if let Some(info) = map_info {
@@ -666,12 +746,13 @@ pub async fn run_wt8111_poller(
                         if !objects.is_empty() {
                             degraded_hud_streak = 0;
                         }
-                        cached_capture_zones = extract_capture_zones(&objects);
                         let squad_hues = store
                             .load()
                             .local_wt_identity
                             .as_ref()
                             .map_or_else(SquadPaletteHues::default, |id| id.squad_hues);
+                        cached_capture_zones =
+                            extract_capture_zones_with_hues(&objects, squad_hues);
                         cached_squadmate_dots = extract_squadmate_dots(&objects, squad_hues);
                         cached_airfields = extract_airfields_with_hues(&objects, squad_hues);
                         cached_map_pos = extract_player_map_pos(&objects);
@@ -862,10 +943,13 @@ pub async fn run_wt8111_poller(
             }
 
             let active_url_opt = wt_connected.then(|| active_base.clone());
+            let is_replay_or_test =
+                cached_replay_active || is_test_drive_objective(cached_objective.as_deref());
             let changed = prev.wt_connected != wt_connected
                 || prev.wt_active_url != active_url_opt
                 || prev.webui_hud_degraded != webui_hud_degraded
                 || !prev.in_battle
+                || prev.is_replay_or_test_drive != is_replay_or_test
                 || prev.map_generation != detector.active_generation()
                 || prev.map_info != cached_map_info
                 || prev.local_map != cached_local_map
@@ -882,6 +966,7 @@ pub async fn run_wt8111_poller(
                     s.wt_active_url.clone_from(&active_url_opt);
                     s.webui_hud_degraded = webui_hud_degraded;
                     s.in_battle = true;
+                    s.is_replay_or_test_drive = is_replay_or_test;
                     s.map_generation = detector.active_generation();
                     s.mission_objective.clone_from(&cached_objective);
                     s.map_info.clone_from(&cached_map_info);
@@ -896,12 +981,14 @@ pub async fn run_wt8111_poller(
                 on_repaint();
             }
         } else {
+            cached_replay_active = false;
             let active_url_opt = wt_connected.then(|| active_base.clone());
             let prev = store.load();
             if prev.wt_connected != wt_connected
                 || prev.wt_active_url != active_url_opt
                 || prev.webui_hud_degraded
                 || prev.in_battle
+                || prev.is_replay_or_test_drive
                 || !prev.capture_zones.is_empty()
                 || !prev.squadmate_dots.is_empty()
                 || !prev.squad_chat_senders.is_empty()
@@ -911,12 +998,17 @@ pub async fn run_wt8111_poller(
                 || prev.local_map.is_some()
                 || prev.map_image_bytes.is_some()
                 || prev.telemetry.valid
+                || prev.scout_view.is_some()
+                || prev.battle_state.is_some()
+                || prev.tactical_advice.is_some()
             {
+                let leaving_battle = prev.in_battle;
                 store.update(|s| {
                     s.wt_connected = wt_connected;
                     s.wt_active_url = active_url_opt;
                     s.webui_hud_degraded = false;
                     s.in_battle = false;
+                    s.is_replay_or_test_drive = false;
                     s.map_generation = None;
                     s.mission_objective = None;
                     s.map_info = None;
@@ -929,6 +1021,17 @@ pub async fn run_wt8111_poller(
                     s.squad_chat_senders.clear();
                     s.recent_hud_lines.clear();
                     s.telemetry = LocalVehicleTelemetry::default();
+                    if leaving_battle {
+                        s.match_fingerprint = None;
+                        s.scout_state = ScoutState::Needed;
+                        s.scout_submitted_by = None;
+                        s.wants_flags_refresh = false;
+                        s.wants_flags_refresh_reason = None;
+                        s.scout_view = None;
+                        s.battle_state = None;
+                        s.tactical_advice = None;
+                        s.last_commander_ping = None;
+                    }
                 });
                 on_repaint();
             }
@@ -936,18 +1039,32 @@ pub async fn run_wt8111_poller(
 
         // Emit lifecycle & map events strictly AFTER `StateStore` reflects the new battle state so
         // `sync.rs` never dispatches a stale `inBattle: false` on `BattleStarted` or `inBattle: true` on `BattleEnded`!
-        if let Some(ev) = pending_transition_ev
-            && !send_reliable_event(&event_tx, ev, &mut shutdown).await
-        {
-            return;
-        }
-        if let Some(ev) = pending_local_map_ev
-            && !send_reliable_event(&event_tx, Wt8111Event::LocalMapReady(ev), &mut shutdown).await
-        {
-            return;
-        }
-        if let Some(ev) = pending_hud_ev {
-            let _ = event_tx.try_send(ev);
+        // Suppress live squadron server events while watching a client replay or in Test Drive.
+        let is_replay_or_test =
+            cached_replay_active || is_test_drive_objective(cached_objective.as_deref());
+        if is_replay_or_test {
+            if live_battle_announced {
+                live_battle_announced = false;
+                if !send_reliable_event(&event_tx, Wt8111Event::BattleEnded, &mut shutdown).await {
+                    return;
+                }
+            }
+        } else {
+            if let Some(ev) = pending_transition_ev {
+                live_battle_announced = !matches!(ev, Wt8111Event::BattleEnded);
+                if !send_reliable_event(&event_tx, ev, &mut shutdown).await {
+                    return;
+                }
+            }
+            if let Some(ev) = pending_local_map_ev
+                && !send_reliable_event(&event_tx, Wt8111Event::LocalMapReady(ev), &mut shutdown)
+                    .await
+            {
+                return;
+            }
+            if let Some(ev) = pending_hud_ev {
+                let _ = event_tx.try_send(ev);
+            }
         }
 
         slow_tick = slow_tick.wrapping_add(1);

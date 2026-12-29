@@ -320,9 +320,10 @@ fn read_machine_blk_prefs_for_uid(
     if meta.len() > MAX_MACHINE_BLK_BYTES as u64 {
         return (None, SquadPaletteHues::default());
     }
-    let Ok(text) = fs::read_to_string(&machine_path) else {
+    let Ok(bytes) = fs::read(&machine_path) else {
         return (None, SquadPaletteHues::default());
     };
+    let text = String::from_utf8_lossy(&bytes);
     (
         parse_machine_blk_streamer_mode(&text),
         parse_machine_blk_squad_hues(&text),

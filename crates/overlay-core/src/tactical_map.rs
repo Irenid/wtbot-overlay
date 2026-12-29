@@ -120,17 +120,15 @@ pub fn compute_view_rect(grid: &GridSpec, texture_bounds: &WorldRect) -> WorldRe
         texture_bounds.height()
     };
 
-    let side = size_x.max(size_z);
+    // Never let `side` overhang `texture_bounds`; otherwise `texture_uv_rect()` clamps UVs to
+    // `[0, 1]` while `world_to_view_norm()` projects against the overhanging `active_view`,
+    // misaligning markers and zones relative to the terrain texture.
+    let max_side = texture_bounds.width().min(texture_bounds.height());
+    let side = size_x.max(size_z).min(max_side);
     let cx = zero_x + size_x * 0.5;
     let cz = zero_z - size_z * 0.5;
-    let mut x0 = cx - side * 0.5;
-    let mut z1 = cz + side * 0.5;
-    if side <= texture_bounds.width() {
-        x0 = x0.clamp(texture_bounds.x0, texture_bounds.x1 - side);
-    }
-    if side <= texture_bounds.height() {
-        z1 = z1.clamp(texture_bounds.z0 + side, texture_bounds.z1);
-    }
+    let x0 = (cx - side * 0.5).clamp(texture_bounds.x0, texture_bounds.x1 - side);
+    let z1 = (cz + side * 0.5).clamp(texture_bounds.z0 + side, texture_bounds.z1);
     WorldRect {
         x0,
         z0: z1 - side,
@@ -154,7 +152,19 @@ pub enum MapViewZoom {
 pub struct ScaleBarSpec {
     pub x0_norm: f32,
     pub x1_norm: f32,
+    pub meters: u32,
     pub label: String,
+}
+
+impl ScaleBarSpec {
+    /// Formats the scale bar distance using localized metric unit strings (e.g. `"250 м"` / `"2 км"`).
+    pub fn format_localized(&self, meters_unit: &str, kilometers_unit: &str) -> String {
+        if self.meters >= 2_000 && self.meters.is_multiple_of(1_000) {
+            format!("{} {kilometers_unit}", self.meters / 1_000)
+        } else {
+            format!("{} {meters_unit}", self.meters)
+        }
+    }
 }
 
 /// Exact coordinate projection tying together `8111/map.img`, `8111/map_info.json`,
@@ -446,6 +456,7 @@ impl TacticalMapProjection {
         Some(ScaleBarSpec {
             x0_norm: left,
             x1_norm: right,
+            meters,
             label,
         })
     }
@@ -723,6 +734,9 @@ impl AllyTrailTracker {
         }
 
         for ally in allies {
+            if !ally.in_battle {
+                continue;
+            }
             let is_kia = !ally.alive && ally.spawned == Some(true);
             self.record_player(
                 &ally.display_name,

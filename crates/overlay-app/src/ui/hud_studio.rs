@@ -97,6 +97,7 @@ enum StudioDragState {
     Resize {
         node_id: String,
         anchor_pointer: Pos2,
+        initial_top_left: [f32; 2],
         initial_size: [f32; 2],
         resized_any: bool,
     },
@@ -123,6 +124,7 @@ pub(crate) struct HudStudioState {
     /// Malleable floating window positions, sizes, shade/Zen/Auto-Dodge & chrome opacity.
     pub(crate) toolbar_pos: Option<Pos2>,
     pub(crate) toolbar_collapsed: bool,
+    last_toolbar_size: Vec2,
     pub(crate) left_pos: Option<Pos2>,
     pub(crate) left_size: Vec2,
     pub(crate) left_shaded: bool,
@@ -151,6 +153,7 @@ pub(crate) struct HudStudioState {
     profile_picker_open: bool,
     pub(crate) expanded_color_key: Option<String>,
     hex_drafts: HashMap<String, String>,
+    dragging_gradient_stop: bool,
     last_active_profile_id: Option<String>,
     last_undo_coalesce: Option<(String, Instant)>,
     pub(crate) dirty_workspace: bool,
@@ -173,6 +176,7 @@ impl Default for HudStudioState {
             simulator: StudioSimulator::default(),
             toolbar_pos: None,
             toolbar_collapsed: false,
+            last_toolbar_size: Vec2::new(720.0, 34.0),
             left_pos: None,
             left_size: DEFAULT_LEFT_SIZE,
             left_shaded: false,
@@ -200,6 +204,7 @@ impl Default for HudStudioState {
             profile_picker_open: false,
             expanded_color_key: None,
             hex_drafts: HashMap::new(),
+            dragging_gradient_stop: false,
             last_active_profile_id: None,
             last_undo_coalesce: None,
             dirty_workspace: false,
@@ -625,12 +630,6 @@ pub(crate) fn render_hud_studio(
         studio.reset_profile_session();
         studio.last_active_profile_id = Some(active_pid);
     }
-    // Clear any stale drag state if the primary mouse button was released outside the window
-    // or Edit Mode lost focus mid-drag.
-    if studio.drag_state.is_some() && !ctx.input(|i| i.pointer.primary_down()) {
-        studio.drag_state = None;
-        studio.active_guides.clear();
-    }
 
     studio.prune_selection(workspace.active_profile());
 
@@ -654,6 +653,13 @@ pub(crate) fn render_hud_studio(
         viewport,
         studio,
     );
+
+    // Clear any stale drag state AFTER the canvas has processed `drag_stopped()` (in case the
+    // primary button was released outside the window or Edit Mode lost focus mid-drag).
+    if studio.drag_state.is_some() && !ctx.input(|i| i.pointer.primary_down()) {
+        studio.drag_state = None;
+        studio.active_guides.clear();
+    }
 
     let drag_ghost = studio.is_canvas_dragging();
     let space_peek = !ctx.wants_keyboard_input() && ctx.input(|i| i.key_down(egui::Key::Space));
@@ -703,7 +709,7 @@ pub(crate) fn render_hud_studio(
 
         // 4. Floating draggable, resizable, shadable Left Window (Widgets | Layers | Templates).
         if studio.show_left_drawer {
-            let lr = render_left_drawer(ctx, screen, workspace, lang, viewport, studio);
+            let lr = render_left_drawer(ctx, screen, workspace, lang, hit_map, viewport, studio);
             frame_chrome_rects.push(lr);
             output.interactive_rects.push(lr);
         }
@@ -1109,6 +1115,7 @@ fn render_studio_canvas(
                     studio.drag_state = Some(StudioDragState::Resize {
                         node_id: rid.clone(),
                         anchor_pointer: start_pos,
+                        initial_top_left: [cur_r.min.x, cur_r.min.y],
                         initial_size: [cur_r.width().max(16.0), cur_r.height().max(12.0)],
                         resized_any: false,
                     });
@@ -1224,6 +1231,7 @@ fn render_studio_canvas(
                         StudioDragState::Resize {
                             node_id,
                             anchor_pointer,
+                            initial_top_left,
                             initial_size,
                             resized_any,
                         } => {
@@ -1243,20 +1251,67 @@ fn render_studio_canvas(
                                 nh = (nh / g).round() * g;
                             }
                             if let Some(node) = profile.node_mut(node_id) {
-                                match &mut node.content {
+                                let pad = node.style.border.padding;
+                                let inner_w = (nw - pad[1] - pad[3]).max(8.0);
+                                let inner_h = (nh - pad[0] - pad[2]).max(4.0);
+                                let final_sz = match &mut node.content {
                                     NodeContent::Widget(WidgetKind::TacticalMap(m)) => {
                                         let side = nw.max(nh).clamp(120.0, 640.0);
                                         m.size_px = side;
                                         node.size = [Some(side), Some(side)];
+                                        [side, side]
                                     }
                                     NodeContent::Widget(WidgetKind::ShapeBox { width, height }) => {
-                                        *width = nw;
-                                        *height = nh;
+                                        *width = inner_w;
+                                        *height = inner_h;
                                         node.size = [Some(nw), Some(nh)];
+                                        [nw, nh]
+                                    }
+                                    NodeContent::Widget(WidgetKind::DividerLine {
+                                        vertical,
+                                        length,
+                                        ..
+                                    }) => {
+                                        *length = if *vertical { inner_h } else { inner_w }
+                                            .clamp(12.0, 1200.0);
+                                        node.size = [Some(nw), Some(nh)];
+                                        [nw, nh]
+                                    }
+                                    NodeContent::Widget(WidgetKind::OpposingTicketBar {
+                                        bar_width,
+                                        bar_height,
+                                        ..
+                                    }) => {
+                                        *bar_width = inner_w.clamp(40.0, 420.0);
+                                        *bar_height = inner_h.clamp(3.0, 24.0);
+                                        let fw = *bar_width + pad[1] + pad[3];
+                                        let fh = *bar_height + pad[0] + pad[2];
+                                        node.size = [Some(fw), Some(fh)];
+                                        [fw, fh]
+                                    }
+                                    NodeContent::Widget(WidgetKind::EnemyClassRatioBar {
+                                        bar_width,
+                                        bar_height,
+                                        ..
+                                    }) => {
+                                        *bar_width = inner_w.clamp(80.0, 420.0);
+                                        *bar_height = inner_h.clamp(2.0, 14.0);
+                                        node.size = [Some(nw), Some(nh)];
+                                        [nw, nh]
                                     }
                                     _ => {
                                         node.size = [Some(nw), Some(nh)];
+                                        [nw, nh]
                                     }
+                                };
+                                // Keep top-left corner pinned for non-TopLeft anchored root nodes
+                                // when dragging the bottom-right resize handle.
+                                if node.parent_id.is_none() {
+                                    node.offset = node.anchor.offset_from_top_left(
+                                        viewport,
+                                        *initial_top_left,
+                                        final_sz,
+                                    );
                                 }
                                 studio.dirty_workspace = true;
                             }
@@ -1780,7 +1835,6 @@ fn render_zen_floating_pill(
                         }
                         if wt_small_button(ui, cmn.done, WtButtonTone::PrimaryBlue).clicked() {
                             *layout_editor = false;
-                            actions.push(UiAction::SaveHudWorkspace);
                             actions.push(UiAction::CloseEditMode);
                         }
                     });
@@ -1913,22 +1967,25 @@ fn render_studio_toolbar(
     let st = &lang.text().studio;
     let cmn = &lang.text().common;
     let screen = ctx.screen_rect();
-    let max_bar_w = (screen.width() - 360.0).clamp(480.0, 1280.0);
+    let max_bar_w = (screen.width() - 24.0).clamp(240.0, 1280.0);
     let est_w = if studio.toolbar_collapsed {
-        230.0
+        230.0_f32.min(max_bar_w)
     } else {
-        1180.0_f32.min(max_bar_w)
+        studio.last_toolbar_size.x.clamp(240.0, max_bar_w)
     };
-    // Default at bottom-center (shifted slightly left of MiniMap so ALL 4 corners stay clear!)
+    let est_h = studio
+        .last_toolbar_size
+        .y
+        .clamp(30.0, (screen.height() - 16.0).max(30.0));
+    let bar_sz = Vec2::new(est_w.min((screen.width() - 16.0).max(120.0)), est_h);
+    // Default at bottom-center (shifted slightly left of MiniMap when viewport is wide)
+    let minimap_reserve = if screen.width() > 1100.0 { 310.0 } else { 0.0 };
     let default_pos = Pos2::new(
-        ((screen.width() - 310.0 - est_w) * 0.5).max(screen.min.x + 12.0),
-        (screen.max.y - 42.0).max(screen.min.y + 12.0),
+        ((screen.width() - minimap_reserve - bar_sz.x) * 0.5).max(screen.min.x + 12.0),
+        (screen.max.y - bar_sz.y - 8.0).max(screen.min.y + 12.0),
     );
-    let current_pos = HudStudioState::clamp_panel_pos(
-        screen,
-        studio.toolbar_pos.unwrap_or(default_pos),
-        Vec2::new(est_w.min(screen.width() - 16.0), 34.0),
-    );
+    let current_pos =
+        HudStudioState::clamp_panel_pos(screen, studio.toolbar_pos.unwrap_or(default_pos), bar_sz);
     let alpha = studio.chrome_opacity.clamp(0.45, 1.0);
 
     let area = egui::Area::new(egui::Id::new("hud_studio_top_toolbar"))
@@ -1958,7 +2015,7 @@ fn render_studio_toolbar(
                             studio.toolbar_pos = Some(HudStudioState::clamp_panel_pos(
                                 screen,
                                 current_pos + grip_resp.drag_delta(),
-                                Vec2::new(120.0, 34.0),
+                                bar_sz,
                             ));
                         } else if grip_resp.hovered() {
                             ctx.set_cursor_icon(egui::CursorIcon::Grab);
@@ -2171,7 +2228,6 @@ fn render_studio_toolbar(
                             .clicked()
                         {
                             *layout_editor = false;
-                            actions.push(UiAction::SaveHudWorkspace);
                             actions.push(UiAction::CloseEditMode);
                         }
                     });
@@ -2183,6 +2239,7 @@ fn render_studio_toolbar(
             resp.response.rect
         });
 
+    studio.last_toolbar_size = area.response.rect.size();
     area.response.rect
 }
 
@@ -2518,6 +2575,7 @@ fn render_left_drawer(
     screen: Rect,
     workspace: &mut HudWorkspace,
     lang: UiLanguage,
+    hit_map: &FrameHitMap,
     viewport: [f32; 2],
     studio: &mut HudStudioState,
 ) -> Rect {
@@ -2570,6 +2628,8 @@ fn render_left_drawer(
                         content_h,
                         workspace.active_profile_mut(),
                         lang,
+                        hit_map,
+                        viewport,
                         studio,
                     );
                 }
@@ -3056,12 +3116,15 @@ fn render_templates_tab(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_layers_tree(
     ui: &mut egui::Ui,
     inner_w: f32,
     avail_h: f32,
     profile: &mut HudProfile,
     lang: UiLanguage,
+    hit_map: &FrameHitMap,
+    viewport: [f32; 2],
     studio: &mut HudStudioState,
 ) {
     let st = &lang.text().studio;
@@ -3129,7 +3192,8 @@ fn render_layers_tree(
     }
     if let Some(id) = unparent_id {
         studio.push_undo(profile);
-        if profile.reparent_node(&id, None) {
+        let snap_rects = hit_map_to_snap_rects(hit_map);
+        if profile.reparent_node_preserving_rect(&id, None, &snap_rects, viewport) {
             studio.dirty_workspace = true;
         }
     }
@@ -3155,6 +3219,16 @@ fn render_layers_tree(
                 (pos + 1).min(sibling_ids.len().saturating_sub(1))
             };
             if target != pos {
+                if parent_id.is_none() {
+                    let z_a = profile.node(&sibling_ids[pos]).map_or(0, |n| n.z_index);
+                    let z_b = profile.node(&sibling_ids[target]).map_or(0, |n| n.z_index);
+                    if let Some(n) = profile.node_mut(&sibling_ids[pos]) {
+                        n.z_index = z_b;
+                    }
+                    if let Some(n) = profile.node_mut(&sibling_ids[target]) {
+                        n.z_index = z_a;
+                    }
+                }
                 sibling_ids.swap(pos, target);
                 for (ord, sid) in sibling_ids.iter().enumerate() {
                     if let Some(n) = profile.node_mut(sid) {
@@ -3659,6 +3733,7 @@ fn render_inspector_data(
         return;
     };
     let mut changed = false;
+    studio.dragging_gradient_stop = false;
     let mut reset_children_inherit = false;
 
     inspector_heading(
@@ -4388,6 +4463,7 @@ fn render_inspector_data(
                     }
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        changed |= wt_toggle_chip(ui, &mut mcfg.show_grid, st.grid_overlay_chip);
                         changed |= wt_toggle_chip(ui, &mut mcfg.show_ally_trails, mm.toggle_trails);
                         changed |=
                             wt_toggle_chip(ui, &mut mcfg.show_detection_zones, mm.toggle_detect);
@@ -4532,7 +4608,7 @@ fn render_inspector_data(
                 } => {
                     let mut filter_buf = filter_module.clone().unwrap_or_default();
                     ui.horizontal(|ui| {
-                        ui.label(rt_ui("Filter", 11.0, COLOR_LABEL));
+                        ui.label(rt_ui(st.filter_field, 11.0, COLOR_LABEL));
                         if wt_text_input(ui, &mut filter_buf, "ALL / BREECH / TRACK", 170.0)
                             .changed()
                         {
@@ -4542,7 +4618,7 @@ fn render_inspector_data(
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label(rt_ui("Sep", 11.0, COLOR_LABEL));
+                        ui.label(rt_ui(st.sep_field, 11.0, COLOR_LABEL));
                         if wt_text_input(ui, separator, " · ", 80.0).changed() {
                             changed = true;
                         }
@@ -4579,7 +4655,7 @@ fn render_inspector_data(
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                         changed |= wt_toggle_chip(ui, show_icon, st.icon_chip);
                         changed |= wt_toggle_chip(ui, show_name, st.name_label);
-                        changed |= wt_toggle_chip(ui, prettify_name, "Prettify");
+                        changed |= wt_toggle_chip(ui, prettify_name, st.prettify_chip);
                     });
                 }
                 WidgetKind::GridSectorBadge {
@@ -4602,7 +4678,7 @@ fn render_inspector_data(
                     ..
                 } => {
                     let wl = format!("W {bar_width:.0}px");
-                    if wt_slider_f32(ui, bar_width, 40.0..=480.0, Some(4.0), &wl, 250.0).changed() {
+                    if wt_slider_f32(ui, bar_width, 40.0..=420.0, Some(4.0), &wl, 250.0).changed() {
                         changed = true;
                     }
                     let hl = format!("H {bar_height:.0}px");
@@ -4618,10 +4694,10 @@ fn render_inspector_data(
                 } => {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                        changed |= wt_toggle_chip(ui, show_br, "BR");
+                        changed |= wt_toggle_chip(ui, show_br, cmn.units.br);
                         changed |= wt_toggle_chip(ui, show_alive_count, st.filter_alive);
                         changed |= wt_toggle_chip(ui, show_map_name, st.col_grid);
-                        changed |= wt_toggle_chip(ui, show_tab_hint, "Tab");
+                        changed |= wt_toggle_chip(ui, show_tab_hint, cmn.tab);
                     });
                 }
                 WidgetKind::EnemyClassRatioBar {
@@ -4633,14 +4709,14 @@ fn render_inspector_data(
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                         changed |= wt_toggle_chip(ui, show_counts, st.current_chip);
-                        changed |= wt_toggle_chip(ui, show_bar, "Bar");
+                        changed |= wt_toggle_chip(ui, show_bar, st.bar_chip);
                     });
                     let wl = format!("W {bar_width:.0}px");
-                    if wt_slider_f32(ui, bar_width, 40.0..=480.0, Some(4.0), &wl, 250.0).changed() {
+                    if wt_slider_f32(ui, bar_width, 80.0..=420.0, Some(4.0), &wl, 250.0).changed() {
                         changed = true;
                     }
                     let hl = format!("H {bar_height:.0}px");
-                    if wt_slider_f32(ui, bar_height, 3.0..=20.0, Some(1.0), &hl, 250.0).changed() {
+                    if wt_slider_f32(ui, bar_height, 2.0..=14.0, Some(1.0), &hl, 250.0).changed() {
                         changed = true;
                     }
                 }
@@ -4651,7 +4727,7 @@ fn render_inspector_data(
                     changed |= wt_toggle_chip(ui, show_counts, st.current_chip);
                 }
                 WidgetKind::CommanderPingCard { show_ttl_bar } => {
-                    changed |= wt_toggle_chip(ui, show_ttl_bar, "TTL Bar");
+                    changed |= wt_toggle_chip(ui, show_ttl_bar, st.ttl_bar_chip);
                 }
                 WidgetKind::TacticalCalloutsFeed {
                     max_callouts,
@@ -4659,7 +4735,7 @@ fn render_inspector_data(
                     show_ttl_bar,
                 } => {
                     let mut mc = f32::from(*max_callouts);
-                    let mcl = format!("Callouts {}", *max_callouts);
+                    let mcl = format!("{} {}", st.callouts_prefix, *max_callouts);
                     if wt_slider_f32(ui, &mut mc, 0.0..=8.0, Some(1.0), &mcl, 250.0).changed() {
                         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                         {
@@ -4668,7 +4744,7 @@ fn render_inspector_data(
                         changed = true;
                     }
                     let mut mr = f32::from(*max_recommendations);
-                    let mrl = format!("Tips {}", *max_recommendations);
+                    let mrl = format!("{} {}", st.tips_prefix, *max_recommendations);
                     if wt_slider_f32(ui, &mut mr, 0.0..=8.0, Some(1.0), &mrl, 250.0).changed() {
                         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                         {
@@ -4676,7 +4752,7 @@ fn render_inspector_data(
                         }
                         changed = true;
                     }
-                    changed |= wt_toggle_chip(ui, show_ttl_bar, "TTL Bar");
+                    changed |= wt_toggle_chip(ui, show_ttl_bar, st.ttl_bar_chip);
                 }
                 WidgetKind::HangarChecklist {
                     show_issues,
@@ -4694,8 +4770,8 @@ fn render_inspector_data(
                 } => {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                        changed |= wt_toggle_chip(ui, show_queue, "Queue");
-                        changed |= wt_toggle_chip(ui, show_online, "Online");
+                        changed |= wt_toggle_chip(ui, show_queue, st.queue_chip);
+                        changed |= wt_toggle_chip(ui, show_online, st.online_chip);
                     });
                 }
                 WidgetKind::PreBattleSetupTable {
@@ -4795,6 +4871,7 @@ fn render_inspector_style(
         return;
     };
     let mut changed = false;
+    studio.dragging_gradient_stop = false;
 
     ui.horizontal(|ui| {
         if wt_small_button(ui, st.copy_style, WtButtonTone::Standard).clicked() {
@@ -4852,12 +4929,13 @@ fn render_inspector_style(
             }
         }
         OpacitySource::Formula { expr, min, max } => {
+            let scoped = eval_ctx.with_self_val(self_val);
             changed |= render_formula_input_box(
                 ui,
                 st.opacity_formula_label,
                 expr,
                 lang,
-                eval_ctx,
+                &scoped,
                 formula_cache,
             );
             let min_l = format!("{} {:.0}%", st.min_label, *min * 100.0);
@@ -5435,7 +5513,9 @@ fn render_inspector_style(
 
     if changed {
         studio.push_undo_coalesced(profile, &format!("style:{node_id}"));
-        node.sanitize();
+        if !studio.dragging_gradient_stop {
+            node.sanitize();
+        }
         if let Some(slot) = profile.node_mut(node_id) {
             *slot = node;
         }
@@ -5845,20 +5925,25 @@ fn render_color_source_editor(
 
                     // 6. Multi-stop editor
                     let mut remove_idx = None;
+                    let mut normalize_after_release = false;
                     let stop_len = gradient.stops.len();
                     for (si, stop) in gradient.stops.iter_mut().enumerate() {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             ui.label(rt_mono(format!("#{}", si + 1), 10.0, COLOR_DIM));
-                            if ui
-                                .add(
-                                    egui::DragValue::new(&mut stop.at)
-                                        .speed(0.5)
-                                        .prefix(st.stop_at_prefix),
-                                )
-                                .changed()
-                            {
+                            let at_resp = ui.add(
+                                egui::DragValue::new(&mut stop.at)
+                                    .speed(0.5)
+                                    .prefix(st.stop_at_prefix),
+                            );
+                            if at_resp.dragged() || at_resp.has_focus() {
+                                studio.dragging_gradient_stop = true;
+                            }
+                            if at_resp.changed() {
                                 changed = true;
+                            }
+                            if at_resp.drag_stopped() || at_resp.lost_focus() {
+                                normalize_after_release = true;
                             }
                             let sk = format!("{key}_gstop_{si}");
                             let hex_entry = studio
@@ -5906,6 +5991,14 @@ fn render_color_source_editor(
                         gradient.stops.remove(ri);
                         studio.hex_drafts.clear();
                         changed = true;
+                    }
+                    if normalize_after_release && !studio.dragging_gradient_stop {
+                        let before = gradient.stops.clone();
+                        gradient.normalize();
+                        if gradient.stops != before {
+                            studio.hex_drafts.clear();
+                            changed = true;
+                        }
                     }
                     ui.horizontal(|ui| {
                         if gradient.stops.len() < 10
@@ -6165,6 +6258,7 @@ fn render_inspector_layout(
         return;
     };
     let mut changed = false;
+    studio.dragging_gradient_stop = false;
 
     if node.parent_id.is_none() {
         inspector_heading(ui, st.screen_anchor_section);
@@ -6355,6 +6449,8 @@ fn render_inspector_layout(
                 )
                 .changed()
         {
+            let pad = node.style.border.padding;
+            let inner_w = (*w - pad[1] - pad[3]).max(8.0);
             match &mut node.content {
                 NodeContent::Widget(WidgetKind::TacticalMap(m)) => {
                     m.size_px = w.clamp(120.0, 640.0);
@@ -6362,7 +6458,20 @@ fn render_inspector_layout(
                     node.size[1] = Some(m.size_px);
                 }
                 NodeContent::Widget(WidgetKind::ShapeBox { width, .. }) => {
-                    *width = *w;
+                    *width = inner_w;
+                }
+                NodeContent::Widget(WidgetKind::DividerLine {
+                    vertical: false,
+                    length,
+                    ..
+                }) => {
+                    *length = inner_w.clamp(12.0, 1200.0);
+                }
+                NodeContent::Widget(WidgetKind::OpposingTicketBar { bar_width, .. }) => {
+                    *bar_width = inner_w.clamp(40.0, 420.0);
+                }
+                NodeContent::Widget(WidgetKind::EnemyClassRatioBar { bar_width, .. }) => {
+                    *bar_width = inner_w.clamp(80.0, 420.0);
                 }
                 _ => {}
             }
@@ -6385,6 +6494,8 @@ fn render_inspector_layout(
                 )
                 .changed()
         {
+            let pad = node.style.border.padding;
+            let inner_h = (*h - pad[0] - pad[2]).max(4.0);
             match &mut node.content {
                 NodeContent::Widget(WidgetKind::TacticalMap(m)) => {
                     m.size_px = h.clamp(120.0, 640.0);
@@ -6392,7 +6503,20 @@ fn render_inspector_layout(
                     node.size[0] = Some(m.size_px);
                 }
                 NodeContent::Widget(WidgetKind::ShapeBox { height, .. }) => {
-                    *height = *h;
+                    *height = inner_h;
+                }
+                NodeContent::Widget(WidgetKind::DividerLine {
+                    vertical: true,
+                    length,
+                    ..
+                }) => {
+                    *length = inner_h.clamp(12.0, 1200.0);
+                }
+                NodeContent::Widget(WidgetKind::OpposingTicketBar { bar_height, .. }) => {
+                    *bar_height = inner_h.clamp(3.0, 24.0);
+                }
+                NodeContent::Widget(WidgetKind::EnemyClassRatioBar { bar_height, .. }) => {
+                    *bar_height = inner_h.clamp(2.0, 14.0);
                 }
                 _ => {}
             }
@@ -6506,6 +6630,7 @@ fn render_inspector_rules(
         return;
     };
     let mut changed = false;
+    studio.dragging_gradient_stop = false;
 
     inspector_heading(ui, st.context_visibility_section);
     ui.horizontal_wrapped(|ui| {
@@ -6527,16 +6652,23 @@ fn render_inspector_rules(
     ui.label(rt_micro(st.visibility_formula_hint, 10.0, COLOR_MUTED));
     let scoped = eval_ctx.with_self_val(self_val);
     if !node.visibility.formula.trim().is_empty() {
-        let active = formula_cache.eval_bool(&node.visibility.formula, &scoped);
-        ui.label(rt_mono(
-            if active {
-                st.cond_visible
-            } else {
-                st.cond_hidden
-            },
-            10.5,
-            if active { COLOR_OK } else { COLOR_WARN },
-        ));
+        match CompiledExpr::compile(&node.visibility.formula) {
+            Ok(_) => {
+                let active = formula_cache.eval_bool(&node.visibility.formula, &scoped);
+                ui.label(rt_mono(
+                    if active {
+                        st.cond_visible
+                    } else {
+                        st.cond_hidden
+                    },
+                    10.5,
+                    if active { COLOR_OK } else { COLOR_WARN },
+                ));
+            }
+            Err(err) => {
+                ui.label(rt_micro(err.message, 9.5, COLOR_DANGER));
+            }
+        }
     }
     if wt_text_input(
         ui,

@@ -301,7 +301,15 @@ pub(crate) async fn start_gui_instance_server(
                                     let _ = writer.write_all(b"OK\n").await;
                                 }
                                 Some(CMD_TOGGLE_VISIBILITY) => {
-                                    st.update(|s| s.overlay_visible = !s.overlay_visible);
+                                    st.update(|s| {
+                                        s.overlay_visible = !s.overlay_visible;
+                                        if !s.overlay_visible {
+                                            s.hotkey_recording = false;
+                                            s.recording_hotkey_preview = None;
+                                            s.recorded_hotkey_chord = None;
+                                            s.recorded_hotkey_cancelled = false;
+                                        }
+                                    });
                                     repaint();
                                     let _ = writer.write_all(b"OK\n").await;
                                 }

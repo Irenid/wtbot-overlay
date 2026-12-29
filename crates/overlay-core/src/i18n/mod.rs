@@ -232,19 +232,85 @@ impl UiLanguage {
     }
 
     /// Detects the preferred supported UI language from standard environment variables
-    /// (`WTBOT_OVERLAY_LANG`, `LC_ALL`, `LC_MESSAGES`, `LANGUAGE`, `LANG`).
+    /// following POSIX + GNU gettext precedence:
+    /// `WTBOT_OVERLAY_LANG` -> `LC_ALL` (stops if `C`/`POSIX`) -> `LANGUAGE` -> `LC_MESSAGES` -> `LANG`.
     pub fn detect_from_env() -> Option<Self> {
-        for key in [
-            "WTBOT_OVERLAY_LANG",
-            "LC_ALL",
-            "LC_MESSAGES",
-            "LANGUAGE",
-            "LANG",
-        ] {
+        if let Ok(val) = std::env::var("WTBOT_OVERLAY_LANG")
+            && let Some(lang) = Self::parse_locale_list(&val)
+        {
+            return Some(lang);
+        }
+        if let Ok(lc_all) = std::env::var("LC_ALL") {
+            let trimmed = lc_all.trim();
+            if !trimmed.is_empty() {
+                // Explicit `LC_ALL=C` / `LC_ALL=POSIX` overrides `LANGUAGE`/`LC_MESSAGES`/`LANG`.
+                let base = trimmed
+                    .split(['.', '@'])
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if base == "c" || base == "posix" {
+                    return None;
+                }
+                if let Some(lang) = Self::parse_locale_list(trimmed) {
+                    return Some(lang);
+                }
+            }
+        }
+        for key in ["LANGUAGE", "LC_MESSAGES", "LANG"] {
             if let Ok(val) = std::env::var(key)
                 && let Some(lang) = Self::parse_locale_list(&val)
             {
                 return Some(lang);
+            }
+        }
+        None
+    }
+
+    /// Parses a Linux `locale.conf` body (`LANG=ru_RU.UTF-8`, `LC_MESSAGES=...`, `LANGUAGE=...`).
+    pub fn detect_from_locale_conf(body: &str) -> Option<Self> {
+        let mut lc_all: Option<String> = None;
+        let mut language: Option<String> = None;
+        let mut lc_messages: Option<String> = None;
+        let mut lang: Option<String> = None;
+        for raw_line in body.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let clean_val = v.trim().trim_matches(|c| c == '"' || c == '\'').to_owned();
+            if clean_val.is_empty() {
+                continue;
+            }
+            match k.trim() {
+                "LC_ALL" => lc_all = Some(clean_val),
+                "LANGUAGE" => language = Some(clean_val),
+                "LC_MESSAGES" => lc_messages = Some(clean_val),
+                "LANG" => lang = Some(clean_val),
+                _ => {}
+            }
+        }
+        if let Some(val) = lc_all {
+            let base = val
+                .split(['.', '@'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if base == "c" || base == "posix" {
+                return None;
+            }
+            if let Some(parsed) = Self::parse_locale_list(&val) {
+                return Some(parsed);
+            }
+        }
+        for candidate in [language, lc_messages, lang].into_iter().flatten() {
+            if let Some(parsed) = Self::parse_locale_list(&candidate) {
+                return Some(parsed);
             }
         }
         None
@@ -1085,6 +1151,7 @@ pub struct SettingsText {
     pub open_hud_studio: &'static str,
     pub active_hud_profile: &'static str,
     pub active_hud_profile_tip: &'static str,
+    pub delete_profile_tip: &'static str,
     pub new_clone_profile: &'static str,
     pub new_clone_profile_tip: &'static str,
     pub clone_btn: &'static str,
@@ -1111,6 +1178,7 @@ pub struct SettingsText {
     pub template_name_placeholder: &'static str,
     pub load_template_hover_prefix: &'static str,
     pub delete_template_tip: &'static str,
+    pub duplicate_template_tip: &'static str,
     pub grp_builtin_templates: &'static str,
     pub grp_windowed_defaults: &'static str,
     pub legacy_opacity: &'static str,
@@ -1186,6 +1254,8 @@ pub struct SettingsText {
     pub state_up_to_date: &'static str,
     pub wait_for_hangar: &'static str,
     pub install_prefix: &'static str,
+    pub open_releases_page: &'static str,
+    pub manual_update_note: &'static str,
     pub grp_auto_update_policy: &'static str,
     pub automatic_checks: &'static str,
     pub automatic_checks_tip: &'static str,
@@ -1247,6 +1317,8 @@ pub struct HotkeysText {
     pub node_select_placeholder: &'static str,
     pub force_rescout_label: &'static str,
     pub opacity_delta_label: &'static str,
+    pub force_tag: &'static str,
+    pub ms_unit: &'static str,
     pub commander_action_label: &'static str,
     pub sector_label: &'static str,
     pub note_label: &'static str,
@@ -1740,6 +1812,16 @@ pub struct StudioText {
     pub lines_plural: PluralForms,
     pub customize_style_hint: &'static str,
     pub lbl_width_prefix: &'static str,
+    pub filter_field: &'static str,
+    pub sep_field: &'static str,
+    pub prettify_chip: &'static str,
+    pub bar_chip: &'static str,
+    pub ttl_bar_chip: &'static str,
+    pub callouts_prefix: &'static str,
+    pub tips_prefix: &'static str,
+    pub queue_chip: &'static str,
+    pub online_chip: &'static str,
+    pub grid_overlay_chip: &'static str,
 
     // Style tab
     pub copy_style: &'static str,

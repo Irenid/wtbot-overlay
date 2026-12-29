@@ -1668,15 +1668,28 @@ struct HyprClientInfo {
     workspace: Option<HyprWorkspaceRef>,
 }
 
-/// Discovers the live Hyprland instance signature from `$HYPRLAND_INSTANCE_SIGNATURE` or by
-/// scanning `$XDG_RUNTIME_DIR/hypr/*/.socket2.sock` (handles early-boot `systemd --user` daemons).
-fn discover_hyprland_signature() -> Option<String> {
-    if let Ok(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
-        && !sig.trim().is_empty()
-    {
-        return Some(sig);
+/// Discovers the live Hyprland instance signature from `$HYPRLAND_INSTANCE_SIGNATURE` (verified
+/// against `.socket2.sock` when `$XDG_RUNTIME_DIR` is set) or by scanning
+/// `$XDG_RUNTIME_DIR/hypr/*/.socket2.sock` (handles early-boot `systemd --user` daemons and
+/// Hyprland restarts that invalidate stale env signatures).
+pub(crate) fn discover_hyprland_signature() -> Option<String> {
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok();
+    if let Ok(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE") {
+        let trimmed = sig.trim();
+        if !trimmed.is_empty() {
+            let valid = runtime_dir.as_deref().is_none_or(|rt| {
+                std::path::Path::new(rt)
+                    .join("hypr")
+                    .join(trimmed)
+                    .join(".socket2.sock")
+                    .exists()
+            });
+            if valid {
+                return Some(trimmed.to_owned());
+            }
+        }
     }
-    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok()?;
+    let runtime_dir = runtime_dir?;
     let hypr_dir = std::path::Path::new(&runtime_dir).join("hypr");
     let entries = std::fs::read_dir(hypr_dir).ok()?;
     let mut best: Option<(std::time::SystemTime, String)> = None;
@@ -2282,6 +2295,11 @@ pub(crate) async fn run_xdg_global_shortcuts(
             _ = shutdown.changed() => return,
             item = stream.next() => {
                 let Some(activated) = item else { return };
+                // Pause portal shortcuts while the user is recording a new keybind so re-binding
+                // `Alt+O` / `Alt+H` / `F9` / `Alt+Shift+Q` doesn't immediately trigger the old action.
+                if store.load().hotkey_recording {
+                    continue;
+                }
                 match activated.shortcut_id() {
                     "toggle_edit" => {
                         let opening = !store.load().edit_mode;
@@ -2297,7 +2315,15 @@ pub(crate) async fn run_xdg_global_shortcuts(
                         on_repaint();
                     }
                     "toggle_visibility" => {
-                        store.update(|s| s.overlay_visible = !s.overlay_visible);
+                        store.update(|s| {
+                            s.overlay_visible = !s.overlay_visible;
+                            if !s.overlay_visible {
+                                s.hotkey_recording = false;
+                                s.recording_hotkey_preview = None;
+                                s.recorded_hotkey_chord = None;
+                                s.recorded_hotkey_cancelled = false;
+                            }
+                        });
                         on_repaint();
                     }
                     "capture_tab" => {
@@ -2402,9 +2428,9 @@ fn build_layer_and_renderer(
     }
     if !state.configured {
         // Per wlr-layer-shell protocol, attaching/committing a buffer before the first configure
-        // event is a fatal protocol error. Clean up the unconfigured surface and let the caller retry.
-        state.viewport = None;
-        state.fractional_scale = None;
+        // event is a fatal protocol error. Explicitly destroy aux Wayland protocol objects before
+        // dropping the unconfigured surface so the compositor frees resources cleanly.
+        state.destroy_surface_aux();
         state.layer_surface = None;
         return Err(
             "Wayland layer surface did not receive initial configure event within timeout"
@@ -2846,7 +2872,11 @@ pub(crate) fn run_wayland_overlay(
 
             let raw_input = egui::RawInput {
                 events: std::mem::take(&mut state.pending_events),
-                modifiers: state.modifiers,
+                modifiers: if state.hotkey_recording {
+                    egui::Modifiers::NONE
+                } else {
+                    state.modifiers
+                },
                 time: Some(started.elapsed().as_secs_f64()),
                 ..Default::default()
             };

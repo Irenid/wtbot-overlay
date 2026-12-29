@@ -116,8 +116,54 @@ pub(crate) fn decode_png_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), S
     Ok((info.width, info.height, rgba))
 }
 
+/// Raw captured frame returned immediately after screen grab so the overlay can
+/// unhide BEFORE CPU-intensive PNG decoding, scoreboard verification, and re-encoding.
+pub(crate) enum RawCapturedFrame {
+    #[cfg(target_os = "linux")]
+    EncodedPng(Vec<u8>),
+    Rgba {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+}
+
+/// 2x box-filter downscale for extreme noisy 4K+ frames that still exceed `MAX_SCOUT_IMAGE_BYTES`.
+fn downscale_rgba_half(width: u32, height: u32, rgba: &[u8]) -> (u32, u32, Vec<u8>) {
+    let nw = (width / 2).max(1);
+    let nh = (height / 2).max(1);
+    let w = width as usize;
+    let mut out = Vec::with_capacity((nw * nh * 4) as usize);
+    for y in 0..nh as usize {
+        let sy = y * 2;
+        for x in 0..nw as usize {
+            let sx = x * 2;
+            let mut sum = [0_u32; 3];
+            for dy in 0..2 {
+                let py = (sy + dy).min(height as usize - 1);
+                for dx in 0..2 {
+                    let px = (sx + dx).min(w - 1);
+                    let idx = (py * w + px) * 4;
+                    sum[0] += u32::from(rgba[idx]);
+                    sum[1] += u32::from(rgba[idx + 1]);
+                    sum[2] += u32::from(rgba[idx + 2]);
+                }
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            out.extend_from_slice(&[
+                (sum[0] / 4) as u8,
+                (sum[1] / 4) as u8,
+                (sum[2] / 4) as u8,
+                255,
+            ]);
+        }
+    }
+    (nw, nh, out)
+}
+
 /// Encodes opaque RGBA pixels into a compact lossless RGB PNG (no useless alpha channel).
-/// Automatically retries with `Compression::Best` if a 4K frame exceeds `MAX_SCOUT_IMAGE_BYTES`.
+/// Uses adaptive Paeth filtering and automatically retries with `Compression::Best` (and 2x
+/// downscale fallback on ultra-high-res noisy frames) if the frame exceeds `MAX_SCOUT_IMAGE_BYTES`.
 pub(crate) fn encode_rgba_as_rgb_png(
     width: u32,
     height: u32,
@@ -133,16 +179,26 @@ pub(crate) fn encode_rgba_as_rgb_png(
     }
     let best = encode_rgb_png_with_level(width, height, &rgb, png::Compression::Best)?;
     if best.len() <= MAX_SCOUT_IMAGE_BYTES {
-        Ok(best)
-    } else {
-        let mib_tenths = (best.len() * 10) / (1024 * 1024);
-        Err(format!(
-            "captured PNG ({}.{} MiB) exceeds {} MiB limit",
-            mib_tenths / 10,
-            mib_tenths % 10,
-            MAX_SCOUT_IMAGE_BYTES / (1024 * 1024)
-        ))
+        return Ok(best);
     }
+    if width >= 2560 && height >= 1440 {
+        let (dw, dh, down_rgba) = downscale_rgba_half(width, height, rgba);
+        let mut down_rgb = Vec::with_capacity((down_rgba.len() / 4) * 3);
+        for px in down_rgba.as_chunks::<4>().0 {
+            down_rgb.extend_from_slice(&[px[0], px[1], px[2]]);
+        }
+        let compact = encode_rgb_png_with_level(dw, dh, &down_rgb, png::Compression::Default)?;
+        if compact.len() <= MAX_SCOUT_IMAGE_BYTES {
+            return Ok(compact);
+        }
+    }
+    let mib_tenths = (best.len() * 10) / (1024 * 1024);
+    Err(format!(
+        "captured PNG ({}.{} MiB) exceeds {} MiB limit",
+        mib_tenths / 10,
+        mib_tenths % 10,
+        MAX_SCOUT_IMAGE_BYTES / (1024 * 1024)
+    ))
 }
 
 fn encode_rgb_png_with_level(
@@ -157,6 +213,8 @@ fn encode_rgb_png_with_level(
         encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(compression);
+        encoder.set_filter(png::FilterType::Paeth);
+        encoder.set_adaptive_filter(png::AdaptiveFilterType::Adaptive);
         let mut writer = encoder
             .write_header()
             .map_err(|err| format!("PNG header write failed: {err}"))?;
@@ -167,6 +225,123 @@ fn encode_rgb_png_with_level(
     Ok(out)
 }
 
+/// Phase 1: grabs only the raw War Thunder window pixels (so caller can unhide overlay immediately).
+pub(crate) async fn capture_raw_frame(
+    backend: OverlayBackend,
+    config: &ClientConfig,
+    require_wt_focus: bool,
+) -> Result<RawCapturedFrame, String> {
+    match default_capture_backend(backend) {
+        CaptureBackendKind::LinuxWaylandCompositor => {
+            #[cfg(target_os = "linux")]
+            {
+                let png_bytes =
+                    linux_wayland::capture_wayland_png(config, require_wt_focus).await?;
+                Ok(RawCapturedFrame::EncodedPng(png_bytes))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (config, require_wt_focus);
+                Err("Wayland capture unavailable on this OS".to_owned())
+            }
+        }
+        CaptureBackendKind::LinuxX11Shm => {
+            #[cfg(target_os = "linux")]
+            {
+                let _ = config;
+                let (width, height, rgba) = tokio::task::spawn_blocking(move || {
+                    linux_x11::capture_x11_rgba(require_wt_focus)
+                })
+                .await
+                .map_err(|err| format!("capture worker failed: {err}"))??;
+                Ok(RawCapturedFrame::Rgba {
+                    width,
+                    height,
+                    rgba,
+                })
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (config, require_wt_focus);
+                Err("X11 capture unavailable on this OS".to_owned())
+            }
+        }
+        CaptureBackendKind::WindowsGraphicsCapture => {
+            #[cfg(target_os = "windows")]
+            {
+                let _ = config;
+                let (width, height, rgba) = tokio::task::spawn_blocking(move || {
+                    win_wgc::capture_windows_rgba(require_wt_focus)
+                })
+                .await
+                .map_err(|err| format!("capture worker failed: {err}"))??;
+                Ok(RawCapturedFrame::Rgba {
+                    width,
+                    height,
+                    rgba,
+                })
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = (config, require_wt_focus);
+                Err("Windows capture unavailable on this OS".to_owned())
+            }
+        }
+    }
+}
+
+/// Phase 2: decodes (if needed), verifies `looks_like_scoreboard`, and encodes lossless RGB PNG
+/// off the async runtime while the overlay is already visible again.
+pub(crate) async fn verify_and_encode_raw_frame(
+    raw: RawCapturedFrame,
+    need_png_if_not_table: bool,
+) -> Result<VerifiedScoreboardPng, String> {
+    tokio::task::spawn_blocking(move || match raw {
+        #[cfg(target_os = "linux")]
+        RawCapturedFrame::EncodedPng(png_bytes) => {
+            let (width, height, rgba) = decode_png_rgba(&png_bytes)?;
+            let looks_like_table = looks_like_scoreboard(&rgba, width as usize, height as usize);
+            let final_png = if (looks_like_table || need_png_if_not_table)
+                && png_bytes.len() > MAX_SCOUT_IMAGE_BYTES
+            {
+                encode_rgba_as_rgb_png(width, height, &rgba)?
+            } else if looks_like_table || need_png_if_not_table {
+                png_bytes
+            } else {
+                Vec::new()
+            };
+            Ok(VerifiedScoreboardPng {
+                width,
+                height,
+                png_bytes: final_png,
+                captured_at_ms: now_unix_ms(),
+                looks_like_table,
+            })
+        }
+        RawCapturedFrame::Rgba {
+            width,
+            height,
+            rgba,
+        } => {
+            let looks_like_table = looks_like_scoreboard(&rgba, width as usize, height as usize);
+            let png_bytes = if looks_like_table || need_png_if_not_table {
+                encode_rgba_as_rgb_png(width, height, &rgba)?
+            } else {
+                Vec::new()
+            };
+            Ok(VerifiedScoreboardPng {
+                width,
+                height,
+                png_bytes,
+                captured_at_ms: now_unix_ms(),
+                looks_like_table,
+            })
+        }
+    })
+    .await
+    .map_err(|err| format!("capture worker failed: {err}"))?
+}
+
 /// Captures the full War Thunder window, runs `looks_like_scoreboard` off the async runtime,
 /// and encodes a compact lossless RGB PNG (skipping PNG encoding on non-table frames unless requested).
 pub(crate) async fn capture_war_thunder_png(
@@ -175,101 +350,6 @@ pub(crate) async fn capture_war_thunder_png(
     require_wt_focus: bool,
     need_png_if_not_table: bool,
 ) -> Result<VerifiedScoreboardPng, String> {
-    match default_capture_backend(backend) {
-        CaptureBackendKind::LinuxWaylandCompositor => {
-            #[cfg(target_os = "linux")]
-            {
-                let png_bytes =
-                    linux_wayland::capture_wayland_png(config, require_wt_focus).await?;
-                tokio::task::spawn_blocking(move || {
-                    let (width, height, rgba) = decode_png_rgba(&png_bytes)?;
-                    let looks_like_table =
-                        looks_like_scoreboard(&rgba, width as usize, height as usize);
-                    let final_png = if (looks_like_table || need_png_if_not_table)
-                        && png_bytes.len() > MAX_SCOUT_IMAGE_BYTES
-                    {
-                        encode_rgba_as_rgb_png(width, height, &rgba)?
-                    } else if looks_like_table || need_png_if_not_table {
-                        png_bytes
-                    } else {
-                        Vec::new()
-                    };
-                    Ok(VerifiedScoreboardPng {
-                        width,
-                        height,
-                        png_bytes: final_png,
-                        captured_at_ms: now_unix_ms(),
-                        looks_like_table,
-                    })
-                })
-                .await
-                .map_err(|err| format!("capture worker failed: {err}"))?
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = (config, require_wt_focus, need_png_if_not_table);
-                Err("Wayland capture unavailable on this OS".to_owned())
-            }
-        }
-        CaptureBackendKind::LinuxX11Shm => {
-            #[cfg(target_os = "linux")]
-            {
-                let _ = config;
-                tokio::task::spawn_blocking(move || {
-                    let (width, height, rgba) = linux_x11::capture_x11_rgba(require_wt_focus)?;
-                    let looks_like_table =
-                        looks_like_scoreboard(&rgba, width as usize, height as usize);
-                    let png_bytes = if looks_like_table || need_png_if_not_table {
-                        encode_rgba_as_rgb_png(width, height, &rgba)?
-                    } else {
-                        Vec::new()
-                    };
-                    Ok(VerifiedScoreboardPng {
-                        width,
-                        height,
-                        png_bytes,
-                        captured_at_ms: now_unix_ms(),
-                        looks_like_table,
-                    })
-                })
-                .await
-                .map_err(|err| format!("capture worker failed: {err}"))?
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = (config, require_wt_focus, need_png_if_not_table);
-                Err("X11 capture unavailable on this OS".to_owned())
-            }
-        }
-        CaptureBackendKind::WindowsGraphicsCapture => {
-            #[cfg(target_os = "windows")]
-            {
-                let _ = config;
-                tokio::task::spawn_blocking(move || {
-                    let (width, height, rgba) = win_wgc::capture_windows_rgba(require_wt_focus)?;
-                    let looks_like_table =
-                        looks_like_scoreboard(&rgba, width as usize, height as usize);
-                    let png_bytes = if looks_like_table || need_png_if_not_table {
-                        encode_rgba_as_rgb_png(width, height, &rgba)?
-                    } else {
-                        Vec::new()
-                    };
-                    Ok(VerifiedScoreboardPng {
-                        width,
-                        height,
-                        png_bytes,
-                        captured_at_ms: now_unix_ms(),
-                        looks_like_table,
-                    })
-                })
-                .await
-                .map_err(|err| format!("capture worker failed: {err}"))?
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let _ = (config, require_wt_focus, need_png_if_not_table);
-                Err("Windows capture unavailable on this OS".to_owned())
-            }
-        }
-    }
+    let raw = capture_raw_frame(backend, config, require_wt_focus).await?;
+    verify_and_encode_raw_frame(raw, need_png_if_not_table).await
 }

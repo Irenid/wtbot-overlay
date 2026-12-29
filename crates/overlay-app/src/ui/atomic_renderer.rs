@@ -47,7 +47,7 @@ use super::theme::{
     COLOR_ACCENT, COLOR_DANGER, COLOR_DIM, COLOR_ENEMY, COLOR_ENEMY_DIM, COLOR_FRIENDLY,
     COLOR_GOLD, COLOR_LABEL, COLOR_MUTED, COLOR_OK, COLOR_OPENING_MARKER, COLOR_PARACHUTE,
     COLOR_SQUAD, COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_WARN, ally_palette_color, class_color,
-    format_duration_mmss, rgba_const, severity_color, with_alpha,
+    format_duration_mmss, severity_color, with_alpha,
 };
 use super::wt_widgets::{
     WtButtonTone, WtStatusIcon, paint_class_icon, paint_color_swatch, paint_right_chevron,
@@ -63,6 +63,7 @@ pub(crate) struct AtomicHudRuntime {
     pub(crate) sparklines: SparklineStore,
     pub(crate) last_measured_sizes: HashMap<String, [f32; 2]>,
     pub(crate) last_root_z_order: Vec<String>,
+    pub(crate) last_profile_id: Option<String>,
     pub(crate) start_instant: Instant,
 }
 
@@ -73,6 +74,7 @@ impl Default for AtomicHudRuntime {
             sparklines: SparklineStore::default(),
             last_measured_sizes: HashMap::new(),
             last_root_z_order: Vec::new(),
+            last_profile_id: None,
             start_instant: Instant::now(),
         }
     }
@@ -115,6 +117,11 @@ pub(crate) fn render_atomic_profile(
     actions: &mut Vec<UiAction>,
 ) -> FrameHitMap {
     let mut hit_map = FrameHitMap::default();
+    if runtime.last_profile_id.as_deref() != Some(profile.id.as_str()) {
+        runtime.last_measured_sizes.clear();
+        runtime.last_root_z_order.clear();
+        runtime.last_profile_id = Some(profile.id.clone());
+    }
     let screen = ctx.screen_rect();
     let viewport = [screen.width().max(1.0), screen.height().max(1.0)];
     let egui_time = ctx.input(|i| i.time);
@@ -127,20 +134,36 @@ pub(crate) fn render_atomic_profile(
     let mut eval_ctx = HudEvalContext::new(snap, time_sec, opts.simulator);
     eval_ctx.populate_widget_values(profile, &mut runtime.formula_cache);
 
-    // Record live sparkline samples for enabled Sparkline nodes.
-    for node in &profile.nodes {
-        if !node.enabled {
-            continue;
-        }
-        if let NodeContent::Widget(WidgetKind::Sparkline {
-            expr, window_sec, ..
-        }) = &node.content
-            && let Some(val) = runtime.formula_cache.eval_strict(expr, &eval_ctx)
-        {
-            #[allow(clippy::cast_possible_truncation)]
-            runtime
-                .sparklines
-                .push(&node.id, time_sec, val as f32, *window_sec);
+    // Record live sparkline samples for enabled Sparkline nodes, skipping descendants of
+    // disabled groups so hidden subtrees do not burn formula evaluation cycles.
+    {
+        let mut stack: Vec<(Option<&str>, usize)> = vec![(None, 0)];
+        while let Some((parent_id, depth)) = stack.pop() {
+            if depth > overlay_core::hud_schema::MAX_GROUP_DEPTH {
+                continue;
+            }
+            for node in &profile.nodes {
+                if !node.enabled || node.parent_id.as_deref() != parent_id {
+                    continue;
+                }
+                match &node.content {
+                    NodeContent::Group(_) => {
+                        stack.push((Some(node.id.as_str()), depth + 1));
+                    }
+                    NodeContent::Widget(WidgetKind::Sparkline {
+                        expr, window_sec, ..
+                    }) => {
+                        if let Some(val) = runtime.formula_cache.eval_strict(expr, &eval_ctx) {
+                            let skey = SparklineStore::series_key(&profile.id, &node.id, expr);
+                            #[allow(clippy::cast_possible_truncation)]
+                            runtime
+                                .sparklines
+                                .push(&skey, time_sec, val as f32, *window_sec);
+                        }
+                    }
+                    NodeContent::Widget(_) => {}
+                }
+            }
         }
     }
 
@@ -317,54 +340,12 @@ fn node_has_visible_content(
             if opts.studio_mode {
                 return true;
             }
-            if snap.in_battle
-                && snap.telemetry.valid
-                && matches!(snap.telemetry.hud_preset(), HudVehiclePreset::Ground)
-                && config.hud.ground_alerts_only
-                && is_non_alert_ground_telemetry_widget(kind)
-            {
-                return false;
-            }
+            let _ = config;
             if !node.visibility.hide_when_unavailable {
                 return true;
             }
             widget_has_live_data(kind, snap, eval_ctx, &mut runtime.formula_cache, lang)
         }
-    }
-}
-
-/// Returns `true` for routine vehicle gauges that `config.hud.ground_alerts_only` hides in
-/// ground vehicles while keeping combat alerts (`StatusBadge`, `DamagedModules`, `CrewPips`),
-/// tactical map, enemy scout, and squadron widgets visible.
-fn is_non_alert_ground_telemetry_widget(kind: &WidgetKind) -> bool {
-    let expr_is_alert = |expr: &str| {
-        let lower = expr.to_ascii_lowercase();
-        lower.contains("lws")
-            || lower.contains("burns")
-            || lower.contains("fire")
-            || lower.contains("repair")
-            || lower.contains("dmg")
-            || lower.contains("crew")
-            || lower.contains("ammo_1st")
-            || lower.contains("first_stage")
-            || lower.contains("ircm")
-            || lower.contains("gunner")
-            || lower.contains("driver")
-            || lower.contains("roll_crit")
-    };
-    match kind {
-        WidgetKind::MetricReadout { expr, .. }
-        | WidgetKind::ProgressBar {
-            value_expr: expr, ..
-        }
-        | WidgetKind::RadialGauge {
-            value_expr: expr, ..
-        }
-        | WidgetKind::Sparkline { expr, .. } => !expr_is_alert(expr),
-        WidgetKind::CompassTape { .. }
-        | WidgetKind::AttitudeIndicator { .. }
-        | WidgetKind::VehicleIdentity { .. } => true,
-        _ => false,
     }
 }
 
@@ -386,16 +367,19 @@ fn widget_has_live_data(
             value_expr: expr, ..
         }
         | WidgetKind::Sparkline { expr, .. } => cache.eval_strict(expr, eval_ctx).is_some(),
-        WidgetKind::CompassTape { .. } => {
-            t.compass_deg.is_some() || eval_ctx.get_var("hdg").is_some()
-        }
+        WidgetKind::CompassTape { .. } => eval_ctx.get_var("hdg").is_some(),
         WidgetKind::AttitudeIndicator { .. } => {
-            t.pitch_deg.is_some() || t.roll_deg.is_some() || t.aoa_deg.is_some()
+            eval_ctx.get_var("pitch").is_some()
+                || eval_ctx.get_var("roll").is_some()
+                || eval_ctx.get_var("aoa").is_some()
         }
         WidgetKind::StatusBadge {
             badge, custom_expr, ..
         } => eval_status_badge_active(*badge, custom_expr, snap, eval_ctx, cache, lang).is_some(),
         WidgetKind::DamagedModules { filter_module, .. } => {
+            if !t.valid {
+                return false;
+            }
             if let Some(filter) = filter_module {
                 t.damaged_modules
                     .iter()
@@ -404,22 +388,28 @@ fn widget_has_live_data(
                 !t.damaged_modules.is_empty()
             }
         }
-        WidgetKind::CrewPips { .. } => t.crew_current.is_some() && t.crew_total.is_some(),
+        WidgetKind::CrewPips { .. } => {
+            eval_ctx.get_var("crew").is_some() && eval_ctx.get_var("crew_total").is_some()
+        }
         WidgetKind::VehicleIdentity { .. } => t.valid && t.display_vehicle_name().is_some(),
         WidgetKind::GridSectorBadge { .. } => {
-            own_grid_sector(snap).is_some() || t.compass_deg.is_some()
+            (t.valid && own_grid_sector(snap).is_some()) || eval_ctx.get_var("hdg").is_some()
         }
-        WidgetKind::BattleClock { .. } | WidgetKind::OpposingTicketBar { .. } => {
+        WidgetKind::BattleClock { .. } => snap.battle_state.is_some(),
+        WidgetKind::OpposingTicketBar { .. } => {
             snap.battle_state.is_some()
+                && (perms.contains(Capability::ViewAllies) || perms.contains(Capability::ViewScout))
         }
-        WidgetKind::TacticalGateBadge { .. } => snap.tactical_advice.is_some(),
+        WidgetKind::TacticalGateBadge { .. } => {
+            perms.contains(Capability::ViewSetupHints) && snap.tactical_advice.is_some()
+        }
         WidgetKind::ForceCounter { counter, .. } => {
             force_counter_text(*counter, snap, lang).is_some()
         }
         WidgetKind::CaptureZoneDiamond { zone_index, .. } => {
             let zones = collect_capture_zones(snap);
             match zone_index {
-                Some(i) => zones.get(usize::from(*i)).is_some(),
+                Some(i) => select_capture_zone_by_index(&zones, *i).is_some(),
                 None => !zones.is_empty(),
             }
         }
@@ -460,10 +450,13 @@ fn widget_has_live_data(
             perms.contains(Capability::ViewAllies) && !snap.allies.is_empty()
         }
         WidgetKind::TacticalMap(_) => snap.in_battle,
-        WidgetKind::CommanderPingCard { .. } => snap
-            .last_commander_ping
-            .as_ref()
-            .is_some_and(|p| ping_visible_now(p.at_ms, now_unix_ms())),
+        WidgetKind::CommanderPingCard { .. } => {
+            (perms.contains(Capability::ViewAllies) || perms.contains(Capability::ViewSetupHints))
+                && snap
+                    .last_commander_ping
+                    .as_ref()
+                    .is_some_and(|p| ping_visible_now(p.at_ms, now_unix_ms()))
+        }
         WidgetKind::TacticalCalloutsFeed { .. } => {
             let now = now_unix_ms();
             perms.contains(Capability::ViewSetupHints)
@@ -565,8 +558,21 @@ fn render_node_in_ui(
                     // without flipping internal `ui.horizontal` calls into right-to-left order.
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         render_atomic_widget(
-                            ui, node, kind, &style, self_val, snap, config, minimap, eval_ctx,
-                            runtime, lang, opts, actions, hit_map,
+                            ui,
+                            &profile.id,
+                            node,
+                            kind,
+                            &style,
+                            self_val,
+                            snap,
+                            config,
+                            minimap,
+                            eval_ctx,
+                            runtime,
+                            lang,
+                            opts,
+                            actions,
+                            hit_map,
                         );
                     });
                 }
@@ -1017,56 +1023,102 @@ pub(crate) fn build_linear_gradient_shape_in(
         .min(rect.width() * 0.5)
         .min(rect.height() * 0.5);
     if r_clamped > 0.5 {
-        let rc = rect.center();
-        mesh.vertices.push(Vertex {
-            pos: rc,
-            uv,
-            color: color_at(rc.x, rc.y),
-        });
+        // Decompose the rounded rectangle into three subdivided rectilinear strips plus four
+        // quarter-circle corner fans so multi-stop linear gradients interpolate smoothly across
+        // the entire interior without central fan bowtie artifacts.
+        let mut add_grid_quad = |x0: f32, x1: f32, y0: f32, y1: f32, cols: usize, rows: usize| {
+            if x1 - x0 <= 0.05 || y1 - y0 <= 0.05 {
+                return;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let base = mesh.vertices.len() as u32;
+            for r in 0..=rows {
+                #[allow(clippy::cast_precision_loss)]
+                let ry = r as f32 / rows as f32;
+                let y = y0 + ry * (y1 - y0);
+                for c in 0..=cols {
+                    #[allow(clippy::cast_precision_loss)]
+                    let rx = c as f32 / cols as f32;
+                    let x = x0 + rx * (x1 - x0);
+                    mesh.vertices.push(Vertex {
+                        pos: Pos2::new(x, y),
+                        uv,
+                        color: color_at(x, y),
+                    });
+                }
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let stride = (cols + 1) as u32;
+            for r in 0..rows {
+                for c in 0..cols {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let i0 = base + (r as u32) * stride + (c as u32);
+                    let i1 = i0 + 1;
+                    let i2 = i0 + stride;
+                    let i3 = i2 + 1;
+                    mesh.indices.extend_from_slice(&[i0, i1, i3, i0, i3, i2]);
+                }
+            }
+        };
+
+        let x0 = rect.min.x;
+        let x1 = rect.max.x;
+        let y0 = rect.min.y;
+        let y1 = rect.max.y;
+        let r = r_clamped;
+        add_grid_quad(x0, x1, y0 + r, y1 - r, 12, 4);
+        add_grid_quad(x0 + r, x1 - r, y0, y0 + r, 12, 1);
+        add_grid_quad(x0 + r, x1 - r, y1 - r, y1, 12, 1);
+
         let arc_segs = 5_usize;
         let corners = [
             (
-                Pos2::new(rect.max.x - r_clamped, rect.min.y + r_clamped),
+                Pos2::new(x1 - r, y0 + r),
                 -std::f32::consts::FRAC_PI_2,
                 0.0_f32,
             ),
             (
-                Pos2::new(rect.max.x - r_clamped, rect.max.y - r_clamped),
+                Pos2::new(x1 - r, y1 - r),
                 0.0_f32,
                 std::f32::consts::FRAC_PI_2,
             ),
             (
-                Pos2::new(rect.min.x + r_clamped, rect.max.y - r_clamped),
+                Pos2::new(x0 + r, y1 - r),
                 std::f32::consts::FRAC_PI_2,
                 std::f32::consts::PI,
             ),
             (
-                Pos2::new(rect.min.x + r_clamped, rect.min.y + r_clamped),
+                Pos2::new(x0 + r, y0 + r),
                 std::f32::consts::PI,
                 std::f32::consts::PI * 1.5,
             ),
         ];
         for (cc, a0, a1) in corners {
+            #[allow(clippy::cast_possible_truncation)]
+            let center_idx = mesh.vertices.len() as u32;
+            mesh.vertices.push(Vertex {
+                pos: cc,
+                uv,
+                color: color_at(cc.x, cc.y),
+            });
             for s in 0..=arc_segs {
                 #[allow(clippy::cast_precision_loss)]
                 let f = s as f32 / arc_segs as f32;
                 let a = a0 + (a1 - a0) * f;
-                let px = cc.x + r_clamped * a.cos();
-                let py = cc.y + r_clamped * a.sin();
+                let px = cc.x + r * a.cos();
+                let py = cc.y + r * a.sin();
                 mesh.vertices.push(Vertex {
                     pos: Pos2::new(px, py),
                     uv,
                     color: color_at(px, py),
                 });
             }
-        }
-        let ring_count = mesh.vertices.len().saturating_sub(1);
-        for i in 0..ring_count {
-            #[allow(clippy::cast_possible_truncation)]
-            let v1 = (i + 1) as u32;
-            #[allow(clippy::cast_possible_truncation)]
-            let v2 = ((i + 1) % ring_count + 1) as u32;
-            mesh.indices.extend_from_slice(&[0, v1, v2]);
+            for s in 0..arc_segs {
+                #[allow(clippy::cast_possible_truncation)]
+                let v1 = center_idx + 1 + s as u32;
+                let v2 = v1 + 1;
+                mesh.indices.extend_from_slice(&[center_idx, v1, v2]);
+            }
         }
         return egui::Shape::mesh(mesh);
     }
@@ -1154,38 +1206,45 @@ fn paint_node_backdrop(
         );
     }
 
-    match &spec.background {
-        FillStyle::Inherit | FillStyle::None => {}
-        FillStyle::Solid { color } => {
-            if bg_alpha > 0.005 {
-                let rgba = ResolvedStyle::eval_color_rgba(
-                    color,
-                    RgbaColor::GLASS_BG,
-                    eval_ctx,
-                    self_val,
-                    cache,
-                );
-                let c32 = rgba_to_color32(rgba, bg_alpha);
-                if c32.a() > 0 {
-                    painter.set(bg_slot, egui::Shape::rect_filled(rect, cr, c32));
+    let effective_bg = match &spec.background {
+        FillStyle::Inherit => resolved.inherited_background.as_ref(),
+        FillStyle::None => None,
+        other => Some(other),
+    };
+    if let Some(bg_fill) = effective_bg {
+        match bg_fill {
+            FillStyle::Inherit | FillStyle::None => {}
+            FillStyle::Solid { color } => {
+                if bg_alpha > 0.005 {
+                    let rgba = ResolvedStyle::eval_color_rgba(
+                        color,
+                        RgbaColor::GLASS_BG,
+                        eval_ctx,
+                        self_val,
+                        cache,
+                    );
+                    let c32 = rgba_to_color32(rgba, bg_alpha);
+                    if c32.a() > 0 {
+                        painter.set(bg_slot, egui::Shape::rect_filled(rect, cr, c32));
+                    }
                 }
             }
-        }
-        FillStyle::LinearGradient { angle_deg, stops } => {
-            if bg_alpha > 0.005 && !stops.is_empty() {
-                let evaluated =
-                    eval_spatial_stops(stops, RgbaColor::GLASS_BG, eval_ctx, self_val, cache);
-                painter.set(
-                    bg_slot,
-                    build_linear_gradient_shape_in(
-                        rect,
-                        rect,
-                        spec.border.corner_radius,
-                        *angle_deg,
-                        &evaluated,
-                        bg_alpha,
-                    ),
-                );
+            FillStyle::LinearGradient { angle_deg, stops } => {
+                if bg_alpha > 0.005 && !stops.is_empty() {
+                    let evaluated =
+                        eval_spatial_stops(stops, RgbaColor::GLASS_BG, eval_ctx, self_val, cache);
+                    painter.set(
+                        bg_slot,
+                        build_linear_gradient_shape_in(
+                            rect,
+                            rect,
+                            spec.border.corner_radius,
+                            *angle_deg,
+                            &evaluated,
+                            bg_alpha,
+                        ),
+                    );
+                }
             }
         }
     }
@@ -1274,6 +1333,7 @@ fn paint_border_sides(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn render_atomic_widget(
     ui: &mut egui::Ui,
+    profile_id: &str,
     node: &HudNode,
     kind: &WidgetKind,
     style: &ResolvedStyle,
@@ -1294,6 +1354,10 @@ fn render_atomic_widget(
     let accent_col = style.accent_color32();
     let val_font = style.font();
     let lbl_font = style.label_font();
+    let pad = node.style.border.padding;
+    let inner_size_w = node.size[0].map(|w| (w - pad[1] - pad[3]).max(8.0));
+    let inner_size_h = node.size[1].map(|h| (h - pad[0] - pad[2]).max(6.0));
+    let perms = snap.permissions();
     let cmn = &lang.text().common;
     let hud_t = &lang.text().hud;
     let sc_t = &lang.text().scout;
@@ -1341,7 +1405,7 @@ fn render_atomic_widget(
                     });
                 }
                 MetricLayout::DottedLeader => {
-                    let w = node.size[0].unwrap_or(176.0).max(90.0);
+                    let w = inner_size_w.unwrap_or(176.0).max(90.0);
                     let h = (style.font_size + 4.0).max(16.0);
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
                     if ui.is_rect_visible(rect) {
@@ -1459,8 +1523,8 @@ fn render_atomic_widget(
             );
             let default_w = if vertical { 18.0 } else { 140.0 };
             let default_h = if vertical { 110.0 } else { 14.0 };
-            let bar_w = node.size[0].unwrap_or(default_w).max(10.0);
-            let bar_h = node.size[1].unwrap_or(default_h).max(6.0);
+            let bar_w = inner_size_w.unwrap_or(default_w).max(10.0);
+            let bar_h = inner_size_h.unwrap_or(default_h).max(6.0);
 
             let track_rgba = ResolvedStyle::eval_color_rgba(
                 track_color,
@@ -1598,7 +1662,10 @@ fn render_atomic_widget(
                     let cx = rect.center().x;
                     painter.line_segment(
                         [Pos2::new(cx, rect.min.y), Pos2::new(cx, rect.max.y)],
-                        Stroke::new(1.0_f32, with_alpha(COLOR_TEXT_BRIGHT, 0.7)),
+                        Stroke::new(
+                            1.0_f32,
+                            with_alpha(COLOR_TEXT_BRIGHT, 0.7 * style.master_alpha),
+                        ),
                     );
                 }
 
@@ -1662,8 +1729,8 @@ fn render_atomic_widget(
                 ((val - lo) / diff).clamp(0.0, 1.0) as f32
             };
 
-            let side = node.size[0]
-                .or(node.size[1])
+            let side = inner_size_w
+                .or(inner_size_h)
                 .unwrap_or(84.0)
                 .clamp(36.0, 280.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
@@ -1756,8 +1823,8 @@ fn render_atomic_widget(
             if runtime.formula_cache.is_animated(expr) {
                 eval_ctx.any_animated = true;
             }
-            let w = node.size[0].unwrap_or(160.0).clamp(50.0, 600.0);
-            let h = node.size[1].unwrap_or(48.0).clamp(24.0, 260.0);
+            let w = inner_size_w.unwrap_or(160.0).clamp(50.0, 600.0);
+            let h = inner_size_h.unwrap_or(48.0).clamp(24.0, 260.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
             if ui.is_rect_visible(rect) {
                 let painter = ui.painter();
@@ -1806,9 +1873,10 @@ fn render_atomic_widget(
                     Pos2::new(rect.max.x - 2.0, rect.max.y - 2.0),
                 );
                 if plot.height() > 6.0 && plot.width() > 10.0 {
+                    let skey = SparklineStore::series_key(profile_id, &node.id, expr);
                     let mut values: Vec<f32> = runtime
                         .sparklines
-                        .samples(&node.id)
+                        .samples(&skey)
                         .map(|buf| buf.iter().map(|&(_, v)| v).collect())
                         .unwrap_or_default();
                     if values.len() == 1 {
@@ -1910,8 +1978,8 @@ fn render_atomic_widget(
                     (v as f32).rem_euclid(360.0)
                 }
             });
-            let w = node.size[0].unwrap_or(240.0).clamp(100.0, 640.0);
-            let h = node.size[1].unwrap_or(28.0).clamp(20.0, 64.0);
+            let w = inner_size_w.unwrap_or(240.0).clamp(100.0, 640.0);
+            let h = inner_size_h.unwrap_or(28.0).clamp(20.0, 64.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
             if ui.is_rect_visible(rect) {
                 let painter = ui.painter().with_clip_rect(rect);
@@ -2033,8 +2101,8 @@ fn render_atomic_widget(
             #[allow(clippy::cast_possible_truncation)]
             let aoa = eval_ctx.get_var("aoa").map(|v| v as f32);
 
-            let side = node.size[0]
-                .or(node.size[1])
+            let side = inner_size_w
+                .or(inner_size_h)
                 .unwrap_or(112.0)
                 .clamp(60.0, 260.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
@@ -2189,23 +2257,19 @@ fn render_atomic_widget(
                     label_txt.clone()
                 } else {
                     match badge {
-                        StatusBadgeKind::Repair => snap.telemetry.repair_time_sec.map_or_else(
-                            || custom_label.clone(),
-                            |sec| format!("{custom_label} {:.0}s", sec.max(0.0)),
-                        ),
-                        StatusBadgeKind::CruiseControl => snap
-                            .telemetry
-                            .cruise_control
-                            .filter(|&cc| cc != 0)
+                        StatusBadgeKind::Repair => eval_ctx
+                            .get_var("repair_sec")
+                            .filter(|&sec| sec > 0.5)
                             .map_or_else(
                                 || custom_label.clone(),
-                                |cc| {
-                                    if cc > 0 {
-                                        format!("{custom_label} +{cc}")
-                                    } else {
-                                        format!("{custom_label} {cc}")
-                                    }
-                                },
+                                |sec| format!("{custom_label} {sec:.0}{}", cmn.units.sec),
+                            ),
+                        StatusBadgeKind::CruiseControl => eval_ctx
+                            .get_var("cc")
+                            .filter(|&cc| cc.abs() > 0.5)
+                            .map_or_else(
+                                || custom_label.clone(),
+                                |cc| format!("{custom_label} {cc:+.0}"),
                             ),
                         _ => custom_label.clone(),
                     }
@@ -2266,11 +2330,21 @@ fn render_atomic_widget(
             alive_color,
             dead_color,
         } => {
-            let (cur, tot) = snap
-                .telemetry
-                .crew_current
-                .zip(snap.telemetry.crew_total)
-                .unwrap_or(if opts.studio_mode { (2, 3) } else { return });
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let Some((cur, tot)) = eval_ctx
+                .get_var("crew")
+                .zip(eval_ctx.get_var("crew_total"))
+                .filter(|&(_, t)| t >= 1.0)
+                .map(|(c, t)| {
+                    (
+                        c.clamp(0.0, 255.0).round() as u8,
+                        t.clamp(1.0, 255.0).round() as u8,
+                    )
+                })
+                .or_else(|| opts.studio_mode.then_some((2, 3)))
+            else {
+                return;
+            };
             let alive_rgba = ResolvedStyle::eval_color_rgba(
                 alive_color,
                 if cur < tot {
@@ -2291,11 +2365,16 @@ fn render_atomic_widget(
             );
             let alive_c = rgba_to_color32(alive_rgba, style.master_alpha);
             let dead_c = rgba_to_color32(dead_rgba, style.master_alpha);
+            let count_col = if node.style.text_color.is_inherit() {
+                alive_c
+            } else {
+                val_col
+            };
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 if *show_count {
-                    styled_label(ui, &format!("{cur}/{tot}"), val_font, alive_c, style);
+                    styled_label(ui, &format!("{cur}/{tot}"), val_font, count_col, style);
                 }
                 let count = tot.clamp(1, 8);
                 let pw = pip_width.clamp(3.0, 20.0);
@@ -2306,6 +2385,8 @@ fn render_atomic_widget(
                     ui.allocate_exact_size(Vec2::new(total_w, ph + 2.0), Sense::hover());
                 if ui.is_rect_visible(rect) {
                     let p = ui.painter();
+                    let empty_fill =
+                        with_alpha(Color32::from_rgb(11, 12, 14), 0.75 * style.master_alpha);
                     for i in 0..count {
                         let x = rect.min.x + f32::from(i) * (pw + pg);
                         let r = Rect::from_min_size(
@@ -2315,7 +2396,7 @@ fn render_atomic_widget(
                         if i < cur {
                             p.rect_filled(r, CornerRadius::ZERO, alive_c);
                         } else {
-                            p.rect_filled(r, CornerRadius::ZERO, rgba_const(11, 12, 14, 190));
+                            p.rect_filled(r, CornerRadius::ZERO, empty_fill);
                             p.rect_stroke(
                                 r,
                                 CornerRadius::ZERO,
@@ -2416,6 +2497,9 @@ fn render_atomic_widget(
         }
 
         WidgetKind::TacticalGateBadge { show_prefix } => {
+            if !opts.studio_mode && !perms.contains(Capability::ViewSetupHints) {
+                return;
+            }
             let gate = snap
                 .tactical_advice
                 .as_ref()
@@ -2448,15 +2532,21 @@ fn render_atomic_widget(
             enemy_color,
             track_color,
         } => {
+            if !opts.studio_mode
+                && !perms.contains(Capability::ViewAllies)
+                && !perms.contains(Capability::ViewScout)
+            {
+                return;
+            }
             #[allow(clippy::cast_possible_truncation)]
             let af = eval_ctx
                 .get_var("ally_ratio")
-                .map_or(if opts.studio_mode { 0.85 } else { 1.0 }, |v| v as f32)
+                .map_or(if opts.studio_mode { 0.85 } else { 0.0 }, |v| v as f32)
                 .clamp(0.0, 1.0);
             #[allow(clippy::cast_possible_truncation)]
             let ef = eval_ctx
                 .get_var("enemy_ratio")
-                .map_or(if opts.studio_mode { 0.72 } else { 1.0 }, |v| v as f32)
+                .map_or(if opts.studio_mode { 0.72 } else { 0.0 }, |v| v as f32)
                 .clamp(0.0, 1.0);
 
             let ac = rgba_to_color32(
@@ -2490,8 +2580,8 @@ fn render_atomic_widget(
                 style.master_alpha,
             );
 
-            let w = node.size[0].unwrap_or(*bar_width).clamp(40.0, 420.0);
-            let h = node.size[1].unwrap_or(*bar_height).clamp(3.0, 24.0);
+            let w = inner_size_w.unwrap_or(*bar_width).clamp(40.0, 420.0);
+            let h = inner_size_h.unwrap_or(*bar_height).clamp(3.0, 24.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h + 4.0), Sense::hover());
             if ui.is_rect_visible(rect) {
                 let p = ui.painter();
@@ -2581,9 +2671,8 @@ fn render_atomic_widget(
                 ];
             }
             let selected: Vec<_> = match zone_index {
-                Some(idx) => zones
-                    .into_iter()
-                    .nth(usize::from(*idx))
+                Some(idx) => select_capture_zone_by_index(&zones, *idx)
+                    .map(|pos| zones.swap_remove(pos))
                     .into_iter()
                     .collect(),
                 None => zones,
@@ -2662,8 +2751,10 @@ fn render_atomic_widget(
             show_map_name,
             show_tab_hint,
         } => {
+            if !opts.studio_mode && !perms.contains(Capability::ViewScout) {
+                return;
+            }
             let view = snap.scout_view.as_ref();
-            let perms = snap.permissions();
             let sq_title = view.and_then(|v| v.enemy_squadron.as_ref()).map_or_else(
                 || {
                     if opts.studio_mode {
@@ -2736,6 +2827,12 @@ fn render_atomic_widget(
             bar_width,
             bar_height,
         } => {
+            if !opts.studio_mode
+                && (!perms.contains(Capability::ViewScout)
+                    || !perms.contains(Capability::ViewSetupHints))
+            {
+                return;
+            }
             let setup = snap
                 .scout_view
                 .as_ref()
@@ -2777,12 +2874,16 @@ fn render_atomic_widget(
                     });
                 }
                 if *show_bar {
-                    let w = node.size[0].unwrap_or(*bar_width).clamp(80.0, 420.0);
+                    let w = inner_size_w.unwrap_or(*bar_width).clamp(80.0, 420.0);
                     let h = bar_height.clamp(2.0, 14.0);
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
                     if ui.is_rect_visible(rect) {
                         let p = ui.painter();
-                        p.rect_filled(rect, CornerRadius::ZERO, rgba_const(11, 12, 14, 180));
+                        p.rect_filled(
+                            rect,
+                            CornerRadius::ZERO,
+                            with_alpha(Color32::from_rgb(11, 12, 14), 0.71 * style.master_alpha),
+                        );
                         let tot = (air + spaa + tank).max(0.01);
                         let wa = rect.width() * (air / tot).clamp(0.0, 1.0);
                         let ws = rect.width() * (spaa / tot).clamp(0.0, 1.0);
@@ -2808,6 +2909,9 @@ fn render_atomic_widget(
         }
 
         WidgetKind::EnemyFlagsBar => {
+            if !opts.studio_mode && !perms.contains(Capability::ViewScout) {
+                return;
+            }
             let flags = snap
                 .scout_view
                 .as_ref()
@@ -2823,10 +2927,19 @@ fn render_atomic_widget(
         }
 
         WidgetKind::EnemyRoster(rcfg) => {
+            if !opts.studio_mode && !perms.contains(Capability::ViewScout) {
+                return;
+            }
             render_atomic_enemy_roster(ui, rcfg, style, snap, lang, opts.studio_mode);
         }
 
         WidgetKind::OpeningSectorsSummary { show_air_approach } => {
+            if !opts.studio_mode
+                && (!perms.contains(Capability::ViewScout)
+                    || !perms.contains(Capability::ViewPositions))
+            {
+                return;
+            }
             let pos_list = snap
                 .scout_view
                 .as_ref()
@@ -2867,6 +2980,9 @@ fn render_atomic_widget(
         }
 
         WidgetKind::ScoutStatusHint => {
+            if !opts.studio_mode && !perms.contains(Capability::ViewScout) {
+                return;
+            }
             let txt = match snap.scout_state {
                 ScoutState::Needed => {
                     if snap.permissions().contains(Capability::SubmitScoutImage) {
@@ -2888,6 +3004,9 @@ fn render_atomic_widget(
         }
 
         WidgetKind::SquadHeader { show_counts } => {
+            if !opts.studio_mode && !perms.contains(Capability::ViewAllies) {
+                return;
+            }
             let title = snap.member.as_ref().map_or_else(
                 || squad_t.squadron.to_owned(),
                 |m| format!("[{}]", m.clan_tag),
@@ -2913,19 +3032,37 @@ fn render_atomic_widget(
         }
 
         WidgetKind::AllyRoster(acfg) => {
+            if !opts.studio_mode && !perms.contains(Capability::ViewAllies) {
+                return;
+            }
             render_atomic_ally_roster(ui, acfg, style, snap, minimap, lang, opts.studio_mode);
         }
 
         WidgetKind::TacticalMap(mcfg) => {
-            let side = node.size[0]
-                .or(node.size[1])
+            let side = inner_size_w
+                .or(inner_size_h)
                 .unwrap_or(mcfg.size_px)
                 .clamp(120.0, 640.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
-            minimap.paint_atomic_widget(ui, rect, snap, config, mcfg, lang, opts.studio_mode);
+            minimap.paint_atomic_widget(
+                ui,
+                rect,
+                snap,
+                config,
+                mcfg,
+                lang,
+                opts.studio_mode,
+                style.master_alpha,
+            );
         }
 
         WidgetKind::CommanderPingCard { show_ttl_bar } => {
+            if !opts.studio_mode
+                && !perms.contains(Capability::ViewAllies)
+                && !perms.contains(Capability::ViewSetupHints)
+            {
+                return;
+            }
             let now_ms = now_unix_ms();
             let ping = snap
                 .last_commander_ping
@@ -3155,6 +3292,9 @@ fn render_atomic_widget(
             show_reslot_hints,
             show_playbook,
         } => {
+            if !opts.studio_mode && !perms.contains(Capability::ViewSetupHints) {
+                return;
+            }
             render_atomic_setup_table(
                 ui,
                 *show_win_metrics,
@@ -3233,9 +3373,13 @@ fn render_atomic_widget(
                     } else {
                         COLOR_GOLD
                     };
+                    let upd_txt = match config.hotkeys.display_edit_mode() {
+                        Some(hk) => format!("{} v{ver} ({hk})", lang.text().windowed.update_prefix),
+                        None => format!("{} v{ver}", lang.text().windowed.update_prefix),
+                    };
                     styled_label(
                         ui,
-                        &format!("{} v{ver} (Alt+O)", lang.text().windowed.update_prefix),
+                        &upd_txt,
                         val_font,
                         with_alpha(col, style.master_alpha),
                         style,
@@ -3263,7 +3407,7 @@ fn render_atomic_widget(
             if any_anim {
                 eval_ctx.any_animated = true;
             }
-            if let Some(w) = node.size[0] {
+            if let Some(w) = inner_size_w {
                 styled_cell(
                     ui,
                     w,
@@ -3318,8 +3462,8 @@ fn render_atomic_widget(
         }
 
         WidgetKind::ShapeBox { width, height } => {
-            let w = node.size[0].unwrap_or(*width).clamp(8.0, 1920.0);
-            let h = node.size[1].unwrap_or(*height).clamp(8.0, 1080.0);
+            let w = inner_size_w.unwrap_or(*width).clamp(8.0, 1920.0);
+            let h = inner_size_h.unwrap_or(*height).clamp(8.0, 1080.0);
             ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
         }
     }
@@ -3430,12 +3574,19 @@ fn eval_status_badge_active(
             (snap.in_battle && snap.webui_hud_degraded).then(|| h.hud_uninitialized.to_owned())
         }
         StatusBadgeKind::AudioMuted => snap.audio_muted.then(|| cmn.muted.to_owned()),
-        StatusBadgeKind::TabRefreshHint => (snap.wants_flags_refresh
-            || snap
-                .battle_state
-                .as_ref()
-                .is_some_and(|b| b.wants_flags_refresh))
-        .then(|| cmn.tab.to_owned()),
+        StatusBadgeKind::TabRefreshHint => {
+            (snap.permissions().contains(Capability::SubmitScoutImage)
+                && (snap.wants_flags_refresh
+                    || snap
+                        .scout_view
+                        .as_ref()
+                        .is_some_and(|s| s.wants_flags_refresh)
+                    || snap
+                        .battle_state
+                        .as_ref()
+                        .is_some_and(|b| b.wants_flags_refresh)))
+            .then(|| cmn.tab.to_owned())
+        }
         StatusBadgeKind::Custom => {
             if custom_expr.trim().is_empty() {
                 None
@@ -3453,6 +3604,21 @@ fn force_counter_text(
     snap: &AppSnapshot,
     lang: UiLanguage,
 ) -> Option<String> {
+    let perms = snap.permissions();
+    let is_enemy = matches!(
+        counter,
+        ForceCounterKind::EnemiesAlive
+            | ForceCounterKind::EnemiesKia
+            | ForceCounterKind::EnemiesCrit
+            | ForceCounterKind::EnemiesCluster
+    );
+    if is_enemy {
+        if !perms.contains(Capability::ViewScout) {
+            return None;
+        }
+    } else if !perms.contains(Capability::ViewAllies) {
+        return None;
+    }
     let bs = snap.battle_state.as_ref()?;
     let a = &bs.ally_summary;
     let fb = &lang.text().force_bar;
@@ -3514,6 +3680,22 @@ fn render_force_counter(
     lang: UiLanguage,
     studio_mode: bool,
 ) {
+    let perms = snap.permissions();
+    let is_enemy = matches!(
+        counter,
+        ForceCounterKind::EnemiesAlive
+            | ForceCounterKind::EnemiesKia
+            | ForceCounterKind::EnemiesCrit
+            | ForceCounterKind::EnemiesCluster
+    );
+    if !studio_mode {
+        if is_enemy && !perms.contains(Capability::ViewScout) {
+            return;
+        }
+        if !is_enemy && !perms.contains(Capability::ViewAllies) {
+            return;
+        }
+    }
     let font = style.font();
     let lbl_font = style.label_font();
     let use_custom = !node.style.text_color.is_inherit();
@@ -3702,6 +3884,27 @@ fn render_force_counter(
             });
         }
     }
+}
+
+fn select_capture_zone_by_index(
+    zones: &[(String, ZoneOwner, f32, bool, Option<String>)],
+    idx: u8,
+) -> Option<usize> {
+    let expected = (b'A' + idx) as char;
+    let any_labeled = zones.iter().any(|z| !z.0.trim().is_empty());
+    zones
+        .iter()
+        .position(|z| {
+            z.0.trim()
+                .chars()
+                .next()
+                .is_some_and(|c| c.eq_ignore_ascii_case(&expected))
+        })
+        .or_else(|| {
+            (!any_labeled)
+                .then_some(usize::from(idx))
+                .filter(|&i| i < zones.len())
+        })
 }
 
 fn collect_capture_zones(
@@ -4619,14 +4822,13 @@ fn paint_atomic_toast_strip(
     ui: &mut egui::Ui,
     accent: Color32,
     ttl_frac: Option<f32>,
-    style: &ResolvedStyle,
+    _style: &ResolvedStyle,
     body: impl FnOnce(&mut egui::Ui),
 ) {
+    // Keep the inner strip transparent so the node's own `StyleSpec::background` (painted by
+    // `paint_node_backdrop`) controls whether the toast has a dark card, gradient, or `None`.
     let resp = egui::Frame::new()
-        .fill(with_alpha(
-            Color32::from_rgb(16, 22, 29),
-            0.42 * style.master_alpha * style.bg_opacity,
-        ))
+        .fill(Color32::TRANSPARENT)
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(egui::Margin::symmetric(8, 4))
         .show(ui, |ui| {

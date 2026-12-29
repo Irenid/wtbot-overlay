@@ -303,6 +303,9 @@ impl ApplicationHandler for WindowedHostApp {
         match &event {
             WindowEvent::ModifiersChanged(mods) => {
                 self.modifiers = mods.state();
+                if self.store.load().hotkey_recording {
+                    consumed_by_recorder = true;
+                }
                 self.poll_hotkeys();
             }
             WindowEvent::Focused(false) => {
@@ -375,9 +378,7 @@ impl ApplicationHandler for WindowedHostApp {
 
         match event {
             WindowEvent::CloseRequested => {
-                if self.store.load().edit_mode {
-                    let _ = self.action_tx.try_send(UiAction::CloseEditMode);
-                }
+                let _ = self.action_tx.try_send(UiAction::ExitOverlay);
                 event_loop.exit();
             }
             WindowEvent::Resized(new_size) => {

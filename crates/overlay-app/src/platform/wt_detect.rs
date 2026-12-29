@@ -31,7 +31,11 @@ pub(crate) fn path_basename_lower(raw: &str) -> String {
 /// (never launchers, crash reporters, BattlEye/EAC bootstrap stubs, or overlay).
 pub(crate) fn is_war_thunder_exe_name(path_or_name: &str) -> bool {
     let base = path_basename_lower(path_or_name);
-    matches!(base.as_str(), "aces" | "aces.exe" | "aces-min-cpu.exe")
+    // Also match Linux `/proc/<pid>/comm`'s 15-char truncation of `aces-min-cpu.exe`.
+    matches!(
+        base.as_str(),
+        "aces" | "aces.exe" | "aces-min-cpu.exe" | "aces-min-cpu.ex"
+    )
 }
 
 /// Returns `true` for known non-game executables that may sit inside the War Thunder folder or
@@ -93,6 +97,28 @@ pub(crate) fn is_known_non_game_exe(path_or_name: &str) -> bool {
     )
 }
 
+/// Extracts the executable path from a possibly space-separated Windows command line passed
+/// as a single `argv[0]` token by Wine/Proton (e.g. `Z:\Games\War Thunder\win64\aces.exe -forcestart`).
+fn extract_windows_exe_token(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('"')
+        && let Some(end) = rest.find('"')
+    {
+        return Some(&rest[..end]);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for suffix in [".exe", ".EXE"] {
+        let _ = suffix;
+    }
+    if let Some(idx) = lower.find(".exe") {
+        let end = idx + 4;
+        if end == trimmed.len() || trimmed.as_bytes()[end].is_ascii_whitespace() {
+            return Some(&trimmed[..end]);
+        }
+    }
+    None
+}
+
 /// Returns `true` if a process's command line (`argv`) invokes War Thunder's real game binary,
 /// including Proton/Wine (`wine64-preloader Z:\...\win64\aces.exe`) and native Linux `linux64/aces`.
 ///
@@ -106,10 +132,14 @@ pub(crate) fn is_war_thunder_cmdline(args: &[String]) -> bool {
     if argv0.is_empty() {
         return false;
     }
-    if is_war_thunder_exe_name(&argv0) {
+    if is_war_thunder_exe_name(&argv0)
+        || extract_windows_exe_token(first).is_some_and(is_war_thunder_exe_name)
+    {
         return true;
     }
-    if is_known_non_game_exe(&argv0) {
+    if is_known_non_game_exe(&argv0)
+        || extract_windows_exe_token(first).is_some_and(is_known_non_game_exe)
+    {
         return false;
     }
 
@@ -162,7 +192,9 @@ pub(crate) fn is_war_thunder_cmdline(args: &[String]) -> bool {
             continue;
         }
         let lower_arg = arg.trim().trim_matches('"').to_ascii_lowercase();
-        if is_war_thunder_exe_name(&lower_arg) {
+        if is_war_thunder_exe_name(&lower_arg)
+            || extract_windows_exe_token(arg).is_some_and(is_war_thunder_exe_name)
+        {
             return true;
         }
         // Only match explicit `.../aces.exe` or `.../linux64/aces` paths inside runners.
@@ -342,17 +374,15 @@ pub(crate) fn war_thunder_window_score(
 }
 
 /// Checks whether a Linux PID belongs to War Thunder's real game binary (`Some(true)`),
-/// a known non-game process (`Some(false)`), or could not be inspected (`None`).
+/// a known non-game process (`Some(false)`), or is inconclusive/unreadable (`None`).
 #[cfg(target_os = "linux")]
 pub(crate) fn check_linux_pid_is_war_thunder(pid: u32) -> Option<bool> {
     if pid == 0 {
         return None;
     }
     let proc_dir = format!("/proc/{pid}");
-    let mut inspected = false;
 
     if let Ok(exe) = std::fs::read_link(format!("{proc_dir}/exe")) {
-        inspected = true;
         let exe_str = exe.to_string_lossy();
         if is_war_thunder_exe_name(&exe_str) {
             return Some(true);
@@ -363,7 +393,6 @@ pub(crate) fn check_linux_pid_is_war_thunder(pid: u32) -> Option<bool> {
     }
 
     if let Ok(comm) = std::fs::read_to_string(format!("{proc_dir}/comm")) {
-        inspected = true;
         let trimmed = comm.trim();
         if is_war_thunder_exe_name(trimmed) {
             return Some(true);
@@ -376,7 +405,6 @@ pub(crate) fn check_linux_pid_is_war_thunder(pid: u32) -> Option<bool> {
     if let Ok(raw_cmdline) = std::fs::read(format!("{proc_dir}/cmdline"))
         && !raw_cmdline.is_empty()
     {
-        inspected = true;
         let args: Vec<String> = raw_cmdline
             .split(|&b| b == 0)
             .filter(|s| !s.is_empty())
@@ -385,15 +413,17 @@ pub(crate) fn check_linux_pid_is_war_thunder(pid: u32) -> Option<bool> {
         if is_war_thunder_cmdline(&args) {
             return Some(true);
         }
-        if args
-            .first()
-            .is_some_and(|argv0| is_known_non_game_exe(argv0))
-        {
+        if args.first().is_some_and(|argv0| {
+            is_known_non_game_exe(argv0)
+                || extract_windows_exe_token(argv0).is_some_and(is_known_non_game_exe)
+        }) {
             return Some(false);
         }
     }
 
-    if inspected { Some(false) } else { None }
+    // Do not hard-reject unknown wrappers (e.g. `wine64-preloader` / `bwrap` / custom runners)
+    // as `Some(false)` so window-class/title scoring (`steam_app_236390`, `aces.exe`) can still decide.
+    None
 }
 
 /// Scores a Linux compositor/X11 window using both window properties and `/proc/<pid>` verification.
@@ -533,10 +563,10 @@ pub(crate) async fn detect_war_thunder_running(configured_local_url: &str) -> Wt
 
 /// Safe graphical-session environment variables that a Linux `--watch-game` watcher started early
 /// at boot (`systemd --user`) can inherit from War Thunder's process or `systemctl --user`.
+/// Note: `WAYLAND_SOCKET` is intentionally omitted because it encodes a process-private FD number.
 #[cfg(target_os = "linux")]
 const DISPLAY_ENV_KEYS: &[&str] = &[
     "WAYLAND_DISPLAY",
-    "WAYLAND_SOCKET",
     "DISPLAY",
     "XAUTHORITY",
     "XDG_RUNTIME_DIR",
@@ -549,6 +579,34 @@ const DISPLAY_ENV_KEYS: &[&str] = &[
     "GAMESCOPE_WAYLAND_DISPLAY",
     "DBUS_SESSION_BUS_ADDRESS",
 ];
+
+/// Validates that a graphical-session env var scraped from another process (which may live inside
+/// Flatpak/bwrap/pressure-vessel) is actually reachable on the host filesystem before adopting it.
+#[cfg(target_os = "linux")]
+fn is_host_usable_display_env(key: &str, val: &str, runtime_dir: Option<&str>) -> bool {
+    if val.contains("/run/flatpak/") || val.contains("/app/") {
+        return false;
+    }
+    match key {
+        "WAYLAND_DISPLAY" | "GAMESCOPE_WAYLAND_DISPLAY" => {
+            if val.starts_with('/') {
+                std::path::Path::new(val).exists()
+            } else {
+                runtime_dir.is_some_and(|rt| std::path::Path::new(rt).join(val).exists())
+            }
+        }
+        "SWAYSOCK" | "I3SOCK" | "NIRI_SOCKET" | "XAUTHORITY" => std::path::Path::new(val).exists(),
+        "HYPRLAND_INSTANCE_SIGNATURE" => runtime_dir.is_some_and(|rt| {
+            std::path::Path::new(rt)
+                .join("hypr")
+                .join(val)
+                .join(".socket2.sock")
+                .exists()
+        }),
+        "XDG_RUNTIME_DIR" => std::path::Path::new(val).is_dir(),
+        _ => true,
+    }
+}
 
 /// Parses NUL-delimited Linux `/proc/<pid>/environ` bytes and keeps only safe graphical-session keys.
 #[cfg(target_os = "linux")]
@@ -591,13 +649,20 @@ pub(crate) fn discover_linux_display_env(wt_pid: Option<u32>) -> Vec<(String, St
         }
     }
 
-    // 2. Override with War Thunder's own `/proc/<pid>/environ` (most accurate: matches the exact
-    //    compositor/Wayland/X11/Gamescope session the game is actually running inside!).
+    // 2. Override with host-reachable entries from War Thunder's own `/proc/<pid>/environ`
+    //    (skipping container-private Flatpak/bwrap paths or unreachable sockets).
     if let Some(pid) = wt_pid
         && let Ok(raw) = std::fs::read(format!("/proc/{pid}/environ"))
     {
-        for (k, v) in parse_proc_display_env(&raw) {
-            merged.insert(k, v);
+        let parsed = parse_proc_display_env(&raw);
+        let runtime_dir = merged
+            .get("XDG_RUNTIME_DIR")
+            .cloned()
+            .or_else(|| std::env::var("XDG_RUNTIME_DIR").ok());
+        for (k, v) in parsed {
+            if is_host_usable_display_env(&k, &v, runtime_dir.as_deref()) {
+                merged.insert(k, v);
+            }
         }
     }
 

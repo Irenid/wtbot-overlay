@@ -287,7 +287,7 @@ pub async fn start_discord_link_code(
     client.request_link_code(device_name).await
 }
 
-/// Polls Method B every 2 seconds until Discord confirms the link or the code expires.
+/// Polls Method B every 3 seconds (with HTTP 429 backoff) until Discord confirms the link or the code expires.
 pub async fn poll_discord_link_code(
     server_base: &str,
     link_id: &str,
@@ -297,10 +297,12 @@ pub async fn poll_discord_link_code(
     let client = OverlayApiClient::new(server_base, None)?;
     let deadline = tokio::time::Instant::now() + max_wait;
     let mut consecutive_errors = 0_u32;
+    let mut rate_limit_backoff_sec = 5_u64;
     while tokio::time::Instant::now() < deadline {
         match client.poll_link_code(link_id, poll_secret).await {
             Ok(resp) => {
                 consecutive_errors = 0;
+                rate_limit_backoff_sec = 5;
                 match resp.status.as_str() {
                     "linked" => {
                         return resp.token.ok_or_else(|| {
@@ -308,10 +310,15 @@ pub async fn poll_discord_link_code(
                         });
                     }
                     "expired" => return Err("link code expired before confirmation".to_owned()),
-                    _ => tokio::time::sleep(Duration::from_secs(2)).await,
+                    _ => tokio::time::sleep(Duration::from_secs(3)).await,
                 }
             }
             Err(err) => {
+                if err.contains("HTTP 429") {
+                    tokio::time::sleep(Duration::from_secs(rate_limit_backoff_sec)).await;
+                    rate_limit_backoff_sec = (rate_limit_backoff_sec * 2).min(20);
+                    continue;
+                }
                 // Only abort immediately on permanent 4xx errors; tolerate transient network/5xx blips.
                 let is_permanent = err.contains("HTTP 400")
                     || err.contains("HTTP 401")
@@ -322,7 +329,7 @@ pub async fn poll_discord_link_code(
                 if is_permanent || consecutive_errors >= 10 {
                     return Err(err);
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::time::sleep(Duration::from_secs(3)).await;
             }
         }
     }

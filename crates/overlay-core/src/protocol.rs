@@ -17,7 +17,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const PROTOCOL_MINOR: u32 = 1;
 
 /// Maximum PNG/JPEG scoreboard image size accepted by `POST /scout-image` and `/flags-refresh`.
-pub const MAX_SCOUT_IMAGE_BYTES: usize = 12 * 1024 * 1024;
+pub const MAX_SCOUT_IMAGE_BYTES: usize = 25 * 1024 * 1024;
 
 /// Login mechanism used to establish the current overlay session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

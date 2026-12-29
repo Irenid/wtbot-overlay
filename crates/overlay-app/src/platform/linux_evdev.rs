@@ -4,15 +4,16 @@
 //! Opens `/dev/input/event*` read-only and never grabs or injects input.
 
 use std::collections::HashSet;
+use std::os::fd::AsRawFd as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use evdev::{Device, EventSummary, KeyCode};
+use evdev::{Device, EventSummary, KeyCode, SynchronizationCode};
 use overlay_core::config::ConfigStore;
 use overlay_core::hotkeys::{
-    HotkeyEngine, HotkeyKey, HotkeyModifiers, HotkeyRecorder, has_mouse_binding,
+    HotkeyAction, HotkeyEngine, HotkeyKey, HotkeyModifiers, HotkeyRecorder, has_mouse_binding,
 };
 use overlay_core::state::StateStore;
 use tokio::sync::mpsc;
@@ -28,8 +29,18 @@ pub(crate) fn has_readable_keyboard() -> bool {
 }
 
 fn is_supported_keyboard(dev: &Device) -> bool {
-    dev.supported_keys()
-        .is_some_and(|keys| keys.contains(KeyCode::KEY_TAB))
+    dev.supported_keys().is_some_and(|keys| {
+        keys.contains(KeyCode::KEY_TAB)
+            || keys.contains(KeyCode::KEY_ENTER)
+            || keys.contains(KeyCode::KEY_SPACE)
+            || keys.contains(KeyCode::KEY_ESC)
+            || keys.contains(KeyCode::KEY_A)
+            || keys.contains(KeyCode::KEY_KP0)
+            || keys.contains(KeyCode::KEY_KP5)
+            || keys.contains(KeyCode::KEY_KPENTER)
+            || keys.contains(KeyCode::KEY_F1)
+            || keys.contains(KeyCode::KEY_F9)
+    })
 }
 
 fn is_supported_mouse(dev: &Device) -> bool {
@@ -42,21 +53,132 @@ fn is_supported_mouse(dev: &Device) -> bool {
     })
 }
 
-fn enumerate_devices(include_mice: bool) -> Vec<(PathBuf, Device, bool)> {
-    let mut devices: Vec<(PathBuf, Device, bool)> = evdev::enumerate()
+struct TrackedDevice {
+    path: PathBuf,
+    dev: Device,
+    is_mouse: bool,
+    pressed_keys: HashSet<HotkeyKey>,
+    l_alt: bool,
+    r_alt: bool,
+    l_shift: bool,
+    r_shift: bool,
+    l_ctrl: bool,
+    r_ctrl: bool,
+    l_meta: bool,
+    r_meta: bool,
+    esc_down: bool,
+}
+
+impl TrackedDevice {
+    fn new(path: PathBuf, dev: Device, is_mouse: bool) -> Self {
+        let mut td = Self {
+            path,
+            dev,
+            is_mouse,
+            pressed_keys: HashSet::new(),
+            l_alt: false,
+            r_alt: false,
+            l_shift: false,
+            r_shift: false,
+            l_ctrl: false,
+            r_ctrl: false,
+            l_meta: false,
+            r_meta: false,
+            esc_down: false,
+        };
+        td.sync_from_kernel();
+        td
+    }
+
+    /// Re-synchronizes pressed key state from the kernel bitmask (used on open and `SYN_DROPPED`).
+    fn sync_from_kernel(&mut self) {
+        self.pressed_keys.clear();
+        self.l_alt = false;
+        self.r_alt = false;
+        self.l_shift = false;
+        self.r_shift = false;
+        self.l_ctrl = false;
+        self.r_ctrl = false;
+        self.l_meta = false;
+        self.r_meta = false;
+        self.esc_down = false;
+        let Ok(state) = self.dev.get_key_state() else {
+            return;
+        };
+        for code in &state {
+            match code {
+                KeyCode::KEY_LEFTALT => self.l_alt = true,
+                KeyCode::KEY_RIGHTALT => self.r_alt = true,
+                KeyCode::KEY_LEFTSHIFT => self.l_shift = true,
+                KeyCode::KEY_RIGHTSHIFT => self.r_shift = true,
+                KeyCode::KEY_LEFTCTRL => self.l_ctrl = true,
+                KeyCode::KEY_RIGHTCTRL => self.r_ctrl = true,
+                KeyCode::KEY_LEFTMETA => self.l_meta = true,
+                KeyCode::KEY_RIGHTMETA => self.r_meta = true,
+                KeyCode::KEY_ESC => self.esc_down = true,
+                other => {
+                    if let Some(hk) = evdev_to_hotkey_key(other) {
+                        self.pressed_keys.insert(hk);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn aggregate_devices(devices: &[TrackedDevice]) -> (HotkeyModifiers, bool, HashSet<HotkeyKey>) {
+    let mut mods = HotkeyModifiers::default();
+    let mut esc_down = false;
+    let mut pressed = HashSet::new();
+    for td in devices {
+        mods.ctrl |= td.l_ctrl || td.r_ctrl;
+        mods.alt |= td.l_alt || td.r_alt;
+        mods.shift |= td.l_shift || td.r_shift;
+        mods.super_key |= td.l_meta || td.r_meta;
+        esc_down |= td.esc_down;
+        pressed.extend(td.pressed_keys.iter().copied());
+    }
+    (mods, esc_down, pressed)
+}
+
+fn enumerate_devices(include_mice: bool) -> Vec<TrackedDevice> {
+    let mut devices: Vec<TrackedDevice> = evdev::enumerate()
         .filter_map(|(path, dev)| {
             let is_kb = is_supported_keyboard(&dev);
             let is_mouse = !is_kb && include_mice && is_supported_mouse(&dev);
             if is_kb || is_mouse {
                 let _ = dev.set_nonblocking(true);
-                Some((path, dev, is_mouse))
+                Some(TrackedDevice::new(path, dev, is_mouse))
             } else {
                 None
             }
         })
         .collect();
-    devices.sort_by(|a, b| a.0.cmp(&b.0));
+    devices.sort_by(|a, b| a.path.cmp(&b.path));
     devices
+}
+
+fn poll_evdev_fds(devices: &[TrackedDevice], timeout_ms: i32) {
+    if devices.is_empty() {
+        std::thread::sleep(Duration::from_millis(50));
+        return;
+    }
+    let mut pfds: Vec<libc::pollfd> = devices
+        .iter()
+        .map(|td| libc::pollfd {
+            fd: td.dev.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    // SAFETY: `pfds` points to a contiguous slice of valid `libc::pollfd` structs of length `pfds.len()`.
+    unsafe {
+        let _ = libc::poll(
+            pfds.as_mut_ptr(),
+            pfds.len() as libc::nfds_t,
+            timeout_ms.max(0),
+        );
+    }
 }
 
 const fn evdev_to_hotkey_key(code: KeyCode) -> Option<HotkeyKey> {
@@ -198,174 +320,18 @@ pub(crate) fn spawn_evdev_watcher(
         let mut force_rescan = false;
         let mut pressed_at: Option<Instant> = None;
         let mut fired_for_hold = false;
-        // Track Left/Right modifier keys independently so releasing one while the other stays held
-        // never falsely drops modifier state.
-        let mut l_alt = false;
-        let mut r_alt = false;
-        let mut l_shift = false;
-        let mut r_shift = false;
-        let mut l_ctrl = false;
-        let mut r_ctrl = false;
-        let mut l_meta = false;
-        let mut r_meta = false;
-        let mut esc_down = false;
-        let mut pressed_keys: HashSet<HotkeyKey> = HashSet::new();
         let mut engine = HotkeyEngine::new();
         let mut recorder = HotkeyRecorder::new();
         let mut hold_memory = HoldRevertMap::default();
 
-        while !exit_flag.load(Ordering::Acquire) {
+        let evaluate_hotkeys = |devices: &[TrackedDevice],
+                                engine: &mut HotkeyEngine,
+                                recorder: &mut HotkeyRecorder,
+                                hold_memory: &mut HoldRevertMap| {
             let cfg = config_store.load();
-            let snap = store.load();
-            let want_mice = handle_global_hotkeys
-                && (snap.hotkey_recording || has_mouse_binding(&cfg.hotkeys.bindings));
-            if want_mice != mice_opened {
-                mice_opened = want_mice;
-                if want_mice {
-                    force_rescan = true;
-                } else {
-                    devices.retain(|(_, _, is_mouse)| !is_mouse);
-                    pressed_keys.retain(|k| !k.is_mouse());
-                }
-            }
-
-            let rescan_interval = if devices.is_empty() {
-                Duration::from_secs(3)
-            } else {
-                Duration::from_secs(15)
-            };
-            if force_rescan || last_rescan.elapsed() >= rescan_interval {
-                force_rescan = false;
-                let existing_paths: HashSet<PathBuf> =
-                    devices.iter().map(|(p, _, _)| p.clone()).collect();
-                for (path, dev) in evdev::enumerate() {
-                    if existing_paths.contains(&path) {
-                        continue;
-                    }
-                    let is_kb = is_supported_keyboard(&dev);
-                    let is_mouse = !is_kb && mice_opened && is_supported_mouse(&dev);
-                    if is_kb || is_mouse {
-                        let _ = dev.set_nonblocking(true);
-                        devices.push((path, dev, is_mouse));
-                    }
-                }
-                last_rescan = Instant::now();
-            }
-
-            let mut dropped_device = false;
-            devices.retain_mut(|(_, dev, _)| match dev.fetch_events() {
-                Ok(events) => {
-                    for ev in events {
-                        if let EventSummary::Key(_, code, val) = ev.destructure() {
-                            let is_down = val == 1;
-                            let is_up = val == 0;
-                            match code {
-                                KeyCode::KEY_LEFTALT => {
-                                    l_alt = val != 0;
-                                    if l_alt {
-                                        pressed_at = None;
-                                        fired_for_hold = false;
-                                    }
-                                }
-                                KeyCode::KEY_RIGHTALT => {
-                                    r_alt = val != 0;
-                                    if r_alt {
-                                        pressed_at = None;
-                                        fired_for_hold = false;
-                                    }
-                                }
-                                KeyCode::KEY_LEFTSHIFT => l_shift = val != 0,
-                                KeyCode::KEY_RIGHTSHIFT => r_shift = val != 0,
-                                KeyCode::KEY_LEFTCTRL => {
-                                    l_ctrl = val != 0;
-                                    if l_ctrl {
-                                        pressed_at = None;
-                                        fired_for_hold = false;
-                                    }
-                                }
-                                KeyCode::KEY_RIGHTCTRL => {
-                                    r_ctrl = val != 0;
-                                    if r_ctrl {
-                                        pressed_at = None;
-                                        fired_for_hold = false;
-                                    }
-                                }
-                                KeyCode::KEY_LEFTMETA => {
-                                    l_meta = val != 0;
-                                    if l_meta {
-                                        pressed_at = None;
-                                        fired_for_hold = false;
-                                    }
-                                }
-                                KeyCode::KEY_RIGHTMETA => {
-                                    r_meta = val != 0;
-                                    if r_meta {
-                                        pressed_at = None;
-                                        fired_for_hold = false;
-                                    }
-                                }
-                                KeyCode::KEY_ESC => {
-                                    esc_down = val != 0;
-                                }
-                                _ => {
-                                    if code == KeyCode::KEY_TAB {
-                                        let alt_held = l_alt || r_alt;
-                                        let ctrl_held = l_ctrl || r_ctrl;
-                                        let meta_held = l_meta || r_meta;
-                                        if is_down && !alt_held && !ctrl_held && !meta_held {
-                                            if pressed_at.is_none() {
-                                                pressed_at = Some(Instant::now());
-                                                fired_for_hold = false;
-                                            }
-                                        } else if is_up {
-                                            pressed_at = None;
-                                            fired_for_hold = false;
-                                        }
-                                    }
-                                    if let Some(hk) = evdev_to_hotkey_key(code) {
-                                        if is_down {
-                                            pressed_keys.insert(hk);
-                                        } else if is_up {
-                                            pressed_keys.remove(&hk);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    true
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => true,
-                Err(_) => {
-                    dropped_device = true;
-                    false
-                }
-            });
-
-            if dropped_device {
-                pressed_at = None;
-                fired_for_hold = false;
-                l_alt = false;
-                r_alt = false;
-                l_shift = false;
-                r_shift = false;
-                l_ctrl = false;
-                r_ctrl = false;
-                l_meta = false;
-                r_meta = false;
-                esc_down = false;
-                pressed_keys.clear();
-                force_rescan = true;
-            }
-
-            let mods = HotkeyModifiers {
-                ctrl: l_ctrl || r_ctrl,
-                alt: l_alt || r_alt,
-                shift: l_shift || r_shift,
-                super_key: l_meta || r_meta,
-            };
-
             let snap_now = store.load();
+            let (mods, esc_down, pressed_keys) = aggregate_devices(devices);
+            let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             if handle_global_hotkeys {
                 if snap_now.hotkey_recording || recorder.is_active() {
                     let mut live_keys: Vec<HotkeyKey> = pressed_keys.iter().copied().collect();
@@ -373,7 +339,6 @@ pub(crate) fn spawn_evdev_watcher(
                     let step = recorder.update(snap_now.hotkey_recording, &live_keys, esc_down);
                     publish_recorder_step(&store, on_repaint.as_ref(), step);
                 }
-                let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 let dispatches = engine.poll(
                     &cfg.hotkeys.bindings,
                     hotkey_context_from_snap(&snap_now),
@@ -388,14 +353,242 @@ pub(crate) fn spawn_evdev_watcher(
                         &store,
                         &action_tx,
                         on_repaint.as_ref(),
-                        &mut hold_memory,
+                        hold_memory,
+                    );
+                }
+            } else if snap_now.in_battle && snap_now.wt_focused && !snap_now.is_replay_or_test_drive
+            {
+                // Windowed companion mode: keep Scoreboard Capture (F9) active globally while WT is focused.
+                let cap_only: Vec<_> = cfg
+                    .hotkeys
+                    .bindings
+                    .iter()
+                    .filter(|b| matches!(b.action, HotkeyAction::CaptureScoreboard { .. }))
+                    .cloned()
+                    .collect();
+                let dispatches = engine.poll(
+                    &cap_only,
+                    hotkey_context_from_snap(&snap_now),
+                    mods,
+                    |k| pressed_keys.contains(&k),
+                    now_ms,
+                );
+                if !dispatches.is_empty() {
+                    dispatch_hotkey_events(
+                        dispatches,
+                        &config_store,
+                        &store,
+                        &action_tx,
+                        on_repaint.as_ref(),
+                        hold_memory,
                     );
                 }
             }
+            mods
+        };
 
+        while !exit_flag.load(Ordering::Acquire) {
+            let cfg = config_store.load();
+            let snap = store.load();
+            let want_mice = handle_global_hotkeys
+                && (snap.hotkey_recording || has_mouse_binding(&cfg.hotkeys.bindings));
+            if want_mice != mice_opened {
+                mice_opened = want_mice;
+                if want_mice {
+                    force_rescan = true;
+                } else {
+                    devices.retain(|td| !td.is_mouse);
+                }
+            }
+
+            let rescan_interval = if devices.is_empty() {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_secs(15)
+            };
+            if force_rescan || last_rescan.elapsed() >= rescan_interval {
+                force_rescan = false;
+                let existing_paths: HashSet<PathBuf> =
+                    devices.iter().map(|td| td.path.clone()).collect();
+                for (path, dev) in evdev::enumerate() {
+                    if existing_paths.contains(&path) {
+                        continue;
+                    }
+                    let is_kb = is_supported_keyboard(&dev);
+                    let is_mouse = !is_kb && mice_opened && is_supported_mouse(&dev);
+                    if is_kb || is_mouse {
+                        let _ = dev.set_nonblocking(true);
+                        devices.push(TrackedDevice::new(path, dev, is_mouse));
+                    }
+                }
+                last_rescan = Instant::now();
+            }
+
+            // Wait via `libc::poll` so key/mouse events wake up immediately (0 ms latency,
+            // never missing sub-25 ms taps or 1000 Hz mouse packets) while ticking every 25 ms
+            // for Hold / DoubleTap / Tab-hold timers.
+            poll_evdev_fds(&devices, 25);
+
+            let mut dropped_device = false;
+            let mut idx = 0;
+            while idx < devices.len() {
+                let mut alive = true;
+                loop {
+                    let mut raw_key_transitions: Vec<(KeyCode, i32)> = Vec::new();
+                    let mut saw_syn_dropped = false;
+                    match devices[idx].dev.fetch_events() {
+                        Ok(events) => {
+                            for ev in events {
+                                match ev.destructure() {
+                                    EventSummary::Key(_, code, val) if val == 0 || val == 1 => {
+                                        raw_key_transitions.push((code, val));
+                                    }
+                                    EventSummary::Synchronization(
+                                        _,
+                                        SynchronizationCode::SYN_DROPPED,
+                                        _,
+                                    ) => {
+                                        saw_syn_dropped = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            alive = false;
+                            dropped_device = true;
+                            break;
+                        }
+                    }
+                    if saw_syn_dropped {
+                        devices[idx].sync_from_kernel();
+                        pressed_at = None;
+                        fired_for_hold = false;
+                        let _ = evaluate_hotkeys(
+                            &devices,
+                            &mut engine,
+                            &mut recorder,
+                            &mut hold_memory,
+                        );
+                        continue;
+                    }
+                    if raw_key_transitions.is_empty() {
+                        continue;
+                    }
+                    for (code, val) in raw_key_transitions {
+                        let is_down = val == 1;
+                        let is_up = val == 0;
+                        let td = &mut devices[idx];
+                        match code {
+                            KeyCode::KEY_LEFTALT => {
+                                td.l_alt = is_down;
+                                if is_down {
+                                    pressed_at = None;
+                                    fired_for_hold = false;
+                                }
+                            }
+                            KeyCode::KEY_RIGHTALT => {
+                                td.r_alt = is_down;
+                                if is_down {
+                                    pressed_at = None;
+                                    fired_for_hold = false;
+                                }
+                            }
+                            KeyCode::KEY_LEFTSHIFT => td.l_shift = is_down,
+                            KeyCode::KEY_RIGHTSHIFT => td.r_shift = is_down,
+                            KeyCode::KEY_LEFTCTRL => {
+                                td.l_ctrl = is_down;
+                                if is_down {
+                                    pressed_at = None;
+                                    fired_for_hold = false;
+                                }
+                            }
+                            KeyCode::KEY_RIGHTCTRL => {
+                                td.r_ctrl = is_down;
+                                if is_down {
+                                    pressed_at = None;
+                                    fired_for_hold = false;
+                                }
+                            }
+                            KeyCode::KEY_LEFTMETA => {
+                                td.l_meta = is_down;
+                                if is_down {
+                                    pressed_at = None;
+                                    fired_for_hold = false;
+                                }
+                            }
+                            KeyCode::KEY_RIGHTMETA => {
+                                td.r_meta = is_down;
+                                if is_down {
+                                    pressed_at = None;
+                                    fired_for_hold = false;
+                                }
+                            }
+                            KeyCode::KEY_ESC => {
+                                td.esc_down = is_down;
+                            }
+                            _ => {
+                                if let Some(hk) = evdev_to_hotkey_key(code) {
+                                    if is_down {
+                                        td.pressed_keys.insert(hk);
+                                    } else if is_up {
+                                        td.pressed_keys.remove(&hk);
+                                    }
+                                }
+                                if code == KeyCode::KEY_TAB {
+                                    let (mods_now, _, _) = aggregate_devices(&devices);
+                                    if is_down
+                                        && !mods_now.alt
+                                        && !mods_now.ctrl
+                                        && !mods_now.super_key
+                                    {
+                                        if pressed_at.is_none() {
+                                            pressed_at = Some(Instant::now());
+                                            fired_for_hold = false;
+                                        }
+                                    } else if is_up {
+                                        pressed_at = None;
+                                        fired_for_hold = false;
+                                    }
+                                }
+                            }
+                        }
+                        // Evaluate recorder & hotkey state on EVERY key edge so fast taps never drop.
+                        let _ = evaluate_hotkeys(
+                            &devices,
+                            &mut engine,
+                            &mut recorder,
+                            &mut hold_memory,
+                        );
+                    }
+                }
+                if alive {
+                    idx += 1;
+                } else {
+                    devices.remove(idx);
+                }
+            }
+
+            if dropped_device {
+                // Only dropped device's keys were removed; keep remaining keyboards' state intact.
+                if !devices
+                    .iter()
+                    .any(|td| td.pressed_keys.contains(&HotkeyKey::Tab))
+                {
+                    pressed_at = None;
+                    fired_for_hold = false;
+                }
+                force_rescan = true;
+            }
+
+            // Periodic timer tick for Hold / DoubleTap / Tab-hold transitions.
+            let mods = evaluate_hotkeys(&devices, &mut engine, &mut recorder, &mut hold_memory);
+            let snap_now = store.load();
             let hold = Duration::from_millis(cfg.capture.tab_hold_ms.clamp(100, 1_500));
             if cfg.capture.auto_capture_tab
                 && snap_now.in_battle
+                && !snap_now.is_replay_or_test_drive
                 && snap_now.wt_focused
                 && !snap_now.hotkey_recording
                 && !mods.alt
@@ -408,8 +601,6 @@ pub(crate) fn spawn_evdev_watcher(
                 fired_for_hold = true;
                 let _ = tab_tx.try_send(());
             }
-
-            std::thread::sleep(Duration::from_millis(25));
         }
     });
 }

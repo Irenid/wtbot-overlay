@@ -1156,6 +1156,9 @@ pub struct HudProfile {
     pub id: String,
     pub name: String,
     pub description: String,
+    /// Optional ID of the built-in or user template this profile was instantiated from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_template_id: Option<String>,
     /// Master opacity multiplier across all elements in this profile (`0.05..=1.0`).
     pub master_opacity: f32,
     pub snap: SnapConfig,
@@ -1168,6 +1171,7 @@ impl Default for HudProfile {
             id: "default".to_owned(),
             name: "War Thunder Tactical".to_owned(),
             description: "Default atomic tactical layout".to_owned(),
+            source_template_id: None,
             master_opacity: 1.0,
             snap: SnapConfig::default(),
             nodes: Vec::new(),
@@ -1975,7 +1979,31 @@ impl HudWorkspace {
     /// Instantiates any template (factory or custom) as a brand-new active profile.
     pub fn apply_template_as_new_profile(&mut self, tmpl: &HudProfile) -> String {
         let mut prof = tmpl.clone();
-        prof.id = self.next_unique_profile_id(&tmpl.name);
+        let origin_id = tmpl
+            .source_template_id
+            .clone()
+            .unwrap_or_else(|| tmpl.id.clone());
+        prof.source_template_id = Some(origin_id);
+        let base_name = tmpl.name.trim();
+        let base_name = if base_name.is_empty() {
+            "HUD Profile"
+        } else {
+            base_name
+        };
+        if self.profiles.iter().any(|p| p.name == base_name) {
+            let mut idx = 2_usize;
+            loop {
+                let candidate = format!("{base_name} ({idx})");
+                if !self.profiles.iter().any(|p| p.name == candidate) {
+                    prof.name = candidate;
+                    break;
+                }
+                idx += 1;
+            }
+        } else {
+            base_name.clone_into(&mut prof.name);
+        }
+        prof.id = self.next_unique_profile_id(&prof.name);
         prof.sanitize();
         let id = prof.id.clone();
         self.profiles.push(prof);
@@ -1983,21 +2011,42 @@ impl HudWorkspace {
         id
     }
 
+    /// Switches to an existing profile originating from `tmpl` (matching `id` or
+    /// `source_template_id`), or instantiates a new profile if none exists yet.
+    pub fn switch_or_instantiate_template(&mut self, tmpl: &HudProfile) -> String {
+        let target_origin = tmpl.source_template_id.as_deref().unwrap_or(&tmpl.id);
+        if let Some(existing_id) = self
+            .profiles
+            .iter()
+            .find(|p| {
+                p.id == tmpl.id
+                    || p.id == target_origin
+                    || p.source_template_id.as_deref() == Some(target_origin)
+            })
+            .map(|p| p.id.clone())
+        {
+            self.active_profile_id.clone_from(&existing_id);
+            return existing_id;
+        }
+        self.apply_template_as_new_profile(tmpl)
+    }
+
     /// Replaces the active profile's layout with a template while preserving its profile ID.
     pub fn apply_template_replace_active(&mut self, tmpl: &HudProfile) {
         let cur_id = self.active_profile().id.clone();
+        let origin_id = tmpl
+            .source_template_id
+            .clone()
+            .unwrap_or_else(|| tmpl.id.clone());
         let mut next = tmpl.clone();
         next.id = cur_id;
+        next.source_template_id = Some(origin_id);
         next.sanitize();
         *self.active_profile_mut() = next;
     }
 
     /// Resolves the active profile ID for current live context (or explicit `active_profile_id`).
-    pub fn resolve_profile(
-        &self,
-        in_battle: bool,
-        vehicle: Option<HudVehiclePreset>,
-    ) -> &HudProfile {
+    pub fn resolve_profile_id(&self, in_battle: bool, vehicle: Option<HudVehiclePreset>) -> String {
         if self.bindings.enabled {
             let target_id = if in_battle {
                 match vehicle {
@@ -2010,12 +2059,43 @@ impl HudWorkspace {
                 self.bindings.hangar_profile_id.as_deref()
             };
             if let Some(id) = target_id
-                && let Some(found) = self.profiles.iter().find(|p| p.id == id)
+                && self.profiles.iter().any(|p| p.id == id)
             {
-                return found;
+                return id.to_owned();
             }
         }
-        self.active_profile()
+        self.active_profile().id.clone()
+    }
+
+    /// Resolves the active profile for current live context (or explicit `active_profile_id`).
+    pub fn resolve_profile(
+        &self,
+        in_battle: bool,
+        vehicle: Option<HudVehiclePreset>,
+    ) -> &HudProfile {
+        let id = self.resolve_profile_id(in_battle, vehicle);
+        self.profiles
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap_or_else(|| self.active_profile())
+    }
+
+    /// Mutably resolves the active profile for current live context (honoring auto-switch bindings).
+    pub fn resolve_profile_mut(
+        &mut self,
+        in_battle: bool,
+        vehicle: Option<HudVehiclePreset>,
+    ) -> &mut HudProfile {
+        if self.profiles.is_empty() {
+            self.sanitize();
+        }
+        let target_id = self.resolve_profile_id(in_battle, vehicle);
+        let idx = self
+            .profiles
+            .iter()
+            .position(|p| p.id == target_id)
+            .unwrap_or(0);
+        &mut self.profiles[idx]
     }
 
     pub fn active_profile(&self) -> &HudProfile {
@@ -2062,9 +2142,9 @@ impl HudWorkspace {
         Ok(ws)
     }
 
-    /// Atomically persists `hud_layout.json` with private permissions on Unix.
+    /// Atomically persists `hud_layout.json` in compact JSON with private permissions on Unix.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let encoded = serde_json::to_string_pretty(self)
+        let encoded = serde_json::to_string(self)
             .map_err(|err| format!("failed to serialize hud_layout.json: {err}"))?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()

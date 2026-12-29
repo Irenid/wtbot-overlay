@@ -456,11 +456,16 @@ impl HotkeysSection {
                 &self.quit_overlay,
             );
         } else if !self.bindings.is_empty() {
-            // If legacy config had explicit top-level edits without custom_bindings_configured,
-            // keep `custom_bindings_configured` true whenever custom entries exist.
-            let is_exact_default = !self.custom_bindings_configured
-                && self.bindings.len() == 4
-                && self.bindings.iter().all(HotkeyBinding::is_builtin_core);
+            // Only rebuild from legacy top-level shortcut strings when the 4 core bindings still
+            // equal stock defaults verbatim — never overwrite manual edits to `[[hotkeys.bindings]]`.
+            let stock_defaults = default_core_bindings(
+                DEFAULT_CHORD_EDIT_MODE,
+                DEFAULT_CHORD_TOGGLE_VISIBILITY,
+                DEFAULT_CHORD_CAPTURE_SCOREBOARD,
+                DEFAULT_CHORD_QUIT_OVERLAY,
+            );
+            let is_exact_default =
+                !self.custom_bindings_configured && self.bindings == stock_defaults;
             if is_exact_default {
                 self.bindings = default_core_bindings(
                     &self.edit_mode,

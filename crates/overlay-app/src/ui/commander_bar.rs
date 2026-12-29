@@ -7,7 +7,7 @@ use overlay_core::protocol::CommanderActionKind;
 use overlay_core::state::AppSnapshot;
 
 use super::edit_mode::UiAction;
-use super::theme::{COLOR_GOLD, COLOR_MUTED, rt_accent, rt_micro};
+use super::theme::{COLOR_GOLD, rt_accent};
 use super::wt_widgets::{WtButtonTone, wt_small_button, wt_text_input};
 
 /// Persistent input state for quick commander sector pings.
@@ -80,8 +80,5 @@ impl CommanderBarState {
                 });
             }
         });
-        if snap.member.is_none() {
-            ui.label(rt_micro(t.connecting_server, 11.0, COLOR_MUTED));
-        }
     }
 }

@@ -6,10 +6,11 @@ use std::collections::{HashMap, VecDeque};
 
 use egui::{Color32, FontId};
 use overlay_core::color_engine::{
-    ColorSource, FontChoice, OpacitySource, OutlineMode, RgbaColor, StyleSpec, TextAlign,
+    ColorSource, FillStyle, FontChoice, OpacitySource, OutlineMode, RgbaColor, StyleSpec, TextAlign,
 };
 use overlay_core::formula::{CompiledExpr, FormulaError, FormulaVars};
 use overlay_core::hud_schema::{HudProfile, MAX_GROUP_DEPTH, NodeContent, VisibilityRule};
+use overlay_core::permissions::Capability;
 use overlay_core::protocol::{EnemyLiveStatus, TacticalGate, TacticalSeverity, ZoneOwner};
 use overlay_core::state::{AppSnapshot, ConnectionState};
 use overlay_core::wt8111::{CaptureZoneSide, HudVehiclePreset};
@@ -84,9 +85,16 @@ pub(crate) struct SparklineStore {
 }
 
 impl SparklineStore {
+    pub(crate) fn series_key(profile_id: &str, node_id: &str, expr: &str) -> String {
+        format!("{profile_id}\0{node_id}\0{}", expr.trim())
+    }
+
     pub(crate) fn push(&mut self, id: &str, time_sec: f64, value: f32, window_sec: f32) {
         if !value.is_finite() {
             return;
+        }
+        if self.series.len() >= 128 && !self.series.contains_key(id) {
+            self.series.clear();
         }
         let buf = self.series.entry(id.to_owned()).or_default();
         if buf
@@ -333,11 +341,21 @@ impl FormulaVars for HudEvalContext<'_> {
 
         let t = &self.snap.telemetry;
         let tv = t.valid.then_some(t);
+        let perms = self.snap.permissions();
+        let can_allies = perms.contains(Capability::ViewAllies);
+        let can_scout = perms.contains(Capability::ViewScout);
+        let can_setup = perms.contains(Capability::ViewSetupHints);
         let bs = self.snap.battle_state.as_ref();
-        let scout = self.snap.scout_view.as_ref();
-        let adv = self.snap.tactical_advice.as_ref();
+        let bs_allies = can_allies.then_some(bs).flatten();
+        let bs_scout = can_scout.then_some(bs).flatten();
+        let scout = can_scout.then_some(self.snap.scout_view.as_ref()).flatten();
+        let adv = can_setup
+            .then_some(self.snap.tactical_advice.as_ref())
+            .flatten();
         let hangar = self.snap.hangar_checklist.as_ref();
-        let setup = self.snap.setup_hints.as_ref();
+        let setup = can_setup
+            .then_some(self.snap.setup_hints.as_ref())
+            .flatten();
 
         match key.as_str() {
             // Flight & Speed (gated on `telemetry.valid` so stale hangar/spawn values never leak)
@@ -345,9 +363,19 @@ impl FormulaVars for HudEvalContext<'_> {
             "tas" => tv.and_then(|t| t.tas_kmh).map(f64::from),
             "mach" | "m" => tv.and_then(|t| t.mach).map(f64::from),
             "spd" | "ground_speed" => tv.and_then(|t| t.ground_speed_kmh).map(f64::from),
-            "speed" => tv
-                .and_then(overlay_core::wt8111::LocalVehicleTelemetry::primary_speed_kmh)
-                .map(f64::from),
+            "speed" => {
+                let is_ground =
+                    tv.is_some_and(|t| matches!(t.hud_preset(), HudVehiclePreset::Ground));
+                if is_ground {
+                    self.get_var("spd")
+                        .or_else(|| self.get_var("ias"))
+                        .or_else(|| self.get_var("tas"))
+                } else {
+                    self.get_var("ias")
+                        .or_else(|| self.get_var("tas"))
+                        .or_else(|| self.get_var("spd"))
+                }
+            }
             "alt" | "altitude" | "h" => tv.and_then(|t| t.altitude_m).map(f64::from),
             "vy" | "climb" => tv.and_then(|t| t.climb_ms).map(f64::from),
             "sep" | "es" => tv.and_then(|t| t.specific_excess_power_ms).map(f64::from),
@@ -409,10 +437,11 @@ impl FormulaVars for HudEvalContext<'_> {
             "cc" | "cruise_control" => tv.and_then(|t| t.cruise_control).map(f64::from),
             "crew" | "crew_current" => tv.and_then(|t| t.crew_current).map(f64::from),
             "crew_total" => tv.and_then(|t| t.crew_total).map(f64::from),
-            "crew_ratio" => tv
-                .and_then(|t| t.crew_current.zip(t.crew_total))
-                .filter(|&(_, tot)| tot > 0)
-                .map(|(cur, tot)| f64::from(cur) / f64::from(tot)),
+            "crew_ratio" => {
+                let cur = self.get_var("crew")?;
+                let tot = self.get_var("crew_total")?;
+                (tot > 0.0).then_some(cur / tot)
+            }
             "crew_heal_sec" => tv.and_then(|t| t.crew_heal_sec).map(f64::from),
             "ammo_1st" | "first_stage_ammo" => tv.and_then(|t| t.first_stage_ammo).map(f64::from),
             "stab" | "stabilizer" => tv
@@ -458,13 +487,13 @@ impl FormulaVars for HudEvalContext<'_> {
                 .or_else(|| adv.and_then(|a| a.br_cap))
                 .or_else(|| hangar.and_then(|h| h.max_br))
                 .map(f64::from),
-            "allies.alive" => bs.map(|b| f64::from(b.ally_summary.alive_count)),
-            "allies.total" => bs.map(|b| f64::from(b.ally_summary.connected_count)),
-            "allies.dead" => bs.map(|b| f64::from(b.ally_summary.dead_count)),
-            "allies.reserve" => bs.map(|b| f64::from(b.ally_summary.unspawned_count)),
-            "allies.air" => bs.map(|b| f64::from(b.ally_summary.alive_air_count)),
-            "allies.spaa" => bs.map(|b| f64::from(b.ally_summary.alive_spaa_count)),
-            "enemies.alive" => bs.map(|b| {
+            "allies.alive" => bs_allies.map(|b| f64::from(b.ally_summary.alive_count)),
+            "allies.total" => bs_allies.map(|b| f64::from(b.ally_summary.connected_count)),
+            "allies.dead" => bs_allies.map(|b| f64::from(b.ally_summary.dead_count)),
+            "allies.reserve" => bs_allies.map(|b| f64::from(b.ally_summary.unspawned_count)),
+            "allies.air" => bs_allies.map(|b| f64::from(b.ally_summary.alive_air_count)),
+            "allies.spaa" => bs_allies.map(|b| f64::from(b.ally_summary.alive_spaa_count)),
+            "enemies.alive" => bs_scout.map(|b| {
                 #[allow(clippy::cast_precision_loss)]
                 let n = b
                     .enemies
@@ -480,12 +509,12 @@ impl FormulaVars for HudEvalContext<'_> {
                     .count() as f64;
                 n
             }),
-            "enemies.total" => bs.map(|b| {
+            "enemies.total" => bs_scout.map(|b| {
                 #[allow(clippy::cast_precision_loss)]
                 let n = b.enemies.len() as f64;
                 n
             }),
-            "enemies.dead" => bs.map(|b| {
+            "enemies.dead" => bs_scout.map(|b| {
                 #[allow(clippy::cast_precision_loss)]
                 let n = b
                     .enemies
@@ -494,7 +523,7 @@ impl FormulaVars for HudEvalContext<'_> {
                     .count() as f64;
                 n
             }),
-            "enemies.crit" => bs.map(|b| {
+            "enemies.crit" => bs_scout.map(|b| {
                 #[allow(clippy::cast_precision_loss)]
                 let n = b
                     .enemies
@@ -503,7 +532,7 @@ impl FormulaVars for HudEvalContext<'_> {
                     .count() as f64;
                 n
             }),
-            "enemies.unspawned" => bs.map(|b| {
+            "enemies.unspawned" => bs_scout.map(|b| {
                 #[allow(clippy::cast_precision_loss)]
                 let n = b
                     .enemies
@@ -518,7 +547,7 @@ impl FormulaVars for HudEvalContext<'_> {
                 let e = self.get_var("enemies.alive")?;
                 Some(a - e)
             }
-            "ally_ratio" => bs.map(|b| {
+            "ally_ratio" => bs_allies.map(|b| {
                 let tot = f64::from(
                     b.ally_summary
                         .connected_count
@@ -527,7 +556,7 @@ impl FormulaVars for HudEvalContext<'_> {
                 );
                 f64::from(b.ally_summary.alive_count + b.ally_summary.unspawned_count) / tot
             }),
-            "enemy_ratio" => bs.filter(|b| !b.enemies.is_empty()).map(|b| {
+            "enemy_ratio" => bs_scout.filter(|b| !b.enemies.is_empty()).map(|b| {
                 #[allow(clippy::cast_precision_loss)]
                 let tot = b.enemies.len() as f64;
                 #[allow(clippy::cast_precision_loss)]
@@ -628,17 +657,33 @@ impl FormulaVars for HudEvalContext<'_> {
 
             // Scout & Tactical Advice
             "scout.ready" => Some(if scout.is_some() { 1.0 } else { 0.0 }),
-            "scout.air" => scout
-                .and_then(|s| s.setup_summary.as_ref())
-                .map(|s| f64::from(s.air)),
-            "scout.spaa" => scout
-                .and_then(|s| s.setup_summary.as_ref())
-                .map(|s| f64::from(s.spaa)),
-            "scout.tank" => scout
-                .and_then(|s| s.setup_summary.as_ref())
-                .map(|s| f64::from(s.tank)),
+            "scout.air" => can_setup
+                .then(|| {
+                    scout
+                        .and_then(|s| s.setup_summary.as_ref())
+                        .map(|s| f64::from(s.air))
+                })
+                .flatten(),
+            "scout.spaa" => can_setup
+                .then(|| {
+                    scout
+                        .and_then(|s| s.setup_summary.as_ref())
+                        .map(|s| f64::from(s.spaa))
+                })
+                .flatten(),
+            "scout.tank" => can_setup
+                .then(|| {
+                    scout
+                        .and_then(|s| s.setup_summary.as_ref())
+                        .map(|s| f64::from(s.tank))
+                })
+                .flatten(),
             "scout.flags_refresh" => Some(
-                if self.snap.wants_flags_refresh || scout.is_some_and(|s| s.wants_flags_refresh) {
+                if can_scout
+                    && perms.contains(Capability::SubmitScoutImage)
+                    && (self.snap.wants_flags_refresh
+                        || scout.is_some_and(|s| s.wants_flags_refresh))
+                {
                     1.0
                 } else {
                     0.0
@@ -692,11 +737,13 @@ impl FormulaVars for HudEvalContext<'_> {
                         .count()) as f64;
                 n
             }),
-            "advice.ping" => Some(if self.snap.last_commander_ping.is_some() {
-                1.0
-            } else {
-                0.0
-            }),
+            "advice.ping" => Some(
+                if (can_allies || can_setup) && self.snap.last_commander_ping.is_some() {
+                    1.0
+                } else {
+                    0.0
+                },
+            ),
 
             // Hangar & Setup
             "hangar.ready" => hangar.map(|h| if h.ready { 1.0 } else { 0.0 }),
@@ -779,6 +826,7 @@ impl FormulaVars for HudEvalContext<'_> {
 pub(crate) struct ResolvedStyle {
     pub(crate) master_alpha: f32,
     pub(crate) bg_opacity: f32,
+    pub(crate) inherited_background: Option<FillStyle>,
     pub(crate) text_rgba: RgbaColor,
     pub(crate) label_rgba: RgbaColor,
     pub(crate) unit_rgba: RgbaColor,
@@ -799,6 +847,7 @@ impl Default for ResolvedStyle {
         Self {
             master_alpha: 1.0,
             bg_opacity: 1.0,
+            inherited_background: None,
             text_rgba: RgbaColor::WHITE,
             label_rgba: RgbaColor::LABEL,
             unit_rgba: RgbaColor::MUTED,
@@ -929,10 +978,18 @@ impl ResolvedStyle {
             TextAlign::Inherit => self.text_align,
             other => other,
         };
+        let inherited_background = match &spec.background {
+            FillStyle::Inherit => self.inherited_background.clone(),
+            FillStyle::None => None,
+            other @ (FillStyle::Solid { .. } | FillStyle::LinearGradient { .. }) => {
+                Some(other.clone())
+            }
+        };
 
         Self {
             master_alpha,
             bg_opacity: (self.bg_opacity * spec.bg_opacity).clamp(0.0, 1.0),
+            inherited_background,
             text_rgba,
             label_rgba,
             unit_rgba,

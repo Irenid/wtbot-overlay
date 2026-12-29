@@ -11,6 +11,8 @@ pub(crate) mod linux_wayland;
 pub(crate) mod linux_x11;
 #[cfg(target_os = "windows")]
 pub(crate) mod win32;
+#[cfg(target_os = "windows")]
+pub(crate) mod win32_dcomp;
 pub(crate) mod windowed;
 pub(crate) mod wt_detect;
 
@@ -49,8 +51,9 @@ pub(crate) fn is_war_thunder_window_name(class: &str, title: &str) -> bool {
 
 /// Detects the user's preferred OS UI language for `[overlay].language = "auto"`.
 ///
-/// Checks `WTBOT_OVERLAY_LANG` and POSIX `LC_ALL`/`LC_MESSAGES`/`LANGUAGE`/`LANG` first, then
-/// falls back to the Windows Registry `HKCU\Control Panel\International\LocaleName` on Windows.
+/// Checks `WTBOT_OVERLAY_LANG` and POSIX `LC_ALL`/`LANGUAGE`/`LC_MESSAGES`/`LANG` first, then
+/// falls back to Linux `locale.conf` (`~/.config/locale.conf`, `/etc/locale.conf`) or Windows
+/// Registry `HKCU\Control Panel\International\LocaleName`.
 pub(crate) fn detect_system_language() -> Option<UiLanguage> {
     if let Some(env_lang) = UiLanguage::detect_from_env() {
         return Some(env_lang);
@@ -59,7 +62,46 @@ pub(crate) fn detect_system_language() -> Option<UiLanguage> {
     {
         win32::detect_windows_ui_language()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        // Honor explicit `LC_ALL=C` / `LC_ALL=POSIX` from the process environment.
+        if let Ok(lc_all) = std::env::var("LC_ALL") {
+            let base = lc_all
+                .split(['.', '@'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if base == "c" || base == "posix" {
+                return None;
+            }
+        }
+        let mut candidates = Vec::new();
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg.trim().is_empty()
+        {
+            candidates.push(std::path::PathBuf::from(xdg).join("locale.conf"));
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            candidates.push(
+                std::path::PathBuf::from(home)
+                    .join(".config")
+                    .join("locale.conf"),
+            );
+        }
+        candidates.push(std::path::PathBuf::from("/etc/locale.conf"));
+        for path in candidates {
+            if let Ok(body) = std::fs::read_to_string(&path)
+                && let Some(lang) = UiLanguage::detect_from_locale_conf(&body)
+            {
+                return Some(lang);
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         None
     }
