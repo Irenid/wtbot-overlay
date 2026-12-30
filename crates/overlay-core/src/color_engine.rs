@@ -45,14 +45,14 @@ impl RgbaColor {
     pub const GLASS_BG: Self = Self::rgba(11, 15, 20, 148);
     pub const PANEL_BG: Self = Self::rgba(14, 19, 25, 220);
     pub const BORDER: Self = Self::rgba(185, 206, 230, 44);
-    pub const GOLD: Self = Self::rgb(230, 178, 72);
-    pub const ACCENT: Self = Self::rgb(126, 188, 224);
-    pub const OK: Self = Self::rgb(82, 204, 122);
-    pub const SQUAD: Self = Self::rgb(108, 224, 96);
-    pub const WARN: Self = Self::rgb(236, 178, 66);
-    pub const DANGER: Self = Self::rgb(238, 92, 84);
+    pub const GOLD: Self = Self::rgb(240, 185, 72);
+    pub const ACCENT: Self = Self::rgb(104, 196, 228);
+    pub const OK: Self = Self::rgb(78, 212, 122);
+    pub const SQUAD: Self = Self::rgb(110, 230, 93);
+    pub const WARN: Self = Self::rgb(242, 180, 65);
+    pub const DANGER: Self = Self::rgb(242, 92, 84);
     pub const FRIENDLY: Self = Self::rgb(76, 150, 255);
-    pub const ENEMY: Self = Self::rgb(252, 108, 98);
+    pub const ENEMY: Self = Self::rgb(255, 107, 97);
 
     pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b, a: 255 }
@@ -1168,8 +1168,8 @@ mod tests {
 
     #[test]
     fn hex_roundtrip_and_oklab_gradient_sampling_work() {
-        assert_eq!(RgbaColor::from_hex("#E6B248"), Some(RgbaColor::GOLD));
-        assert_eq!(RgbaColor::GOLD.to_hex(), "#E6B248");
+        assert_eq!(RgbaColor::from_hex("#F0B948"), Some(RgbaColor::GOLD));
+        assert_eq!(RgbaColor::GOLD.to_hex(), "#F0B948");
         assert_eq!(
             RgbaColor::from_hex("#FF000080"),
             Some(RgbaColor::rgba(255, 0, 0, 128))

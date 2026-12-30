@@ -1,15 +1,16 @@
-//! Authentic War Thunder matte slate & soft glass design tokens, typography hierarchy, and `egui::Visuals`.
+//! Tactical Avionics & Armored FCS design tokens, typography hierarchy, and `egui::Visuals`.
 //!
-//! Designed with restraint so the overlay blends seamlessly into War Thunder rather than competing
-//! with the 3D battlefield:
-//! - Calm desaturated military slate surfaces (`#10151B` recessed wells -> `#151B22` canvas ->
-//!   `#1B232C` elevated cards -> `#232D38` controls) with subtle soft elevation instead of
-//!   artificial accent stripes or neon edges.
-//! - Single restrained Aviation Steel-Blue (`#316994` / `#4A88B8`) interactive accent harmonized
-//!   with War Thunder's native interface, leaving semantic Gold, Crimson, and Squad Green strictly
-//!   for real tactical information.
-//! - True premultiplied alpha everywhere (`R,G,B <= A`) so `wgpu` premultiplied compositing stays
-//!   razor-clean on Wayland, X11, and Win32 `DirectComposition`.
+//! Built around a cohesive modern military Fire Control System / fighter MFD aesthetic harmonized
+//! with War Thunder's semantic battle palette:
+//! - Layered anodized gunmetal surfaces (`#0A0D11` recessed wells -> `#12171E` console canvas ->
+//!   `#171D25` machined plates) with subtle specular top-edge catch-lights instead of flat gray slabs.
+//! - Signature Tactical Aviation Amber-Gold (`#E2A43B` / `#F5BC58`) primary accent paired with
+//!   cool radar-cyan (`#64C2E4`) telemetry secondary — warm, authoritative, high-contrast, and
+//!   zero clash with Allied Blue, Enemy Crimson, or Squad Green.
+//! - True premultiplied alpha everywhere: translucent washes and hairline rules use `rgba_const()`
+//!   (guaranteeing `R,G,B <= A`) so `wgpu` premultiplied compositing never produces additive halos.
+//! - Smooth obsidian-glass translucency in battle keeping HUD plates crisp over bright skies, snow,
+//!   and foliage alike.
 
 use egui::{Color32, CornerRadius, FontFamily, FontId, RichText, Stroke, Visuals};
 use overlay_core::protocol::{TacticalSeverity, VehicleClass};
@@ -27,139 +28,139 @@ pub(crate) const fn rgba_const(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     Color32::from_rgba_premultiplied(pr, pg, pb, a)
 }
 
-// ── Calm Matte War Thunder Slate Surfaces ────────────────────────────────────
-/// Full-height left navigation rail surface.
-pub(crate) const BG_SIDEBAR: Color32 = Color32::from_rgb(18, 23, 29); // #12171D
-/// Subtle recessed surface inside sidebar footer / status groups.
-#[allow(dead_code)]
-pub(crate) const BG_STATUS_BAY: Color32 = Color32::from_rgb(15, 20, 25); // #0F1419
+// ── Anodized Gunmetal & Armored FCS Console Surfaces ─────────────────────────
+/// Deep armored left navigation rail surface.
+pub(crate) const BG_SIDEBAR: Color32 = Color32::from_rgb(13, 17, 22); // #0D1116
+/// Recessed telemetry status bay inside left sidebar.
+pub(crate) const BG_STATUS_BAY: Color32 = Color32::from_rgb(9, 12, 16); // #090C10
 /// Main right-pane Settings & Inspector canvas surface.
-pub(crate) const BG_MODAL_CANVAS: Color32 = Color32::from_rgb(22, 28, 35); // #161C23
-/// Header bar surface.
-pub(crate) const BG_MODAL_HEADER: Color32 = Color32::from_rgb(22, 28, 35); // #161C23
-/// Bottom action bar surface.
-pub(crate) const BG_FOOTER: Color32 = Color32::from_rgb(19, 24, 30); // #13181E
-/// Grouped settings card & elevated popup surface.
-pub(crate) const BG_SETTINGS_CARD: Color32 = Color32::from_rgb(28, 35, 44); // #1C232C
-/// Subtle item row surface inside widget library / keycaps.
-pub(crate) const BG_BADGE_SUBTLE: Color32 = Color32::from_rgb(26, 33, 41); // #1A2129
-/// Active navigation pill fill inside left sidebar.
-pub(crate) const BG_NAV_ACTIVE: Color32 = Color32::from_rgb(33, 44, 56); // #212C38
-/// Hovered navigation pill fill inside left sidebar.
-pub(crate) const BG_NAV_HOVER: Color32 = Color32::from_rgb(25, 32, 40); // #192028
-/// Active segment inside recessed segmented control wells.
-pub(crate) const BG_SEGMENT_ACTIVE: Color32 = Color32::from_rgb(39, 50, 62); // #27323E
-/// Active toggle chip fill (calm steel-blue slate).
-pub(crate) const BG_CHIP_ACTIVE: Color32 = Color32::from_rgb(32, 51, 70); // #203346
+pub(crate) const BG_MODAL_CANVAS: Color32 = Color32::from_rgb(18, 23, 30); // #12171E
+/// Top header bar surface & machined vertical gradient stops.
+pub(crate) const BG_MODAL_HEADER: Color32 = Color32::from_rgb(20, 26, 34); // #141A22
+pub(crate) const BG_MODAL_HEADER_TOP: Color32 = Color32::from_rgb(27, 34, 44); // #1B222C
+pub(crate) const BG_MODAL_HEADER_BOT: Color32 = Color32::from_rgb(16, 21, 28); // #10151C
+/// Bottom status/action bar surface.
+pub(crate) const BG_FOOTER: Color32 = Color32::from_rgb(12, 16, 21); // #0C1015
+/// Subtle elevated popup/dropdown & group container surface.
+pub(crate) const BG_SETTINGS_CARD: Color32 = Color32::from_rgb(22, 28, 36); // #161C24
+/// Recessed compact badge / palette row surface.
+pub(crate) const BG_BADGE_SUBTLE: Color32 = Color32::from_rgb(20, 26, 34); // #141A22
+/// Active navigation row fill inside left sidebar.
+pub(crate) const BG_NAV_ACTIVE: Color32 = Color32::from_rgb(26, 34, 44); // #1A222C
+/// Hovered navigation row wash inside left sidebar.
+pub(crate) const BG_NAV_HOVER: Color32 = Color32::from_rgb(21, 27, 35); // #151B23
+/// Active segment inside segmented control wells.
+pub(crate) const BG_SEGMENT_ACTIVE: Color32 = Color32::from_rgb(33, 42, 54); // #212A36
+/// Active multi-select switch fill.
+pub(crate) const BG_CHIP_ACTIVE: Color32 = Color32::from_rgb(31, 39, 49); // #1F2731
 /// Subtle danger hover wash (Quit / Logout).
-pub(crate) const BG_DANGER_HOVER_SOFT: Color32 = rgba_const(208, 76, 68, 36);
-/// Floating HUD Studio bottom dock surface.
+pub(crate) const BG_DANGER_HOVER_SOFT: Color32 = rgba_const(224, 82, 74, 42);
+/// Floating HUD Layout Editor bottom toolbar surface.
 #[allow(dead_code)]
-pub(crate) const BG_LAYOUT_DOCK: Color32 = Color32::from_rgb(21, 27, 34); // #151B22
+pub(crate) const BG_LAYOUT_DOCK: Color32 = Color32::from_rgb(15, 20, 26); // #0F141A
 
-/// Primary floating tactical card surface (soft obsidian-slate glass).
-pub(crate) const BG_WINDOW: Color32 = Color32::from_rgb(20, 26, 33); // #141A21
-/// Card header bar for windowed panels.
-pub(crate) const BG_HEADER: Color32 = Color32::from_rgb(19, 25, 32); // #131920
-pub(crate) const BG_HEADER_TOP: Color32 = Color32::from_rgb(28, 36, 45); // #1C242D
-pub(crate) const BG_HEADER_BOT: Color32 = Color32::from_rgb(24, 31, 39); // #181F27
+/// Primary floating tactical card surface (deep obsidian-steel glass).
+pub(crate) const BG_WINDOW: Color32 = Color32::from_rgb(16, 21, 28); // #10151C
+/// Machined header bar for floating & windowed cards.
+pub(crate) const BG_HEADER: Color32 = Color32::from_rgb(17, 22, 29); // #11161D
+pub(crate) const BG_HEADER_TOP: Color32 = Color32::from_rgb(27, 35, 45); // #1B232D
+pub(crate) const BG_HEADER_BOT: Color32 = Color32::from_rgb(17, 22, 29); // #11161D
 /// Table column header strip.
-pub(crate) const BG_TABLE_HEADER: Color32 = Color32::from_rgb(32, 41, 51); // #202933
+pub(crate) const BG_TABLE_HEADER: Color32 = Color32::from_rgb(28, 36, 46); // #1C242E
 /// Full-screen dark canvas (`--windowed` workspace).
-pub(crate) const BG_OBSIDIAN: Color32 = Color32::from_rgb(16, 21, 27); // #10151B
+pub(crate) const BG_OBSIDIAN: Color32 = Color32::from_rgb(11, 15, 20); // #0B0F14
 /// Windowed workspace panel body.
-pub(crate) const BG_CARD: Color32 = Color32::from_rgb(23, 30, 38); // #171E26
-/// Translucent Layout Editor guide backdrop.
-pub(crate) const BG_HUD_FROST: Color32 = Color32::from_rgb(17, 23, 29); // #11171D
-/// Recessed dropdown / search / text-input / segmented well.
-pub(crate) const BG_WELL: Color32 = Color32::from_rgb(15, 20, 26); // #0F141A
-pub(crate) const BG_WELL_HOVER: Color32 = Color32::from_rgb(20, 26, 34); // #141A22
-/// Subtle border for recessed wells.
-pub(crate) const BORDER_WELL_SUBTLE: Color32 = rgba_const(200, 216, 232, 24);
-/// Quiet hover wash on flat setting rows.
-pub(crate) const BG_ROW_HOVER: Color32 = rgba_const(220, 234, 248, 10);
+pub(crate) const BG_CARD: Color32 = Color32::from_rgb(18, 24, 31); // #12181F
+/// Translucent Layout Editor panel frost base.
+pub(crate) const BG_HUD_FROST: Color32 = Color32::from_rgb(13, 18, 24); // #0D1218
+/// Deep recessed dropdown / search / text-input / segmented well.
+pub(crate) const BG_WELL: Color32 = Color32::from_rgb(10, 13, 17); // #0A0D11
+pub(crate) const BG_WELL_HOVER: Color32 = Color32::from_rgb(15, 20, 26); // #0F141A
+/// Subtle hairline edge for recessed input/dropdown wells.
+pub(crate) const BORDER_WELL_SUBTLE: Color32 = rgba_const(185, 205, 228, 34);
+/// Subtle hover wash on flat setting rows (properly premultiplied).
+pub(crate) const BG_ROW_HOVER: Color32 = rgba_const(226, 164, 59, 14);
 
-// ── Restrained Aviation Steel-Blue Accent & Matte Controls ───────────────────
-/// Signature restrained War Thunder steel-blue interactive accent.
-pub(crate) const COLOR_UI_ACCENT: Color32 = Color32::from_rgb(66, 130, 182); // #4282B6
-pub(crate) const COLOR_UI_ACCENT_BRIGHT: Color32 = Color32::from_rgb(96, 162, 214); // #60A2D6
-#[allow(dead_code)]
-pub(crate) const COLOR_UI_ACCENT_DIM: Color32 = Color32::from_rgb(44, 92, 132); // #2C5C84
-pub(crate) const COLOR_UI_ACCENT_SOFT: Color32 = rgba_const(72, 138, 192, 42);
-#[allow(dead_code)]
-pub(crate) const COLOR_UI_ACCENT_WASH: Color32 = rgba_const(72, 138, 192, 22);
+// ── Tactical Aviation Amber-Gold Primary Accent & Machined Controls ──────────
+/// Signature tactical aviation amber-gold accent (active toggles, sliders, active tabs, CTAs).
+pub(crate) const COLOR_UI_ACCENT: Color32 = Color32::from_rgb(226, 164, 59); // #E2A43B
+pub(crate) const COLOR_UI_ACCENT_BRIGHT: Color32 = Color32::from_rgb(245, 190, 90); // #F5BE5A
+pub(crate) const COLOR_UI_ACCENT_DIM: Color32 = Color32::from_rgb(152, 108, 36); // #986C24
+pub(crate) const COLOR_UI_ACCENT_SOFT: Color32 = rgba_const(226, 164, 59, 34);
+pub(crate) const COLOR_UI_ACCENT_WASH: Color32 = rgba_const(226, 164, 59, 20);
 
-pub(crate) const BTN_FILL: Color32 = Color32::from_rgb(36, 45, 55); // #242D37
-pub(crate) const BTN_FILL_TOP: Color32 = Color32::from_rgb(40, 50, 61); // #28323D
-pub(crate) const BTN_FILL_BOT: Color32 = Color32::from_rgb(34, 42, 52); // #222A34
-pub(crate) const BTN_FILL_HOVER: Color32 = Color32::from_rgb(45, 56, 69); // #2D3845
-pub(crate) const BTN_FILL_HOVER_TOP: Color32 = Color32::from_rgb(49, 61, 75); // #313D4B
-pub(crate) const BTN_FILL_HOVER_BOT: Color32 = Color32::from_rgb(41, 52, 64); // #293440
-pub(crate) const BTN_FILL_ACTIVE: Color32 = Color32::from_rgb(29, 37, 46); // #1D252E
-pub(crate) const BTN_FILL_DISABLED: Color32 = Color32::from_rgb(25, 31, 39); // #191F27
-pub(crate) const BTN_BORDER_REST: Color32 = rgba_const(200, 218, 236, 26);
-pub(crate) const BTN_BORDER_HOVER: Color32 = rgba_const(200, 220, 240, 54);
+pub(crate) const BTN_FILL: Color32 = Color32::from_rgb(28, 36, 46); // #1C242E
+pub(crate) const BTN_FILL_TOP: Color32 = Color32::from_rgb(35, 44, 56); // #232C38
+pub(crate) const BTN_FILL_BOT: Color32 = Color32::from_rgb(24, 31, 40); // #181F28
+pub(crate) const BTN_FILL_HOVER: Color32 = Color32::from_rgb(38, 48, 61); // #26303D
+pub(crate) const BTN_FILL_HOVER_TOP: Color32 = Color32::from_rgb(45, 56, 70); // #2D3846
+pub(crate) const BTN_FILL_HOVER_BOT: Color32 = Color32::from_rgb(31, 40, 51); // #1F2833
+pub(crate) const BTN_FILL_ACTIVE: Color32 = Color32::from_rgb(22, 28, 36); // #161C24
+pub(crate) const BTN_FILL_DISABLED: Color32 = Color32::from_rgb(19, 24, 31); // #13181F
+pub(crate) const BTN_BORDER_REST: Color32 = rgba_const(185, 205, 228, 34);
+pub(crate) const BTN_BORDER_HOVER: Color32 = rgba_const(226, 164, 59, 118);
 
-/// Primary CTA (calm, authoritative War Thunder Aviation Steel-Blue with crisp white text).
-pub(crate) const BTN_PRIMARY_FILL: Color32 = Color32::from_rgb(48, 106, 152); // #306A98
-pub(crate) const BTN_PRIMARY_TOP: Color32 = Color32::from_rgb(56, 118, 168); // #3876A8
-pub(crate) const BTN_PRIMARY_BOT: Color32 = Color32::from_rgb(44, 98, 142); // #2C628E
-pub(crate) const BTN_PRIMARY_HOVER: Color32 = Color32::from_rgb(62, 128, 180); // #3E80B4
-pub(crate) const BTN_PRIMARY_HOVER_TOP: Color32 = Color32::from_rgb(68, 138, 192); // #448AC0
-pub(crate) const BTN_PRIMARY_HOVER_BOT: Color32 = Color32::from_rgb(54, 116, 166); // #3674A6
-pub(crate) const BTN_PRIMARY_ACTIVE: Color32 = Color32::from_rgb(38, 86, 126); // #26567E
-pub(crate) const BTN_PRIMARY_TEXT: Color32 = Color32::from_rgb(244, 248, 252); // #F4F8FC
+/// Primary CTA (machined tactical amber-brass plate with deep obsidian ink).
+pub(crate) const BTN_PRIMARY_FILL: Color32 = Color32::from_rgb(222, 160, 56); // #DEA038
+pub(crate) const BTN_PRIMARY_TOP: Color32 = Color32::from_rgb(236, 178, 74); // #ECB24A
+pub(crate) const BTN_PRIMARY_BOT: Color32 = Color32::from_rgb(198, 138, 40); // #C68A28
+pub(crate) const BTN_PRIMARY_HOVER: Color32 = Color32::from_rgb(242, 186, 84); // #F2BA54
+pub(crate) const BTN_PRIMARY_HOVER_TOP: Color32 = Color32::from_rgb(252, 202, 104); // #FCCA68
+pub(crate) const BTN_PRIMARY_HOVER_BOT: Color32 = Color32::from_rgb(218, 156, 52); // #DA9C34
+pub(crate) const BTN_PRIMARY_ACTIVE: Color32 = Color32::from_rgb(184, 126, 34); // #B87E22
+pub(crate) const BTN_PRIMARY_TEXT: Color32 = Color32::from_rgb(13, 17, 22); // #0D1116
 
-/// Semantic matte crimson danger CTA (Reset Room, Required Update).
-pub(crate) const BTN_DANGER_FILL: Color32 = Color32::from_rgb(166, 56, 48); // #A63830
-pub(crate) const BTN_DANGER_TOP: Color32 = Color32::from_rgb(178, 64, 56); // #B24038
-pub(crate) const BTN_DANGER_BOT: Color32 = Color32::from_rgb(152, 48, 42); // #98302A
-pub(crate) const BTN_DANGER_HOVER: Color32 = Color32::from_rgb(192, 70, 60); // #C0463C
-pub(crate) const BTN_DANGER_ACTIVE: Color32 = Color32::from_rgb(138, 44, 38); // #8A2C26
-pub(crate) const BTN_DANGER_EDGE: Color32 = Color32::from_rgb(220, 92, 82); // #DC5C52
+/// Semantic ordnance crimson danger CTA (Reset Room, Required Update).
+pub(crate) const BTN_DANGER_FILL: Color32 = Color32::from_rgb(176, 56, 48); // #B03830
+pub(crate) const BTN_DANGER_TOP: Color32 = Color32::from_rgb(196, 68, 58); // #C4443A
+pub(crate) const BTN_DANGER_BOT: Color32 = Color32::from_rgb(148, 44, 38); // #942C26
+pub(crate) const BTN_DANGER_HOVER: Color32 = Color32::from_rgb(208, 74, 64); // #D04A40
+pub(crate) const BTN_DANGER_ACTIVE: Color32 = Color32::from_rgb(142, 42, 36); // #8E2A24
+pub(crate) const BTN_DANGER_EDGE: Color32 = Color32::from_rgb(236, 98, 88); // #EC6258
 
-// ── Smooth Pill Toggle Switches & Tactile Sliders ────────────────────────────
-pub(crate) const TOGGLE_TRACK_ON: Color32 = Color32::from_rgb(54, 116, 166); // #3674A6
-pub(crate) const TOGGLE_TRACK_OFF: Color32 = Color32::from_rgb(21, 27, 34); // #151B22
-pub(crate) const TOGGLE_BORDER_OFF: Color32 = Color32::from_rgb(56, 68, 82); // #384452
-pub(crate) const TOGGLE_KNOB_ON: Color32 = Color32::from_rgb(242, 246, 250); // #F2F6FA
-pub(crate) const TOGGLE_KNOB_HOVER: Color32 = Color32::from_rgb(255, 255, 255); // #FFFFFF
-pub(crate) const TOGGLE_KNOB_OFF: Color32 = Color32::from_rgb(122, 136, 152); // #7A8898
-pub(crate) const SLIDER_TRACK: Color32 = Color32::from_rgb(15, 20, 26); // #0F141A
-pub(crate) const SLIDER_FILL: Color32 = Color32::from_rgb(66, 132, 184); // #4284B8
-pub(crate) const SLIDER_FILL_ACTIVE: Color32 = Color32::from_rgb(92, 160, 214); // #5CA0D6
+// ── Machined Cockpit Toggle Switches & Calibrated Fader Sliders ──────────────
+pub(crate) const TOGGLE_TRACK_ON: Color32 = Color32::from_rgb(222, 160, 56); // #DEA038
+pub(crate) const TOGGLE_TRACK_OFF: Color32 = Color32::from_rgb(10, 13, 17); // #0A0D11
+pub(crate) const TOGGLE_BORDER_OFF: Color32 = Color32::from_rgb(48, 60, 74); // #303C4A
+pub(crate) const TOGGLE_KNOB_ON: Color32 = Color32::from_rgb(16, 21, 28); // #10151C
+pub(crate) const TOGGLE_KNOB_HOVER: Color32 = Color32::from_rgb(24, 31, 40); // #181F28
+pub(crate) const TOGGLE_KNOB_OFF: Color32 = Color32::from_rgb(104, 118, 134); // #687686
+pub(crate) const SLIDER_TRACK: Color32 = Color32::from_rgb(10, 13, 17); // #0A0D11
+pub(crate) const SLIDER_FILL: Color32 = Color32::from_rgb(212, 152, 52); // #D49834
+pub(crate) const SLIDER_FILL_ACTIVE: Color32 = Color32::from_rgb(245, 190, 90); // #F5BE5A
 
-// ── Whisper-Soft Structural Hairlines ────────────────────────────────────────
-pub(crate) const BORDER_MODAL_RIM: Color32 = rgba_const(210, 224, 240, 30);
-pub(crate) const BORDER_CARD: Color32 = rgba_const(200, 218, 236, 20);
-pub(crate) const BORDER_CARD_DIVIDER: Color32 = rgba_const(200, 218, 236, 14);
-pub(crate) const BORDER_PANEL: Color32 = rgba_const(200, 218, 236, 26);
-pub(crate) const BORDER_HIGHLIGHT: Color32 = Color32::from_rgb(120, 174, 218); // #78AEDA
-pub(crate) const BORDER_RULE: Color32 = rgba_const(200, 218, 236, 20);
+// ── Crisp Premultiplied Anodized Steel Hairlines & Specular Bevels ───────────
+pub(crate) const BORDER_MODAL_RIM: Color32 = rgba_const(185, 206, 230, 48);
+pub(crate) const BORDER_SPECULAR_TOP: Color32 = rgba_const(230, 242, 255, 24);
+pub(crate) const BORDER_CARD: Color32 = rgba_const(185, 206, 230, 30);
+pub(crate) const BORDER_CARD_DIVIDER: Color32 = rgba_const(185, 206, 230, 17);
+pub(crate) const BORDER_PANEL: Color32 = rgba_const(185, 206, 230, 42);
+pub(crate) const BORDER_HIGHLIGHT: Color32 = Color32::from_rgb(226, 164, 59); // #E2A43B
+pub(crate) const BORDER_RULE: Color32 = rgba_const(185, 206, 230, 26);
 
-// ── Text Hierarchy (Calm High-Contrast Slate Typography) ─────────────────────
-pub(crate) const COLOR_TEXT: Color32 = Color32::from_rgb(218, 226, 234); // #DAE2EA
-pub(crate) const COLOR_TEXT_BRIGHT: Color32 = Color32::from_rgb(242, 246, 250); // #F2F6FA
-pub(crate) const COLOR_LABEL: Color32 = Color32::from_rgb(172, 184, 198); // #ACB8C6
-pub(crate) const COLOR_MUTED: Color32 = Color32::from_rgb(126, 140, 156); // #7E8C9C
-pub(crate) const COLOR_DIM: Color32 = Color32::from_rgb(86, 98, 112); // #566270
-pub(crate) const COLOR_SHADOW: Color32 = rgba_const(0, 0, 0, 205);
+// ── Text Hierarchy (High-Contrast Avionics Steel Typography) ─────────────────
+pub(crate) const COLOR_TEXT: Color32 = Color32::from_rgb(214, 221, 230); // #D6DDE6
+pub(crate) const COLOR_TEXT_BRIGHT: Color32 = Color32::from_rgb(243, 246, 250); // #F3F6FA
+pub(crate) const COLOR_LABEL: Color32 = Color32::from_rgb(164, 177, 192); // #A4B1C0
+pub(crate) const COLOR_MUTED: Color32 = Color32::from_rgb(122, 136, 152); // #7A8898
+pub(crate) const COLOR_DIM: Color32 = Color32::from_rgb(84, 96, 112); // #546070
+pub(crate) const COLOR_SHADOW: Color32 = rgba_const(0, 0, 0, 215);
 
-// ── Semantic Status & Authentic War Thunder Battle Colors ────────────────────
-/// Restrained Aviation Steel-Blue active tab indicator on windowed workspace.
-pub(crate) const COLOR_WT_ACCENT: Color32 = Color32::from_rgb(86, 154, 208); // #569AD0
-/// Semantic War Thunder gold (exclusively for BR, own row, victory, commander).
-pub(crate) const COLOR_GOLD: Color32 = Color32::from_rgb(230, 178, 72); // #E6B248
-/// Subtle steel-sky secondary readout color.
-pub(crate) const COLOR_ACCENT: Color32 = Color32::from_rgb(126, 188, 224); // #7EBCE0
-pub(crate) const COLOR_OK: Color32 = Color32::from_rgb(82, 204, 122); // #52CC7A
-pub(crate) const COLOR_SQUAD: Color32 = Color32::from_rgb(108, 224, 96); // #6CE060
-pub(crate) const COLOR_WARN: Color32 = Color32::from_rgb(236, 178, 66); // #ECB242
-pub(crate) const COLOR_DANGER: Color32 = Color32::from_rgb(238, 92, 84); // #EE5C54
+// ── Semantic Status & War Thunder Battle Colors ──────────────────────────────
+/// Unified tactical amber accent on windowed workspace tabs & active bars.
+pub(crate) const COLOR_WT_ACCENT: Color32 = Color32::from_rgb(226, 164, 59); // #E2A43B
+/// Warm tactical amber/gold (own row, BR, warnings, codes).
+pub(crate) const COLOR_GOLD: Color32 = Color32::from_rgb(240, 185, 72); // #F0B948
+/// Cool radar-cyan telemetry secondary (air roles, technical indicators).
+pub(crate) const COLOR_ACCENT: Color32 = Color32::from_rgb(104, 196, 228); // #68C4E4
+pub(crate) const COLOR_OK: Color32 = Color32::from_rgb(78, 212, 122); // #4ED47A
+pub(crate) const COLOR_SQUAD: Color32 = Color32::from_rgb(110, 230, 93); // #6EE65D
+pub(crate) const COLOR_WARN: Color32 = Color32::from_rgb(242, 180, 65); // #F2B441
+pub(crate) const COLOR_DANGER: Color32 = Color32::from_rgb(242, 92, 84); // #F25C54
 pub(crate) const COLOR_FRIENDLY: Color32 = Color32::from_rgb(76, 150, 255); // #4C96FF
-pub(crate) const COLOR_ENEMY: Color32 = Color32::from_rgb(252, 108, 98); // #FC6C62
-pub(crate) const COLOR_ENEMY_DIM: Color32 = Color32::from_rgb(148, 116, 116); // #947474
-pub(crate) const COLOR_PARACHUTE: Color32 = Color32::from_rgb(112, 174, 228); // #70AEE4
+pub(crate) const COLOR_ENEMY: Color32 = Color32::from_rgb(255, 107, 97); // #FF6B61
+pub(crate) const COLOR_ENEMY_DIM: Color32 = Color32::from_rgb(148, 114, 114); // #947272
+pub(crate) const COLOR_PARACHUTE: Color32 = Color32::from_rgb(108, 174, 230); // #6CAEE6
 pub(crate) const COLOR_NEUTRAL: Color32 = Color32::from_rgb(196, 208, 220); // #C4D0DC
 /// Authentic War Thunder tactical-map spawn & detection zone colours (`GAME_MAP_STYLE`).
 pub(crate) const COLOR_MAP_OWN: Color32 = Color32::from_rgb(5, 74, 251); // #054AFB
@@ -289,10 +290,10 @@ pub(crate) fn zebra_row_fill(row_idx: usize, opacity: f32) -> Color32 {
     with_alpha(base, alpha)
 }
 
-/// Own-player row wash (quiet slate-amber highlight).
+/// Own-player row wash with subtle warm tactical amber tint.
 pub(crate) fn self_row_fill(opacity: f32) -> Color32 {
-    let alpha = (opacity.clamp(0.0, 0.96) * 0.24).clamp(0.10, 0.28);
-    with_alpha(Color32::from_rgb(230, 178, 72), alpha)
+    let alpha = (opacity.clamp(0.0, 0.96) * 0.34).clamp(0.14, 0.38);
+    with_alpha(Color32::from_rgb(226, 164, 59), alpha)
 }
 
 /// Native tactical floating card container.
@@ -300,7 +301,7 @@ pub(crate) fn panel_frame(opacity: f32) -> egui::Frame {
     egui::Frame::new()
         .fill(panel_fill(opacity))
         .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(4))
+        .corner_radius(CornerRadius::ZERO)
         .inner_margin(egui::Margin::same(0))
 }
 
@@ -309,16 +310,16 @@ pub(crate) fn hud_frame(opacity: f32) -> egui::Frame {
     egui::Frame::new()
         .fill(hud_scrim_fill(opacity))
         .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(4))
+        .corner_radius(CornerRadius::ZERO)
         .inner_margin(egui::Margin::same(0))
 }
 
-/// Calm rounded matte-slate windowed-mode panel container.
+/// Machined gunmetal windowed-mode panel container with crisp steel perimeter.
 pub(crate) fn workspace_panel_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(BG_CARD)
         .stroke(Stroke::new(1.0_f32, BORDER_PANEL))
-        .corner_radius(CornerRadius::same(6))
+        .corner_radius(CornerRadius::same(2))
         .inner_margin(egui::Margin::same(0))
 }
 
@@ -356,8 +357,8 @@ pub(crate) fn apply_hud_visuals(ctx: &egui::Context) {
     visuals.faint_bg_color = BG_HEADER;
     visuals.extreme_bg_color = BG_WELL;
     visuals.code_bg_color = BG_WELL;
-    visuals.window_corner_radius = CornerRadius::same(6);
-    visuals.menu_corner_radius = CornerRadius::same(6);
+    visuals.window_corner_radius = CornerRadius::same(2);
+    visuals.menu_corner_radius = CornerRadius::same(2);
     visuals.window_stroke = Stroke::NONE;
     visuals.popup_shadow = egui::epaint::Shadow {
         offset: [0, 4],
@@ -371,35 +372,35 @@ pub(crate) fn apply_hud_visuals(ctx: &egui::Context) {
     visuals.widgets.noninteractive.weak_bg_fill = BG_HEADER;
     visuals.widgets.noninteractive.bg_stroke = Stroke::NONE;
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(4);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(2);
     visuals.widgets.noninteractive.expansion = 0.0;
 
     visuals.widgets.inactive.bg_fill = BTN_FILL;
     visuals.widgets.inactive.weak_bg_fill = BG_WELL;
     visuals.widgets.inactive.bg_stroke = Stroke::NONE;
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(2);
     visuals.widgets.inactive.expansion = 0.0;
 
     visuals.widgets.hovered.bg_fill = BTN_FILL_HOVER;
     visuals.widgets.hovered.weak_bg_fill = BG_WELL_HOVER;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BTN_BORDER_HOVER);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT_BRIGHT);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(2);
     visuals.widgets.hovered.expansion = 0.0;
 
     visuals.widgets.active.bg_fill = BTN_FILL_ACTIVE;
     visuals.widgets.active.weak_bg_fill = BG_WELL_HOVER;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, COLOR_UI_ACCENT);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT_BRIGHT);
-    visuals.widgets.active.corner_radius = CornerRadius::same(4);
+    visuals.widgets.active.corner_radius = CornerRadius::same(2);
     visuals.widgets.active.expansion = 0.0;
 
     visuals.widgets.open.bg_fill = BG_WELL_HOVER;
     visuals.widgets.open.weak_bg_fill = BG_WELL_HOVER;
     visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, BTN_BORDER_HOVER);
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT_BRIGHT);
-    visuals.widgets.open.corner_radius = CornerRadius::same(4);
+    visuals.widgets.open.corner_radius = CornerRadius::same(2);
     visuals.widgets.open.expansion = 0.0;
 
     visuals.selection.bg_fill = COLOR_UI_ACCENT_SOFT;
@@ -453,6 +454,7 @@ mod tests {
             ("BTN_BORDER_REST", BTN_BORDER_REST),
             ("BTN_BORDER_HOVER", BTN_BORDER_HOVER),
             ("BORDER_MODAL_RIM", BORDER_MODAL_RIM),
+            ("BORDER_SPECULAR_TOP", BORDER_SPECULAR_TOP),
             ("BORDER_CARD", BORDER_CARD),
             ("BORDER_CARD_DIVIDER", BORDER_CARD_DIVIDER),
             ("BORDER_WELL_SUBTLE", BORDER_WELL_SUBTLE),

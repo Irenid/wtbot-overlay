@@ -56,20 +56,37 @@ use super::telemetry_ctx::{
 };
 use super::theme::{
     BG_BADGE_SUBTLE, BG_DANGER_HOVER_SOFT, BG_FOOTER, BG_MODAL_CANVAS, BG_MODAL_HEADER,
-    BG_NAV_ACTIVE, BG_NAV_HOVER, BG_SETTINGS_CARD, BG_SIDEBAR, BG_WELL, BORDER_MODAL_RIM,
-    BORDER_PANEL, BORDER_RULE, BORDER_WELL_SUBTLE, COLOR_ACCENT, COLOR_DANGER, COLOR_DIM,
-    COLOR_GOLD, COLOR_LABEL, COLOR_MUTED, COLOR_OK, COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_UI_ACCENT,
-    COLOR_UI_ACCENT_BRIGHT, COLOR_UI_ACCENT_SOFT, COLOR_WARN, font_accent, font_mono, font_ui,
+    BG_MODAL_HEADER_BOT, BG_MODAL_HEADER_TOP, BG_NAV_ACTIVE, BG_NAV_HOVER, BG_SETTINGS_CARD,
+    BG_SIDEBAR, BG_WELL, BORDER_MODAL_RIM, BORDER_PANEL, BORDER_RULE, BORDER_SPECULAR_TOP,
+    BORDER_WELL_SUBTLE, COLOR_ACCENT, COLOR_DANGER, COLOR_DIM, COLOR_ENEMY, COLOR_FRIENDLY,
+    COLOR_GOLD, COLOR_LABEL, COLOR_MUTED, COLOR_OK, COLOR_SQUAD, COLOR_TEXT, COLOR_TEXT_BRIGHT,
+    COLOR_UI_ACCENT, COLOR_UI_ACCENT_BRIGHT, COLOR_WARN, font_accent, font_mono, font_ui,
     rgba_const, rt_accent, rt_micro, rt_mono, rt_ui, with_alpha,
 };
 use super::wt_widgets::{
-    WtButtonTone, WtUiIcon, layout_single_line_elided, paint_ui_vector_icon_at,
-    soft_shadow_shape_rounded, wt_close_button, wt_dropdown_trigger_button, wt_header_with_meta,
-    wt_labeled_slider_f32, wt_measure_small_button_width, wt_segmented_control,
-    wt_segmented_control_fill, wt_slider_f32, wt_small_button, wt_small_button_fixed,
-    wt_text_input, wt_toggle_chip, wt_toggle_chip_colored, wt_toggle_switch,
+    WtButtonTone, WtUiIcon, layout_single_line_elided, paint_brand_insignia_at,
+    paint_ui_vector_icon_at, paint_vertical_gradient, soft_shadow_shape_rounded, wt_close_button,
+    wt_dropdown_trigger_button, wt_header_with_meta, wt_labeled_slider_f32,
+    wt_measure_small_button_width, wt_segmented_control, wt_segmented_control_fill, wt_slider_f32,
+    wt_small_button, wt_small_button_fixed, wt_text_input, wt_toggle_chip, wt_toggle_chip_colored,
+    wt_toggle_switch,
 };
 use crate::wt_icons::{WtAtlasIcon, WtFontGlyph};
+
+const fn category_accent(cat: CatalogCategory) -> Color32 {
+    match cat {
+        CatalogCategory::Telemetry => COLOR_ACCENT,
+        CatalogCategory::Gauges => COLOR_UI_ACCENT_BRIGHT,
+        CatalogCategory::Alerts => COLOR_DANGER,
+        CatalogCategory::BattleForce => COLOR_FRIENDLY,
+        CatalogCategory::EnemyIntel => COLOR_ENEMY,
+        CatalogCategory::Squadron => COLOR_SQUAD,
+        CatalogCategory::Map => Color32::from_rgb(92, 204, 186),
+        CatalogCategory::CalloutsFeed => COLOR_WARN,
+        CatalogCategory::Hangar => COLOR_GOLD,
+        CatalogCategory::CustomDecor => Color32::from_rgb(176, 152, 232),
+    }
+}
 
 const MAX_UNDO_HISTORY: usize = 64;
 const DEFAULT_LEFT_SIZE: Vec2 = Vec2::new(280.0, 540.0);
@@ -2018,20 +2035,25 @@ fn paint_corner_brackets(painter: &egui::Painter, rect: Rect, color: Color32) {
 fn paint_canvas_tag(painter: &egui::Painter, top_left: Pos2, label: &str, accent: Color32) {
     let galley = painter.layout_no_wrap(label.to_owned(), font_accent(10.0), COLOR_TEXT_BRIGHT);
     let tag_h = 16.0;
-    let tag_w = galley.size().x + 12.0;
+    let tag_w = galley.size().x + 13.0;
     let tag_r = Rect::from_min_size(
-        Pos2::new(top_left.x.max(4.0), (top_left.y - tag_h - 3.0).max(4.0)),
+        Pos2::new(top_left.x.max(4.0), (top_left.y - tag_h - 2.0).max(4.0)),
         Vec2::new(tag_w, tag_h),
     );
-    painter.rect_filled(tag_r, CornerRadius::same(4), rgba_const(18, 24, 31, 236));
+    painter.rect_filled(tag_r, CornerRadius::same(1), rgba_const(11, 15, 20, 238));
+    painter.rect_filled(
+        Rect::from_min_max(tag_r.min, Pos2::new(tag_r.min.x + 2.5, tag_r.max.y)),
+        CornerRadius::ZERO,
+        accent,
+    );
     painter.rect_stroke(
         tag_r,
-        CornerRadius::same(4),
-        Stroke::new(1.0_f32, with_alpha(accent, 0.65)),
+        CornerRadius::same(1),
+        Stroke::new(1.0_f32, with_alpha(accent, 0.55)),
         egui::StrokeKind::Inside,
     );
     painter.galley(
-        Pos2::new(tag_r.min.x + 6.0, tag_r.center().y - galley.size().y * 0.5),
+        Pos2::new(tag_r.min.x + 7.0, tag_r.center().y - galley.size().y * 0.5),
         galley,
         COLOR_TEXT_BRIGHT,
     );
@@ -2178,7 +2200,7 @@ fn render_zen_floating_pill(
             let resp = egui::Frame::new()
                 .fill(with_alpha(BG_MODAL_HEADER, alpha))
                 .stroke(Stroke::new(1.0_f32, BORDER_MODAL_RIM))
-                .corner_radius(CornerRadius::same(7))
+                .corner_radius(CornerRadius::same(3))
                 .inner_margin(egui::Margin::symmetric(8, 4))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -2215,7 +2237,7 @@ fn render_zen_floating_pill(
                             Align2::CENTER_CENTER,
                             st.clean_view,
                             font_accent(10.5),
-                            COLOR_TEXT_BRIGHT,
+                            COLOR_GOLD,
                         );
                         if wt_small_button(ui, st.show_panels_tab, WtButtonTone::Standard).clicked()
                         {
@@ -2227,7 +2249,13 @@ fn render_zen_floating_pill(
                         }
                     });
                 });
-            resp.response.rect
+            let zr = resp.response.rect;
+            ui.painter().rect_filled(
+                Rect::from_min_max(zr.min, Pos2::new(zr.max.x, zr.min.y + 1.5)),
+                CornerRadius::ZERO,
+                COLOR_UI_ACCENT,
+            );
+            zr
         });
     area.response.rect
 }
@@ -2274,10 +2302,10 @@ fn render_selection_quick_pill(
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             egui::Frame::new()
-                .fill(with_alpha(BG_SETTINGS_CARD, 0.96))
+                .fill(with_alpha(BG_SETTINGS_CARD, 0.94))
                 .stroke(Stroke::new(1.0_f32, BORDER_MODAL_RIM))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(egui::Margin::symmetric(6, 4))
+                .corner_radius(CornerRadius::same(2))
+                .inner_margin(egui::Margin::symmetric(6, 3))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -2462,7 +2490,7 @@ fn render_studio_toolbar(
                     1.0_f32,
                     with_alpha(BORDER_MODAL_RIM, if drag_dim { 0.35 } else { 1.0 }),
                 ))
-                .corner_radius(CornerRadius::same(7))
+                .corner_radius(CornerRadius::same(3))
                 .inner_margin(egui::Margin::symmetric(8, 6))
                 .show(ui, |ui| {
                     ui.set_min_height(24.0);
@@ -2493,31 +2521,24 @@ fn render_studio_toolbar(
                         }
                         let grip_col =
                             with_alpha(COLOR_TEXT_BRIGHT, if drag_dim { 0.45 } else { 1.0 });
-                        let icon_col = with_alpha(
-                            if grip_resp.hovered() {
-                                COLOR_UI_ACCENT_BRIGHT
-                            } else {
-                                COLOR_MUTED
-                            },
-                            if drag_dim { 0.45 } else { 1.0 },
-                        );
-                        paint_ui_vector_icon_at(
+                        let insig_col =
+                            with_alpha(COLOR_UI_ACCENT_BRIGHT, if drag_dim { 0.45 } else { 1.0 });
+                        paint_brand_insignia_at(
                             ui.painter(),
-                            Pos2::new(grip_r.min.x + 7.0, grip_r.center().y),
-                            WtUiIcon::DragGrip,
-                            11.0,
-                            icon_col,
+                            Pos2::new(grip_r.min.x + 8.0, grip_r.center().y),
+                            13.0,
+                            insig_col,
                         );
                         let grip_galley = layout_single_line_elided(
                             ui.painter(),
                             clean_grip_lbl,
                             font_accent(11.0),
                             grip_col,
-                            (grip_r.width() - 18.0).max(20.0),
+                            (grip_r.width() - 20.0).max(20.0),
                         );
                         ui.painter().galley(
                             Pos2::new(
-                                (grip_r.min.x + 17.0).round(),
+                                (grip_r.min.x + 19.0).round(),
                                 (grip_r.center().y - grip_galley.size().y * 0.5).round(),
                             ),
                             grip_galley,
@@ -2672,10 +2693,15 @@ fn render_studio_toolbar(
                     });
                 });
             let tr = resp.response.rect;
+            ui.painter().rect_filled(
+                Rect::from_min_max(tr.min, Pos2::new(tr.max.x, tr.min.y + 1.5)),
+                CornerRadius::ZERO,
+                with_alpha(COLOR_UI_ACCENT, if drag_dim { 0.35 } else { alpha }),
+            );
             if !drag_dim {
                 ui.painter().set(
                     shadow,
-                    soft_shadow_shape_rounded(tr, 0.72 * alpha, CornerRadius::same(7)),
+                    soft_shadow_shape_rounded(tr, 0.78 * alpha, CornerRadius::same(3)),
                 );
             }
             tr
@@ -2718,7 +2744,7 @@ fn render_profile_popover(
             egui::Frame::new()
                 .fill(BG_SETTINGS_CARD)
                 .stroke(Stroke::new(1.0_f32, BORDER_PANEL))
-                .corner_radius(CornerRadius::same(6))
+                .corner_radius(CornerRadius::same(2))
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
                     ui.set_min_width(248.0);
@@ -2887,22 +2913,29 @@ fn show_floating_studio_window(
             let shadow_slot = ui.painter().add(egui::Shape::Noop);
             let outer_r = Rect::from_min_size(clamped_pos, win_sz);
             let p = ui.painter();
-            p.rect_filled(outer_r, CornerRadius::same(7), with_alpha(bg_color, alpha));
+            p.rect_filled(outer_r, CornerRadius::same(2), with_alpha(bg_color, alpha));
             let hdr_r = Rect::from_min_size(clamped_pos, Vec2::new(win_sz.x, FLOATING_HEADER_H));
-            let top_corners = if *shaded_slot {
-                CornerRadius::same(7)
-            } else {
-                CornerRadius {
-                    nw: 7,
-                    ne: 7,
-                    sw: 0,
-                    se: 0,
-                }
-            };
-            p.rect_filled(
+            paint_vertical_gradient(
+                p,
                 hdr_r,
-                top_corners,
-                with_alpha(BG_MODAL_HEADER, (alpha + 0.04).min(1.0)),
+                with_alpha(BG_MODAL_HEADER_TOP, (alpha + 0.04).min(1.0)),
+                with_alpha(BG_MODAL_HEADER_BOT, (alpha + 0.04).min(1.0)),
+            );
+            // Signature 2px Tactical Amber header trim + subtle specular rim
+            p.rect_filled(
+                Rect::from_min_max(hdr_r.min, Pos2::new(hdr_r.max.x, hdr_r.min.y + 2.0)),
+                CornerRadius::ZERO,
+                with_alpha(COLOR_UI_ACCENT, if drag_dim { 0.35 } else { alpha }),
+            );
+            p.line_segment(
+                [
+                    Pos2::new(hdr_r.min.x + 1.0, hdr_r.min.y + 2.5),
+                    Pos2::new(hdr_r.max.x - 1.0, hdr_r.min.y + 2.5),
+                ],
+                Stroke::new(
+                    1.0_f32,
+                    with_alpha(BORDER_SPECULAR_TOP, if drag_dim { 0.25 } else { alpha }),
+                ),
             );
 
             ui.allocate_ui_with_layout(win_sz, egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -3065,7 +3098,7 @@ fn show_floating_studio_window(
 
             ui.painter().rect_stroke(
                 outer_r,
-                CornerRadius::same(7),
+                CornerRadius::same(3),
                 Stroke::new(
                     1.0_f32,
                     with_alpha(BORDER_MODAL_RIM, if drag_dim { 0.35 } else { 1.0 }),
@@ -3075,7 +3108,7 @@ fn show_floating_studio_window(
             if !drag_dim {
                 ui.painter().set(
                     shadow_slot,
-                    soft_shadow_shape_rounded(outer_r, 0.72 * alpha, CornerRadius::same(7)),
+                    soft_shadow_shape_rounded(outer_r, 0.78 * alpha, CornerRadius::same(3)),
                 );
             }
             outer_r
@@ -3219,7 +3252,7 @@ fn render_widget_palette(
                 lang.catalog_category_short(cat),
                 cat_atlas,
                 cat_glyph,
-                COLOR_UI_ACCENT_BRIGHT,
+                category_accent(cat),
             ) {
                 studio.widget_category = if active { Some(cat) } else { None };
             }
@@ -3275,19 +3308,37 @@ fn render_widget_palette(
                 }
                 if ui.is_rect_visible(row_r) {
                     let p = ui.painter();
+                    let cat_col = category_accent(entry.category);
                     let bg = if resp.hovered() {
                         BG_NAV_ACTIVE
                     } else {
                         BG_BADGE_SUBTLE
                     };
-                    p.rect_filled(row_r, CornerRadius::same(5), bg);
+                    p.rect_filled(row_r, CornerRadius::same(2), bg);
+                    // Left category accent rail + top specular highlight
+                    p.rect_filled(
+                        Rect::from_min_max(row_r.min, Pos2::new(row_r.min.x + 2.5, row_r.max.y)),
+                        CornerRadius::ZERO,
+                        if resp.hovered() {
+                            cat_col
+                        } else {
+                            with_alpha(cat_col, 0.62)
+                        },
+                    );
+                    p.line_segment(
+                        [
+                            Pos2::new(row_r.min.x + 3.0, row_r.min.y + 1.0),
+                            Pos2::new(row_r.max.x - 1.0, row_r.min.y + 1.0),
+                        ],
+                        Stroke::new(1.0_f32, BORDER_SPECULAR_TOP),
+                    );
                     p.rect_stroke(
                         row_r,
-                        CornerRadius::same(5),
+                        CornerRadius::same(2),
                         Stroke::new(
                             1.0_f32,
                             if resp.hovered() {
-                                with_alpha(COLOR_UI_ACCENT_BRIGHT, 0.55)
+                                with_alpha(cat_col, 0.72)
                             } else {
                                 BORDER_WELL_SUBTLE
                             },
@@ -3332,20 +3383,20 @@ fn render_widget_palette(
                     );
                     p.rect_filled(
                         add_box,
-                        CornerRadius::same(4),
+                        CornerRadius::same(2),
                         if resp.hovered() {
-                            COLOR_UI_ACCENT_SOFT
+                            with_alpha(cat_col, 0.22)
                         } else {
                             BG_WELL
                         },
                     );
                     p.rect_stroke(
                         add_box,
-                        CornerRadius::same(4),
+                        CornerRadius::same(2),
                         Stroke::new(
                             1.0_f32,
                             if resp.hovered() {
-                                COLOR_UI_ACCENT_BRIGHT
+                                cat_col
                             } else {
                                 BORDER_WELL_SUBTLE
                             },
@@ -3357,11 +3408,7 @@ fn render_widget_palette(
                         add_box.center(),
                         WtUiIcon::PlusAdd,
                         10.0,
-                        if resp.hovered() {
-                            COLOR_UI_ACCENT_BRIGHT
-                        } else {
-                            COLOR_MUTED
-                        },
+                        if resp.hovered() { cat_col } else { COLOR_MUTED },
                     );
                     if any_elided {
                         resp.clone()
@@ -7748,20 +7795,35 @@ fn render_live_simulator_section(
 }
 
 fn inspector_heading(ui: &mut egui::Ui, title: &str) {
-    ui.add_space(7.0);
+    ui.add_space(6.0);
     let w = ui.available_width().max(120.0);
     let r = ui
         .horizontal(|ui| {
-            ui.label(rt_accent(title, 11.5, COLOR_LABEL));
+            ui.add_space(8.0);
+            ui.label(rt_accent(title, 11.5, COLOR_UI_ACCENT_BRIGHT));
         })
         .response
         .rect;
-    let y = (r.max.y + 3.0).round() + 0.5;
-    ui.painter().line_segment(
-        [Pos2::new(r.min.x, y), Pos2::new(r.min.x + w, y)],
+    let p = ui.painter();
+    p.rect_filled(
+        Rect::from_min_size(
+            Pos2::new(r.min.x, (r.center().y - 4.5).round()),
+            Vec2::new(2.5, 9.0),
+        ),
+        CornerRadius::ZERO,
+        COLOR_UI_ACCENT,
+    );
+    let y = (r.max.y + 4.0).round() + 0.5;
+    let lead_end = (r.min.x + 24.0).min(r.min.x + w);
+    p.line_segment(
+        [Pos2::new(r.min.x, y), Pos2::new(lead_end, y)],
+        Stroke::new(1.0_f32, with_alpha(COLOR_UI_ACCENT, 0.65)),
+    );
+    p.line_segment(
+        [Pos2::new(lead_end, y), Pos2::new(r.min.x + w, y)],
         Stroke::new(1.0_f32, BORDER_RULE),
     );
-    ui.add_space(5.0);
+    ui.add_space(6.0);
 }
 
 // ===========================================================================
