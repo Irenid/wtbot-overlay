@@ -1,7 +1,7 @@
 //! Async HTTP client for `/api/overlay/v1/*` (Protocol v1.1).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -9,9 +9,10 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use overlay_core::config::normalize_server_url;
 use overlay_core::i18n::UiLanguage;
 use overlay_core::protocol::{
-    CommanderActionRequest, ConfirmSetupLoadoutsRequest, DetectedWtAccountWire, HeartbeatPayload,
-    HudMsgBatch, MAX_SCOUT_IMAGE_BYTES, MeResponse, OverlayCommanderPingView, OverlayFontsManifest,
-    OverlayIconsManifest, OverlayScoutView, RecordSetupHoldRequest, ScoutState, ScoutUploadMeta,
+    CommanderActionRequest, ConfirmSetupLoadoutsRequest, DEFAULT_PROXY_CHUNK_BYTES,
+    DetectedWtAccountWire, HeartbeatPayload, HudMsgBatch, MAX_SCOUT_IMAGE_BYTES, MeResponse,
+    OverlayCommanderPingView, OverlayFontsManifest, OverlayIconsManifest, OverlayScoutView,
+    RecordSetupHoldRequest, SCOUT_CHUNK_HEADER, ScoutState, ScoutUploadMeta,
 };
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -93,8 +94,16 @@ impl ApiEndpoints {
         format!("{}/api/overlay/v1/scout-image", self.base)
     }
 
+    pub fn scout_image_chunk(&self) -> String {
+        format!("{}/api/overlay/v1/scout-image/chunk", self.base)
+    }
+
     pub fn flags_refresh(&self) -> String {
         format!("{}/api/overlay/v1/flags-refresh", self.base)
+    }
+
+    pub fn flags_refresh_chunk(&self) -> String {
+        format!("{}/api/overlay/v1/flags-refresh/chunk", self.base)
     }
 
     pub fn commander_action(&self) -> String {
@@ -269,6 +278,9 @@ pub struct OverlayApiClient {
     sse_http: Client,
     token: Option<String>,
     accept_language: Arc<AtomicU8>,
+    /// Learned per-request body limit for chunked lossless image uploads (`0` = unknown/single-shot).
+    chunk_limit: Arc<AtomicUsize>,
+    upload_seq: Arc<AtomicU64>,
 }
 
 impl OverlayApiClient {
@@ -293,6 +305,8 @@ impl OverlayApiClient {
             sse_http,
             token: token.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()),
             accept_language: Arc::new(AtomicU8::new(UiLanguage::En.as_u8())),
+            chunk_limit: Arc::new(AtomicUsize::new(0)),
+            upload_seq: Arc::new(AtomicU64::new(1)),
         })
     }
 
@@ -353,7 +367,17 @@ impl OverlayApiClient {
             .send()
             .await
             .map_err(|err| ApiError::Transport(format!("GET /me failed: {err}")))?;
-        decode_json_detailed(resp, "GET /me").await
+        let me: MeResponse = decode_json_detailed(resp, "GET /me").await?;
+        if let Some(limit) = me.chunked_upload_max_bytes
+            && limit >= MIN_UPLOAD_CHUNK_BYTES
+        {
+            let clamped = limit.min(MAX_UPLOAD_CHUNK_BYTES);
+            let cur = self.chunk_limit.load(Ordering::Relaxed);
+            if cur == 0 || clamped < cur {
+                self.chunk_limit.store(clamped, Ordering::Relaxed);
+            }
+        }
+        Ok(me)
     }
 
     pub async fn open_session(
@@ -500,32 +524,16 @@ impl OverlayApiClient {
         png_bytes: Vec<u8>,
         meta: &ScoutUploadMeta,
     ) -> Result<ScoutImageUploadResponse, String> {
-        if png_bytes.len() > MAX_SCOUT_IMAGE_BYTES {
-            let mib_tenths = (png_bytes.len() * 10) / (1024 * 1024);
-            return Err(format!(
-                "scoreboard PNG ({}.{} MiB) exceeds {} MiB server limit",
-                mib_tenths / 10,
-                mib_tenths % 10,
-                MAX_SCOUT_IMAGE_BYTES / (1024 * 1024)
-            ));
-        }
-        let auth = self.require_bearer()?;
-        let meta_json = serde_json::to_vec(meta)
-            .map_err(|err| format!("failed to serialize scout meta: {err}"))?;
-        let meta_header = URL_SAFE_NO_PAD.encode(meta_json);
-        let resp = self
-            .sse_http
-            .post(self.endpoints.scout_image())
-            .timeout(Duration::from_secs(60))
-            .header("authorization", auth)
-            .header("accept-language", self.language().code())
-            .header("content-type", "image/png")
-            .header(SCOUT_META_HEADER, meta_header)
-            .body(png_bytes)
-            .send()
-            .await
-            .map_err(|err| format!("POST /scout-image failed: {err}"))?;
-        decode_json(resp, "POST /scout-image").await
+        self.upload_image_adaptive(
+            &self.endpoints.scout_image(),
+            &self.endpoints.scout_image_chunk(),
+            "POST /scout-image",
+            "scoreboard PNG",
+            Duration::from_secs(60),
+            png_bytes,
+            meta,
+        )
+        .await
     }
 
     pub async fn upload_flags_refresh_png(
@@ -533,10 +541,33 @@ impl OverlayApiClient {
         png_bytes: Vec<u8>,
         meta: &ScoutUploadMeta,
     ) -> Result<FlagsRefreshUploadResponse, String> {
+        self.upload_image_adaptive(
+            &self.endpoints.flags_refresh(),
+            &self.endpoints.flags_refresh_chunk(),
+            "POST /flags-refresh",
+            "flags-refresh PNG",
+            Duration::from_secs(30),
+            png_bytes,
+            meta,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_image_adaptive<T: for<'de> Deserialize<'de>>(
+        &self,
+        single_url: &str,
+        chunk_url: &str,
+        label: &str,
+        size_label: &str,
+        final_timeout: Duration,
+        png_bytes: Vec<u8>,
+        meta: &ScoutUploadMeta,
+    ) -> Result<T, String> {
         if png_bytes.len() > MAX_SCOUT_IMAGE_BYTES {
             let mib_tenths = (png_bytes.len() * 10) / (1024 * 1024);
             return Err(format!(
-                "flags-refresh PNG ({}.{} MiB) exceeds {} MiB server limit",
+                "{size_label} ({}.{} MiB) exceeds {} MiB server limit",
                 mib_tenths / 10,
                 mib_tenths % 10,
                 MAX_SCOUT_IMAGE_BYTES / (1024 * 1024)
@@ -544,12 +575,81 @@ impl OverlayApiClient {
         }
         let auth = self.require_bearer()?;
         let meta_json = serde_json::to_vec(meta)
-            .map_err(|err| format!("failed to serialize flags-refresh meta: {err}"))?;
+            .map_err(|err| format!("failed to serialize {size_label} meta: {err}"))?;
         let meta_header = URL_SAFE_NO_PAD.encode(meta_json);
+
+        let known_limit = self.chunk_limit.load(Ordering::Relaxed);
+        if known_limit >= MIN_UPLOAD_CHUNK_BYTES && png_bytes.len() > known_limit {
+            match self
+                .upload_image_chunked_with_413_backoff(
+                    chunk_url,
+                    label,
+                    final_timeout,
+                    &auth,
+                    &meta_header,
+                    meta.captured_at,
+                    &png_bytes,
+                    known_limit,
+                )
+                .await
+            {
+                Ok(ok) => return Ok(ok),
+                Err(ApiError::Http { status: 404, .. }) => {
+                    // Older server without chunked route: fall through to single-shot.
+                    self.chunk_limit.store(0, Ordering::Relaxed);
+                }
+                Err(err) => return Err(err.display_message()),
+            }
+        }
+
+        match self
+            .upload_image_single(
+                single_url,
+                label,
+                final_timeout,
+                &auth,
+                &meta_header,
+                png_bytes.clone(),
+            )
+            .await
+        {
+            Ok(ok) => Ok(ok),
+            Err(ApiError::Http { status: 413, .. }) => {
+                // Reverse proxy (e.g. default nginx 1 MiB) rejected single-shot PNG:
+                // transparently retry via lossless multi-chunk upload so OCR/flags stay bit-exact.
+                let fallback_chunk = DEFAULT_PROXY_CHUNK_BYTES
+                    .min((png_bytes.len() / 2).max(MIN_UPLOAD_CHUNK_BYTES));
+                self.chunk_limit.store(fallback_chunk, Ordering::Relaxed);
+                self.upload_image_chunked_with_413_backoff(
+                    chunk_url,
+                    label,
+                    final_timeout,
+                    &auth,
+                    &meta_header,
+                    meta.captured_at,
+                    &png_bytes,
+                    fallback_chunk,
+                )
+                .await
+                .map_err(|err| err.display_message())
+            }
+            Err(err) => Err(err.display_message()),
+        }
+    }
+
+    async fn upload_image_single<T: for<'de> Deserialize<'de>>(
+        &self,
+        url: &str,
+        label: &str,
+        timeout: Duration,
+        auth: &str,
+        meta_header: &str,
+        png_bytes: Vec<u8>,
+    ) -> Result<T, ApiError> {
         let resp = self
             .sse_http
-            .post(self.endpoints.flags_refresh())
-            .timeout(Duration::from_secs(30))
+            .post(url)
+            .timeout(timeout)
             .header("authorization", auth)
             .header("accept-language", self.language().code())
             .header("content-type", "image/png")
@@ -557,8 +657,122 @@ impl OverlayApiClient {
             .body(png_bytes)
             .send()
             .await
-            .map_err(|err| format!("POST /flags-refresh failed: {err}"))?;
-        decode_json(resp, "POST /flags-refresh").await
+            .map_err(|err| ApiError::Transport(format!("{label} failed: {err}")))?;
+        decode_json_detailed(resp, label).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_image_chunked_with_413_backoff<T: for<'de> Deserialize<'de>>(
+        &self,
+        chunk_url: &str,
+        label: &str,
+        final_timeout: Duration,
+        auth: &str,
+        meta_header: &str,
+        captured_at: u64,
+        png_bytes: &[u8],
+        initial_chunk_size: usize,
+    ) -> Result<T, ApiError> {
+        let mut chunk_size =
+            initial_chunk_size.clamp(MIN_UPLOAD_CHUNK_BYTES, MAX_UPLOAD_CHUNK_BYTES);
+        for _ in 0..3 {
+            match self
+                .upload_image_chunked(
+                    chunk_url,
+                    label,
+                    final_timeout,
+                    auth,
+                    meta_header,
+                    captured_at,
+                    png_bytes,
+                    chunk_size,
+                )
+                .await
+            {
+                Ok(ok) => return Ok(ok),
+                Err(ApiError::Http { status: 413, .. }) if chunk_size > MIN_UPLOAD_CHUNK_BYTES => {
+                    chunk_size = (chunk_size / 2).max(MIN_UPLOAD_CHUNK_BYTES);
+                    self.chunk_limit.store(chunk_size, Ordering::Relaxed);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        self.upload_image_chunked(
+            chunk_url,
+            label,
+            final_timeout,
+            auth,
+            meta_header,
+            captured_at,
+            png_bytes,
+            chunk_size,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_image_chunked<T: for<'de> Deserialize<'de>>(
+        &self,
+        chunk_url: &str,
+        label: &str,
+        final_timeout: Duration,
+        auth: &str,
+        meta_header: &str,
+        captured_at: u64,
+        png_bytes: &[u8],
+        chunk_size: usize,
+    ) -> Result<T, ApiError> {
+        let total_bytes = png_bytes.len();
+        let effective_chunk = chunk_size
+            .max(total_bytes.div_ceil(MAX_UPLOAD_CHUNKS))
+            .clamp(MIN_UPLOAD_CHUNK_BYTES, MAX_UPLOAD_CHUNK_BYTES);
+        let chunks: Vec<&[u8]> = png_bytes.chunks(effective_chunk).collect();
+        let total_chunks = chunks.len();
+        let seq = self.upload_seq.fetch_add(1, Ordering::Relaxed);
+        let upload_id = format!("{captured_at:016x}{seq:08x}");
+
+        for (index, part) in chunks.into_iter().enumerate() {
+            let is_last = index + 1 == total_chunks;
+            let chunk_header = format!("{upload_id}/{index}/{total_chunks}/{total_bytes}");
+            let timeout = if is_last {
+                final_timeout
+            } else {
+                Duration::from_secs(20)
+            };
+            let resp = self
+                .sse_http
+                .post(chunk_url)
+                .timeout(timeout)
+                .header("authorization", auth)
+                .header("accept-language", self.language().code())
+                .header("content-type", "application/octet-stream")
+                .header(SCOUT_META_HEADER, meta_header)
+                .header(SCOUT_CHUNK_HEADER, chunk_header)
+                .body(part.to_vec())
+                .send()
+                .await
+                .map_err(|err| ApiError::Transport(format!("{label}/chunk failed: {err}")))?;
+            if is_last {
+                return decode_json_detailed(resp, label).await;
+            }
+            let status = resp.status();
+            if !status.is_success() {
+                let bytes = read_bounded_response_bytes(resp, MAX_JSON_RESPONSE_BYTES, label)
+                    .await
+                    .map_err(ApiError::Transport)?;
+                let text = String::from_utf8_lossy(&bytes);
+                let (code, message) = parse_server_error_body(&text, label);
+                return Err(ApiError::Http {
+                    status: status.as_u16(),
+                    code,
+                    message,
+                });
+            }
+        }
+
+        Err(ApiError::Transport(format!(
+            "{label}: empty upload payload"
+        )))
     }
 
     pub async fn send_commander_action(
@@ -725,6 +939,9 @@ async fn decode_json<T: for<'de> Deserialize<'de>>(
 }
 
 const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MIN_UPLOAD_CHUNK_BYTES: usize = 128 * 1024;
+const MAX_UPLOAD_CHUNK_BYTES: usize = 1024 * 1024;
+const MAX_UPLOAD_CHUNKS: usize = 40;
 
 async fn read_bounded_response_bytes(
     mut resp: reqwest::Response,
@@ -793,9 +1010,51 @@ fn parse_server_error_body(body: &str, label: &str) -> (Option<String>, String) 
     let trimmed = body.trim();
     if trimmed.is_empty() {
         (None, format!("{label} failed"))
+    } else if looks_like_html(trimmed) {
+        let extracted = extract_html_error_summary(trimmed);
+        if extracted.is_empty() {
+            (None, format!("{label} failed"))
+        } else {
+            (None, truncate_error_text(&extracted, 180))
+        }
     } else {
         (None, truncate_error_text(trimmed, 180))
     }
+}
+
+fn looks_like_html(body: &str) -> bool {
+    let lower = body.get(..256).unwrap_or(body).to_ascii_lowercase();
+    lower.starts_with("<!doctype html") || lower.starts_with("<html") || lower.contains("<title>")
+}
+
+fn extract_html_error_summary(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    if let Some(start) = lower.find("<title>")
+        && let Some(rel_end) = lower[start + 7..].find("</title>")
+    {
+        let title = html[start + 7..start + 7 + rel_end].trim();
+        if !title.is_empty() {
+            return collapse_whitespace(title);
+        }
+    }
+    let mut out = String::with_capacity(html.len().min(256));
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    collapse_whitespace(&out)
+}
+
+fn collapse_whitespace(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn truncate_error_text(raw: &str, max_chars: usize) -> String {
@@ -821,4 +1080,156 @@ fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(out, "{b:02x}");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use overlay_core::config::GameLocale;
+
+    #[test]
+    fn parse_server_error_body_strips_nginx_html_413_page() {
+        let html = "<html><head><title>413 Request Entity Too Large</title></head><body><center><h1>413 Request Entity Too Large</h1></center><hr><center>nginx</center></body></html>";
+        let (code, msg) = parse_server_error_body(html, "POST /scout-image");
+        assert_eq!(code, None);
+        assert_eq!(msg, "413 Request Entity Too Large");
+    }
+
+    async fn read_http_request(
+        stream: &mut tokio::net::TcpStream,
+    ) -> (String, HashMap<String, String>, Vec<u8>) {
+        let mut buf = Vec::new();
+        let mut tmp = [0_u8; 8192];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.expect("read req");
+            assert!(n > 0, "unexpected EOF reading headers");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let mut lines = header_str.lines();
+        let first = lines.next().unwrap_or_default().to_owned();
+        let path = first.split_whitespace().nth(1).unwrap_or("/").to_owned();
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+        let content_len: usize = headers
+            .get("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = stream.read(&mut tmp).await.expect("read body");
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body = buf[header_end..header_end + content_len].to_vec();
+        (path, headers, body)
+    }
+
+    #[tokio::test]
+    async fn upload_scout_png_falls_back_to_chunked_lossless_on_http_413_and_reassembles_exact_bytes()
+     {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let reassembled = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let chunk_count = Arc::new(Mutex::new(0_usize));
+        let reassembled_srv = Arc::clone(&reassembled);
+        let chunk_count_srv = Arc::clone(&chunk_count);
+
+        let srv = tokio::spawn(async move {
+            let mut buffers: HashMap<String, Vec<Option<Vec<u8>>>> = HashMap::new();
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let (path, headers, body) = read_http_request(&mut stream).await;
+                if path == "/api/overlay/v1/scout-image" && body.len() > 1024 * 1024 {
+                    let html = "<html><head><title>413 Request Entity Too Large</title></head><body>nginx</body></html>";
+                    let resp = format!(
+                        "HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        html.len(),
+                        html
+                    );
+                    stream.write_all(resp.as_bytes()).await.expect("write 413");
+                    continue;
+                }
+                if path == "/api/overlay/v1/scout-image/chunk" {
+                    let hdr = headers
+                        .get(SCOUT_CHUNK_HEADER)
+                        .expect("chunk header present");
+                    let parts: Vec<&str> = hdr.split('/').collect();
+                    let upload_id = parts[0].to_owned();
+                    let idx: usize = parts[1].parse().expect("idx");
+                    let total: usize = parts[2].parse().expect("total");
+                    let total_bytes: usize = parts[3].parse().expect("total_bytes");
+                    let entry = buffers
+                        .entry(upload_id)
+                        .or_insert_with(|| vec![None; total]);
+                    entry[idx] = Some(body);
+                    *chunk_count_srv.lock().expect("lock") += 1;
+                    if entry.iter().all(Option::is_some) {
+                        let mut full = Vec::with_capacity(total_bytes);
+                        for p in entry.iter().flatten() {
+                            full.extend_from_slice(p);
+                        }
+                        assert_eq!(full.len(), total_bytes);
+                        *reassembled_srv.lock().expect("lock") = full;
+                        let json = r#"{"ok":true,"accepted":true,"revision":1}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            json.len(),
+                            json
+                        );
+                        stream.write_all(resp.as_bytes()).await.expect("write 200");
+                        break;
+                    }
+                    let json = r#"{"ok":true,"pending":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        json.len(),
+                        json
+                    );
+                    stream.write_all(resp.as_bytes()).await.expect("write 202");
+                }
+            }
+        });
+
+        // Construct a ~1.8 MiB synthetic PNG payload exceeding nginx's default 1 MiB body limit.
+        let mut payload = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        payload.extend((0..1_800_000_usize).map(|i| u8::try_from(i % 251).unwrap_or(0)));
+        let client = OverlayApiClient::new(&format!("http://{addr}"), Some("wto_test".to_owned()))
+            .expect("client");
+        let meta = ScoutUploadMeta {
+            map_generation: 7,
+            locale: GameLocale::Ru,
+            captured_at: 1_797_350_000_000,
+            started_at: 1_797_349_990_000,
+            force_refresh: false,
+            match_fingerprint: Some("fp-413".to_owned()),
+        };
+
+        let resp = client
+            .upload_scout_png(payload.clone(), &meta)
+            .await
+            .expect("chunked fallback must succeed after 413");
+        assert!(resp.accepted);
+        assert_eq!(resp.revision, Some(1));
+        assert_eq!(*chunk_count.lock().expect("lock"), 3);
+        assert_eq!(*reassembled.lock().expect("lock"), payload);
+        srv.await.expect("server join");
+    }
 }

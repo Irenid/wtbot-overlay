@@ -17,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use overlay_core::capture_verify::looks_like_scoreboard;
 use overlay_core::config::{ClientConfig, OverlayBackend};
-use overlay_core::protocol::MAX_SCOUT_IMAGE_BYTES;
+use overlay_core::protocol::{DEFAULT_PROXY_CHUNK_BYTES, MAX_SCOUT_IMAGE_BYTES};
 
 /// Native screen capture implementation chosen for the active platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,9 +302,14 @@ pub(crate) async fn verify_and_encode_raw_frame(
             let (width, height, rgba) = decode_png_rgba(&png_bytes)?;
             let looks_like_table = looks_like_scoreboard(&rgba, width as usize, height as usize);
             let final_png = if (looks_like_table || need_png_if_not_table)
-                && png_bytes.len() > MAX_SCOUT_IMAGE_BYTES
+                && png_bytes.len() > DEFAULT_PROXY_CHUNK_BYTES
             {
-                encode_rgba_as_rgb_png(width, height, &rgba)?
+                match encode_rgba_as_rgb_png(width, height, &rgba) {
+                    Ok(compact) if compact.len() < png_bytes.len() => compact,
+                    Ok(_) | Err(_) if png_bytes.len() <= MAX_SCOUT_IMAGE_BYTES => png_bytes,
+                    Ok(compact) => compact,
+                    Err(err) => return Err(err),
+                }
             } else if looks_like_table || need_png_if_not_table {
                 png_bytes
             } else {

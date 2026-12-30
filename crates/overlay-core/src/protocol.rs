@@ -19,6 +19,12 @@ pub const PROTOCOL_MINOR: u32 = 1;
 /// Maximum PNG/JPEG scoreboard image size accepted by `POST /scout-image` and `/flags-refresh`.
 pub const MAX_SCOUT_IMAGE_BYTES: usize = 25 * 1024 * 1024;
 
+/// Default per-chunk payload cap (768 KiB) safely below default `nginx` `client_max_body_size 1m`.
+pub const DEFAULT_PROXY_CHUNK_BYTES: usize = 768 * 1024;
+
+/// HTTP header carrying `<uploadId>/<chunkIndex>/<totalChunks>/<totalBytes>` for chunked uploads.
+pub const SCOUT_CHUNK_HEADER: &str = "x-overlay-upload-chunk";
+
 /// Login mechanism used to establish the current overlay session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -198,6 +204,8 @@ pub struct MeResponse {
     #[serde(default)]
     pub protocol_minor: u32,
     pub min_client_version: String,
+    #[serde(default)]
+    pub chunked_upload_max_bytes: Option<usize>,
     #[serde(default)]
     pub fonts_version: Option<String>,
     #[serde(default)]
