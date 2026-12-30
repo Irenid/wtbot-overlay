@@ -40,11 +40,12 @@ use edit_mode::{EditModeState, UiAction};
 use hud_studio::{HudStudioState, build_studio_preview_snapshot, render_hud_studio};
 use minimap_panel::MiniMapState;
 use theme::{
-    BG_HEADER, BG_OBSIDIAN, BORDER_RULE, COLOR_DANGER, COLOR_DIM, COLOR_GOLD, COLOR_MUTED,
-    COLOR_OK, COLOR_TEXT_BRIGHT, panel_frame, rt_accent, rt_body, rt_micro, workspace_panel_frame,
+    BG_HEADER, BG_OBSIDIAN, BORDER_RULE, COLOR_DANGER, COLOR_GOLD, COLOR_MUTED, COLOR_OK,
+    COLOR_TEXT_BRIGHT, COLOR_UI_ACCENT, panel_frame, rt_accent, rt_body, rt_micro, rt_mono,
+    workspace_panel_frame,
 };
 use wt_widgets::{
-    WtButtonTone, paint_left_chevron, paint_panel_chrome, wt_keycap_badge, wt_panel_header,
+    WtButtonTone, paint_brand_insignia, paint_panel_chrome, wt_keycap_badge, wt_panel_header,
 };
 
 /// Preserved UI tab selection (survives live Wayland monitor re-anchoring seamlessly).
@@ -1010,7 +1011,7 @@ fn render_windowed_workspace(
         .fill(BG_OBSIDIAN)
         .inner_margin(egui::Margin::symmetric(16, 14));
 
-    egui::TopBottomPanel::top("windowed_top_bar")
+    let top_panel = egui::TopBottomPanel::top("windowed_top_bar")
         .frame(top_bar_frame)
         .show(ctx, |ui| {
             let settings_lbl = if snap.edit_mode {
@@ -1076,13 +1077,13 @@ fn render_windowed_workspace(
 
             // Measure left header+tabs vs right action buttons so narrow windows or long
             // localized labels split cleanly onto 2 rows instead of colliding in `right_to_left`.
-            let left_est_w = 10.0
-                + wt_widgets::wt_measure_text_width(ui, "WTBot", theme::font_body(13.5))
-                + wt_widgets::wt_measure_text_width(ui, "|", theme::font_body(13.5))
+            let left_est_w = 20.0
+                + wt_widgets::wt_measure_text_width(ui, "WTBOT", theme::font_accent(14.5))
+                + wt_widgets::wt_measure_text_width(ui, "//", theme::font_mono(12.0))
                 + wt_widgets::wt_measure_text_width(
                     ui,
                     wt.header_command,
-                    theme::font_accent(16.0),
+                    theme::font_accent(15.5),
                 )
                 + 12.0
                 + wt_widgets::wt_measure_text_width(ui, wt.tab_battle, theme::font_ui(13.0))
@@ -1099,39 +1100,42 @@ fn render_windowed_workspace(
 
             let render_left = |ui: &mut egui::Ui, tabs: &mut UiTabState| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                paint_left_chevron(ui, COLOR_MUTED);
-                ui.label(rt_body("WTBot", 13.5, COLOR_MUTED));
-                ui.label(rt_body("|", 13.5, COLOR_DIM));
-                ui.label(rt_accent(wt.header_command, 16.0, COLOR_TEXT_BRIGHT));
+                paint_brand_insignia(ui, 16.0);
+                ui.label(rt_accent("WTBOT", 14.5, COLOR_TEXT_BRIGHT));
+                ui.label(rt_mono("//", 12.0, COLOR_UI_ACCENT));
+                ui.label(rt_accent(wt.header_command, 15.5, COLOR_TEXT_BRIGHT));
                 ui.add_space(12.0);
 
-                if wt_widgets::wt_tab_button_icon(
+                if wt_widgets::wt_tab_button_styled(
                     ui,
                     tabs.workspace_tab == WorkspaceTab::Battle,
                     wt.tab_battle,
                     snap.in_battle.then_some(COLOR_OK),
                     None,
                     Some(crate::wt_icons::WtFontGlyph::CrossedSabers),
+                    Some(wt_widgets::WtUiIcon::NavBattleAudio),
                 ) {
                     tabs.workspace_tab = WorkspaceTab::Battle;
                 }
-                if wt_widgets::wt_tab_button_icon(
+                if wt_widgets::wt_tab_button_styled(
                     ui,
                     tabs.workspace_tab == WorkspaceTab::HangarSetup,
                     wt.tab_hangar_setup,
                     None,
                     Some(crate::wt_icons::WtAtlasIcon::SquadShield),
                     Some(crate::wt_icons::WtFontGlyph::Shield),
+                    Some(wt_widgets::WtUiIcon::NavBackup),
                 ) {
                     tabs.workspace_tab = WorkspaceTab::HangarSetup;
                 }
-                if wt_widgets::wt_tab_button_icon(
+                if wt_widgets::wt_tab_button_styled(
                     ui,
                     tabs.workspace_tab == WorkspaceTab::TelemetryLog,
                     wt.tab_telemetry_feed,
                     None,
                     None,
                     Some(crate::wt_icons::WtFontGlyph::Pulse),
+                    Some(wt_widgets::WtUiIcon::SimPulse),
                 ) {
                     tabs.workspace_tab = WorkspaceTab::TelemetryLog;
                 }
@@ -1139,7 +1143,7 @@ fn render_windowed_workspace(
 
             let render_right = |ui: &mut egui::Ui, result: &mut FrameResult| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if wt_widgets::wt_small_button_fixed_icon(
+                if wt_widgets::wt_small_button_fixed_vec_icon(
                     ui,
                     opt_w,
                     true,
@@ -1147,6 +1151,7 @@ fn render_windowed_workspace(
                     settings_tone,
                     None,
                     Some(crate::wt_icons::WtFontGlyph::Gear),
+                    wt_widgets::WtUiIcon::NavGeneral,
                 )
                 .clicked()
                 {
@@ -1220,6 +1225,16 @@ fn render_windowed_workspace(
                 commander_bar.render(ui, snap, lang, &mut result.actions);
             }
         });
+    let top_r = top_panel.response.rect;
+    ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Middle,
+        egui::Id::new("windowed_top_trim"),
+    ))
+    .rect_filled(
+        egui::Rect::from_min_max(top_r.min, egui::Pos2::new(top_r.max.x, top_r.min.y + 2.0)),
+        egui::CornerRadius::ZERO,
+        COLOR_UI_ACCENT,
+    );
 
     egui::CentralPanel::default()
         .frame(body_frame)
@@ -1733,7 +1748,7 @@ mod tests {
         snap.member = Some(MemberSessionInfo {
             discord_user_id: "1".to_owned(),
             display_name: "player1".to_owned(),
-            clan_tag: "WLILY".to_owned(),
+            clan_tag: "SQDN1".to_owned(),
             wt_account: Some(WtAccountStatus {
                 wt_user_id: "1001".to_owned(),
                 nick: "player1".to_owned(),
@@ -1946,8 +1961,8 @@ mod tests {
             br_cap: Some(12.7),
             map_level: Some("Seversk-13".to_owned()),
             enemy_squadron: Some(EnemySquadronInfo {
-                tag: "NASHI".to_owned(),
-                raw_tag: Some("=NASHI=".to_owned()),
+                tag: "SQDN2".to_owned(),
+                raw_tag: Some("=SQDN2=".to_owned()),
                 rating: Some(24850),
                 place: Some(7),
             }),
@@ -2494,7 +2509,7 @@ mod tests {
         });
         snap.post_battle_debrief = Some(OverlayPostBattleDebriefView {
             session_id: "598561a2000e9173".to_owned(),
-            battle_summary: "WIN vs [NASHI] · Seversk-13 (+18 PSR)".to_owned(),
+            battle_summary: "WIN vs [SQDN2] · Seversk-13 (+18 PSR)".to_owned(),
             highlights: vec![
                 "Air superiority secured at 01:45 (3–0 air victories)".to_owned(),
                 "Reserve SPAA disrupted enemy CAS strike at 03:20".to_owned(),

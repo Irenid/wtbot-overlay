@@ -1444,7 +1444,7 @@ mod tests {
         // /gamechat parsing across EN & RU squad chat modes.
         let chat_raw = r#"[
             {"id": 0, "msg": "hi team", "sender": "player3", "enemy": false, "mode": "Team", "time": 10},
-            {"id": 1, "msg": "go A", "sender": "┾WLILY┿ player1", "enemy": false, "mode": "Отряд", "time": 12},
+            {"id": 1, "msg": "advance to zone A", "sender": "┾SQDN1┿ player1", "enemy": false, "mode": "Отряд", "time": 12},
             {"id": 2, "msg": "omw", "sender": "player2", "enemy": false, "mode": "Squad", "time": 15}
         ]"#;
         let mut cursor = None;

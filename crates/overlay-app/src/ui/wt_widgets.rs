@@ -12,23 +12,556 @@ use overlay_core::protocol::{VehicleClass, ZoneOwner};
 
 use crate::wt_icons::{
     WtAtlasIcon, WtFontGlyph, has_icon_asset, paint_wt_atlas_icon_at, paint_wt_glyph_at,
-    paint_wt_icon_at, wt_symbols_available,
+    paint_wt_icon_at, wt_symbols_ready_in_ctx,
 };
 
 use super::theme::{
     BG_BADGE_SUBTLE, BG_CHIP_ACTIVE, BG_DANGER_HOVER_SOFT, BG_HEADER_BOT, BG_HEADER_TOP,
     BG_NAV_ACTIVE, BG_NAV_HOVER, BG_ROW_HOVER, BG_SEGMENT_ACTIVE, BG_SETTINGS_CARD, BG_WELL,
-    BG_WELL_HOVER, BORDER_CARD, BORDER_CARD_DIVIDER, BORDER_HIGHLIGHT, BORDER_PANEL, BORDER_RULE,
-    BORDER_WELL_SUBTLE, BTN_BORDER_HOVER, BTN_BORDER_REST, BTN_DANGER_ACTIVE, BTN_DANGER_EDGE,
-    BTN_DANGER_FILL, BTN_DANGER_HOVER, BTN_FILL, BTN_FILL_ACTIVE, BTN_FILL_DISABLED,
-    BTN_FILL_HOVER, BTN_PRIMARY_ACTIVE, BTN_PRIMARY_FILL, BTN_PRIMARY_HOVER, BTN_PRIMARY_TEXT,
-    COLOR_DANGER, COLOR_DIM, COLOR_ENEMY, COLOR_FRIENDLY, COLOR_GOLD, COLOR_LABEL, COLOR_MUTED,
-    COLOR_NEUTRAL, COLOR_SHADOW, COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_UI_ACCENT,
-    COLOR_UI_ACCENT_BRIGHT, COLOR_WARN, COLOR_WT_ACCENT, SLIDER_FILL, SLIDER_FILL_ACTIVE,
-    SLIDER_TRACK, TOGGLE_BORDER_OFF, TOGGLE_KNOB_HOVER, TOGGLE_KNOB_OFF, TOGGLE_KNOB_ON,
-    TOGGLE_TRACK_OFF, TOGGLE_TRACK_ON, font_accent, font_body, font_micro, font_mono, font_ui,
-    rgba_const, with_alpha,
+    BG_WELL_HOVER, BORDER_CARD_DIVIDER, BORDER_HIGHLIGHT, BORDER_PANEL, BORDER_RULE,
+    BORDER_SPECULAR_TOP, BORDER_WELL_SUBTLE, BTN_BORDER_HOVER, BTN_BORDER_REST, BTN_DANGER_ACTIVE,
+    BTN_DANGER_BOT, BTN_DANGER_EDGE, BTN_DANGER_FILL, BTN_DANGER_HOVER, BTN_DANGER_TOP, BTN_FILL,
+    BTN_FILL_ACTIVE, BTN_FILL_BOT, BTN_FILL_DISABLED, BTN_FILL_HOVER_BOT, BTN_FILL_HOVER_TOP,
+    BTN_FILL_TOP, BTN_PRIMARY_ACTIVE, BTN_PRIMARY_BOT, BTN_PRIMARY_FILL, BTN_PRIMARY_HOVER,
+    BTN_PRIMARY_HOVER_BOT, BTN_PRIMARY_HOVER_TOP, BTN_PRIMARY_TEXT, BTN_PRIMARY_TOP, COLOR_DANGER,
+    COLOR_DIM, COLOR_ENEMY, COLOR_FRIENDLY, COLOR_GOLD, COLOR_LABEL, COLOR_MUTED, COLOR_NEUTRAL,
+    COLOR_SHADOW, COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_UI_ACCENT, COLOR_UI_ACCENT_BRIGHT,
+    COLOR_UI_ACCENT_DIM, COLOR_UI_ACCENT_WASH, COLOR_WARN, COLOR_WT_ACCENT, SLIDER_FILL,
+    SLIDER_FILL_ACTIVE, SLIDER_TRACK, TOGGLE_BORDER_OFF, TOGGLE_KNOB_HOVER, TOGGLE_KNOB_OFF,
+    TOGGLE_KNOB_ON, TOGGLE_TRACK_OFF, TOGGLE_TRACK_ON, font_accent, font_body, font_micro,
+    font_mono, font_ui, rgba_const, with_alpha,
 };
+
+/// Crisp geometric vector icon vocabulary for Settings navigation, Studio window chrome, and
+/// action bars — stays razor-sharp at every DPI even before external War Thunder fonts sync.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WtUiIcon {
+    NavGeneral,
+    NavHudLayout,
+    NavHotkeys,
+    NavBattleAudio,
+    NavDisplay,
+    NavBackup,
+    NavUpdates,
+    DragGrip,
+    FlipSides,
+    ShadeUp,
+    ShadeDown,
+    CloseCross,
+    SimPulse,
+    PlusAdd,
+    ExitPower,
+}
+
+/// Returns the 45°-chamfered polygon vertices of `rect` with per-corner bevel cuts `[nw, ne, se, sw]`.
+pub(crate) fn chamfered_points(rect: Rect, cuts: [f32; 4]) -> Vec<Pos2> {
+    let max_c = (rect.width() * 0.45).min(rect.height() * 0.45).max(0.0);
+    let [nw, ne, se, sw] = cuts.map(|c| c.clamp(0.0, max_c));
+    let mut pts = Vec::with_capacity(8);
+    if nw > 0.2 {
+        pts.push(Pos2::new(rect.min.x, rect.min.y + nw));
+        pts.push(Pos2::new(rect.min.x + nw, rect.min.y));
+    } else {
+        pts.push(rect.left_top());
+    }
+    if ne > 0.2 {
+        pts.push(Pos2::new(rect.max.x - ne, rect.min.y));
+        pts.push(Pos2::new(rect.max.x, rect.min.y + ne));
+    } else {
+        pts.push(rect.right_top());
+    }
+    if se > 0.2 {
+        pts.push(Pos2::new(rect.max.x, rect.max.y - se));
+        pts.push(Pos2::new(rect.max.x - se, rect.max.y));
+    } else {
+        pts.push(rect.right_bottom());
+    }
+    if sw > 0.2 {
+        pts.push(Pos2::new(rect.min.x + sw, rect.max.y));
+        pts.push(Pos2::new(rect.min.x, rect.max.y - sw));
+    } else {
+        pts.push(rect.left_bottom());
+    }
+    pts
+}
+
+/// Paints a 45°-chamfered polygon filled with a smooth vertical linear gradient (`top` -> `bottom`).
+pub(crate) fn paint_chamfered_vertical_gradient(
+    painter: &egui::Painter,
+    rect: Rect,
+    cuts: [f32; 4],
+    top: Color32,
+    bottom: Color32,
+) {
+    let pts = chamfered_points(rect, cuts);
+    if pts.len() < 3 {
+        return;
+    }
+    let h = rect.height().max(1.0);
+    let lerp_c = |t: f32| -> Color32 {
+        let f = t.clamp(0.0, 1.0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let mix = |a: u8, b: u8| -> u8 {
+            (f32::from(a) + (f32::from(b) - f32::from(a)) * f)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        let pa = mix(top.a(), bottom.a());
+        Color32::from_rgba_premultiplied(
+            mix(top.r(), bottom.r()).min(pa),
+            mix(top.g(), bottom.g()).min(pa),
+            mix(top.b(), bottom.b()).min(pa),
+            pa,
+        )
+    };
+    let mut mesh = Mesh::default();
+    let uv = egui::epaint::WHITE_UV;
+    for p in &pts {
+        let t = (p.y - rect.min.y) / h;
+        mesh.vertices.push(Vertex {
+            pos: *p,
+            uv,
+            color: lerp_c(t),
+        });
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let n = pts.len() as u32;
+    for i in 1..(n - 1) {
+        mesh.indices.extend_from_slice(&[0, i, i + 1]);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Paints a 45°-chamfered polygon outline stroke.
+pub(crate) fn paint_chamfered_stroke(
+    painter: &egui::Painter,
+    rect: Rect,
+    cuts: [f32; 4],
+    stroke: Stroke,
+) {
+    if stroke.width <= 0.05 || stroke.color == Color32::TRANSPARENT {
+        return;
+    }
+    let pts = chamfered_points(rect.shrink(stroke.width * 0.5), cuts);
+    painter.add(egui::Shape::closed_line(pts, stroke));
+}
+
+/// Paints a smooth 4-vertex horizontal linear gradient rectangle (`left` -> `right`).
+pub(crate) fn paint_horizontal_gradient(
+    painter: &egui::Painter,
+    rect: Rect,
+    left: Color32,
+    right: Color32,
+) {
+    let mut mesh = Mesh::default();
+    let uv = egui::epaint::WHITE_UV;
+    mesh.vertices.push(Vertex {
+        pos: rect.left_top(),
+        uv,
+        color: left,
+    });
+    mesh.vertices.push(Vertex {
+        pos: rect.right_top(),
+        uv,
+        color: right,
+    });
+    mesh.vertices.push(Vertex {
+        pos: rect.right_bottom(),
+        uv,
+        color: right,
+    });
+    mesh.vertices.push(Vertex {
+        pos: rect.left_bottom(),
+        uv,
+        color: left,
+    });
+    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Paints subtle military corner L-reticle brackets around `rect`.
+pub(crate) fn paint_corner_reticles(
+    painter: &egui::Painter,
+    rect: Rect,
+    arm_len: f32,
+    stroke: Stroke,
+) {
+    let b = arm_len
+        .min(rect.width() * 0.22)
+        .min(rect.height() * 0.22)
+        .max(2.0);
+    let tl = rect.left_top();
+    let tr = rect.right_top();
+    let bl = rect.left_bottom();
+    let br = rect.right_bottom();
+    painter.line_segment([tl, tl + Vec2::new(b, 0.0)], stroke);
+    painter.line_segment([tl, tl + Vec2::new(0.0, b)], stroke);
+    painter.line_segment([tr, tr + Vec2::new(-b, 0.0)], stroke);
+    painter.line_segment([tr, tr + Vec2::new(0.0, b)], stroke);
+    painter.line_segment([bl, bl + Vec2::new(b, 0.0)], stroke);
+    painter.line_segment([bl, bl + Vec2::new(0.0, -b)], stroke);
+    painter.line_segment([br, br + Vec2::new(-b, 0.0)], stroke);
+    painter.line_segment([br, br + Vec2::new(0.0, -b)], stroke);
+}
+
+/// Paints the custom `WTBot` Tactical Avionics reticle insignia (chamfered diamond + crosshairs).
+pub(crate) fn paint_brand_insignia_at(
+    painter: &egui::Painter,
+    c: Pos2,
+    size: f32,
+    accent: Color32,
+) {
+    let r = size * 0.48;
+    let diamond = vec![
+        Pos2::new(c.x, c.y - r),
+        Pos2::new(c.x + r, c.y),
+        Pos2::new(c.x, c.y + r),
+        Pos2::new(c.x - r, c.y),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        diamond.clone(),
+        with_alpha(accent, 0.14),
+        Stroke::new(1.3_f32, accent),
+    ));
+    let tick_in = r * 0.42;
+    let tick_out = r * 1.06;
+    let st = Stroke::new(1.1_f32, with_alpha(accent, 0.90));
+    painter.line_segment(
+        [
+            Pos2::new(c.x - tick_out, c.y),
+            Pos2::new(c.x - tick_in, c.y),
+        ],
+        st,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(c.x + tick_in, c.y),
+            Pos2::new(c.x + tick_out, c.y),
+        ],
+        st,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(c.x, c.y - tick_out),
+            Pos2::new(c.x, c.y - tick_in),
+        ],
+        st,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(c.x, c.y + tick_in),
+            Pos2::new(c.x, c.y + tick_out),
+        ],
+        st,
+    );
+    painter.circle_filled(c, (size * 0.11).max(1.4), COLOR_TEXT_BRIGHT);
+}
+
+/// Allocates and paints the custom `WTBot` Tactical Avionics insignia inline.
+pub(crate) fn paint_brand_insignia(ui: &mut egui::Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        paint_brand_insignia_at(ui.painter(), rect.center(), size, COLOR_UI_ACCENT_BRIGHT);
+    }
+}
+
+/// Paints a crisp geometric vector UI icon directly at `c`.
+pub(crate) fn paint_ui_vector_icon_at(
+    painter: &egui::Painter,
+    c: Pos2,
+    icon: WtUiIcon,
+    size: f32,
+    color: Color32,
+) {
+    let r = size * 0.44;
+    let st = Stroke::new(1.25_f32, color);
+    match icon {
+        WtUiIcon::NavGeneral => {
+            // Precision 3-slider avionics control icon
+            for (dy, knob_x) in [
+                (-r * 0.65, -r * 0.25),
+                (0.0, r * 0.35),
+                (r * 0.65, -r * 0.1),
+            ] {
+                let y = (c.y + dy).round();
+                painter.line_segment(
+                    [Pos2::new(c.x - r, y), Pos2::new(c.x + r, y)],
+                    Stroke::new(1.1_f32, with_alpha(color, 0.72)),
+                );
+                painter.rect_filled(
+                    Rect::from_center_size(
+                        Pos2::new((c.x + knob_x).round(), y),
+                        Vec2::new(2.6, 4.0),
+                    ),
+                    CornerRadius::ZERO,
+                    color,
+                );
+            }
+        }
+        WtUiIcon::NavHudLayout => {
+            // 4-corner HUD viewfinder frame + inner box
+            let outer = Rect::from_center_size(c, Vec2::splat(r * 2.0));
+            paint_corner_reticles(painter, outer, r * 0.65, st);
+            painter.rect_stroke(
+                Rect::from_center_size(c, Vec2::new(r * 0.85, r * 0.55)),
+                CornerRadius::ZERO,
+                Stroke::new(1.0_f32, with_alpha(color, 0.85)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        WtUiIcon::NavHotkeys => {
+            // Tactile keycap outline with inner key bevel
+            let k = Rect::from_center_size(c, Vec2::new(r * 2.0, r * 1.65));
+            painter.rect_stroke(k, CornerRadius::same(1), st, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    Pos2::new(k.min.x + 2.5, k.max.y - 2.5),
+                    Pos2::new(k.max.x - 2.5, k.max.y - 2.5),
+                ],
+                Stroke::new(1.0_f32, with_alpha(color, 0.65)),
+            );
+            painter.circle_filled(Pos2::new(c.x, c.y - 0.8), 1.4, color);
+        }
+        WtUiIcon::NavBattleAudio => {
+            // Tactical target reticle ring + ticks
+            painter.circle_stroke(c, r * 0.72, st);
+            for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                painter.line_segment(
+                    [
+                        Pos2::new(c.x + dx * r * 0.48, c.y + dy * r * 0.48),
+                        Pos2::new(c.x + dx * r * 1.06, c.y + dy * r * 1.06),
+                    ],
+                    st,
+                );
+            }
+            painter.circle_filled(c, 1.2, color);
+        }
+        WtUiIcon::NavDisplay => {
+            // Widescreen monitor frame + stand
+            let mon = Rect::from_center_size(
+                Pos2::new(c.x, c.y - r * 0.18),
+                Vec2::new(r * 2.05, r * 1.35),
+            );
+            painter.rect_stroke(mon, CornerRadius::same(1), st, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [Pos2::new(c.x, mon.max.y), Pos2::new(c.x, c.y + r * 0.88)],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - r * 0.55, c.y + r * 0.88),
+                    Pos2::new(c.x + r * 0.55, c.y + r * 0.88),
+                ],
+                st,
+            );
+        }
+        WtUiIcon::NavBackup => {
+            // Layered archive / transfer plates
+            let top = vec![
+                Pos2::new(c.x, c.y - r * 0.85),
+                Pos2::new(c.x + r * 0.95, c.y - r * 0.30),
+                Pos2::new(c.x, c.y + r * 0.20),
+                Pos2::new(c.x - r * 0.95, c.y - r * 0.30),
+            ];
+            painter.add(egui::Shape::closed_line(top, st));
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - r * 0.90, c.y + r * 0.18),
+                    Pos2::new(c.x, c.y + r * 0.68),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x, c.y + r * 0.68),
+                    Pos2::new(c.x + r * 0.90, c.y + r * 0.18),
+                ],
+                st,
+            );
+        }
+        WtUiIcon::NavUpdates => {
+            // Downward download arrow into armored tray
+            painter.line_segment(
+                [
+                    Pos2::new(c.x, c.y - r * 0.88),
+                    Pos2::new(c.x, c.y + r * 0.32),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - r * 0.48, c.y - r * 0.12),
+                    Pos2::new(c.x, c.y + r * 0.36),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + r * 0.48, c.y - r * 0.12),
+                    Pos2::new(c.x, c.y + r * 0.36),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - r * 0.85, c.y + r * 0.78),
+                    Pos2::new(c.x + r * 0.85, c.y + r * 0.78),
+                ],
+                st,
+            );
+        }
+        WtUiIcon::DragGrip => {
+            // 2×3 machined knurled grip dots
+            for dx in [-2.0_f32, 2.0] {
+                for dy in [-3.5_f32, 0.0, 3.5] {
+                    painter.rect_filled(
+                        Rect::from_center_size(Pos2::new(c.x + dx, c.y + dy), Vec2::splat(1.6)),
+                        CornerRadius::ZERO,
+                        color,
+                    );
+                }
+            }
+        }
+        WtUiIcon::FlipSides => {
+            // Opposing horizontal swap arrows
+            let l = c.x - r * 0.85;
+            let ri = c.x + r * 0.85;
+            painter.line_segment([Pos2::new(l, c.y), Pos2::new(ri, c.y)], st);
+            painter.line_segment([Pos2::new(l + 2.8, c.y - 2.6), Pos2::new(l, c.y)], st);
+            painter.line_segment([Pos2::new(l + 2.8, c.y + 2.6), Pos2::new(l, c.y)], st);
+            painter.line_segment([Pos2::new(ri - 2.8, c.y - 2.6), Pos2::new(ri, c.y)], st);
+            painter.line_segment([Pos2::new(ri - 2.8, c.y + 2.6), Pos2::new(ri, c.y)], st);
+        }
+        WtUiIcon::ShadeUp => {
+            painter.line_segment(
+                [Pos2::new(c.x - 3.6, c.y + 1.8), Pos2::new(c.x, c.y - 2.0)],
+                st,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x, c.y - 2.0), Pos2::new(c.x + 3.6, c.y + 1.8)],
+                st,
+            );
+        }
+        WtUiIcon::ShadeDown => {
+            painter.line_segment(
+                [Pos2::new(c.x - 3.6, c.y - 1.8), Pos2::new(c.x, c.y + 2.0)],
+                st,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x, c.y + 2.0), Pos2::new(c.x + 3.6, c.y - 1.8)],
+                st,
+            );
+        }
+        WtUiIcon::CloseCross => {
+            let d = (r * 0.72).max(3.2);
+            painter.line_segment(
+                [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+                st,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
+                st,
+            );
+        }
+        WtUiIcon::SimPulse => {
+            // Telemetry oscilloscope pulse wave
+            let pts = [
+                Pos2::new(c.x - r, c.y + 0.5),
+                Pos2::new(c.x - r * 0.42, c.y + 0.5),
+                Pos2::new(c.x - r * 0.14, c.y - r * 0.75),
+                Pos2::new(c.x + r * 0.20, c.y + r * 0.65),
+                Pos2::new(c.x + r * 0.48, c.y + 0.5),
+                Pos2::new(c.x + r, c.y + 0.5),
+            ];
+            for w in pts.windows(2) {
+                painter.line_segment([w[0], w[1]], st);
+            }
+        }
+        WtUiIcon::PlusAdd => {
+            let d = (r * 0.75).max(3.5);
+            painter.line_segment([Pos2::new(c.x - d, c.y), Pos2::new(c.x + d, c.y)], st);
+            painter.line_segment([Pos2::new(c.x, c.y - d), Pos2::new(c.x, c.y + d)], st);
+        }
+        WtUiIcon::ExitPower => {
+            // Clean power / exit bracket + arrow
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - r * 0.75, c.y - r * 0.75),
+                    Pos2::new(c.x - r * 0.75, c.y + r * 0.75),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - r * 0.75, c.y - r * 0.75),
+                    Pos2::new(c.x - r * 0.15, c.y - r * 0.75),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - r * 0.75, c.y + r * 0.75),
+                    Pos2::new(c.x - r * 0.15, c.y + r * 0.75),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - r * 0.20, c.y),
+                    Pos2::new(c.x + r * 0.85, c.y),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + r * 0.42, c.y - r * 0.42),
+                    Pos2::new(c.x + r * 0.85, c.y),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + r * 0.42, c.y + r * 0.42),
+                    Pos2::new(c.x + r * 0.85, c.y),
+                ],
+                st,
+            );
+        }
+    }
+}
+
+/// Paints a crisp compact tinted tactical micro-badge inline (`CAS`, `AGM`, `CRIT`, `LWS`, `READY`, `BR 12.7`).
+pub(crate) fn paint_hud_micro_pill(ui: &mut egui::Ui, text: &str, fg: Color32, alpha_mul: f32) {
+    let a = alpha_mul.clamp(0.0, 1.0);
+    let font = font_accent(10.0);
+    let fg_c = with_alpha(fg, a);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg_c);
+    let desired = Vec2::new((galley.size().x + 8.0).ceil(), 14.5);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let bg = with_alpha(Color32::from_rgb(10, 14, 19), (0.78 * a).clamp(0.0, 0.85));
+        let tint = with_alpha(fg, (0.14 * a).clamp(0.0, 0.22));
+        let rim = with_alpha(fg, (0.48 * a).clamp(0.0, 0.60));
+        p.rect_filled(rect, CornerRadius::same(1), bg);
+        p.rect_filled(rect, CornerRadius::same(1), tint);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(1),
+            Stroke::new(0.8_f32, rim),
+            egui::StrokeKind::Inside,
+        );
+        p.galley(
+            Pos2::new(
+                (rect.center().x - galley.size().x * 0.5).round(),
+                (rect.center().y - galley.size().y * 0.5).round(),
+            ),
+            galley,
+            fg_c,
+        );
+    }
+}
 
 /// Visual tone for overlay interactive buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,22 +682,22 @@ pub(crate) fn paint_hud_text_elided(
     color: Color32,
     max_width: f32,
 ) -> bool {
-    let halo = rgba_const(10, 12, 14, 150);
-    let shadow_col = rgba_const(0, 0, 0, 195);
+    let halo = rgba_const(8, 11, 15, 138);
+    let shadow_col = rgba_const(0, 0, 0, 190);
     let galley = layout_single_line_elided(painter, text, font.clone(), color, max_width);
     let elided = galley.elided;
     let draw_pos = align.anchor_size(pos, galley.size()).min;
     let halo_galley = layout_single_line_elided(painter, text, font.clone(), halo, max_width);
     for off in [
-        Vec2::new(-1.0, 0.0),
-        Vec2::new(1.0, 0.0),
-        Vec2::new(0.0, -1.0),
-        Vec2::new(0.0, 1.0),
+        Vec2::new(-0.85, 0.0),
+        Vec2::new(0.85, 0.0),
+        Vec2::new(0.0, -0.85),
+        Vec2::new(0.0, 0.85),
     ] {
         painter.galley(draw_pos + off, halo_galley.clone(), halo);
     }
     let sh_galley = layout_single_line_elided(painter, text, font, shadow_col, max_width);
-    painter.galley(draw_pos + Vec2::new(1.0, 1.2), sh_galley, shadow_col);
+    painter.galley(draw_pos + Vec2::new(0.9, 1.1), sh_galley, shadow_col);
     painter.galley(draw_pos, galley, color);
     elided
 }
@@ -237,9 +770,8 @@ pub(crate) fn paint_shadow_text(
     painter.text(pos, align, s, font, color)
 }
 
-/// Paints crisp high-contrast HUD text with a subtle 4-way dark halo + directional drop shadow
-/// (inspired by War Thunder's `paint-order="stroke"` tactical map labels) so colored enemy/squad
-/// text remains razor-sharp over bright snow, sunlit clouds, and dark foliage alike.
+/// Paints crisp high-contrast HUD text with a refined 4-way dark halo + tight drop shadow
+/// so colored enemy/squad telemetry stays razor-sharp over bright snow, sunlit clouds, and dark foliage.
 pub(crate) fn paint_hud_text(
     painter: &egui::Painter,
     pos: Pos2,
@@ -249,21 +781,21 @@ pub(crate) fn paint_hud_text(
     color: Color32,
 ) -> Rect {
     let s = text.into();
-    let halo = rgba_const(10, 12, 14, 150);
+    let halo = rgba_const(8, 11, 15, 138);
     for off in [
-        Vec2::new(-1.0, 0.0),
-        Vec2::new(1.0, 0.0),
-        Vec2::new(0.0, -1.0),
-        Vec2::new(0.0, 1.0),
+        Vec2::new(-0.85, 0.0),
+        Vec2::new(0.85, 0.0),
+        Vec2::new(0.0, -0.85),
+        Vec2::new(0.0, 0.85),
     ] {
         painter.text(pos + off, align, &s, font.clone(), halo);
     }
     painter.text(
-        pos + Vec2::new(1.0, 1.2),
+        pos + Vec2::new(0.9, 1.1),
         align,
         &s,
         font.clone(),
-        rgba_const(0, 0, 0, 195),
+        rgba_const(0, 0, 0, 190),
     );
     painter.text(pos, align, s, font, color)
 }
@@ -353,8 +885,9 @@ pub(crate) fn wt_panel_header(
     wt_panel_header_with_icon(ui, title, opacity, |_| {}, right_content);
 }
 
-/// Paints a native War Thunder Stat-Card / Panel header bar with both leading icon slot
-/// (e.g. vehicle silhouette matching Service Record) and right-side metadata.
+/// Paints a machined Tactical Avionics panel header bar with fixed `28px` row height (preventing
+/// vertical blowup inside unbounded `ScrollArea` containers), leading amber accent pip, optional
+/// icon, elided title, and right-aligned metadata/controls.
 pub(crate) fn wt_panel_header_with_icon(
     ui: &mut egui::Ui,
     title: &str,
@@ -363,44 +896,54 @@ pub(crate) fn wt_panel_header_with_icon(
     right_content: impl FnOnce(&mut egui::Ui),
 ) {
     let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let avail_w = ui.available_width().max(120.0);
     let resp = egui::Frame::new()
         .fill(Color32::TRANSPARENT)
-        .inner_margin(egui::Margin::symmetric(10, 5))
+        .inner_margin(egui::Margin {
+            left: 12,
+            right: 10,
+            top: 4,
+            bottom: 4,
+        })
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            // Lay out right-side controls FIRST so the title gets the exact remaining width and
-            // cleanly truncates with `…` instead of colliding or overflowing in longer languages.
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                right_content(ui);
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            let inner_w = (avail_w - 22.0).max(96.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, 26.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    left_icon(ui);
-                    let title_max = ui.available_width().max(24.0);
-                    let title_galley = layout_single_line_elided(
-                        ui.painter(),
-                        title,
-                        font_accent(13.5),
-                        COLOR_TEXT_BRIGHT,
-                        title_max,
-                    );
-                    let elided = title_galley.elided;
-                    let lr = ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(title)
-                                .font(font_accent(13.5))
-                                .color(COLOR_TEXT_BRIGHT),
-                        )
-                        .truncate(),
-                    );
-                    if elided {
-                        lr.on_hover_text(title);
-                    }
-                });
-            });
+                    right_content(ui);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        left_icon(ui);
+                        let title_max = ui.available_width().max(24.0);
+                        let title_galley = layout_single_line_elided(
+                            ui.painter(),
+                            title,
+                            font_accent(13.0),
+                            COLOR_TEXT_BRIGHT,
+                            title_max,
+                        );
+                        let elided = title_galley.elided;
+                        let lr = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(title)
+                                    .font(font_accent(13.0))
+                                    .color(COLOR_TEXT_BRIGHT),
+                            )
+                            .truncate(),
+                        );
+                        if elided {
+                            lr.on_hover_text(title);
+                        }
+                    });
+                },
+            );
         });
     let r = resp.response.rect;
-    let alpha = (0.36 + opacity.clamp(0.0, 0.95) * 0.50).clamp(0.36, 0.84);
+    let alpha = (0.50 + opacity.clamp(0.0, 0.95) * 0.46).clamp(0.50, 0.96);
     let mut mesh = Mesh::default();
     let uv = egui::epaint::WHITE_UV;
     let top = with_alpha(BG_HEADER_TOP, alpha);
@@ -427,6 +970,19 @@ pub(crate) fn wt_panel_header_with_icon(
     });
     mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
     ui.painter().set(bg_idx, egui::Shape::mesh(mesh));
+    // Left tactical amber accent rail + subtle specular top rim + crisp bottom divider
+    ui.painter().rect_filled(
+        Rect::from_min_max(r.min, Pos2::new(r.min.x + 2.5, r.max.y)),
+        CornerRadius::ZERO,
+        with_alpha(COLOR_UI_ACCENT, alpha),
+    );
+    ui.painter().line_segment(
+        [
+            Pos2::new(r.min.x + 2.5, r.min.y + 0.5),
+            Pos2::new(r.max.x, r.min.y + 0.5),
+        ],
+        Stroke::new(1.0_f32, with_alpha(BORDER_SPECULAR_TOP, alpha)),
+    );
     ui.painter().line_segment(
         [
             Pos2::new(r.min.x, r.max.y - 0.5),
@@ -520,24 +1076,40 @@ pub(crate) fn wt_divider(ui: &mut egui::Ui) {
     );
 }
 
-/// War Thunder 2.63 section header (`Session Settings` clean Title Case heading + full-width
-/// subtle `1px` rule underneath).
+/// Tactical Avionics section header: amber vertical accent pip + crisp title + dual-tone rule.
 pub(crate) fn wt_section_header(ui: &mut egui::Ui, title: &str) {
     ui.add_space(10.0);
     let full_w = ui.available_width().max(100.0);
     let row_resp = ui.horizontal(|ui| {
         ui.set_min_width(full_w);
+        ui.add_space(9.0);
         ui.label(
             egui::RichText::new(title)
-                .font(font_accent(14.0))
+                .font(font_accent(13.5))
                 .color(COLOR_TEXT_BRIGHT),
         );
     });
     let r = row_resp.response.rect;
-    let rule_y = r.max.y + 4.0;
-    ui.painter().line_segment(
+    let p = ui.painter();
+    p.rect_filled(
+        Rect::from_min_size(
+            Pos2::new(r.min.x, (r.center().y - 5.5).round()),
+            Vec2::new(3.0, 11.0),
+        ),
+        CornerRadius::ZERO,
+        COLOR_UI_ACCENT,
+    );
+    let rule_y = (r.max.y + 4.0).round() + 0.5;
+    p.line_segment(
         [
             Pos2::new(r.min.x, rule_y),
+            Pos2::new((r.min.x + 36.0).min(r.min.x + full_w), rule_y),
+        ],
+        Stroke::new(1.2_f32, with_alpha(COLOR_UI_ACCENT, 0.72)),
+    );
+    p.line_segment(
+        [
+            Pos2::new((r.min.x + 36.0).min(r.min.x + full_w), rule_y),
             Pos2::new(r.min.x + full_w, rule_y),
         ],
         Stroke::new(1.0_f32, BORDER_RULE),
@@ -545,7 +1117,7 @@ pub(crate) fn wt_section_header(ui: &mut egui::Ui, title: &str) {
     ui.add_space(7.0);
 }
 
-/// Understated game-UI section header: clean label + thin `1px` full-width rule on 4px grid.
+/// Tactical Avionics Settings group header: machined amber vertical tick + tracked label + accent-led rule.
 pub(crate) fn wt_group_header(ui: &mut egui::Ui, title: &str, top_space: f32) {
     if top_space > 0.0 {
         ui.add_space(top_space);
@@ -553,20 +1125,34 @@ pub(crate) fn wt_group_header(ui: &mut egui::Ui, title: &str, top_space: f32) {
     let full_w = ui.available_width().max(100.0);
     let row_resp = ui.horizontal(|ui| {
         ui.set_min_width(full_w);
-        ui.add_space(4.0);
+        ui.add_space(9.0);
         ui.label(
             egui::RichText::new(title)
                 .font(font_accent(12.0))
-                .color(COLOR_MUTED),
+                .color(COLOR_UI_ACCENT_BRIGHT),
         );
     });
     let r = row_resp.response.rect;
-    let y = (r.max.y + 5.0).round() + 0.5;
-    ui.painter().line_segment(
-        [Pos2::new(r.min.x, y), Pos2::new(r.min.x + full_w, y)],
+    let p = ui.painter();
+    p.rect_filled(
+        Rect::from_min_size(
+            Pos2::new(r.min.x + 1.0, (r.center().y - 5.0).round()),
+            Vec2::new(2.5, 10.0),
+        ),
+        CornerRadius::ZERO,
+        COLOR_UI_ACCENT,
+    );
+    let y = (r.max.y + 4.0).round() + 0.5;
+    let lead_end = (r.min.x + 28.0).min(r.min.x + full_w);
+    p.line_segment(
+        [Pos2::new(r.min.x, y), Pos2::new(lead_end, y)],
+        Stroke::new(1.0_f32, with_alpha(COLOR_UI_ACCENT, 0.65)),
+    );
+    p.line_segment(
+        [Pos2::new(lead_end, y), Pos2::new(r.min.x + full_w, y)],
         Stroke::new(1.0_f32, BORDER_RULE),
     );
-    ui.add_space(8.0);
+    ui.add_space(6.0);
 }
 
 /// Dense single-line tabular setting row (CS2 / Battlefield / NVIDIA Overlay style):
@@ -691,6 +1277,14 @@ fn wt_flat_row_inner(
             bg_idx,
             egui::Shape::rect_filled(rect, CornerRadius::same(2), BG_ROW_HOVER),
         );
+        ui.painter().rect_filled(
+            Rect::from_min_max(
+                Pos2::new(rect.min.x, rect.min.y + 3.0),
+                Pos2::new(rect.min.x + 2.0, rect.max.y - 3.0),
+            ),
+            CornerRadius::ZERO,
+            with_alpha(COLOR_UI_ACCENT, 0.75),
+        );
     }
     let div_y = rect.max.y.round() - 0.5;
     ui.painter().line_segment(
@@ -699,7 +1293,7 @@ fn wt_flat_row_inner(
     );
 }
 
-/// Crisp left-rail navigation tab (`32px` tall, `3px` sharp left bar, zero font swap).
+/// Crisp left-rail navigation tab (`32px` tall, `3px` sharp amber bar, zero font swap).
 #[allow(dead_code)]
 pub(crate) fn wt_nav_tab(
     ui: &mut egui::Ui,
@@ -707,10 +1301,11 @@ pub(crate) fn wt_nav_tab(
     label: &str,
     badge_color: Option<Color32>,
 ) -> bool {
-    wt_nav_tab_icon(ui, selected, label, badge_color, None, None)
+    wt_nav_tab_styled(ui, selected, label, badge_color, None, None, None)
 }
 
 /// Left-rail navigation tab with optional leading War Thunder icon (`14px` fixed slot).
+#[allow(dead_code)]
 pub(crate) fn wt_nav_tab_icon(
     ui: &mut egui::Ui,
     selected: bool,
@@ -719,8 +1314,22 @@ pub(crate) fn wt_nav_tab_icon(
     atlas: Option<WtAtlasIcon>,
     glyph: Option<WtFontGlyph>,
 ) -> bool {
+    wt_nav_tab_styled(ui, selected, label, badge_color, atlas, glyph, None)
+}
+
+/// Left-rail navigation tab with synced War Thunder icon or custom geometric vector fallback,
+/// subtle left-to-right amber illumination wash on active selection, and zero horizontal jump.
+pub(crate) fn wt_nav_tab_styled(
+    ui: &mut egui::Ui,
+    selected: bool,
+    label: &str,
+    badge_color: Option<Color32>,
+    atlas: Option<WtAtlasIcon>,
+    glyph: Option<WtFontGlyph>,
+    fallback_icon: Option<WtUiIcon>,
+) -> bool {
     let avail_w = ui.available_width().max(100.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, 32.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, 33.0), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -728,13 +1337,47 @@ pub(crate) fn wt_nav_tab_icon(
         let p = ui.painter();
         if selected {
             p.rect_filled(rect, CornerRadius::ZERO, BG_NAV_ACTIVE);
+            paint_horizontal_gradient(
+                p,
+                Rect::from_min_max(
+                    Pos2::new(rect.min.x + 3.0, rect.min.y),
+                    Pos2::new(
+                        (rect.min.x + rect.width() * 0.72).min(rect.max.x),
+                        rect.max.y,
+                    ),
+                ),
+                COLOR_UI_ACCENT_WASH,
+                Color32::TRANSPARENT,
+            );
             p.rect_filled(
                 Rect::from_min_max(rect.min, Pos2::new(rect.min.x + 3.0, rect.max.y)),
                 CornerRadius::ZERO,
                 COLOR_UI_ACCENT_BRIGHT,
             );
+            p.line_segment(
+                [
+                    Pos2::new(rect.min.x + 3.0, rect.min.y + 0.5),
+                    Pos2::new(rect.max.x, rect.min.y + 0.5),
+                ],
+                Stroke::new(1.0_f32, BORDER_SPECULAR_TOP),
+            );
+            p.line_segment(
+                [
+                    Pos2::new(rect.min.x + 3.0, rect.max.y - 0.5),
+                    Pos2::new(rect.max.x, rect.max.y - 0.5),
+                ],
+                Stroke::new(1.0_f32, BORDER_CARD_DIVIDER),
+            );
         } else if resp.hovered() {
             p.rect_filled(rect, CornerRadius::ZERO, BG_NAV_HOVER);
+            p.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(rect.min.x, rect.min.y + 5.0),
+                    Pos2::new(rect.min.x + 2.0, rect.max.y - 5.0),
+                ),
+                CornerRadius::ZERO,
+                with_alpha(COLOR_UI_ACCENT, 0.55),
+            );
         }
         // Keep one consistent font family across active/inactive states so text never shifts width.
         let font = font_ui(12.5);
@@ -745,24 +1388,23 @@ pub(crate) fn wt_nav_tab_icon(
         } else {
             COLOR_MUTED
         };
-        let show_icon = has_icon_asset(ui.ctx(), atlas, glyph);
+        let has_wt_icon = has_icon_asset(ui.ctx(), atlas, glyph);
+        let show_icon = has_wt_icon || fallback_icon.is_some();
         let text_left = if show_icon {
             let ic_col = if selected {
                 COLOR_UI_ACCENT_BRIGHT
+            } else if resp.hovered() {
+                COLOR_TEXT
             } else {
-                text_col
+                COLOR_MUTED
             };
-            let _ = paint_wt_icon_at(
-                p,
-                ui.ctx(),
-                Pos2::new(rect.min.x + 20.0, rect.center().y),
-                atlas,
-                glyph,
-                13.5,
-                ic_col,
-                false,
-            );
-            rect.min.x + 34.0
+            let ic_pos = Pos2::new(rect.min.x + 20.0, rect.center().y);
+            if has_wt_icon {
+                let _ = paint_wt_icon_at(p, ui.ctx(), ic_pos, atlas, glyph, 13.5, ic_col, false);
+            } else if let Some(vec_ic) = fallback_icon {
+                paint_ui_vector_icon_at(p, ic_pos, vec_ic, 13.0, ic_col);
+            }
+            rect.min.x + 35.0
         } else {
             rect.min.x + 16.0
         };
@@ -779,7 +1421,9 @@ pub(crate) fn wt_nav_tab_icon(
             text_col,
         );
         if let Some(bcol) = badge_color {
-            p.circle_filled(Pos2::new(rect.max.x - 14.0, rect.center().y), 3.0, bcol);
+            let bc = Pos2::new(rect.max.x - 14.0, rect.center().y);
+            p.circle_filled(bc, 5.0, with_alpha(bcol, 0.22));
+            p.circle_filled(bc, 2.8, bcol);
         }
         if was_elided {
             return resp.on_hover_text(label).clicked();
@@ -915,6 +1559,48 @@ pub(crate) fn wt_small_button(ui: &mut egui::Ui, label: &str, tone: WtButtonTone
     wt_button_inner(ui, label, tone, true, true, None, None)
 }
 
+/// Renders a compact `2px` flat button with a leading War Thunder icon or geometric fallback.
+pub(crate) fn wt_small_button_vec_icon(
+    ui: &mut egui::Ui,
+    label: &str,
+    tone: WtButtonTone,
+    atlas: Option<WtAtlasIcon>,
+    glyph: Option<WtFontGlyph>,
+    fallback: WtUiIcon,
+) -> Response {
+    wt_button_inner(
+        ui,
+        label,
+        tone,
+        true,
+        true,
+        None,
+        Some((atlas, glyph, Some(fallback))),
+    )
+}
+
+/// Fixed-width compact `2px` button with a leading War Thunder icon or geometric fallback.
+pub(crate) fn wt_small_button_fixed_vec_icon(
+    ui: &mut egui::Ui,
+    width: f32,
+    enabled: bool,
+    label: &str,
+    tone: WtButtonTone,
+    atlas: Option<WtAtlasIcon>,
+    glyph: Option<WtFontGlyph>,
+    fallback: WtUiIcon,
+) -> Response {
+    wt_button_inner(
+        ui,
+        label,
+        tone,
+        enabled,
+        true,
+        Some(width),
+        Some((atlas, glyph, Some(fallback))),
+    )
+}
+
 /// Renders a compact `2px` flat button with a leading War Thunder icon when synced.
 pub(crate) fn wt_small_button_icon(
     ui: &mut egui::Ui,
@@ -923,7 +1609,15 @@ pub(crate) fn wt_small_button_icon(
     atlas: Option<WtAtlasIcon>,
     glyph: Option<WtFontGlyph>,
 ) -> Response {
-    wt_button_inner(ui, label, tone, true, true, None, Some((atlas, glyph)))
+    wt_button_inner(
+        ui,
+        label,
+        tone,
+        true,
+        true,
+        None,
+        Some((atlas, glyph, None)),
+    )
 }
 
 /// Renders an optionally disabled compact `2px` button (`24px` height).
@@ -965,7 +1659,7 @@ pub(crate) fn wt_small_button_fixed_icon(
         enabled,
         true,
         Some(width),
-        Some((atlas, glyph)),
+        Some((atlas, glyph, None)),
     )
 }
 
@@ -1084,14 +1778,16 @@ fn wt_button_inner(
     enabled: bool,
     small: bool,
     fixed_width: Option<f32>,
-    icon: Option<(Option<WtAtlasIcon>, Option<WtFontGlyph>)>,
+    icon: Option<(Option<WtAtlasIcon>, Option<WtFontGlyph>, Option<WtUiIcon>)>,
 ) -> Response {
     let enabled = enabled && ui.is_enabled();
     let font = font_ui(if small { 11.5 } else { 12.5 });
     let natural_galley =
         ui.painter()
             .layout_no_wrap(label.to_owned(), font.clone(), Color32::PLACEHOLDER);
-    let show_icon = icon.is_some_and(|(a, g)| has_icon_asset(ui.ctx(), a, g));
+    let has_wt_ic = icon.is_some_and(|(a, g, _)| has_icon_asset(ui.ctx(), a, g));
+    let has_vec_ic = icon.is_some_and(|(_, _, f)| f.is_some());
+    let show_icon = has_wt_ic || has_vec_ic;
     let icon_sz = if small { 12.5 } else { 14.0 };
     let icon_slot = if show_icon { icon_sz + 5.0 } else { 0.0 };
     let pad_x = if small { 10.0 } else { 13.0 };
@@ -1119,78 +1815,178 @@ fn wt_button_inner(
         let hovered = enabled && resp.hovered();
         let radius = CornerRadius::same(2);
 
-        let (fill, border, text_col) = match tone {
+        let text_col = match tone {
             WtButtonTone::Standard => {
                 if !enabled {
-                    (BTN_FILL_DISABLED, BORDER_CARD, COLOR_DIM)
+                    painter.rect_filled(rect, radius, BTN_FILL_DISABLED);
+                    painter.rect_stroke(
+                        rect,
+                        radius,
+                        Stroke::new(1.0_f32, BORDER_CARD_DIVIDER),
+                        egui::StrokeKind::Inside,
+                    );
+                    COLOR_DIM
                 } else if pressed {
-                    (BTN_FILL_ACTIVE, BTN_BORDER_HOVER, COLOR_TEXT_BRIGHT)
+                    painter.rect_filled(rect, radius, BTN_FILL_ACTIVE);
+                    painter.rect_stroke(
+                        rect,
+                        radius,
+                        Stroke::new(1.0_f32, COLOR_UI_ACCENT),
+                        egui::StrokeKind::Inside,
+                    );
+                    COLOR_TEXT_BRIGHT
                 } else if hovered {
-                    (BTN_FILL_HOVER, BTN_BORDER_HOVER, COLOR_TEXT_BRIGHT)
+                    paint_vertical_gradient(painter, rect, BTN_FILL_HOVER_TOP, BTN_FILL_HOVER_BOT);
+                    painter.line_segment(
+                        [
+                            Pos2::new(rect.min.x + 1.0, rect.min.y + 1.0),
+                            Pos2::new(rect.max.x - 1.0, rect.min.y + 1.0),
+                        ],
+                        Stroke::new(1.0_f32, rgba_const(245, 210, 140, 38)),
+                    );
+                    painter.rect_stroke(
+                        rect,
+                        radius,
+                        Stroke::new(1.0_f32, BTN_BORDER_HOVER),
+                        egui::StrokeKind::Inside,
+                    );
+                    COLOR_TEXT_BRIGHT
                 } else {
-                    (BTN_FILL, BTN_BORDER_REST, COLOR_TEXT)
+                    paint_vertical_gradient(painter, rect, BTN_FILL_TOP, BTN_FILL_BOT);
+                    painter.line_segment(
+                        [
+                            Pos2::new(rect.min.x + 1.0, rect.min.y + 1.0),
+                            Pos2::new(rect.max.x - 1.0, rect.min.y + 1.0),
+                        ],
+                        Stroke::new(1.0_f32, BORDER_SPECULAR_TOP),
+                    );
+                    painter.rect_stroke(
+                        rect,
+                        radius,
+                        Stroke::new(1.0_f32, BTN_BORDER_REST),
+                        egui::StrokeKind::Inside,
+                    );
+                    COLOR_TEXT
                 }
             }
             WtButtonTone::PrimaryBlue => {
-                if !enabled {
-                    (BTN_FILL_DISABLED, BORDER_CARD, COLOR_DIM)
-                } else if pressed {
-                    (BTN_PRIMARY_ACTIVE, Color32::TRANSPARENT, BTN_PRIMARY_TEXT)
-                } else if hovered {
-                    (BTN_PRIMARY_HOVER, Color32::TRANSPARENT, BTN_PRIMARY_TEXT)
+                // Machined Tactical Amber CTA with signature 45° opposite-corner chamfers
+                let cuts = [0.0, 5.0, 0.0, 5.0];
+                if enabled {
+                    let (top, bot, edge) = if pressed {
+                        (BTN_PRIMARY_ACTIVE, BTN_PRIMARY_ACTIVE, COLOR_UI_ACCENT_DIM)
+                    } else if hovered {
+                        (
+                            BTN_PRIMARY_HOVER_TOP,
+                            BTN_PRIMARY_HOVER_BOT,
+                            rgba_const(255, 238, 195, 160),
+                        )
+                    } else {
+                        (
+                            BTN_PRIMARY_TOP,
+                            BTN_PRIMARY_BOT,
+                            rgba_const(255, 234, 184, 115),
+                        )
+                    };
+                    paint_chamfered_vertical_gradient(painter, rect, cuts, top, bot);
+                    painter.line_segment(
+                        [
+                            Pos2::new(rect.min.x + 1.0, rect.min.y + 1.0),
+                            Pos2::new((rect.max.x - 5.5).max(rect.min.x + 1.0), rect.min.y + 1.0),
+                        ],
+                        Stroke::new(1.0_f32, edge),
+                    );
+                    paint_chamfered_stroke(
+                        painter,
+                        rect,
+                        cuts,
+                        Stroke::new(
+                            1.0_f32,
+                            if hovered {
+                                COLOR_UI_ACCENT_BRIGHT
+                            } else {
+                                with_alpha(COLOR_UI_ACCENT_DIM, 0.65)
+                            },
+                        ),
+                    );
+                    BTN_PRIMARY_TEXT
                 } else {
-                    (BTN_PRIMARY_FILL, Color32::TRANSPARENT, BTN_PRIMARY_TEXT)
+                    painter.rect_filled(rect, radius, BTN_FILL_DISABLED);
+                    painter.rect_stroke(
+                        rect,
+                        radius,
+                        Stroke::new(1.0_f32, BORDER_CARD_DIVIDER),
+                        egui::StrokeKind::Inside,
+                    );
+                    COLOR_DIM
                 }
             }
             WtButtonTone::DangerCrimson => {
-                if !enabled {
-                    (BTN_FILL_DISABLED, BORDER_CARD, COLOR_DIM)
-                } else if pressed {
-                    (
-                        BTN_DANGER_ACTIVE,
-                        with_alpha(BTN_DANGER_EDGE, 0.55),
-                        COLOR_TEXT_BRIGHT,
-                    )
-                } else if hovered {
-                    (
-                        BTN_DANGER_HOVER,
-                        with_alpha(BTN_DANGER_EDGE, 0.80),
-                        COLOR_TEXT_BRIGHT,
-                    )
+                let cuts = [0.0, 4.0, 0.0, 4.0];
+                if enabled {
+                    let (top, bot, border) = if pressed {
+                        (
+                            BTN_DANGER_ACTIVE,
+                            BTN_DANGER_ACTIVE,
+                            with_alpha(BTN_DANGER_EDGE, 0.55),
+                        )
+                    } else if hovered {
+                        (
+                            BTN_DANGER_HOVER,
+                            BTN_DANGER_FILL,
+                            with_alpha(BTN_DANGER_EDGE, 0.85),
+                        )
+                    } else {
+                        (
+                            BTN_DANGER_TOP,
+                            BTN_DANGER_BOT,
+                            with_alpha(BTN_DANGER_EDGE, 0.50),
+                        )
+                    };
+                    paint_chamfered_vertical_gradient(painter, rect, cuts, top, bot);
+                    paint_chamfered_stroke(painter, rect, cuts, Stroke::new(1.0_f32, border));
+                    COLOR_TEXT_BRIGHT
                 } else {
-                    (
-                        BTN_DANGER_FILL,
-                        with_alpha(BTN_DANGER_EDGE, 0.45),
-                        COLOR_TEXT_BRIGHT,
-                    )
+                    painter.rect_filled(rect, radius, BTN_FILL_DISABLED);
+                    painter.rect_stroke(
+                        rect,
+                        radius,
+                        Stroke::new(1.0_f32, BORDER_CARD_DIVIDER),
+                        egui::StrokeKind::Inside,
+                    );
+                    COLOR_DIM
                 }
             }
             WtButtonTone::GhostDanger => {
                 if !enabled {
-                    (Color32::TRANSPARENT, BORDER_CARD_DIVIDER, COLOR_DIM)
+                    painter.rect_stroke(
+                        rect,
+                        radius,
+                        Stroke::new(1.0_f32, BORDER_CARD_DIVIDER),
+                        egui::StrokeKind::Inside,
+                    );
+                    COLOR_DIM
                 } else if pressed || hovered {
-                    (
-                        BG_DANGER_HOVER_SOFT,
-                        with_alpha(COLOR_DANGER, 0.50),
-                        COLOR_DANGER,
-                    )
+                    painter.rect_filled(rect, radius, BG_DANGER_HOVER_SOFT);
+                    painter.rect_stroke(
+                        rect,
+                        radius,
+                        Stroke::new(1.0_f32, with_alpha(COLOR_DANGER, 0.65)),
+                        egui::StrokeKind::Inside,
+                    );
+                    COLOR_DANGER
                 } else {
-                    (Color32::TRANSPARENT, BTN_BORDER_REST, COLOR_MUTED)
+                    painter.rect_stroke(
+                        rect,
+                        radius,
+                        Stroke::new(1.0_f32, BTN_BORDER_REST),
+                        egui::StrokeKind::Inside,
+                    );
+                    COLOR_MUTED
                 }
             }
         };
-
-        if fill != Color32::TRANSPARENT {
-            painter.rect_filled(rect, radius, fill);
-        }
-        if border != Color32::TRANSPARENT {
-            painter.rect_stroke(
-                rect,
-                radius,
-                Stroke::new(1.0_f32, border),
-                egui::StrokeKind::Inside,
-            );
-        }
+        let _ = (BTN_FILL, BTN_PRIMARY_FILL, BTN_PRIMARY_HOVER);
         // Strictly zero press-offset: text & icon stay pixel-locked across rest/hover/press.
         // Cleanly elide with `…` if constrained inside a fixed width so glyphs never clip mid-letter.
         let inner_min_x = rect.min.x + 4.0;
@@ -1203,9 +1999,14 @@ fn wt_button_inner(
         let was_elided = galley.elided;
         let content_w = galley.size().x + icon_slot;
         let content_x = (rect.center().x - content_w * 0.5).max(inner_min_x).round();
-        if show_icon && let Some((a, g)) = icon {
+        if show_icon && let Some((a, g, fallback)) = icon {
             let ic_center = Pos2::new((content_x + icon_sz * 0.5).round(), rect.center().y);
-            let _ = paint_wt_icon_at(painter, ui.ctx(), ic_center, a, g, icon_sz, text_col, false);
+            if has_wt_ic {
+                let _ =
+                    paint_wt_icon_at(painter, ui.ctx(), ic_center, a, g, icon_sz, text_col, false);
+            } else if let Some(vec_ic) = fallback {
+                paint_ui_vector_icon_at(painter, ic_center, vec_ic, icon_sz, text_col);
+            }
         }
         let text_x = (content_x + icon_slot).round();
         let text_y = (rect.center().y - galley.size().y * 0.5).round();
@@ -1232,6 +2033,7 @@ pub(crate) fn wt_tab_button(
 }
 
 /// Borderless top-bar tab with optional leading War Thunder icon (`13px` slot).
+#[allow(dead_code)]
 pub(crate) fn wt_tab_button_icon(
     ui: &mut egui::Ui,
     selected: bool,
@@ -1240,11 +2042,25 @@ pub(crate) fn wt_tab_button_icon(
     atlas: Option<WtAtlasIcon>,
     glyph: Option<WtFontGlyph>,
 ) -> bool {
+    wt_tab_button_styled(ui, selected, label, badge_color, atlas, glyph, None)
+}
+
+/// Borderless top-bar tab with synced War Thunder icon or crisp geometric vector fallback.
+pub(crate) fn wt_tab_button_styled(
+    ui: &mut egui::Ui,
+    selected: bool,
+    label: &str,
+    badge_color: Option<Color32>,
+    atlas: Option<WtAtlasIcon>,
+    glyph: Option<WtFontGlyph>,
+    fallback_icon: Option<WtUiIcon>,
+) -> bool {
     let font = font_ui(13.0);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
-    let show_icon = has_icon_asset(ui.ctx(), atlas, glyph);
+    let has_wt_ic = has_icon_asset(ui.ctx(), atlas, glyph);
+    let show_icon = has_wt_ic || fallback_icon.is_some();
     let icon_slot = if show_icon { 18.0 } else { 0.0 };
     let badge_w = if badge_color.is_some() { 10.0 } else { 0.0 };
     let desired = Vec2::new((galley.size().x + icon_slot + 20.0 + badge_w).ceil(), 30.0);
@@ -1284,16 +2100,13 @@ pub(crate) fn wt_tab_button_icon(
         let start_x = (rect.min.x + 10.0).round();
         if show_icon {
             let ic_col = if selected { COLOR_WT_ACCENT } else { text_col };
-            let _ = paint_wt_icon_at(
-                painter,
-                ui.ctx(),
-                Pos2::new(start_x + 6.5, rect.center().y - 1.0),
-                atlas,
-                glyph,
-                13.0,
-                ic_col,
-                false,
-            );
+            let ic_pos = Pos2::new(start_x + 6.5, rect.center().y - 1.0);
+            if has_wt_ic {
+                let _ =
+                    paint_wt_icon_at(painter, ui.ctx(), ic_pos, atlas, glyph, 13.0, ic_col, false);
+            } else if let Some(vec_ic) = fallback_icon {
+                paint_ui_vector_icon_at(painter, ic_pos, vec_ic, 12.5, ic_col);
+            }
         }
         let text_x = (start_x + icon_slot).round();
         let text_pos = Pos2::new(
@@ -1470,13 +2283,22 @@ fn wt_segmented_control_inner<T: Copy + PartialEq>(
                         BTN_FILL_DISABLED
                     },
                 );
+                if enabled {
+                    p.line_segment(
+                        [
+                            Pos2::new(seg_rect.min.x + 1.0, seg_rect.min.y + 0.5),
+                            Pos2::new(seg_rect.max.x - 1.0, seg_rect.min.y + 0.5),
+                        ],
+                        Stroke::new(1.0_f32, BORDER_SPECULAR_TOP),
+                    );
+                }
                 p.line_segment(
                     [
                         Pos2::new(seg_rect.min.x, seg_rect.max.y - 1.0),
                         Pos2::new(seg_rect.max.x, seg_rect.max.y - 1.0),
                     ],
                     Stroke::new(
-                        1.5_f32,
+                        2.0_f32,
                         if enabled {
                             COLOR_UI_ACCENT_BRIGHT
                         } else {
@@ -1534,13 +2356,25 @@ pub(crate) fn wt_toggle_chip(ui: &mut egui::Ui, active: &mut bool, label: &str) 
 }
 
 /// Multi-select tactical toggle chip with an optional War Thunder glyph/atlas icon replacing the
-/// default square pip when synced (strictly invariant width across ON/OFF states).
+/// default indicator pip when synced (strictly invariant width across ON/OFF states).
 pub(crate) fn wt_toggle_chip_icon(
     ui: &mut egui::Ui,
     active: &mut bool,
     label: &str,
     atlas: Option<WtAtlasIcon>,
     glyph: Option<WtFontGlyph>,
+) -> bool {
+    wt_toggle_chip_colored(ui, active, label, atlas, glyph, COLOR_UI_ACCENT_BRIGHT)
+}
+
+/// Multi-select tactical toggle chip with custom semantic accent pip color.
+pub(crate) fn wt_toggle_chip_colored(
+    ui: &mut egui::Ui,
+    active: &mut bool,
+    label: &str,
+    atlas: Option<WtAtlasIcon>,
+    glyph: Option<WtFontGlyph>,
+    accent: Color32,
 ) -> bool {
     let enabled = ui.is_enabled();
     let font = font_ui(11.5);
@@ -1575,9 +2409,9 @@ pub(crate) fn wt_toggle_chip_icon(
             (
                 BG_CHIP_ACTIVE,
                 if resp.hovered() {
-                    COLOR_UI_ACCENT_BRIGHT
+                    accent
                 } else {
-                    with_alpha(COLOR_UI_ACCENT, 0.55)
+                    with_alpha(accent, 0.65)
                 },
                 COLOR_TEXT_BRIGHT,
             )
@@ -1587,6 +2421,16 @@ pub(crate) fn wt_toggle_chip_icon(
             (BG_WELL, BORDER_WELL_SUBTLE, COLOR_MUTED)
         };
         p.rect_filled(rect, CornerRadius::same(2), fill);
+        if enabled && *active {
+            p.rect_filled(rect, CornerRadius::same(2), with_alpha(accent, 0.08));
+            p.line_segment(
+                [
+                    Pos2::new(rect.min.x + 1.0, rect.min.y + 1.0),
+                    Pos2::new(rect.max.x - 1.0, rect.min.y + 1.0),
+                ],
+                Stroke::new(1.0_f32, BORDER_SPECULAR_TOP),
+            );
+        }
         p.rect_stroke(
             rect,
             CornerRadius::same(2),
@@ -1597,7 +2441,7 @@ pub(crate) fn wt_toggle_chip_icon(
             let ic_col = if !enabled {
                 COLOR_DIM
             } else if *active {
-                COLOR_UI_ACCENT_BRIGHT
+                accent
             } else {
                 text_col
             };
@@ -1616,19 +2460,15 @@ pub(crate) fn wt_toggle_chip_icon(
             let pip_c = Pos2::new((rect.min.x + 8.5).round(), rect.center().y.round());
             if *active {
                 p.rect_filled(
-                    Rect::from_center_size(pip_c, Vec2::splat(4.0)),
+                    Rect::from_center_size(pip_c, Vec2::splat(4.5)),
                     CornerRadius::ZERO,
-                    if enabled {
-                        COLOR_UI_ACCENT_BRIGHT
-                    } else {
-                        COLOR_MUTED
-                    },
+                    if enabled { accent } else { COLOR_MUTED },
                 );
             } else {
                 p.rect_stroke(
                     Rect::from_center_size(pip_c, Vec2::splat(4.0)),
                     CornerRadius::ZERO,
-                    Stroke::new(1.0_f32, COLOR_DIM),
+                    Stroke::new(1.0_f32, with_alpha(accent, 0.35)),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -1695,6 +2535,15 @@ pub(crate) fn wt_toggle_switch(ui: &mut egui::Ui, value: &mut bool) -> Response 
             TOGGLE_BORDER_OFF
         };
         painter.rect_filled(track_rect, r, track_fill);
+        if enabled && on {
+            painter.line_segment(
+                [
+                    Pos2::new(track_rect.min.x + 1.0, track_rect.min.y + 1.0),
+                    Pos2::new(track_rect.max.x - 1.0, track_rect.min.y + 1.0),
+                ],
+                Stroke::new(1.0_f32, rgba_const(255, 236, 185, 95)),
+            );
+        }
         painter.rect_stroke(
             track_rect,
             r,
@@ -1727,6 +2576,24 @@ pub(crate) fn wt_toggle_switch(ui: &mut egui::Ui, value: &mut bool) -> Response 
             TOGGLE_KNOB_OFF
         };
         painter.rect_filled(knob_rect, CornerRadius::same(1), knob_fill);
+        // Subtle machined vertical grip notch in center of switch cap
+        let gx = knob_rect.center().x.round() + 0.5;
+        painter.line_segment(
+            [
+                Pos2::new(gx, knob_rect.min.y + 2.5),
+                Pos2::new(gx, knob_rect.max.y - 2.5),
+            ],
+            Stroke::new(
+                1.0_f32,
+                if !enabled {
+                    BTN_FILL_DISABLED
+                } else if on {
+                    with_alpha(COLOR_UI_ACCENT_BRIGHT, 0.72)
+                } else {
+                    rgba_const(15, 20, 26, 150)
+                },
+            ),
+        );
     }
 
     resp
@@ -1796,7 +2663,7 @@ pub(crate) fn wt_slider_f32_col(
     }
 
     let bar_w = (rect.width() - val_col_w - gap - pad_x * 2.0).max(28.0);
-    let bar_h = 3.0_f32;
+    let bar_h = 4.0_f32;
     let bar_rect = Rect::from_min_size(
         Pos2::new(
             (rect.min.x + pad_x).round(),
@@ -1827,6 +2694,19 @@ pub(crate) fn wt_slider_f32_col(
         let frac = ((*value - min) / span).clamp(0.0, 1.0);
 
         painter.rect_filled(bar_rect, CornerRadius::same(1), SLIDER_TRACK);
+        // Subtle calibrated avionics rail ticks (25% / 50% / 75%)
+        if bar_rect.width() >= 64.0 {
+            for t in [0.25_f32, 0.50, 0.75] {
+                let tx = (bar_rect.min.x + bar_rect.width() * t).round() + 0.5;
+                painter.line_segment(
+                    [
+                        Pos2::new(tx, bar_rect.max.y + 1.5),
+                        Pos2::new(tx, bar_rect.max.y + 3.5),
+                    ],
+                    Stroke::new(1.0_f32, BORDER_CARD_DIVIDER),
+                );
+            }
+        }
         painter.rect_stroke(
             bar_rect,
             CornerRadius::same(1),
@@ -1856,20 +2736,44 @@ pub(crate) fn wt_slider_f32_col(
             );
         }
 
-        // Constant machined vertical fader handle (`5 × 12px` — zero size jump on hover/drag)
+        // Machined tactical fader cap (`6 × 13px` — zero size jump on hover/drag)
         let hx = (bar_rect.min.x + bar_rect.width() * frac).round();
         let handle_rect =
-            Rect::from_center_size(Pos2::new(hx, bar_rect.center().y), Vec2::new(5.0, 12.0));
+            Rect::from_center_size(Pos2::new(hx, bar_rect.center().y), Vec2::new(6.0, 13.0));
         painter.rect_filled(
             handle_rect,
             CornerRadius::same(1),
             if !enabled {
                 COLOR_DIM
             } else if active {
-                COLOR_TEXT_BRIGHT
+                COLOR_UI_ACCENT_BRIGHT
             } else {
-                COLOR_UI_ACCENT
+                COLOR_TEXT_BRIGHT
             },
+        );
+        painter.rect_stroke(
+            handle_rect,
+            CornerRadius::same(1),
+            Stroke::new(
+                1.0_f32,
+                if !enabled {
+                    BTN_FILL_DISABLED
+                } else if active {
+                    rgba_const(255, 240, 200, 160)
+                } else {
+                    rgba_const(10, 13, 17, 190)
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        // Center hairline detent on fader cap
+        let cy = handle_rect.center().y.round() + 0.5;
+        painter.line_segment(
+            [
+                Pos2::new(handle_rect.min.x + 1.5, cy),
+                Pos2::new(handle_rect.max.x - 1.5, cy),
+            ],
+            Stroke::new(1.0_f32, rgba_const(12, 16, 22, 190)),
         );
 
         if has_label {
@@ -2173,20 +3077,26 @@ pub(crate) fn wt_status_item(ui: &mut egui::Ui, status_color: Color32, text: &st
     }
 }
 
-/// Renders a subtle flat War Thunder inline tag (e.g. `BR 12.7`, `CAS`, `AGM`, `CRIT`) using
-/// muted recessed slate fill without noisy neon border frames.
+/// Renders a crisp tinted inline tactical tag (e.g. `BR 12.7`, `CAS`, `AGM`, `CRIT`).
 pub(crate) fn wt_micro_tag(ui: &mut egui::Ui, text: &str, color: Color32) {
-    let font = font_accent(10.5);
+    let font = font_accent(10.0);
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
-    let desired = Vec2::new(galley.size().x + 8.0, 16.0);
+    let desired = Vec2::new((galley.size().x + 9.0).ceil(), 15.5);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::ZERO, rgba_const(18, 24, 31, 185));
+        painter.rect_filled(rect, CornerRadius::same(1), rgba_const(11, 15, 20, 210));
+        painter.rect_filled(rect, CornerRadius::same(1), with_alpha(color, 0.14));
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(1),
+            Stroke::new(0.8_f32, with_alpha(color, 0.45)),
+            egui::StrokeKind::Inside,
+        );
         painter.galley(
             Pos2::new(
-                rect.center().x - galley.size().x * 0.5,
-                rect.center().y - galley.size().y * 0.5,
+                (rect.center().x - galley.size().x * 0.5).round(),
+                (rect.center().y - galley.size().y * 0.5).round(),
             ),
             galley,
             color,
@@ -2194,21 +3104,39 @@ pub(crate) fn wt_micro_tag(ui: &mut egui::Ui, text: &str, color: Color32) {
     }
 }
 
-/// Renders a sharp `2px` keycap hint (`Alt+O`, `F9`).
+/// Renders a tactile 3D-beveled mechanical keycap badge (`Alt+O`, `F9`).
 pub(crate) fn wt_keycap_badge(ui: &mut egui::Ui, text: &str, active: bool, active_color: Color32) {
-    let font = font_mono(10.5);
+    let font = font_mono(10.0);
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
-    let desired = Vec2::new(galley.size().x + 10.0, 18.0);
+    let desired = Vec2::new((galley.size().x + 11.0).ceil(), 18.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let r = CornerRadius::same(2);
         painter.rect_filled(rect, r, BG_BADGE_SUBTLE);
+        // Subtle top specular highlight + recessed bottom keycap lip for physical depth
+        painter.line_segment(
+            [
+                Pos2::new(rect.min.x + 1.0, rect.min.y + 1.0),
+                Pos2::new(rect.max.x - 1.0, rect.min.y + 1.0),
+            ],
+            Stroke::new(1.0_f32, BORDER_SPECULAR_TOP),
+        );
+        painter.rect_filled(
+            Rect::from_min_max(Pos2::new(rect.min.x, rect.max.y - 2.0), rect.max),
+            CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 2,
+                se: 2,
+            },
+            rgba_const(4, 6, 9, 170),
+        );
         let border = if active {
-            with_alpha(active_color, 0.55)
+            with_alpha(active_color, 0.65)
         } else {
             BORDER_WELL_SUBTLE
         };
@@ -2221,8 +3149,8 @@ pub(crate) fn wt_keycap_badge(ui: &mut egui::Ui, text: &str, active: bool, activ
         let text_col = if active { active_color } else { COLOR_TEXT };
         painter.galley(
             Pos2::new(
-                rect.center().x - galley.size().x * 0.5,
-                rect.center().y - galley.size().y * 0.5,
+                (rect.center().x - galley.size().x * 0.5).round(),
+                (rect.center().y - galley.size().y * 0.5 - 0.5).round(),
             ),
             galley,
             text_col,
@@ -2272,6 +3200,14 @@ pub(crate) fn paint_opposing_ticket_bar(
 
     let left_track = Rect::from_min_max(rect.min, Pos2::new(mid_x - gap * 0.5, rect.max.y));
     let right_track = Rect::from_min_max(Pos2::new(mid_x + gap * 0.5, rect.min.y), rect.max);
+    let casing = rect.expand(1.0);
+    painter.rect_filled(casing, CornerRadius::same(1), rgba_const(8, 11, 15, 220));
+    painter.rect_stroke(
+        casing,
+        CornerRadius::same(1),
+        Stroke::new(0.8_f32, rgba_const(185, 206, 230, 56)),
+        egui::StrokeKind::Inside,
+    );
     painter.rect_filled(left_track, CornerRadius::ZERO, rgba_const(14, 19, 25, 200));
     painter.rect_filled(right_track, CornerRadius::ZERO, rgba_const(14, 19, 25, 200));
 
@@ -2283,6 +3219,10 @@ pub(crate) fn paint_opposing_ticket_bar(
             left_track.max,
         );
         painter.rect_filled(r, CornerRadius::ZERO, COLOR_FRIENDLY);
+        painter.line_segment(
+            [r.left_top(), r.right_top()],
+            Stroke::new(1.0_f32, rgba_const(255, 255, 255, 75)),
+        );
     }
 
     let ef = enemy_frac.clamp(0.0, 1.0);
@@ -2293,14 +3233,18 @@ pub(crate) fn paint_opposing_ticket_bar(
             Pos2::new(right_track.min.x + fill_w, right_track.max.y),
         );
         painter.rect_filled(r, CornerRadius::ZERO, COLOR_ENEMY);
+        painter.line_segment(
+            [r.left_top(), r.right_top()],
+            Stroke::new(1.0_f32, rgba_const(255, 255, 255, 75)),
+        );
     }
 
     painter.line_segment(
         [
-            Pos2::new(mid_x, rect.min.y - 1.0),
-            Pos2::new(mid_x, rect.max.y + 1.0),
+            Pos2::new(mid_x, rect.min.y - 1.5),
+            Pos2::new(mid_x, rect.max.y + 1.5),
         ],
-        Stroke::new(1.2_f32, BORDER_HIGHLIGHT),
+        Stroke::new(1.4_f32, BORDER_HIGHLIGHT),
     );
 }
 
@@ -2417,7 +3361,7 @@ pub(crate) fn paint_class_icon_at(
     color: Color32,
     size: f32,
 ) {
-    if wt_symbols_available() {
+    if wt_symbols_ready_in_ctx(painter.ctx()) {
         let glyph = match cls {
             VehicleClass::Fighter => WtFontGlyph::SilFighter,
             VehicleClass::Helicopter => WtFontGlyph::SilHeli,
@@ -2696,7 +3640,7 @@ pub(crate) fn paint_status_icon(ui: &mut egui::Ui, kind: WtStatusIcon, color: Co
 /// `symbols_skyquake.ttf` skull when loaded, falling back to procedural vector skull offline).
 pub(crate) fn paint_skull_icon_at(painter: &egui::Painter, c: Pos2, color: Color32, radius: f32) {
     let r = radius.max(4.0);
-    if wt_symbols_available() {
+    if wt_symbols_ready_in_ctx(painter.ctx()) {
         painter.circle_filled(c, r * 1.05, rgba_const(21, 24, 28, 175));
         if paint_wt_glyph_at(
             painter,
@@ -2790,6 +3734,7 @@ pub(crate) fn paint_right_chevron(ui: &mut egui::Ui, color: Color32) {
 }
 
 /// Paints a minimal War Thunder left back chevron (`<`, matching `< Hangar | Session Settings`).
+#[allow(dead_code)]
 pub(crate) fn paint_left_chevron(ui: &mut egui::Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 16.0), Sense::hover());
     if !ui.is_rect_visible(rect) {

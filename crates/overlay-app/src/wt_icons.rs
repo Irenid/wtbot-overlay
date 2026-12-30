@@ -544,9 +544,31 @@ pub(crate) fn current_snapshot() -> Arc<WtIconAtlasSnapshot> {
     atlas_store().load_full()
 }
 
-/// True when War Thunder's `symbols_skyquake.ttf` font is loaded and ready in `egui`.
+/// True when War Thunder's `symbols_skyquake.ttf` font has been published globally.
 pub(crate) fn wt_symbols_available() -> bool {
     crate::wt_fonts::current_snapshot().fonts.is_some()
+}
+
+/// True when War Thunder's `symbols_skyquake.ttf` font is actually installed into `ctx`
+/// (preventing `□` tofu glyphs before font sync completes or in isolated `egui::Context`s).
+pub(crate) fn wt_symbols_ready_in_ctx(ctx: &egui::Context) -> bool {
+    wt_symbols_available()
+        && ctx.fonts(|f| {
+            f.lock()
+                .fonts
+                .definitions()
+                .font_data
+                .contains_key(FONT_FAMILY_WT_SYMBOLS)
+        })
+}
+
+/// True when `ctx` has `symbols_skyquake.ttf` installed AND actually contains `glyph`'s codepoint.
+pub(crate) fn has_wt_glyph_in_ctx(ctx: &egui::Context, glyph: WtFontGlyph) -> bool {
+    wt_symbols_ready_in_ctx(ctx)
+        && ctx.fonts(|f| {
+            let font_id = FontId::new(14.0, FontFamily::Name(FONT_FAMILY_WT_SYMBOLS.into()));
+            f.has_glyph(&font_id, glyph.ch())
+        })
 }
 
 /// True when either the specified atlas sprite or `symbols_skyquake.ttf` glyph is ready to paint.
@@ -560,7 +582,7 @@ pub(crate) fn has_icon_asset(
     {
         return true;
     }
-    glyph.is_some() && wt_symbols_available()
+    glyph.is_some_and(|g| has_wt_glyph_in_ctx(ctx, g))
 }
 
 /// Ensures the per-`egui::Context` GPU texture for the War Thunder icon atlas is up to date.
@@ -798,7 +820,7 @@ pub(crate) fn paint_wt_glyph_at(
     color: Color32,
     shadow: bool,
 ) -> bool {
-    if !wt_symbols_available() {
+    if !has_wt_glyph_in_ctx(painter.ctx(), glyph) {
         return false;
     }
     let font = FontId::new(size, FontFamily::Name(FONT_FAMILY_WT_SYMBOLS.into()));
@@ -834,7 +856,7 @@ pub(crate) fn paint_wt_glyph(
 ) -> bool {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(box_size), Sense::hover());
     if !ui.is_rect_visible(rect) {
-        return wt_symbols_available();
+        return wt_symbols_ready_in_ctx(ui.ctx());
     }
     paint_wt_glyph_at(
         ui.painter(),
@@ -1075,7 +1097,7 @@ pub(crate) fn paint_wt_flag(
     }
 
     if let Some(glyph) = glyph_opt
-        && wt_symbols_available()
+        && wt_symbols_ready_in_ctx(ui.ctx())
     {
         let sz = (height + 1.0).max(12.0);
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(sz + 2.0, sz), Sense::hover());

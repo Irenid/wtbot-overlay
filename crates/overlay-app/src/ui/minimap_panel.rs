@@ -31,16 +31,16 @@ use overlay_core::wt8111::{CaptureZoneSide, MapSpawnKind, MapSpawnSide};
 use super::theme::{
     BG_OBSIDIAN, BORDER_PANEL, COLOR_ACCENT, COLOR_DANGER, COLOR_ENEMY, COLOR_FRIENDLY, COLOR_GOLD,
     COLOR_LABEL, COLOR_MAP_ENEMY, COLOR_MAP_OWN, COLOR_MUTED, COLOR_NEUTRAL, COLOR_OPENING_MARKER,
-    COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_WARN, ally_palette_color, battle_scrim_fill, font_accent,
-    font_body, font_micro, font_mono, format_duration_mmss, hud_frame, rgba_const, rt_micro,
-    with_alpha,
+    COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_UI_ACCENT, COLOR_WARN, ally_palette_color,
+    battle_scrim_fill, font_accent, font_body, font_micro, font_mono, format_duration_mmss,
+    hud_frame, rgba_const, rt_micro, with_alpha,
 };
 use super::wt_widgets::{
-    paint_class_icon_at, paint_hud_text, paint_panel_chrome, paint_shadow_text,
-    paint_skull_icon_at, wt_panel_header, wt_segmented_control, wt_toggle_chip,
+    paint_class_icon_at, paint_corner_reticles, paint_hud_text, paint_panel_chrome,
+    paint_shadow_text, paint_skull_icon_at, wt_panel_header, wt_segmented_control, wt_toggle_chip,
 };
 use crate::wt_icons::{
-    WtAtlasIcon, WtFontGlyph, paint_wt_atlas_icon_at, paint_wt_glyph_at, wt_symbols_available,
+    WtAtlasIcon, WtFontGlyph, paint_wt_atlas_icon_at, paint_wt_glyph_at, wt_symbols_ready_in_ctx,
 };
 
 /// Resolves the best available `TacticalMapProjection` from `127.0.0.1:8111` `/map_info.json`,
@@ -845,7 +845,7 @@ impl MiniMapState {
             let y_off = 25.0 + air_idx as f32 * 16.0;
             let font = font_accent(10.0);
             let galley = painter.layout_no_wrap(text.clone(), font.clone(), COLOR_ACCENT);
-            let has_glyph = wt_symbols_available();
+            let has_glyph = wt_symbols_ready_in_ctx(ui.ctx());
             let icon_w = if has_glyph { 13.0 } else { 0.0 };
             let pill_w = galley.size().x + 8.0 + icon_w;
             let pill_h = galley.size().y + 3.0;
@@ -1224,8 +1224,14 @@ impl MiniMapState {
         painter.rect_stroke(
             rect,
             CornerRadius::ZERO,
-            Stroke::new(1.0_f32, with_alpha(BORDER_PANEL, 0.72 * alpha_mul)),
+            Stroke::new(1.0_f32, with_alpha(BORDER_PANEL, 0.78 * alpha_mul)),
             egui::StrokeKind::Inside,
+        );
+        paint_corner_reticles(
+            &painter,
+            rect.shrink(1.0),
+            9.0,
+            Stroke::new(1.4_f32, with_alpha(COLOR_UI_ACCENT, 0.75 * alpha_mul)),
         );
 
         if !snap.in_battle && !compact_overlay {

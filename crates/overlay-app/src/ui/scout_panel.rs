@@ -978,7 +978,7 @@ pub(crate) fn render_scout_panel(
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
-                                    wt_hud_label(ui, "[NASHI] #7", font_accent(13.0), COLOR_ENEMY);
+                                    wt_hud_label(ui, "[SQDN2] #7", font_accent(13.0), COLOR_ENEMY);
                                     wt_hud_label(ui, "12.7", font_accent(12.0), COLOR_GOLD);
                                     wt_hud_label(ui, cmn.preview, font_body(10.0), COLOR_MUTED);
                                 });

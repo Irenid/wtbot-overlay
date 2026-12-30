@@ -113,7 +113,7 @@ pub struct LocalWtIdentity {
     pub wt_user_id: String,
     /// Resolved in-game nickname without squadron tag decorator (from server or client `.wrpl`).
     pub nick: Option<String>,
-    /// Optional raw squadron tag decorator (e.g. `┾WLILY┿` or `[TAG]`).
+    /// Optional raw squadron tag decorator (e.g. `┾SQDN1┿` or `[TAG]`).
     pub clan_tag: Option<String>,
     /// Whether the server confirmed this `wt_user_id` is in the squadron roster.
     pub in_roster: Option<bool>,
@@ -340,7 +340,7 @@ pub fn parse_steam_library_paths(vdf_text: &str) -> Vec<String> {
     paths
 }
 
-/// Splits a client replay `author` string (e.g. `"┾WLILY┿ player1"` or `"[ABC] player2"`)
+/// Splits a client replay `author` string (e.g. `"┾SQDN1┿ player1"` or `"[ABC] player2"`)
 /// into `(clan_tag, pure_nick)` without falsely splitting space-containing console nicks.
 pub fn split_author_clan_and_nick(raw_author: &str) -> (Option<String>, String) {
     let trimmed = raw_author.trim();
@@ -936,12 +936,12 @@ mod tests {
     #[test]
     fn splits_author_clan_tags_without_breaking_console_nicks() {
         assert_eq!(
-            split_author_clan_and_nick("┾WLILY┿ player1"),
-            (Some("┾WLILY┿".to_owned()), "player1".to_owned())
+            split_author_clan_and_nick("┾SQDN1┿ player1"),
+            (Some("┾SQDN1┿".to_owned()), "player1".to_owned())
         );
         assert_eq!(
-            split_author_clan_and_nick("[ALPHA] player2"),
-            (Some("[ALPHA]".to_owned()), "player2".to_owned())
+            split_author_clan_and_nick("[SQDN2] player2"),
+            (Some("[SQDN2]".to_owned()), "player2".to_owned())
         );
         assert_eq!(
             split_author_clan_and_nick("=123= player3 name@live"),
@@ -973,13 +973,13 @@ mod tests {
         let blk = encode_test_fat_blk(&[
             ("timePlayed", "412"),
             ("authorUserId", "82922922"),
-            ("author", "┾WLILY┿ player1"),
+            ("author", "┾SQDN1┿ player1"),
         ]);
         let author = parse_wrpl_results_blk_author(&blk).expect("author parsed");
         assert_eq!(author.wt_user_id, "82922922");
-        assert_eq!(author.clan_tag.as_deref(), Some("┾WLILY┿"));
+        assert_eq!(author.clan_tag.as_deref(), Some("┾SQDN1┿"));
         assert_eq!(author.nick.as_deref(), Some("player1"));
-        assert_eq!(author.raw_author.as_deref(), Some("┾WLILY┿ player1"));
+        assert_eq!(author.raw_author.as_deref(), Some("┾SQDN1┿ player1"));
     }
 
     #[test]
@@ -1154,13 +1154,13 @@ mod tests {
         let premade_blk = build_replay_blk(
             &[
                 ("authorUserId", TestVal::Str("82922922")),
-                ("author", TestVal::Str("┾WLILY┿ player1")),
+                ("author", TestVal::Str("┾SQDN1┿ player1")),
             ],
             &[
                 &[
                     ("userId", TestVal::Str("82922922")),
                     ("name", TestVal::Str("player1")),
-                    ("clanTag", TestVal::Str("┾WLILY┿")),
+                    ("clanTag", TestVal::Str("┾SQDN1┿")),
                     ("team", TestVal::Int(1)),
                     ("squadId", TestVal::Int(4096)),
                     ("autoSquad", TestVal::Bool(false)),
@@ -1168,7 +1168,7 @@ mod tests {
                 &[
                     ("userId", TestVal::Str("158058688")),
                     ("name", TestVal::Str("player2")),
-                    ("clanTag", TestVal::Str("┾WLILY┿")),
+                    ("clanTag", TestVal::Str("┾SQDN1┿")),
                     ("team", TestVal::Int(1)),
                     ("squadId", TestVal::Int(4096)),
                     ("autoSquad", TestVal::Bool(false)),

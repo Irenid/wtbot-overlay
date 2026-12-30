@@ -263,9 +263,9 @@ pub fn preset_default_tactical() -> HudProfile {
             outline: TextOutlineStyle {
                 mode: OutlineMode::OutlineAndShadow,
                 color: ColorSource::static_rgba(RgbaColor::HALO),
-                width: 1.0,
+                width: 0.85,
                 shadow_color: ColorSource::static_rgba(RgbaColor::SHADOW),
-                shadow_offset: [1.0, 1.2],
+                shadow_offset: [0.9, 1.1],
             },
             border: BorderStyle {
                 padding: [2.0, 4.0, 2.0, 4.0],
@@ -850,11 +850,20 @@ pub fn preset_default_tactical() -> HudProfile {
         z_index: 10,
         style: StyleSpec {
             background: FillStyle::Solid {
-                color: ColorSource::static_rgba(RgbaColor::rgba(14, 20, 26, 92)),
+                color: ColorSource::static_rgba(RgbaColor::rgba(10, 14, 19, 152)),
             },
             border: BorderStyle {
-                padding: [5.0, 7.0, 5.0, 7.0],
-                ..BorderStyle::default()
+                width: 2.5,
+                color: ColorSource::static_rgba(RgbaColor::ENEMY),
+                sides: BorderSides {
+                    top: false,
+                    right: false,
+                    bottom: false,
+                    left: true,
+                },
+                corner_radius: 1.0,
+                padding: [6.0, 9.0, 6.0, 10.0],
+                drop_shadow: 0.32,
             },
             ..StyleSpec::default()
         },
@@ -975,11 +984,20 @@ pub fn preset_default_tactical() -> HudProfile {
         z_index: 10,
         style: StyleSpec {
             background: FillStyle::Solid {
-                color: ColorSource::static_rgba(RgbaColor::rgba(14, 20, 26, 92)),
+                color: ColorSource::static_rgba(RgbaColor::rgba(10, 14, 19, 152)),
             },
             border: BorderStyle {
-                padding: [4.0, 7.0, 4.0, 7.0],
-                ..BorderStyle::default()
+                width: 2.5,
+                color: ColorSource::static_rgba(RgbaColor::SQUAD),
+                sides: BorderSides {
+                    top: false,
+                    right: false,
+                    bottom: false,
+                    left: true,
+                },
+                corner_radius: 1.0,
+                padding: [6.0, 9.0, 6.0, 10.0],
+                drop_shadow: 0.32,
             },
             ..StyleSpec::default()
         },
@@ -1001,15 +1019,15 @@ pub fn preset_default_tactical() -> HudProfile {
         z_index: 12,
         style: StyleSpec {
             background: FillStyle::Solid {
-                color: ColorSource::static_rgba(RgbaColor::rgba(14, 20, 26, 95)),
+                color: ColorSource::static_rgba(RgbaColor::rgba(10, 14, 19, 185)),
             },
             border: BorderStyle {
                 width: 1.0,
-                color: ColorSource::static_rgba(RgbaColor::rgba(255, 255, 255, 48)),
+                color: ColorSource::static_rgba(RgbaColor::rgba(185, 206, 230, 58)),
                 sides: BorderSides::ALL,
                 corner_radius: 0.0,
                 padding: [2.0, 2.0, 2.0, 2.0],
-                drop_shadow: 0.0,
+                drop_shadow: 0.35,
             },
             ..StyleSpec::default()
         },
@@ -1050,7 +1068,7 @@ pub fn preset_default_tactical() -> HudProfile {
             name: "Commander Designation".to_owned(),
             style: StyleSpec {
                 background: FillStyle::Solid {
-                    color: ColorSource::static_rgba(RgbaColor::rgba(16, 22, 29, 128)),
+                    color: ColorSource::static_rgba(RgbaColor::rgba(11, 15, 21, 188)),
                 },
                 ..StyleSpec::default()
             },
@@ -1068,7 +1086,7 @@ pub fn preset_default_tactical() -> HudProfile {
             name: "Tactical Reports".to_owned(),
             style: StyleSpec {
                 background: FillStyle::Solid {
-                    color: ColorSource::static_rgba(RgbaColor::rgba(16, 22, 29, 128)),
+                    color: ColorSource::static_rgba(RgbaColor::rgba(11, 15, 21, 188)),
                 },
                 ..StyleSpec::default()
             },
@@ -1098,15 +1116,15 @@ pub fn preset_default_tactical() -> HudProfile {
         z_index: 10,
         style: StyleSpec {
             background: FillStyle::Solid {
-                color: ColorSource::static_rgba(RgbaColor::rgba(22, 26, 31, 185)),
+                color: ColorSource::static_rgba(RgbaColor::rgba(13, 18, 25, 232)),
             },
             border: BorderStyle {
                 width: 1.0,
-                color: ColorSource::static_rgba(RgbaColor::rgba(255, 255, 255, 28)),
+                color: ColorSource::static_rgba(RgbaColor::rgba(185, 206, 230, 48)),
                 sides: BorderSides::ALL,
                 corner_radius: 2.0,
-                padding: [8.0, 10.0, 8.0, 10.0],
-                drop_shadow: 0.45,
+                padding: [10.0, 12.0, 10.0, 12.0],
+                drop_shadow: 0.65,
             },
             ..StyleSpec::default()
         },
@@ -1223,7 +1241,18 @@ pub fn preset_air_rb_pro() -> HudProfile {
         style: StyleSpec {
             text_color: ColorSource::static_rgba(RgbaColor::WHITE),
             background: FillStyle::Solid {
-                color: ColorSource::static_rgba(RgbaColor::rgba(12, 16, 22, 90)),
+                color: ColorSource::static_rgba(RgbaColor::rgba(10, 14, 19, 162)),
+            },
+            border: BorderStyle {
+                width: 1.0,
+                color: ColorSource::static_rgba(RgbaColor::rgba(185, 206, 230, 46)),
+                sides: BorderSides {
+                    top: true,
+                    bottom: true,
+                    left: false,
+                    right: false,
+                },
+                ..BorderStyle::default()
             },
             ..StyleSpec::default()
         },
@@ -1462,12 +1491,12 @@ pub fn preset_air_rb_pro() -> HudProfile {
             size: [Some(136.0), Some(42.0)],
             style: StyleSpec {
                 background: FillStyle::Solid {
-                    color: ColorSource::static_rgba(RgbaColor::rgba(12, 16, 22, 110)),
+                    color: ColorSource::static_rgba(RgbaColor::rgba(10, 14, 19, 158)),
                 },
                 border: BorderStyle {
                     width: 1.0,
-                    color: ColorSource::static_rgba(RgbaColor::rgba(255, 255, 255, 28)),
-                    padding: [3.0, 4.0, 3.0, 4.0],
+                    color: ColorSource::static_rgba(RgbaColor::rgba(185, 206, 230, 42)),
+                    padding: [3.0, 5.0, 3.0, 5.0],
                     ..BorderStyle::default()
                 },
                 font_size: Some(10.5),
@@ -1505,20 +1534,26 @@ pub fn preset_air_rb_pro() -> HudProfile {
                 stops: vec![
                     SpatialGradientStop {
                         pos: 0.0,
-                        color: ColorSource::static_rgba(RgbaColor::rgba(18, 24, 32, 155)),
+                        color: ColorSource::static_rgba(RgbaColor::rgba(15, 21, 28, 185)),
                     },
                     SpatialGradientStop {
                         pos: 1.0,
-                        color: ColorSource::static_rgba(RgbaColor::rgba(12, 15, 20, 125)),
+                        color: ColorSource::static_rgba(RgbaColor::rgba(10, 14, 19, 165)),
                     },
                 ],
             },
             border: BorderStyle {
-                width: 1.0,
-                color: ColorSource::static_rgba(RgbaColor::rgba(255, 255, 255, 26)),
-                corner_radius: 2.0,
-                padding: [6.0, 8.0, 6.0, 8.0],
-                ..BorderStyle::default()
+                width: 2.0,
+                color: ColorSource::static_rgba(RgbaColor::GOLD),
+                sides: BorderSides {
+                    top: false,
+                    right: false,
+                    bottom: false,
+                    left: true,
+                },
+                corner_radius: 1.0,
+                padding: [6.0, 9.0, 6.0, 10.0],
+                drop_shadow: 0.32,
             },
             ..StyleSpec::default()
         },
@@ -1662,11 +1697,20 @@ pub fn preset_air_rb_pro() -> HudProfile {
         offset: [18.0, 56.0],
         style: StyleSpec {
             background: FillStyle::Solid {
-                color: ColorSource::static_rgba(RgbaColor::rgba(14, 20, 26, 85)),
+                color: ColorSource::static_rgba(RgbaColor::rgba(10, 14, 19, 152)),
             },
             border: BorderStyle {
-                padding: [5.0, 7.0, 5.0, 7.0],
-                ..BorderStyle::default()
+                width: 2.5,
+                color: ColorSource::static_rgba(RgbaColor::ENEMY),
+                sides: BorderSides {
+                    top: false,
+                    right: false,
+                    bottom: false,
+                    left: true,
+                },
+                corner_radius: 1.0,
+                padding: [6.0, 9.0, 6.0, 10.0],
+                drop_shadow: 0.32,
             },
             ..StyleSpec::default()
         },

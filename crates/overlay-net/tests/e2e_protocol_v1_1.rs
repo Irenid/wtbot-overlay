@@ -128,7 +128,7 @@ async fn spawn_mock_wt8111(recorded: Arc<Mutex<MockServerState>>) -> u16 {
                     write_http_response(&mut stream, "200 OK", "application/json", body).await;
                 } else if path.starts_with("/gamechat") {
                     let body = if path.contains("lastId=0") {
-                        r#"[{"id":0,"msg":"pushing A","sender":"┾WLILY┿ player2","enemy":false,"mode":"Squad","time":14}]"#.as_bytes()
+                        r#"[{"id":0,"msg":"advancing on A","sender":"┾SQDN1┿ player2","enemy":false,"mode":"Squad","time":14}]"#.as_bytes()
                     } else {
                         b"[]".as_slice()
                     };

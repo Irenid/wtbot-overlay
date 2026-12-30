@@ -22,20 +22,22 @@ use overlay_net::updater::current_target_key;
 use super::backup_tab::{BackupTabState, render_backup_share_tab};
 use super::hotkeys_tab::{HotkeysTabState, render_hotkeys_tab};
 use super::theme::{
-    BG_FOOTER, BG_MODAL_CANVAS, BG_MODAL_HEADER, BG_SIDEBAR, BG_WELL, BORDER_MODAL_RIM,
-    BORDER_RULE, BORDER_WELL_SUBTLE, COLOR_DANGER, COLOR_DIM, COLOR_GOLD, COLOR_LABEL, COLOR_MUTED,
-    COLOR_OK, COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_WARN, MODAL_BODY_ALPHA, font_ui, rt_accent,
-    rt_mono, rt_ui, with_alpha,
+    BG_BADGE_SUBTLE, BG_FOOTER, BG_MODAL_CANVAS, BG_MODAL_HEADER_BOT, BG_MODAL_HEADER_TOP,
+    BG_SIDEBAR, BG_STATUS_BAY, BG_WELL, BORDER_CARD, BORDER_MODAL_RIM, BORDER_RULE,
+    BORDER_SPECULAR_TOP, BORDER_WELL_SUBTLE, COLOR_DANGER, COLOR_DIM, COLOR_GOLD, COLOR_LABEL,
+    COLOR_MUTED, COLOR_OK, COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_UI_ACCENT, COLOR_WARN,
+    MODAL_BODY_ALPHA, font_mono, font_ui, rt_accent, rt_mono, rt_ui, with_alpha,
 };
 use super::wt_widgets::{
-    WtButtonTone, layout_single_line_elided, soft_shadow_shape_rounded, wt_close_button,
-    wt_dropdown, wt_flat_row, wt_flat_row_enabled, wt_flat_row_wrapped, wt_group_header,
-    wt_measure_small_button_width, wt_measure_text_width, wt_nav_tab_icon, wt_segmented_control,
+    WtButtonTone, WtUiIcon, layout_single_line_elided, paint_brand_insignia,
+    paint_vertical_gradient, soft_shadow_shape_rounded, wt_close_button, wt_dropdown, wt_flat_row,
+    wt_flat_row_enabled, wt_flat_row_wrapped, wt_group_header, wt_keycap_badge,
+    wt_measure_small_button_width, wt_measure_text_width, wt_nav_tab_styled, wt_segmented_control,
     wt_slider_f32, wt_small_button, wt_small_button_enabled, wt_small_button_fixed,
-    wt_small_button_fixed_icon, wt_small_button_icon, wt_text_input, wt_toggle_chip,
-    wt_toggle_switch,
+    wt_small_button_fixed_icon, wt_small_button_fixed_vec_icon, wt_small_button_icon,
+    wt_small_button_vec_icon, wt_text_input, wt_toggle_chip, wt_toggle_switch,
 };
-use crate::wt_icons::{WtAtlasIcon, WtFontGlyph, has_icon_asset};
+use crate::wt_icons::{WtAtlasIcon, WtFontGlyph};
 
 const MAX_SETTINGS_UNDO_HISTORY: usize = 32;
 
@@ -241,7 +243,7 @@ fn clamp_floating_pos(pos: Pos2, size: Vec2, screen: Rect) -> Pos2 {
     )
 }
 
-/// Renders one quiet compact status line in the bottom of the left rail.
+/// Renders one illuminated telemetry status LED line inside the sidebar hardware bay.
 fn paint_sidebar_status_row(ui: &mut egui::Ui, dot_color: Color32, text: &str) {
     let avail_w = ui.available_width().max(80.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, 16.0), Sense::hover());
@@ -249,21 +251,16 @@ fn paint_sidebar_status_row(ui: &mut egui::Ui, dot_color: Color32, text: &str) {
         return;
     }
     let painter = ui.painter();
-    painter.rect_filled(
-        Rect::from_center_size(
-            Pos2::new(rect.min.x + 3.0, rect.center().y),
-            Vec2::splat(4.0),
-        ),
-        CornerRadius::ZERO,
-        dot_color,
-    );
-    let max_w = (rect.width() - 12.0).max(20.0);
-    let galley = layout_single_line_elided(painter, text, font_ui(11.0), COLOR_MUTED, max_w);
+    let led_c = Pos2::new(rect.min.x + 4.5, rect.center().y);
+    painter.circle_filled(led_c, 4.5, with_alpha(dot_color, 0.22));
+    painter.circle_filled(led_c, 2.2, dot_color);
+    let max_w = (rect.width() - 14.0).max(20.0);
+    let galley = layout_single_line_elided(painter, text, font_mono(10.0), COLOR_LABEL, max_w);
     let elided = galley.elided;
     painter.galley(
-        Pos2::new(rect.min.x + 10.0, rect.center().y - galley.size().y * 0.5),
+        Pos2::new(rect.min.x + 12.0, rect.center().y - galley.size().y * 0.5),
         galley,
-        COLOR_MUTED,
+        COLOR_LABEL,
     );
     if elided {
         resp.on_hover_text(text);
@@ -350,22 +347,14 @@ pub(crate) fn render_edit_mode(
                 snap.available_update_version.is_some(),
             ),
         ];
-        // Resolve icon availability BEFORE locking `ctx.fonts(...)` to avoid re-entrant locks.
+        // Every nav tab always renders an icon (synced WT glyph/atlas or crisp geometric fallback).
         let nav_resolved: [(&str, f32, f32); 7] =
-            nav_specs.map(|(lbl, atlas, glyph, has_badge)| {
-                let left_pad = if has_icon_asset(ctx, atlas, glyph) {
-                    34.0
-                } else {
-                    16.0
-                };
+            nav_specs.map(|(lbl, _atlas, _glyph, has_badge)| {
+                let left_pad = 35.0;
                 let right_pad = if has_badge { 24.0 } else { 12.0 };
                 (lbl, left_pad, right_pad)
             });
-        let quit_icon = if has_icon_asset(ctx, None, Some(WtFontGlyph::ExitDoor)) {
-            17.5
-        } else {
-            0.0
-        };
+        let quit_icon = 17.5_f32;
         let max_tab_w = ctx.fonts(|fonts| {
             let mut best = 156.0_f32;
             for (lbl, left_pad, right_pad) in nav_resolved {
@@ -431,7 +420,7 @@ pub(crate) fn render_edit_mode(
 
             ui.painter().set(
                 shadow_slot,
-                soft_shadow_shape_rounded(modal_rect, 0.92, outer_r),
+                soft_shadow_shape_rounded(modal_rect, 0.94, outer_r),
             );
             ui.painter().set(
                 hdr_slot,
@@ -443,12 +432,31 @@ pub(crate) fn render_edit_mode(
                         sw: 0,
                         se: 0,
                     },
-                    with_alpha(BG_MODAL_HEADER, 0.97),
+                    with_alpha(BG_MODAL_HEADER_BOT, 0.98),
                 ),
+            );
+            paint_vertical_gradient(
+                ui.painter(),
+                hr,
+                with_alpha(BG_MODAL_HEADER_TOP, 0.98),
+                with_alpha(BG_MODAL_HEADER_BOT, 0.98),
+            );
+            // Signature 2px Tactical Amber trim bar across the top edge of the command console
+            ui.painter().rect_filled(
+                Rect::from_min_max(hr.min, Pos2::new(hr.max.x, hr.min.y + 2.0)),
+                CornerRadius::ZERO,
+                COLOR_UI_ACCENT,
+            );
+            ui.painter().line_segment(
+                [
+                    Pos2::new(hr.min.x + 1.0, hr.min.y + 2.5),
+                    Pos2::new(hr.max.x - 1.0, hr.min.y + 2.5),
+                ],
+                Stroke::new(1.0_f32, BORDER_SPECULAR_TOP),
             );
             ui.painter().set(
                 side_slot,
-                egui::Shape::rect_filled(sr, CornerRadius::ZERO, with_alpha(BG_SIDEBAR, 0.97)),
+                egui::Shape::rect_filled(sr, CornerRadius::ZERO, with_alpha(BG_SIDEBAR, 0.98)),
             );
             ui.painter().set(
                 canvas_slot,
@@ -468,7 +476,7 @@ pub(crate) fn render_edit_mode(
                         sw: 2,
                         se: 2,
                     },
-                    with_alpha(BG_FOOTER, 0.97),
+                    with_alpha(BG_FOOTER, 0.98),
                 ),
             );
 
@@ -484,39 +492,63 @@ pub(crate) fn render_edit_mode(
                     // ── Top Header Bar (draggable; double-click re-centers) ──
                     egui::Frame::new()
                         .fill(Color32::TRANSPARENT)
-                        .inner_margin(egui::Margin::symmetric(16, 8))
+                        .inner_margin(egui::Margin {
+                            left: 14,
+                            right: 14,
+                            top: 9,
+                            bottom: 7,
+                        })
                         .show(ui, |ui| {
-                            ui.set_min_size(Vec2::new(modal_w - 32.0, hdr_h - 16.0));
-                            ui.set_max_size(Vec2::new(modal_w - 32.0, hdr_h - 16.0));
+                            ui.set_min_size(Vec2::new(modal_w - 28.0, hdr_h - 16.0));
+                            ui.set_max_size(Vec2::new(modal_w - 28.0, hdr_h - 16.0));
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.label(rt_accent("WTBot Overlay", 13.5, COLOR_TEXT_BRIGHT));
-                                ui.label(rt_ui("/", 12.0, COLOR_DIM));
-                                ui.label(rt_ui(st.title, 12.5, COLOR_MUTED));
-                                ui.label(rt_mono(
-                                    format!("v{}", env!("CARGO_PKG_VERSION")),
-                                    10.5,
-                                    COLOR_DIM,
-                                ));
+                                ui.spacing_mut().item_spacing.x = 7.0;
+                                paint_brand_insignia(ui, 15.0);
+                                ui.label(rt_accent("WTBOT", 13.5, COLOR_TEXT_BRIGHT));
+                                ui.label(rt_mono("//", 11.5, COLOR_UI_ACCENT));
+                                ui.label(rt_ui(st.title, 12.5, COLOR_LABEL));
+                                // Recessed hardware version tag
+                                let ver_txt = format!("v{}", env!("CARGO_PKG_VERSION"));
+                                let ver_g = ui.painter().layout_no_wrap(
+                                    ver_txt.clone(),
+                                    font_mono(9.5),
+                                    COLOR_MUTED,
+                                );
+                                let (vr, _) = ui.allocate_exact_size(
+                                    Vec2::new((ver_g.size().x + 9.0).ceil(), 16.0),
+                                    Sense::hover(),
+                                );
+                                if ui.is_rect_visible(vr) {
+                                    ui.painter().rect_filled(
+                                        vr,
+                                        CornerRadius::same(2),
+                                        BG_BADGE_SUBTLE,
+                                    );
+                                    ui.painter().rect_stroke(
+                                        vr,
+                                        CornerRadius::same(2),
+                                        Stroke::new(1.0_f32, BORDER_WELL_SUBTLE),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    ui.painter().galley(
+                                        Pos2::new(
+                                            (vr.center().x - ver_g.size().x * 0.5).round(),
+                                            (vr.center().y - ver_g.size().y * 0.5).round(),
+                                        ),
+                                        ver_g,
+                                        COLOR_MUTED,
+                                    );
+                                }
 
                                 let studio_btn_w = if allow_layout_editor {
-                                    let icon_w = if has_icon_asset(
-                                        ctx,
-                                        Some(WtAtlasIcon::BtnEdit),
-                                        Some(WtFontGlyph::CursorLayout),
-                                    ) {
-                                        17.5
-                                    } else {
-                                        0.0
-                                    };
                                     wt_measure_small_button_width(ui, &[st.hud_studio_btn], 88.0)
-                                        + icon_w
+                                        + 17.5
                                         + 8.0
                                 } else {
                                     0.0
                                 };
-                                let right_reserve = studio_btn_w + 36.0;
-                                let drag_w = (ui.available_width() - right_reserve).max(16.0);
+                                let right_reserve = studio_btn_w + 54.0;
+                                let drag_w = (ui.available_width() - right_reserve).max(12.0);
                                 let (_dr, drag_resp) = ui.allocate_exact_size(
                                     Vec2::new(drag_w, 24.0),
                                     Sense::click_and_drag(),
@@ -545,12 +577,13 @@ pub(crate) fn render_edit_mode(
                                             actions.push(UiAction::CloseEditMode);
                                         }
                                         if allow_layout_editor
-                                            && wt_small_button_icon(
+                                            && wt_small_button_vec_icon(
                                                 ui,
                                                 st.hud_studio_btn,
                                                 WtButtonTone::PrimaryBlue,
                                                 Some(WtAtlasIcon::BtnEdit),
                                                 Some(WtFontGlyph::CursorLayout),
+                                                WtUiIcon::NavHudLayout,
                                             )
                                             .on_hover_text(st.hud_studio_tip)
                                             .clicked()
@@ -584,95 +617,104 @@ pub(crate) fn render_edit_mode(
                                 ui.set_max_size(Vec2::new(sidebar_w, body_h));
                                 ui.spacing_mut().item_spacing.y = 0.0;
 
-                                ui.add_space(6.0);
-                                if wt_nav_tab_icon(
+                                ui.add_space(8.0);
+                                if wt_nav_tab_styled(
                                     ui,
                                     *active_tab == SettingsTab::Overview,
                                     st.tab_general,
                                     None,
                                     None,
                                     Some(WtFontGlyph::Gear),
+                                    Some(WtUiIcon::NavGeneral),
                                 ) {
                                     *active_tab = SettingsTab::Overview;
                                 }
-                                if wt_nav_tab_icon(
+                                if wt_nav_tab_styled(
                                     ui,
                                     *active_tab == SettingsTab::HudLayout,
                                     st.tab_hud_layout,
                                     None,
                                     Some(WtAtlasIcon::BtnEdit),
                                     Some(WtFontGlyph::CursorLayout),
+                                    Some(WtUiIcon::NavHudLayout),
                                 ) {
                                     *active_tab = SettingsTab::HudLayout;
                                 }
-                                if wt_nav_tab_icon(
+                                if wt_nav_tab_styled(
                                     ui,
                                     *active_tab == SettingsTab::Hotkeys,
                                     st.tab_hotkeys,
                                     None,
                                     Some(WtAtlasIcon::PresetMouseKeyboard),
                                     Some(WtFontGlyph::ControlsWheel),
+                                    Some(WtUiIcon::NavHotkeys),
                                 ) {
                                     *active_tab = SettingsTab::Hotkeys;
                                 }
-                                if wt_nav_tab_icon(
+                                if wt_nav_tab_styled(
                                     ui,
                                     *active_tab == SettingsTab::BattleAudio,
                                     st.tab_battle_audio,
                                     None,
                                     None,
                                     Some(WtFontGlyph::CrossedSabers),
+                                    Some(WtUiIcon::NavBattleAudio),
                                 ) {
                                     *active_tab = SettingsTab::BattleAudio;
                                 }
-                                if wt_nav_tab_icon(
+                                if wt_nav_tab_styled(
                                     ui,
                                     *active_tab == SettingsTab::DisplayStartup,
                                     st.tab_display,
                                     None,
                                     None,
                                     Some(WtFontGlyph::Monitor),
+                                    Some(WtUiIcon::NavDisplay),
                                 ) {
                                     *active_tab = SettingsTab::DisplayStartup;
                                 }
-                                if wt_nav_tab_icon(
+                                if wt_nav_tab_styled(
                                     ui,
                                     *active_tab == SettingsTab::BackupShare,
                                     st.tab_backup_share,
                                     None,
                                     None,
                                     Some(WtFontGlyph::SyncArrows),
+                                    Some(WtUiIcon::NavBackup),
                                 ) {
                                     *active_tab = SettingsTab::BackupShare;
                                 }
-                                if wt_nav_tab_icon(
+                                if wt_nav_tab_styled(
                                     ui,
                                     *active_tab == SettingsTab::Updates,
                                     st.tab_updates,
                                     update_badge,
                                     Some(WtAtlasIcon::Refresh),
                                     Some(WtFontGlyph::SyncArrows),
+                                    Some(WtUiIcon::NavUpdates),
                                 ) {
                                     *active_tab = SettingsTab::Updates;
                                 }
 
-                                // Pinned bottom: quiet live status + Quit button
+                                // Pinned bottom: armored telemetry status bay + Quit button
                                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                                     let st_frame = egui::Frame::new()
                                         .fill(Color32::TRANSPARENT)
-                                        .inner_margin(egui::Margin::symmetric(14, 10))
+                                        .inner_margin(egui::Margin::symmetric(10, 10))
                                         .show(ui, |ui| {
-                                            ui.set_min_width(sidebar_w - 28.0);
-                                            ui.spacing_mut().item_spacing.y = 6.0;
+                                            let bay_w = (sidebar_w - 20.0).max(110.0);
+                                            ui.set_min_width(bay_w);
+                                            ui.spacing_mut().item_spacing.y = 7.0;
 
-                                            if wt_small_button_fixed_icon(
+                                            if wt_small_button_fixed_vec_icon(
                                                 ui,
-                                                sidebar_w - 28.0,
+                                                bay_w,
                                                 true,
                                                 st.quit_overlay,
                                                 WtButtonTone::GhostDanger,
                                                 None,
                                                 Some(WtFontGlyph::ExitDoor),
+                                                WtUiIcon::ExitPower,
                                             )
                                             .on_hover_text(st.quit_overlay_tip)
                                             .clicked()
@@ -680,50 +722,64 @@ pub(crate) fn render_edit_mode(
                                                 actions.push(UiAction::ExitOverlay);
                                             }
 
-                                            ui.add_space(2.0);
-                                            let mon_txt = snap
-                                                .active_monitor_name
-                                                .as_deref()
-                                                .unwrap_or(cmn.auto);
-                                            paint_sidebar_status_row(ui, COLOR_DIM, mon_txt);
+                                            // Recessed telemetry status bay
+                                            let bay_resp = egui::Frame::new()
+                                                .fill(BG_STATUS_BAY)
+                                                .stroke(Stroke::new(1.0_f32, BORDER_CARD))
+                                                .corner_radius(CornerRadius::same(2))
+                                                .inner_margin(egui::Margin::symmetric(8, 6))
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width((bay_w - 18.0).max(90.0));
+                                                    ui.set_max_width((bay_w - 18.0).max(90.0));
+                                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                                    let mon_txt = snap
+                                                        .active_monitor_name
+                                                        .as_deref()
+                                                        .unwrap_or(cmn.auto);
+                                                    paint_sidebar_status_row(
+                                                        ui, COLOR_DIM, mon_txt,
+                                                    );
 
-                                            let (srv_col, srv_txt) = match &snap.connection {
-                                                ConnectionState::Connected => (
-                                                    COLOR_OK,
-                                                    snap.member.as_ref().map_or_else(
-                                                        || st.online.to_owned(),
-                                                        |m| format!("[{}]", m.clan_tag),
-                                                    ),
+                                                    let (srv_col, srv_txt) = match &snap.connection
+                                                    {
+                                                        ConnectionState::Connected => (
+                                                            COLOR_OK,
+                                                            snap.member.as_ref().map_or_else(
+                                                                || st.online.to_owned(),
+                                                                |m| format!("[{}]", m.clan_tag),
+                                                            ),
+                                                        ),
+                                                        ConnectionState::Connecting => {
+                                                            (COLOR_WARN, st.connecting.to_owned())
+                                                        }
+                                                        ConnectionState::Revoked { .. } => {
+                                                            (COLOR_DANGER, st.revoked.to_owned())
+                                                        }
+                                                        ConnectionState::Disconnected => {
+                                                            (COLOR_DIM, st.local_hud.to_owned())
+                                                        }
+                                                    };
+                                                    paint_sidebar_status_row(ui, srv_col, &srv_txt);
+
+                                                    let (wt_col, wt_txt) = if snap.in_battle {
+                                                        (COLOR_OK, st.wt_battle)
+                                                    } else if snap.wt_connected {
+                                                        (COLOR_OK, st.wt_hangar)
+                                                    } else {
+                                                        (COLOR_WARN, st.wt_waiting)
+                                                    };
+                                                    paint_sidebar_status_row(ui, wt_col, wt_txt);
+                                                });
+                                            let br = bay_resp.response.rect;
+                                            ui.painter().rect_filled(
+                                                Rect::from_min_max(
+                                                    br.min,
+                                                    Pos2::new(br.min.x + 2.0, br.max.y),
                                                 ),
-                                                ConnectionState::Connecting => {
-                                                    (COLOR_WARN, st.connecting.to_owned())
-                                                }
-                                                ConnectionState::Revoked { .. } => {
-                                                    (COLOR_DANGER, st.revoked.to_owned())
-                                                }
-                                                ConnectionState::Disconnected => {
-                                                    (COLOR_DIM, st.local_hud.to_owned())
-                                                }
-                                            };
-                                            paint_sidebar_status_row(ui, srv_col, &srv_txt);
-
-                                            let (wt_col, wt_txt) = if snap.in_battle {
-                                                (COLOR_OK, st.wt_battle)
-                                            } else if snap.wt_connected {
-                                                (COLOR_OK, st.wt_hangar)
-                                            } else {
-                                                (COLOR_WARN, st.wt_waiting)
-                                            };
-                                            paint_sidebar_status_row(ui, wt_col, wt_txt);
+                                                CornerRadius::ZERO,
+                                                with_alpha(COLOR_UI_ACCENT, 0.72),
+                                            );
                                         });
-                                    let sr_line = st_frame.response.rect;
-                                    ui.painter().line_segment(
-                                        [
-                                            Pos2::new(sr_line.min.x + 10.0, sr_line.min.y),
-                                            Pos2::new(sr_line.max.x - 10.0, sr_line.min.y),
-                                        ],
-                                        Stroke::new(1.0_f32, BORDER_RULE),
-                                    );
                                     let font_txt = if snap.wt_fonts_loaded {
                                         st.fonts_wt_ttf
                                     } else {
@@ -894,30 +950,52 @@ pub(crate) fn render_edit_mode(
                                                 lr.on_hover_text(text);
                                             }
                                         } else {
-                                            let mut parts: Vec<String> = Vec::new();
-                                            if let Some(hk) = config.hotkeys.display_edit_mode() {
-                                                parts.push(format!("{hk} {}", st.footer_settings));
-                                            }
-                                            if let Some(hk) =
-                                                config.hotkeys.display_toggle_visibility()
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            let hints: [(Option<String>, &str); 3] = [
+                                                (
+                                                    config.hotkeys.display_edit_mode(),
+                                                    st.footer_settings,
+                                                ),
+                                                (
+                                                    config.hotkeys.display_toggle_visibility(),
+                                                    st.footer_hide,
+                                                ),
+                                                (
+                                                    config.hotkeys.display_capture_scoreboard(),
+                                                    st.footer_capture,
+                                                ),
+                                            ];
+                                            let mut used_w = 0.0_f32;
+                                            for (idx, (hk_opt, lbl)) in
+                                                hints.into_iter().enumerate()
                                             {
-                                                parts.push(format!("{hk} {}", st.footer_hide));
-                                            }
-                                            if let Some(hk) =
-                                                config.hotkeys.display_capture_scoreboard()
-                                            {
-                                                parts.push(format!("{hk} {}", st.footer_capture));
-                                            }
-                                            let joined = parts.join("  ·  ");
-                                            let overflows =
-                                                wt_measure_text_width(ui, &joined, font_ui(11.0))
-                                                    > left_w + 0.5;
-                                            let lr = ui.add(
-                                                egui::Label::new(rt_ui(&joined, 11.0, COLOR_DIM))
-                                                    .truncate(),
-                                            );
-                                            if overflows {
-                                                lr.on_hover_text(joined);
+                                                let Some(hk) = hk_opt else {
+                                                    continue;
+                                                };
+                                                let cap_w = (wt_measure_text_width(
+                                                    ui,
+                                                    &hk,
+                                                    font_mono(10.0),
+                                                ) + 11.0)
+                                                    .ceil();
+                                                let lbl_w =
+                                                    wt_measure_text_width(ui, lbl, font_ui(11.0))
+                                                        .ceil();
+                                                let sep_w = if idx > 0 && used_w > 0.0 {
+                                                    10.0
+                                                } else {
+                                                    0.0
+                                                };
+                                                let need = sep_w + cap_w + 5.0 + lbl_w;
+                                                if used_w + need > left_w {
+                                                    break;
+                                                }
+                                                if sep_w > 0.0 {
+                                                    ui.add_space(5.0);
+                                                }
+                                                wt_keycap_badge(ui, &hk, false, COLOR_UI_ACCENT);
+                                                ui.label(rt_ui(lbl, 11.0, COLOR_MUTED));
+                                                used_w += need;
                                             }
                                         }
                                     },

@@ -64,10 +64,10 @@ fn render_wt_toast_card(
         .fill(battle_toast_fill(opacity))
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(egui::Margin {
-            left: 8,
-            right: 8,
-            top: 4,
-            bottom: 4,
+            left: 11,
+            right: 9,
+            top: 5,
+            bottom: 6,
         })
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -77,20 +77,27 @@ fn render_wt_toast_card(
     let rect = resp.response.rect;
     let painter = ui.painter();
     painter.rect_filled(
-        Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.min.y + 1.5)),
+        Rect::from_min_max(rect.min, Pos2::new(rect.min.x + 3.0, rect.max.y)),
         CornerRadius::ZERO,
         accent_color,
     );
+    painter.line_segment(
+        [
+            Pos2::new(rect.min.x + 3.0, rect.min.y + 0.5),
+            Pos2::new(rect.max.x, rect.min.y + 0.5),
+        ],
+        egui::Stroke::new(1.0_f32, with_alpha(accent_color, 0.36)),
+    );
     if let Some(frac) = ttl_frac {
-        let bar_w = rect.width() * frac;
+        let bar_w = (rect.width() - 3.0) * frac;
         if bar_w > 1.0 {
             painter.rect_filled(
                 Rect::from_min_max(
-                    Pos2::new(rect.min.x, rect.max.y - 1.5),
-                    Pos2::new(rect.min.x + bar_w, rect.max.y),
+                    Pos2::new(rect.min.x + 3.0, rect.max.y - 1.8),
+                    Pos2::new(rect.min.x + 3.0 + bar_w, rect.max.y),
                 ),
                 CornerRadius::ZERO,
-                with_alpha(accent_color, 0.78),
+                with_alpha(accent_color, 0.85),
             );
         }
     }

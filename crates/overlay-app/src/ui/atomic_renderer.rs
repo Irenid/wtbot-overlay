@@ -44,15 +44,16 @@ use super::telemetry_ctx::{
     font_for_choice, rgba_to_color32,
 };
 use super::theme::{
-    COLOR_ACCENT, COLOR_DANGER, COLOR_DIM, COLOR_ENEMY, COLOR_ENEMY_DIM, COLOR_FRIENDLY,
-    COLOR_GOLD, COLOR_LABEL, COLOR_MUTED, COLOR_OK, COLOR_OPENING_MARKER, COLOR_PARACHUTE,
-    COLOR_SQUAD, COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_WARN, ally_palette_color, class_color,
-    format_duration_mmss, severity_color, with_alpha,
+    BORDER_RULE, BORDER_SPECULAR_TOP, COLOR_ACCENT, COLOR_DANGER, COLOR_DIM, COLOR_ENEMY,
+    COLOR_ENEMY_DIM, COLOR_FRIENDLY, COLOR_GOLD, COLOR_LABEL, COLOR_MUTED, COLOR_OK,
+    COLOR_OPENING_MARKER, COLOR_PARACHUTE, COLOR_SQUAD, COLOR_TEXT, COLOR_TEXT_BRIGHT,
+    COLOR_UI_ACCENT, COLOR_UI_ACCENT_BRIGHT, COLOR_WARN, ally_palette_color, class_color,
+    format_duration_mmss, rgba_const, severity_color, with_alpha,
 };
 use super::wt_widgets::{
     WtButtonTone, WtStatusIcon, layout_single_line_elided, paint_class_icon, paint_color_swatch,
-    paint_right_chevron, paint_status_icon, soft_shadow_shape_rounded, wt_small_button,
-    wt_small_button_icon,
+    paint_hud_micro_pill, paint_right_chevron, paint_status_icon, soft_shadow_shape_rounded,
+    wt_small_button, wt_small_button_icon,
 };
 use crate::wt_icons::{
     WtAtlasIcon, WtFontGlyph, has_icon_asset, paint_wt_flag, paint_wt_glyph, paint_wt_icon,
@@ -1242,6 +1243,7 @@ fn paint_node_backdrop(
         FillStyle::None => None,
         other => Some(other),
     };
+    let mut painted_bg = false;
     if let Some(bg_fill) = effective_bg {
         match bg_fill {
             FillStyle::Inherit | FillStyle::None => {}
@@ -1257,6 +1259,7 @@ fn paint_node_backdrop(
                     let c32 = rgba_to_color32(rgba, bg_alpha);
                     if c32.a() > 0 {
                         painter.set(bg_slot, egui::Shape::rect_filled(rect, cr, c32));
+                        painted_bg = true;
                     }
                 }
             }
@@ -1275,9 +1278,26 @@ fn paint_node_backdrop(
                             bg_alpha,
                         ),
                     );
+                    painted_bg = true;
                 }
             }
         }
+    }
+
+    if painted_bg && bg_alpha > 0.12 && rect.width() >= 24.0 && rect.height() >= 14.0 {
+        // Subtle 1px top specular catch-light gives translucent HUD glass plates machined depth.
+        let inset_l = if spec.border.width > 0.05 && spec.border.sides.left {
+            spec.border.width
+        } else {
+            1.0
+        };
+        painter.line_segment(
+            [
+                Pos2::new(rect.min.x + inset_l, rect.min.y + 0.5),
+                Pos2::new(rect.max.x - 1.0, rect.min.y + 0.5),
+            ],
+            Stroke::new(1.0_f32, with_alpha(BORDER_SPECULAR_TOP, bg_alpha)),
+        );
     }
 
     paint_border_sides(
@@ -1792,6 +1812,20 @@ fn render_atomic_widget(
                     *sweep_angle_deg,
                     Stroke::new(thick, rgba_to_color32(track_rgba, style.master_alpha)),
                 );
+                // Calibrated fighter-instrument scale ticks along outer rim
+                let tick_col = with_alpha(COLOR_LABEL, 0.55 * style.master_alpha);
+                for step in 0..=4 {
+                    #[allow(clippy::cast_precision_loss)]
+                    let deg = *start_angle_deg + *sweep_angle_deg * (step as f32 / 4.0);
+                    let rad = deg.to_radians();
+                    let dir = Vec2::new(rad.cos(), rad.sin());
+                    let r_in = (radius - thick * 0.5 - 1.5).max(4.0);
+                    let r_out = radius + thick * 0.5 + 1.5;
+                    painter.line_segment(
+                        [center + dir * r_in, center + dir * r_out],
+                        Stroke::new(1.0_f32, tick_col),
+                    );
+                }
                 if frac > 0.005 {
                     paint_arc_polyline(
                         painter,
@@ -2086,26 +2120,39 @@ fn render_atomic_widget(
                     }
                 }
 
-                // Center chevron pointer
+                // Center Tactical Amber chevron pointer
                 let tri = vec![
                     Pos2::new(center_x, base_y - 9.0),
-                    Pos2::new(center_x - 3.5, base_y - 13.0),
-                    Pos2::new(center_x + 3.5, base_y - 13.0),
+                    Pos2::new(center_x - 3.8, base_y - 13.5),
+                    Pos2::new(center_x + 3.8, base_y - 13.5),
                 ];
-                painter.add(egui::Shape::convex_polygon(tri, accent_col, Stroke::NONE));
+                painter.add(egui::Shape::convex_polygon(
+                    tri,
+                    with_alpha(COLOR_UI_ACCENT_BRIGHT, style.master_alpha),
+                    Stroke::NONE,
+                ));
 
                 if *show_heading_readout {
                     #[allow(clippy::cast_possible_truncation)]
                     let hdg_int = (hdg.round() as i32).rem_euclid(360);
                     let htxt = format!("{hdg_int:03}°");
                     let box_r = Rect::from_center_size(
-                        Pos2::new(center_x, rect.min.y + 9.0),
-                        Vec2::new(34.0, 14.0),
+                        Pos2::new(center_x, rect.min.y + 9.5),
+                        Vec2::new(36.0, 15.0),
                     );
                     painter.rect_filled(
                         box_r,
                         CornerRadius::same(1),
-                        rgba_to_color32(RgbaColor::rgba(14, 18, 22, 210), style.master_alpha),
+                        rgba_to_color32(RgbaColor::rgba(10, 14, 19, 232), style.master_alpha),
+                    );
+                    painter.rect_stroke(
+                        box_r,
+                        CornerRadius::same(1),
+                        Stroke::new(
+                            1.0_f32,
+                            with_alpha(COLOR_UI_ACCENT, 0.72 * style.master_alpha),
+                        ),
+                        egui::StrokeKind::Inside,
                     );
                     paint_styled_text(
                         &painter,
@@ -2696,28 +2743,51 @@ fn render_atomic_widget(
                     Rect::from_min_max(bar_r.min, Pos2::new(mid_x - gap * 0.5, bar_r.max.y));
                 let r_track =
                     Rect::from_min_max(Pos2::new(mid_x + gap * 0.5, bar_r.min.y), bar_r.max);
+                let casing = bar_r.expand(1.0);
+                p.rect_filled(
+                    casing,
+                    CornerRadius::same(1),
+                    with_alpha(Color32::from_rgb(8, 11, 15), 0.88 * style.master_alpha),
+                );
+                p.rect_stroke(
+                    casing,
+                    CornerRadius::same(1),
+                    Stroke::new(
+                        0.8_f32,
+                        with_alpha(Color32::from_rgb(185, 206, 230), 0.24 * style.master_alpha),
+                    ),
+                    egui::StrokeKind::Inside,
+                );
                 p.rect_filled(l_track, CornerRadius::ZERO, tc);
                 p.rect_filled(r_track, CornerRadius::ZERO, tc);
                 if af > 0.01 {
                     let fw = half_w * af;
-                    p.rect_filled(
-                        Rect::from_min_max(
-                            Pos2::new(l_track.max.x - fw, l_track.min.y),
-                            l_track.max,
+                    let fr = Rect::from_min_max(
+                        Pos2::new(l_track.max.x - fw, l_track.min.y),
+                        l_track.max,
+                    );
+                    p.rect_filled(fr, CornerRadius::ZERO, ac);
+                    p.line_segment(
+                        [fr.left_top(), fr.right_top()],
+                        Stroke::new(
+                            1.0_f32,
+                            with_alpha(COLOR_TEXT_BRIGHT, 0.28 * style.master_alpha),
                         ),
-                        CornerRadius::ZERO,
-                        ac,
                     );
                 }
                 if ef > 0.01 {
                     let fw = half_w * ef;
-                    p.rect_filled(
-                        Rect::from_min_max(
-                            r_track.min,
-                            Pos2::new(r_track.min.x + fw, r_track.max.y),
+                    let fr = Rect::from_min_max(
+                        r_track.min,
+                        Pos2::new(r_track.min.x + fw, r_track.max.y),
+                    );
+                    p.rect_filled(fr, CornerRadius::ZERO, ec);
+                    p.line_segment(
+                        [fr.left_top(), fr.right_top()],
+                        Stroke::new(
+                            1.0_f32,
+                            with_alpha(COLOR_TEXT_BRIGHT, 0.28 * style.master_alpha),
                         ),
-                        CornerRadius::ZERO,
-                        ec,
                     );
                 }
                 p.line_segment(
@@ -2861,7 +2931,7 @@ fn render_atomic_widget(
             let sq_title = view.and_then(|v| v.enemy_squadron.as_ref()).map_or_else(
                 || {
                     if opts.studio_mode {
-                        "[NASHI] #7".to_owned()
+                        "[SQDN2] #7".to_owned()
                     } else {
                         sc_t.enemy.to_owned()
                     }
@@ -4540,26 +4610,14 @@ fn render_atomic_enemy_roster(
                             || cmn.crit.to_owned(),
                             |s| format!("{} {}", cmn.crit, format_duration_mmss(s)),
                         );
-                        styled_label(
-                            ui,
-                            &lbl,
-                            font_for_choice(FontChoice::Accent, 11.0),
-                            with_alpha(COLOR_DANGER, style.master_alpha),
-                            style,
-                        );
+                        paint_hud_micro_pill(ui, &lbl, COLOR_DANGER, style.master_alpha);
                     }
                     if rcfg.show_ground_only_tag
                         && l.ground_only
                         && player.confirmed_vehicle.is_none()
                         && !dimmed
                     {
-                        styled_label(
-                            ui,
-                            sc.gnd_tag,
-                            font_for_choice(FontChoice::Accent, 10.5),
-                            style.accent_color32(),
-                            style,
-                        );
+                        paint_hud_micro_pill(ui, sc.gnd_tag, COLOR_ACCENT, style.master_alpha);
                     }
                     if rcfg.show_kd {
                         let kills = u16::from(l.air_kills) + u16::from(l.ground_kills);
@@ -4581,12 +4639,11 @@ fn render_atomic_enemy_roster(
                         }
                     }
                     if rcfg.show_captures && l.captures > 0 && !dimmed {
-                        styled_label(
+                        paint_hud_micro_pill(
                             ui,
                             &format!("{}{}", sc.cap_prefix, l.captures),
-                            font_for_choice(FontChoice::Accent, 10.5),
-                            with_alpha(COLOR_GOLD, style.master_alpha),
-                            style,
+                            COLOR_GOLD,
+                            style.master_alpha,
                         );
                     }
                 }
@@ -4603,23 +4660,13 @@ fn render_atomic_enemy_roster(
                                 true,
                             );
                         }
-                        styled_label(
-                            ui,
-                            badge,
-                            font_for_choice(FontChoice::Accent, 10.0),
-                            with_alpha(COLOR_WARN, style.master_alpha),
-                            style,
-                        );
+                        paint_hud_micro_pill(ui, badge, COLOR_GOLD, style.master_alpha);
                     }
                 }
                 if rcfg.show_air_role
                     && let Some(role) = &player.top_air_role
                 {
-                    let role_col = if dimmed {
-                        with_alpha(COLOR_DIM, style.master_alpha)
-                    } else {
-                        style.accent_color32()
-                    };
+                    let role_col = if dimmed { COLOR_DIM } else { COLOR_ACCENT };
                     let role_glyph = match role.to_ascii_uppercase().as_str() {
                         "CAP" => Some(WtFontGlyph::DogfightCap),
                         "CAS" | "SEAD" => Some(WtFontGlyph::Bomb),
@@ -4628,23 +4675,14 @@ fn render_atomic_enemy_roster(
                     if let Some(g) = role_glyph
                         && has_icon_asset(ui.ctx(), None, Some(g))
                     {
-                        paint_wt_glyph(ui, g, 11.0, role_col, true);
+                        paint_wt_glyph(ui, g, 11.0, with_alpha(role_col, style.master_alpha), true);
                     }
-                    styled_label(
-                        ui,
-                        role,
-                        font_for_choice(FontChoice::Accent, 11.0),
-                        role_col,
-                        style,
-                    );
+                    paint_hud_micro_pill(ui, role, role_col, style.master_alpha);
                 }
                 if rcfg.show_ordnance
                     && let Some(ord) = &player.top_ordnance_summary
                 {
-                    let ord_col = with_alpha(
-                        if dimmed { COLOR_DIM } else { COLOR_WARN },
-                        style.master_alpha,
-                    );
+                    let ord_col = if dimmed { COLOR_DIM } else { COLOR_WARN };
                     let ord_up = ord.to_ascii_uppercase();
                     let ord_glyph = if ord_up.contains("AGM")
                         || ord_up.contains("ATGM")
@@ -4662,15 +4700,9 @@ fn render_atomic_enemy_roster(
                     if let Some(g) = ord_glyph
                         && has_icon_asset(ui.ctx(), None, Some(g))
                     {
-                        paint_wt_glyph(ui, g, 11.0, ord_col, true);
+                        paint_wt_glyph(ui, g, 11.0, with_alpha(ord_col, style.master_alpha), true);
                     }
-                    styled_label(
-                        ui,
-                        ord,
-                        font_for_choice(FontChoice::Accent, 11.0),
-                        ord_col,
-                        style,
-                    );
+                    paint_hud_micro_pill(ui, ord, ord_col, style.master_alpha);
                 }
                 if rcfg.show_opening_sector
                     && perms.contains(Capability::ViewPositions)
@@ -4982,13 +5014,7 @@ fn render_atomic_ally_roster(
                                 with_alpha(COLOR_DANGER, style.master_alpha),
                                 10.5,
                             );
-                            styled_label(
-                                ui,
-                                cmn.lws,
-                                font_for_choice(FontChoice::Accent, 11.0),
-                                with_alpha(COLOR_DANGER, style.master_alpha),
-                                style,
-                            );
+                            paint_hud_micro_pill(ui, cmn.lws, COLOR_DANGER, style.master_alpha);
                         }
                         if ally.burns {
                             paint_status_icon(
@@ -4997,13 +5023,7 @@ fn render_atomic_ally_roster(
                                 with_alpha(COLOR_DANGER, style.master_alpha),
                                 10.5,
                             );
-                            styled_label(
-                                ui,
-                                cmn.fire,
-                                font_for_choice(FontChoice::Accent, 11.0),
-                                with_alpha(COLOR_DANGER, style.master_alpha),
-                                style,
-                            );
+                            paint_hud_micro_pill(ui, cmn.fire, COLOR_DANGER, style.master_alpha);
                         } else if ally.is_repairing {
                             paint_status_icon(
                                 ui,
@@ -5015,22 +5035,10 @@ fn render_atomic_ally_roster(
                                 || cmn.repair_short.to_owned(),
                                 |s| format!("{} {s}{}", cmn.repair_short, cmn.units.sec),
                             );
-                            styled_label(
-                                ui,
-                                &lbl,
-                                font_for_choice(FontChoice::Accent, 11.0),
-                                with_alpha(COLOR_WARN, style.master_alpha),
-                                style,
-                            );
+                            paint_hud_micro_pill(ui, &lbl, COLOR_WARN, style.master_alpha);
                         }
                         if ally.ircm {
-                            styled_label(
-                                ui,
-                                cmn.ircm,
-                                font_for_choice(FontChoice::Accent, 10.5),
-                                style.accent_color32(),
-                                style,
-                            );
+                            paint_hud_micro_pill(ui, cmn.ircm, COLOR_ACCENT, style.master_alpha);
                         }
                     }
                     if acfg.show_damaged_modules {
@@ -5054,12 +5062,11 @@ fn render_atomic_ally_roster(
                                     10.5,
                                 );
                             }
-                            styled_label(
+                            paint_hud_micro_pill(
                                 ui,
                                 lang.damage_module_label(dmg),
-                                font_for_choice(FontChoice::Accent, 10.5),
-                                with_alpha(COLOR_WARN, style.master_alpha),
-                                style,
+                                COLOR_WARN,
+                                style.master_alpha,
                             );
                         }
                     }
@@ -5068,13 +5075,7 @@ fn render_atomic_ally_roster(
                         && c < t
                     {
                         let col = if c <= 1 { COLOR_DANGER } else { COLOR_WARN };
-                        styled_label(
-                            ui,
-                            &format!("{c}/{t}"),
-                            font_for_choice(FontChoice::Accent, 11.5),
-                            with_alpha(col, style.master_alpha),
-                            style,
-                        );
+                        paint_hud_micro_pill(ui, &format!("{c}/{t}"), col, style.master_alpha);
                     }
                     if acfg.show_ammo
                         && let Some(ammo) = ally.first_stage_ammo
@@ -5082,12 +5083,11 @@ fn render_atomic_ally_roster(
                         && ally.alive
                     {
                         let col = if ammo == 0 { COLOR_DANGER } else { COLOR_WARN };
-                        styled_label(
+                        paint_hud_micro_pill(
                             ui,
                             &format!("{}{ammo}", sq.rack_short_prefix),
-                            font_for_choice(FontChoice::Accent, 10.5),
-                            with_alpha(col, style.master_alpha),
-                            style,
+                            col,
+                            style.master_alpha,
                         );
                     }
                     if acfg.show_altitude
@@ -5147,18 +5147,21 @@ fn paint_atomic_toast_strip(
     ui: &mut egui::Ui,
     accent: Color32,
     ttl_frac: Option<f32>,
-    _style: &ResolvedStyle,
+    style: &ResolvedStyle,
     body: impl FnOnce(&mut egui::Ui),
 ) {
-    // Keep the inner strip transparent so the node's own `StyleSpec::background` (painted by
-    // `paint_node_backdrop`) controls whether the toast has a dark card, gradient, or `None`.
-    // Lock uniform strip width (`300px` inner -> `320px` outer) so Commander pings and Gate
-    // callouts stack into one crisp aligned right-edge column with zero jagged overhang.
-    let strip_inner_w = 300.0_f32;
+    // Lock uniform strip width (`296px` inner -> `320px` outer) with a crisp 3px left avionics
+    // annunciator rail, subtle 1px top specular highlight, and bottom TTL progress bar.
+    let strip_inner_w = 296.0_f32;
     let resp = egui::Frame::new()
         .fill(Color32::TRANSPARENT)
         .corner_radius(CornerRadius::ZERO)
-        .inner_margin(egui::Margin::symmetric(10, 6))
+        .inner_margin(egui::Margin {
+            left: 13,
+            right: 11,
+            top: 6,
+            bottom: 7,
+        })
         .show(ui, |ui| {
             ui.set_min_width(strip_inner_w);
             ui.set_max_width(strip_inner_w);
@@ -5166,21 +5169,29 @@ fn paint_atomic_toast_strip(
         });
     let r = resp.response.rect;
     let p = ui.painter();
+    let a = style.master_alpha;
     p.rect_filled(
-        Rect::from_min_max(r.min, Pos2::new(r.max.x, r.min.y + 1.5)),
+        Rect::from_min_max(r.min, Pos2::new(r.min.x + 3.0, r.max.y)),
         CornerRadius::ZERO,
-        accent,
+        with_alpha(accent, a),
+    );
+    p.line_segment(
+        [
+            Pos2::new(r.min.x + 3.0, r.min.y + 0.5),
+            Pos2::new(r.max.x, r.min.y + 0.5),
+        ],
+        Stroke::new(1.0_f32, with_alpha(accent, 0.36 * a)),
     );
     if let Some(frac) = ttl_frac {
-        let w = r.width() * frac.clamp(0.0, 1.0);
+        let w = (r.width() - 3.0) * frac.clamp(0.0, 1.0);
         if w > 1.0 {
             p.rect_filled(
                 Rect::from_min_max(
-                    Pos2::new(r.min.x, r.max.y - 1.5),
-                    Pos2::new(r.min.x + w, r.max.y),
+                    Pos2::new(r.min.x + 3.0, r.max.y - 1.8),
+                    Pos2::new(r.min.x + 3.0 + w, r.max.y),
                 ),
                 CornerRadius::ZERO,
-                with_alpha(accent, 0.78),
+                with_alpha(accent, 0.85 * a),
             );
         }
     }
@@ -5200,9 +5211,9 @@ fn render_atomic_hangar_checklist(
     let cmn = &lang.text().common;
     let h = &lang.text().hangar;
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.spacing_mut().item_spacing.y = 4.0;
         if let Some(cl) = &snap.hangar_checklist {
-            ui.horizontal(|ui| {
+            let hdr_resp = ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let (h_atlas, h_glyph, h_col) = if cl.ready {
                     (WtAtlasIcon::TaskCheck, WtFontGlyph::Checkmark, COLOR_OK)
@@ -5224,23 +5235,37 @@ fn render_atomic_hangar_checklist(
                 } else {
                     (h.check_lineup, COLOR_DANGER)
                 };
-                styled_label(
-                    ui,
-                    b,
-                    val_font.clone(),
-                    with_alpha(c, style.master_alpha),
-                    style,
-                );
+                paint_hud_micro_pill(ui, b, c, style.master_alpha);
                 if let Some(br) = cl.max_br {
-                    styled_label(
+                    paint_hud_micro_pill(
                         ui,
                         &format!("{} {br:.1}", cmn.units.br),
-                        lbl_font.clone(),
-                        with_alpha(COLOR_GOLD, style.master_alpha),
-                        style,
+                        COLOR_GOLD,
+                        style.master_alpha,
                     );
                 }
             });
+            let hr = hdr_resp.response.rect;
+            let rule_y = hr.max.y + 2.0;
+            let full_w = ui.available_width().max(hr.width());
+            ui.painter().line_segment(
+                [
+                    Pos2::new(hr.min.x, rule_y),
+                    Pos2::new((hr.min.x + 34.0).min(hr.min.x + full_w), rule_y),
+                ],
+                Stroke::new(
+                    1.2_f32,
+                    with_alpha(COLOR_UI_ACCENT, 0.85 * style.master_alpha),
+                ),
+            );
+            ui.painter().line_segment(
+                [
+                    Pos2::new((hr.min.x + 34.0).min(hr.min.x + full_w), rule_y),
+                    Pos2::new(hr.min.x + full_w, rule_y),
+                ],
+                Stroke::new(1.0_f32, with_alpha(BORDER_RULE, style.master_alpha)),
+            );
+            ui.add_space(2.0);
             if show_issues {
                 if cl.issues.is_empty() {
                     styled_label(
@@ -5499,27 +5524,27 @@ fn render_atomic_setup_table(
             if is_self {
                 own_seat = Some(seat);
             }
-            ui.horizontal(|ui| {
+            let bg_slot = ui.painter().add(egui::Shape::Noop);
+            let row_resp = ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let rcol = if seat.is_reserve {
                     COLOR_WARN
                 } else {
                     COLOR_ACCENT
                 };
-                styled_cell(
-                    ui,
-                    40.0,
-                    15.0,
-                    &seat.role.to_ascii_uppercase(),
-                    font_for_choice(FontChoice::Accent, 11.0),
-                    with_alpha(rcol, style.master_alpha),
-                    style,
+                let role_upper = seat.role.to_ascii_uppercase();
+                ui.allocate_ui_with_layout(
+                    Vec2::new(42.0, 16.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        paint_hud_micro_pill(ui, &role_upper, rcol, style.master_alpha);
+                    },
                 );
                 let ncol = if is_self { COLOR_GOLD } else { COLOR_TEXT };
                 styled_cell(
                     ui,
-                    108.0,
-                    15.0,
+                    104.0,
+                    16.0,
                     &seat.nick,
                     lbl_font.clone(),
                     with_alpha(ncol, style.master_alpha),
@@ -5537,15 +5562,25 @@ fn render_atomic_setup_table(
                     style,
                 );
                 if seat.is_reserve {
-                    styled_label(
-                        ui,
-                        cmn.reserve,
-                        font_for_choice(FontChoice::Accent, 10.0),
-                        with_alpha(COLOR_WARN, style.master_alpha),
-                        style,
-                    );
+                    paint_hud_micro_pill(ui, cmn.reserve, COLOR_WARN, style.master_alpha);
                 }
             });
+            if is_self {
+                let rr = row_resp.response.rect.expand2(Vec2::new(2.0, 1.0));
+                ui.painter().set(
+                    bg_slot,
+                    egui::Shape::rect_filled(
+                        rr,
+                        CornerRadius::same(1),
+                        rgba_const(226, 164, 59, 28),
+                    ),
+                );
+                ui.painter().rect_filled(
+                    Rect::from_min_max(rr.min, Pos2::new(rr.min.x + 2.0, rr.max.y)),
+                    CornerRadius::ZERO,
+                    with_alpha(COLOR_UI_ACCENT, style.master_alpha),
+                );
+            }
         }
         if show_reslot_hints {
             for hint in hints.reslot_hints.iter().take(2) {
@@ -5595,6 +5630,7 @@ fn render_atomic_setup_table(
             && let Some(me) = own_seat
             && let Some(vid) = &me.vehicle_id
         {
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if wt_small_button_icon(
                     ui,
@@ -5662,7 +5698,16 @@ fn render_atomic_debrief(
         return;
     };
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.spacing_mut().item_spacing.y = 3.0;
+        let div_w = ui.available_width().max(120.0);
+        let (div_r, _) = ui.allocate_exact_size(Vec2::new(div_w, 4.0), Sense::hover());
+        ui.painter().line_segment(
+            [
+                Pos2::new(div_r.min.x, div_r.center().y),
+                Pos2::new(div_r.max.x, div_r.center().y),
+            ],
+            Stroke::new(1.0_f32, with_alpha(BORDER_RULE, style.master_alpha)),
+        );
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
             if has_icon_asset(ui.ctx(), None, Some(WtFontGlyph::CheckeredFlag)) {
@@ -5696,6 +5741,7 @@ fn render_atomic_debrief(
             );
         }
         if interactive {
+            ui.add_space(4.0);
             let lbl = deb.replay_timestamp_sec.map_or_else(
                 || h.open_replay_short.to_owned(),
                 |s| format!("{} ({})", h.jump_replay, format_duration_mmss(s)),

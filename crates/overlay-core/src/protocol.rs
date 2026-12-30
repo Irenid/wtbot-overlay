@@ -1252,7 +1252,7 @@ mod tests {
                 "revision": 2,
                 "brCap": 12.7,
                 "mapLevel": "poland",
-                "enemySquadron": {"tag": "ENMY", "rating": 2100, "place": 4},
+                "enemySquadron": {"tag": "SQDN2", "rating": 2100, "place": 4},
                 "enemyFlags": ["ussr", "usa"],
                 "setupSummary": {"air": 2.5, "spaa": 1.0, "tank": 4.5, "lastHadAir": true},
                 "players": [{

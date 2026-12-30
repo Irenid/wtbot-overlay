@@ -34,25 +34,25 @@ impl Default for RgbaColor {
 
 impl RgbaColor {
     pub const TRANSPARENT: Self = Self::rgba(0, 0, 0, 0);
-    pub const WHITE: Self = Self::rgb(242, 244, 246);
-    pub const TEXT: Self = Self::rgb(216, 220, 224);
-    pub const LABEL: Self = Self::rgb(184, 189, 196);
-    pub const MUTED: Self = Self::rgb(134, 140, 148);
-    pub const DIM: Self = Self::rgb(98, 104, 112);
+    pub const WHITE: Self = Self::rgb(243, 246, 250);
+    pub const TEXT: Self = Self::rgb(214, 221, 230);
+    pub const LABEL: Self = Self::rgb(164, 177, 192);
+    pub const MUTED: Self = Self::rgb(122, 136, 152);
+    pub const DIM: Self = Self::rgb(84, 96, 112);
     pub const BLACK: Self = Self::rgb(0, 0, 0);
-    pub const HALO: Self = Self::rgba(10, 12, 14, 165);
-    pub const SHADOW: Self = Self::rgba(0, 0, 0, 200);
-    pub const GLASS_BG: Self = Self::rgba(14, 20, 26, 110);
-    pub const PANEL_BG: Self = Self::rgba(20, 24, 29, 190);
-    pub const BORDER: Self = Self::rgba(255, 255, 255, 42);
-    pub const GOLD: Self = Self::rgb(218, 162, 54);
-    pub const ACCENT: Self = Self::rgb(154, 188, 208);
-    pub const OK: Self = Self::rgb(84, 198, 118);
-    pub const SQUAD: Self = Self::rgb(106, 224, 90);
-    pub const WARN: Self = Self::rgb(232, 174, 62);
-    pub const DANGER: Self = Self::rgb(236, 92, 84);
-    pub const FRIENDLY: Self = Self::rgb(66, 138, 255);
-    pub const ENEMY: Self = Self::rgb(255, 112, 102);
+    pub const HALO: Self = Self::rgba(8, 11, 15, 165);
+    pub const SHADOW: Self = Self::rgba(0, 0, 0, 210);
+    pub const GLASS_BG: Self = Self::rgba(11, 15, 20, 148);
+    pub const PANEL_BG: Self = Self::rgba(14, 19, 25, 220);
+    pub const BORDER: Self = Self::rgba(185, 206, 230, 44);
+    pub const GOLD: Self = Self::rgb(240, 185, 72);
+    pub const ACCENT: Self = Self::rgb(104, 196, 228);
+    pub const OK: Self = Self::rgb(78, 212, 122);
+    pub const SQUAD: Self = Self::rgb(110, 230, 93);
+    pub const WARN: Self = Self::rgb(242, 180, 65);
+    pub const DANGER: Self = Self::rgb(242, 92, 84);
+    pub const FRIENDLY: Self = Self::rgb(76, 150, 255);
+    pub const ENEMY: Self = Self::rgb(255, 107, 97);
 
     pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b, a: 255 }
@@ -1168,8 +1168,8 @@ mod tests {
 
     #[test]
     fn hex_roundtrip_and_oklab_gradient_sampling_work() {
-        assert_eq!(RgbaColor::from_hex("#DAA236"), Some(RgbaColor::GOLD));
-        assert_eq!(RgbaColor::GOLD.to_hex(), "#DAA236");
+        assert_eq!(RgbaColor::from_hex("#F0B948"), Some(RgbaColor::GOLD));
+        assert_eq!(RgbaColor::GOLD.to_hex(), "#F0B948");
         assert_eq!(
             RgbaColor::from_hex("#FF000080"),
             Some(RgbaColor::rgba(255, 0, 0, 128))

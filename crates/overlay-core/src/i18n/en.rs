@@ -1020,7 +1020,7 @@ pub(super) const CATALOG: TextCatalog = TextCatalog {
         preview_callout_title: "ZONE B CONTESTED — ENEMY ADVANCE",
         preview_callout_detail: "2 ground units spotted near D5.",
         preview_checklist_issue: "Verify Kh-38MT armament preset before queue",
-        preview_debrief_summary: "WIN vs [NASHI] · Seversk-13 (+18 PSR)",
+        preview_debrief_summary: "WIN vs [SQDN2] · Seversk-13 (+18 PSR)",
         preview_debrief_h1: "Air superiority secured at 01:45 (3–0 air victories)",
         preview_debrief_h2: "Reserve SPAA disrupted enemy CAS strike at 03:20",
         preview_kill_1: "player1 [Su-30SM] -> player4 [F-15E]",

@@ -29,10 +29,11 @@ use overlay_core::state::AppSnapshot;
 
 use super::edit_mode::UiAction;
 use super::theme::{
-    BG_BADGE_SUBTLE, BG_DANGER_HOVER_SOFT, BG_ROW_HOVER, BG_WELL, BORDER_RULE, BORDER_WELL_SUBTLE,
-    BTN_BORDER_HOVER, BTN_BORDER_REST, BTN_FILL, BTN_FILL_HOVER, COLOR_DANGER, COLOR_DIM,
-    COLOR_GOLD, COLOR_LABEL, COLOR_MUTED, COLOR_OK, COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_UI_ACCENT,
-    COLOR_UI_ACCENT_BRIGHT, COLOR_WARN, font_mono, font_ui, rt_ui, with_alpha,
+    BG_BADGE_SUBTLE, BG_DANGER_HOVER_SOFT, BG_ROW_HOVER, BG_WELL, BORDER_RULE, BORDER_SPECULAR_TOP,
+    BORDER_WELL_SUBTLE, BTN_BORDER_HOVER, BTN_BORDER_REST, BTN_FILL, BTN_FILL_HOVER, COLOR_DANGER,
+    COLOR_DIM, COLOR_GOLD, COLOR_LABEL, COLOR_MUTED, COLOR_OK, COLOR_TEXT, COLOR_TEXT_BRIGHT,
+    COLOR_UI_ACCENT, COLOR_UI_ACCENT_BRIGHT, COLOR_WARN, font_mono, font_ui, rgba_const, rt_ui,
+    with_alpha,
 };
 use super::wt_widgets::{
     WtButtonTone, layout_single_line_elided, wt_dropdown, wt_flat_row,
@@ -426,6 +427,28 @@ fn chord_keycap_pill(
 
         ui.painter()
             .rect_filled(full_rect, CornerRadius::same(2), fill);
+        if is_bound || is_recording || body_hov {
+            ui.painter().line_segment(
+                [
+                    Pos2::new(full_rect.min.x + 1.0, full_rect.min.y + 1.0),
+                    Pos2::new(full_rect.max.x - 1.0, full_rect.min.y + 1.0),
+                ],
+                Stroke::new(1.0_f32, BORDER_SPECULAR_TOP),
+            );
+            ui.painter().rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(full_rect.min.x, full_rect.max.y - 2.0),
+                    full_rect.max,
+                ),
+                CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: 2,
+                    se: 2,
+                },
+                rgba_const(4, 6, 9, 155),
+            );
+        }
 
         if show_remove {
             if rem_hov {
@@ -755,7 +778,7 @@ pub(crate) fn render_hotkeys_tab(
     let eng_galley = ui
         .painter()
         .layout_no_wrap(eng_lbl.to_owned(), font_mono(9.5), eng_col);
-    let eng_w = eng_galley.size().x + 8.0;
+    let eng_w = eng_galley.size().x + 22.0;
     let filters_max_w = (full_w - eng_w - 8.0).max(160.0);
 
     ui.horizontal(|ui| {
@@ -779,19 +802,25 @@ pub(crate) fn render_hotkeys_tab(
         );
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(eng_w, 18.0), Sense::hover());
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(eng_w, 20.0), Sense::hover());
             if ui.is_rect_visible(rect) {
                 ui.painter()
                     .rect_filled(rect, CornerRadius::same(2), BG_BADGE_SUBTLE);
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::same(2), with_alpha(eng_col, 0.10));
                 ui.painter().rect_stroke(
                     rect,
                     CornerRadius::same(2),
-                    Stroke::new(1.0_f32, with_alpha(eng_col, 0.35)),
+                    Stroke::new(1.0_f32, with_alpha(eng_col, 0.45)),
                     egui::StrokeKind::Inside,
                 );
+                let dot_c = Pos2::new(rect.min.x + 8.0, rect.center().y);
+                ui.painter()
+                    .circle_filled(dot_c, 4.0, with_alpha(eng_col, 0.24));
+                ui.painter().circle_filled(dot_c, 2.2, eng_col);
                 ui.painter().galley(
                     Pos2::new(
-                        (rect.center().x - eng_galley.size().x * 0.5).round(),
+                        (rect.min.x + 15.0).round(),
                         (rect.center().y - eng_galley.size().y * 0.5).round(),
                     ),
                     eng_galley,
