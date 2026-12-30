@@ -3,7 +3,7 @@
 
 use crate::color_engine::{
     BorderSides, BorderStyle, ColorSource, FillStyle, FontChoice, GradientSpace, GradientStop,
-    OutlineMode, RgbaColor, SpatialGradientStop, StyleSpec, TextAlign, TextOutlineStyle,
+    OutlineMode, RgbaColor, StyleSpec, TextAlign, TextOutlineStyle,
 };
 use crate::hud_schema::{
     AllyRosterConfig, Anchor9, BarOrientation, EnemyRosterConfig, ForceCounterKind, GroupConfig,
@@ -850,20 +850,15 @@ pub fn preset_default_tactical() -> HudProfile {
         z_index: 10,
         style: StyleSpec {
             background: FillStyle::Solid {
-                color: ColorSource::static_rgba(RgbaColor::rgba(10, 14, 19, 152)),
+                color: ColorSource::static_rgba(RgbaColor::rgba(16, 22, 29, 168)),
             },
             border: BorderStyle {
-                width: 2.5,
-                color: ColorSource::static_rgba(RgbaColor::ENEMY),
-                sides: BorderSides {
-                    top: false,
-                    right: false,
-                    bottom: false,
-                    left: true,
-                },
-                corner_radius: 1.0,
-                padding: [6.0, 9.0, 6.0, 10.0],
-                drop_shadow: 0.32,
+                width: 1.0,
+                color: ColorSource::static_rgba(RgbaColor::rgba(200, 218, 236, 24)),
+                sides: BorderSides::ALL,
+                corner_radius: 5.0,
+                padding: [7.0, 10.0, 7.0, 10.0],
+                drop_shadow: 0.25,
             },
             ..StyleSpec::default()
         },
@@ -984,20 +979,15 @@ pub fn preset_default_tactical() -> HudProfile {
         z_index: 10,
         style: StyleSpec {
             background: FillStyle::Solid {
-                color: ColorSource::static_rgba(RgbaColor::rgba(10, 14, 19, 152)),
+                color: ColorSource::static_rgba(RgbaColor::rgba(16, 22, 29, 168)),
             },
             border: BorderStyle {
-                width: 2.5,
-                color: ColorSource::static_rgba(RgbaColor::SQUAD),
-                sides: BorderSides {
-                    top: false,
-                    right: false,
-                    bottom: false,
-                    left: true,
-                },
-                corner_radius: 1.0,
-                padding: [6.0, 9.0, 6.0, 10.0],
-                drop_shadow: 0.32,
+                width: 1.0,
+                color: ColorSource::static_rgba(RgbaColor::rgba(200, 218, 236, 24)),
+                sides: BorderSides::ALL,
+                corner_radius: 5.0,
+                padding: [7.0, 10.0, 7.0, 10.0],
+                drop_shadow: 0.25,
             },
             ..StyleSpec::default()
         },
@@ -1019,15 +1009,15 @@ pub fn preset_default_tactical() -> HudProfile {
         z_index: 12,
         style: StyleSpec {
             background: FillStyle::Solid {
-                color: ColorSource::static_rgba(RgbaColor::rgba(10, 14, 19, 185)),
+                color: ColorSource::static_rgba(RgbaColor::rgba(14, 19, 25, 185)),
             },
             border: BorderStyle {
                 width: 1.0,
-                color: ColorSource::static_rgba(RgbaColor::rgba(185, 206, 230, 58)),
+                color: ColorSource::static_rgba(RgbaColor::rgba(200, 218, 236, 36)),
                 sides: BorderSides::ALL,
-                corner_radius: 0.0,
+                corner_radius: 4.0,
                 padding: [2.0, 2.0, 2.0, 2.0],
-                drop_shadow: 0.35,
+                drop_shadow: 0.30,
             },
             ..StyleSpec::default()
         },
@@ -1067,9 +1057,7 @@ pub fn preset_default_tactical() -> HudProfile {
             id: "w_cmd_ping".to_owned(),
             name: "Commander Designation".to_owned(),
             style: StyleSpec {
-                background: FillStyle::Solid {
-                    color: ColorSource::static_rgba(RgbaColor::rgba(11, 15, 21, 188)),
-                },
+                background: FillStyle::None,
                 ..StyleSpec::default()
             },
             visibility: VisibilityRule::battle_all(),
@@ -1085,9 +1073,7 @@ pub fn preset_default_tactical() -> HudProfile {
             id: "w_tactical_feed".to_owned(),
             name: "Tactical Reports".to_owned(),
             style: StyleSpec {
-                background: FillStyle::Solid {
-                    color: ColorSource::static_rgba(RgbaColor::rgba(11, 15, 21, 188)),
-                },
+                background: FillStyle::None,
                 ..StyleSpec::default()
             },
             visibility: VisibilityRule::battle_all(),
@@ -1116,15 +1102,15 @@ pub fn preset_default_tactical() -> HudProfile {
         z_index: 10,
         style: StyleSpec {
             background: FillStyle::Solid {
-                color: ColorSource::static_rgba(RgbaColor::rgba(13, 18, 25, 232)),
+                color: ColorSource::static_rgba(RgbaColor::rgba(20, 26, 33, 228)),
             },
             border: BorderStyle {
                 width: 1.0,
-                color: ColorSource::static_rgba(RgbaColor::rgba(185, 206, 230, 48)),
+                color: ColorSource::static_rgba(RgbaColor::rgba(200, 218, 236, 30)),
                 sides: BorderSides::ALL,
-                corner_radius: 2.0,
-                padding: [10.0, 12.0, 10.0, 12.0],
-                drop_shadow: 0.65,
+                corner_radius: 6.0,
+                padding: [11.0, 13.0, 11.0, 13.0],
+                drop_shadow: 0.55,
             },
             ..StyleSpec::default()
         },
@@ -1529,31 +1515,16 @@ pub fn preset_air_rb_pro() -> HudProfile {
         anchor: Anchor9::BottomLeft,
         offset: [20.0, -24.0],
         style: StyleSpec {
-            background: FillStyle::LinearGradient {
-                angle_deg: 90.0,
-                stops: vec![
-                    SpatialGradientStop {
-                        pos: 0.0,
-                        color: ColorSource::static_rgba(RgbaColor::rgba(15, 21, 28, 185)),
-                    },
-                    SpatialGradientStop {
-                        pos: 1.0,
-                        color: ColorSource::static_rgba(RgbaColor::rgba(10, 14, 19, 165)),
-                    },
-                ],
+            background: FillStyle::Solid {
+                color: ColorSource::static_rgba(RgbaColor::rgba(16, 22, 29, 168)),
             },
             border: BorderStyle {
-                width: 2.0,
-                color: ColorSource::static_rgba(RgbaColor::GOLD),
-                sides: BorderSides {
-                    top: false,
-                    right: false,
-                    bottom: false,
-                    left: true,
-                },
-                corner_radius: 1.0,
-                padding: [6.0, 9.0, 6.0, 10.0],
-                drop_shadow: 0.32,
+                width: 1.0,
+                color: ColorSource::static_rgba(RgbaColor::rgba(200, 218, 236, 24)),
+                sides: BorderSides::ALL,
+                corner_radius: 5.0,
+                padding: [7.0, 10.0, 7.0, 10.0],
+                drop_shadow: 0.25,
             },
             ..StyleSpec::default()
         },
@@ -1697,20 +1668,15 @@ pub fn preset_air_rb_pro() -> HudProfile {
         offset: [18.0, 56.0],
         style: StyleSpec {
             background: FillStyle::Solid {
-                color: ColorSource::static_rgba(RgbaColor::rgba(10, 14, 19, 152)),
+                color: ColorSource::static_rgba(RgbaColor::rgba(16, 22, 29, 168)),
             },
             border: BorderStyle {
-                width: 2.5,
-                color: ColorSource::static_rgba(RgbaColor::ENEMY),
-                sides: BorderSides {
-                    top: false,
-                    right: false,
-                    bottom: false,
-                    left: true,
-                },
-                corner_radius: 1.0,
-                padding: [6.0, 9.0, 6.0, 10.0],
-                drop_shadow: 0.32,
+                width: 1.0,
+                color: ColorSource::static_rgba(RgbaColor::rgba(200, 218, 236, 24)),
+                sides: BorderSides::ALL,
+                corner_radius: 5.0,
+                padding: [7.0, 10.0, 7.0, 10.0],
+                drop_shadow: 0.25,
             },
             ..StyleSpec::default()
         },

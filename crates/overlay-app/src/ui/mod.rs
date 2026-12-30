@@ -40,13 +40,11 @@ use edit_mode::{EditModeState, UiAction};
 use hud_studio::{HudStudioState, build_studio_preview_snapshot, render_hud_studio};
 use minimap_panel::MiniMapState;
 use theme::{
-    BG_HEADER, BG_OBSIDIAN, BORDER_RULE, COLOR_DANGER, COLOR_GOLD, COLOR_MUTED, COLOR_OK,
-    COLOR_TEXT_BRIGHT, COLOR_UI_ACCENT, panel_frame, rt_accent, rt_body, rt_micro, rt_mono,
+    BG_HEADER, BG_OBSIDIAN, BORDER_MODAL_RIM, BORDER_RULE, COLOR_DANGER, COLOR_DIM, COLOR_GOLD,
+    COLOR_MUTED, COLOR_OK, COLOR_TEXT_BRIGHT, panel_frame, rt_accent, rt_body, rt_micro,
     workspace_panel_frame,
 };
-use wt_widgets::{
-    WtButtonTone, paint_brand_insignia, paint_panel_chrome, wt_keycap_badge, wt_panel_header,
-};
+use wt_widgets::{WtButtonTone, paint_panel_chrome, wt_keycap_badge, wt_panel_header};
 
 /// Preserved UI tab selection (survives live Wayland monitor re-anchoring seamlessly).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1099,11 +1097,10 @@ fn render_windowed_workspace(
             let split_two_rows = left_est_w + right_est_w + 16.0 > ui.available_width();
 
             let render_left = |ui: &mut egui::Ui, tabs: &mut UiTabState| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                paint_brand_insignia(ui, 16.0);
-                ui.label(rt_accent("WTBOT", 14.5, COLOR_TEXT_BRIGHT));
-                ui.label(rt_mono("//", 12.0, COLOR_UI_ACCENT));
-                ui.label(rt_accent(wt.header_command, 15.5, COLOR_TEXT_BRIGHT));
+                ui.spacing_mut().item_spacing.x = 7.0;
+                ui.label(rt_accent("WTBot", 15.0, COLOR_TEXT_BRIGHT));
+                ui.label(rt_body("·", 14.0, COLOR_DIM));
+                ui.label(rt_body(wt.header_command, 13.5, COLOR_MUTED));
                 ui.add_space(12.0);
 
                 if wt_widgets::wt_tab_button_styled(
@@ -1225,16 +1222,7 @@ fn render_windowed_workspace(
                 commander_bar.render(ui, snap, lang, &mut result.actions);
             }
         });
-    let top_r = top_panel.response.rect;
-    ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Middle,
-        egui::Id::new("windowed_top_trim"),
-    ))
-    .rect_filled(
-        egui::Rect::from_min_max(top_r.min, egui::Pos2::new(top_r.max.x, top_r.min.y + 2.0)),
-        egui::CornerRadius::ZERO,
-        COLOR_UI_ACCENT,
-    );
+    let _ = top_panel;
 
     egui::CentralPanel::default()
         .frame(body_frame)
@@ -1499,23 +1487,13 @@ fn render_transparent_overlay_inner(
                     .order(egui::Order::Tooltip)
                     .interactable(false)
                     .show(ctx, |ui| {
-                        let r = panel_frame(cfg_ref.overlay.opacity.max(0.88)).show(ui, |ui| {
-                            egui::Frame::new()
-                                .fill(egui::Color32::TRANSPARENT)
-                                .inner_margin(egui::Margin::symmetric(12, 5))
-                                .show(ui, |ui| {
-                                    ui.label(rt_accent(msg, 12.0, COLOR_GOLD));
-                                });
-                        });
-                        let rect = r.response.rect;
-                        ui.painter().rect_filled(
-                            egui::Rect::from_min_max(
-                                rect.min,
-                                egui::Pos2::new(rect.max.x, rect.min.y + 2.0),
-                            ),
-                            egui::CornerRadius::ZERO,
-                            COLOR_GOLD,
-                        );
+                        panel_frame(cfg_ref.overlay.opacity.max(0.90))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .stroke(egui::Stroke::new(1.0_f32, BORDER_MODAL_RIM))
+                            .inner_margin(egui::Margin::symmetric(12, 6))
+                            .show(ui, |ui| {
+                                ui.label(rt_accent(msg, 12.0, COLOR_TEXT_BRIGHT));
+                            });
                     });
             }
         }
@@ -1538,31 +1516,21 @@ fn render_transparent_overlay_inner(
                 .anchor(egui::Align2::CENTER_TOP, [0.0, 12.0])
                 .interactable(false)
                 .show(ctx, |ui| {
-                    let r = panel_frame(cfg_ref.overlay.opacity.max(0.88)).show(ui, |ui| {
-                        egui::Frame::new()
-                            .fill(egui::Color32::TRANSPARENT)
-                            .inner_margin(egui::Margin::symmetric(12, 6))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    ui.label(rt_accent(text, 12.0, color));
-                                    if let Some(edit_hk) = cfg_ref.hotkeys.display_edit_mode() {
-                                        wt_keycap_badge(ui, &edit_hk, true, color);
-                                        wt_widgets::paint_right_chevron(ui, COLOR_MUTED);
-                                    }
-                                    ui.label(rt_body(st.tab_updates, 11.5, COLOR_MUTED));
-                                });
+                    panel_frame(cfg_ref.overlay.opacity.max(0.90))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER_MODAL_RIM))
+                        .inner_margin(egui::Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(rt_accent(text, 12.0, color));
+                                if let Some(edit_hk) = cfg_ref.hotkeys.display_edit_mode() {
+                                    wt_keycap_badge(ui, &edit_hk, true, color);
+                                    wt_widgets::paint_right_chevron(ui, COLOR_MUTED);
+                                }
+                                ui.label(rt_body(st.tab_updates, 11.5, COLOR_MUTED));
                             });
-                    });
-                    let rect = r.response.rect;
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_max(
-                            rect.min,
-                            egui::Pos2::new(rect.max.x, rect.min.y + 2.0),
-                        ),
-                        egui::CornerRadius::ZERO,
-                        color,
-                    );
+                        });
                 });
         }
         if snap.edit_mode

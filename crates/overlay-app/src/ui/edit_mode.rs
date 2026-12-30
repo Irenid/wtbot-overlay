@@ -1,9 +1,8 @@
-//! Compact game-native Settings modal (`640 × 448`, CS2 / NVIDIA Overlay / Battlefield DNA)
-//! and collapsible bottom HUD Layout Editor dock:
-//! - Neutral carbon/graphite surfaces (`#101113` / `#141618`), sharp `2px` corners, zero nested cards
-//! - Dense single-line tabular rows separated by `1px` hairlines; explanations strictly on hover
-//! - Sharp machined `2px` toggles, precision vertical-handle fader sliders, flat segmented strips
-//! - Header-only dragging (double-click re-centers), quiet auto-save, popup hit-rect forwarding.
+//! Calm matte-slate War Thunder Settings modal (`760 × 552`) and collapsible HUD Studio entry:
+//! - Full-height desaturated slate sidebar (`#12171D`) paired with soft-rounded grouped setting cards
+//! - Single restrained Aviation Steel-Blue accent (`#306A98` / `#4282B6`), zero decorative stripes
+//! - Smooth pill toggles, circular-thumb sliders, rounded segmented controls, and quiet auto-save
+//! - Header-only dragging (double-click re-centers), invariant geometry across all tabs & locales.
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -22,20 +21,19 @@ use overlay_net::updater::current_target_key;
 use super::backup_tab::{BackupTabState, render_backup_share_tab};
 use super::hotkeys_tab::{HotkeysTabState, render_hotkeys_tab};
 use super::theme::{
-    BG_BADGE_SUBTLE, BG_FOOTER, BG_MODAL_CANVAS, BG_MODAL_HEADER_BOT, BG_MODAL_HEADER_TOP,
-    BG_SIDEBAR, BG_STATUS_BAY, BG_WELL, BORDER_CARD, BORDER_MODAL_RIM, BORDER_RULE,
-    BORDER_SPECULAR_TOP, BORDER_WELL_SUBTLE, COLOR_DANGER, COLOR_DIM, COLOR_GOLD, COLOR_LABEL,
-    COLOR_MUTED, COLOR_OK, COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_UI_ACCENT, COLOR_WARN,
-    MODAL_BODY_ALPHA, font_mono, font_ui, rt_accent, rt_mono, rt_ui, with_alpha,
+    BG_FOOTER, BG_MODAL_CANVAS, BG_SIDEBAR, BG_WELL, BORDER_MODAL_RIM, BORDER_RULE,
+    BORDER_WELL_SUBTLE, COLOR_DANGER, COLOR_DIM, COLOR_GOLD, COLOR_LABEL, COLOR_MUTED, COLOR_OK,
+    COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_UI_ACCENT, COLOR_WARN, MODAL_BODY_ALPHA, font_mono,
+    font_ui, rt_accent, rt_mono, rt_ui, with_alpha,
 };
 use super::wt_widgets::{
-    WtButtonTone, WtUiIcon, layout_single_line_elided, paint_brand_insignia,
-    paint_vertical_gradient, soft_shadow_shape_rounded, wt_close_button, wt_dropdown, wt_flat_row,
-    wt_flat_row_enabled, wt_flat_row_wrapped, wt_group_header, wt_keycap_badge,
-    wt_measure_small_button_width, wt_measure_text_width, wt_nav_tab_styled, wt_segmented_control,
-    wt_slider_f32, wt_small_button, wt_small_button_enabled, wt_small_button_fixed,
-    wt_small_button_fixed_icon, wt_small_button_fixed_vec_icon, wt_small_button_icon,
-    wt_small_button_vec_icon, wt_text_input, wt_toggle_chip, wt_toggle_switch,
+    WtButtonTone, WtUiIcon, layout_single_line_elided, soft_shadow_shape_rounded, wt_close_button,
+    wt_dropdown, wt_flat_row, wt_flat_row_enabled, wt_flat_row_wrapped, wt_group_header,
+    wt_keycap_badge, wt_measure_small_button_width, wt_measure_text_width, wt_nav_tab_styled,
+    wt_segmented_control, wt_settings_card, wt_slider_f32, wt_small_button,
+    wt_small_button_enabled, wt_small_button_fixed, wt_small_button_fixed_icon,
+    wt_small_button_fixed_vec_icon, wt_small_button_icon, wt_small_button_vec_icon, wt_text_input,
+    wt_toggle_chip, wt_toggle_switch,
 };
 use crate::wt_icons::{WtAtlasIcon, WtFontGlyph};
 
@@ -243,7 +241,7 @@ fn clamp_floating_pos(pos: Pos2, size: Vec2, screen: Rect) -> Pos2 {
     )
 }
 
-/// Renders one illuminated telemetry status LED line inside the sidebar hardware bay.
+/// Renders one quiet single-line status indicator inside the sidebar footer.
 fn paint_sidebar_status_row(ui: &mut egui::Ui, dot_color: Color32, text: &str) {
     let avail_w = ui.available_width().max(80.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, 16.0), Sense::hover());
@@ -251,16 +249,15 @@ fn paint_sidebar_status_row(ui: &mut egui::Ui, dot_color: Color32, text: &str) {
         return;
     }
     let painter = ui.painter();
-    let led_c = Pos2::new(rect.min.x + 4.5, rect.center().y);
-    painter.circle_filled(led_c, 4.5, with_alpha(dot_color, 0.22));
-    painter.circle_filled(led_c, 2.2, dot_color);
+    let led_c = Pos2::new(rect.min.x + 5.0, rect.center().y);
+    painter.circle_filled(led_c, 2.5, dot_color);
     let max_w = (rect.width() - 14.0).max(20.0);
-    let galley = layout_single_line_elided(painter, text, font_mono(10.0), COLOR_LABEL, max_w);
+    let galley = layout_single_line_elided(painter, text, font_mono(10.0), COLOR_MUTED, max_w);
     let elided = galley.elided;
     painter.galley(
-        Pos2::new(rect.min.x + 12.0, rect.center().y - galley.size().y * 0.5),
+        Pos2::new(rect.min.x + 13.0, rect.center().y - galley.size().y * 0.5),
         galley,
-        COLOR_LABEL,
+        COLOR_MUTED,
     );
     if elided {
         resp.on_hover_text(text);
@@ -350,13 +347,13 @@ pub(crate) fn render_edit_mode(
         // Every nav tab always renders an icon (synced WT glyph/atlas or crisp geometric fallback).
         let nav_resolved: [(&str, f32, f32); 7] =
             nav_specs.map(|(lbl, _atlas, _glyph, has_badge)| {
-                let left_pad = 35.0;
-                let right_pad = if has_badge { 24.0 } else { 12.0 };
+                let left_pad = 40.0;
+                let right_pad = if has_badge { 28.0 } else { 18.0 };
                 (lbl, left_pad, right_pad)
             });
         let quit_icon = 17.5_f32;
         let max_tab_w = ctx.fonts(|fonts| {
-            let mut best = 156.0_f32;
+            let mut best = 166.0_f32;
             for (lbl, left_pad, right_pad) in nav_resolved {
                 let text_w = fonts
                     .layout_no_wrap(lbl.to_owned(), font_ui(12.5), Color32::PLACEHOLDER)
@@ -374,12 +371,22 @@ pub(crate) fn render_edit_mode(
                 .x;
             best.max((quit_w + quit_icon + 48.0).ceil())
         });
-        max_tab_w.clamp(156.0, (modal_w * 0.30).max(180.0))
+        max_tab_w.clamp(166.0, (modal_w * 0.30).max(186.0))
     };
-    let hdr_h = 40.0_f32;
+    let hdr_h = 46.0_f32;
     let foot_h = 40.0_f32;
     let body_h = (modal_h - hdr_h - foot_h).max(200.0);
+    let content_w = (modal_w - sidebar_w).max(320.0);
     let modal_size = Vec2::new(modal_w, modal_h);
+    let active_page_title = match *active_tab {
+        SettingsTab::Overview => st.tab_general,
+        SettingsTab::HudLayout => st.tab_hud_layout,
+        SettingsTab::Hotkeys => st.tab_hotkeys,
+        SettingsTab::BattleAudio => st.tab_battle_audio,
+        SettingsTab::DisplayStartup => st.tab_display,
+        SettingsTab::BackupShare => st.tab_backup_share,
+        SettingsTab::Updates => st.tab_updates,
+    };
 
     let centered_pos = Pos2::new(
         (screen.min.x + ((screen.width() - modal_w) * 0.5).max(12.0)).round(),
@@ -396,22 +403,22 @@ pub(crate) fn render_edit_mode(
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             let shadow_slot = ui.painter().add(egui::Shape::Noop);
-            let hdr_slot = ui.painter().add(egui::Shape::Noop);
             let side_slot = ui.painter().add(egui::Shape::Noop);
+            let hdr_slot = ui.painter().add(egui::Shape::Noop);
             let canvas_slot = ui.painter().add(egui::Shape::Noop);
             let foot_slot = ui.painter().add(egui::Shape::Noop);
 
-            // Paint deterministic 4-region carbon shell from fixed `modal_rect` so NO tab content
-            // can ever expand, stretch, or shift the modal window.
-            let outer_r = CornerRadius::same(2);
-            let hr = Rect::from_min_size(modal_rect.min, Vec2::new(modal_w, hdr_h));
-            let fr = Rect::from_min_size(
-                Pos2::new(modal_rect.min.x, modal_rect.max.y - foot_h),
-                Vec2::new(modal_w, foot_h),
+            // Paint deterministic full-height sidebar + right page shell from fixed `modal_rect`
+            // so NO tab content can ever expand, stretch, or shift the modal window.
+            let outer_r = CornerRadius::same(8);
+            let sr = Rect::from_min_size(modal_rect.min, Vec2::new(sidebar_w, modal_h));
+            let hr = Rect::from_min_size(
+                Pos2::new(sr.max.x, modal_rect.min.y),
+                Vec2::new(content_w, hdr_h),
             );
-            let sr = Rect::from_min_max(
-                Pos2::new(modal_rect.min.x, hr.max.y),
-                Pos2::new(modal_rect.min.x + sidebar_w, fr.min.y),
+            let fr = Rect::from_min_size(
+                Pos2::new(sr.max.x, modal_rect.max.y - foot_h),
+                Vec2::new(content_w, foot_h),
             );
             let cr = Rect::from_min_max(
                 Pos2::new(sr.max.x, hr.max.y),
@@ -420,43 +427,33 @@ pub(crate) fn render_edit_mode(
 
             ui.painter().set(
                 shadow_slot,
-                soft_shadow_shape_rounded(modal_rect, 0.94, outer_r),
+                soft_shadow_shape_rounded(modal_rect, 0.88, outer_r),
+            );
+            ui.painter().set(
+                side_slot,
+                egui::Shape::rect_filled(
+                    sr,
+                    CornerRadius {
+                        nw: 8,
+                        ne: 0,
+                        sw: 8,
+                        se: 0,
+                    },
+                    with_alpha(BG_SIDEBAR, 0.99),
+                ),
             );
             ui.painter().set(
                 hdr_slot,
                 egui::Shape::rect_filled(
                     hr,
                     CornerRadius {
-                        nw: 2,
-                        ne: 2,
+                        nw: 0,
+                        ne: 8,
                         sw: 0,
                         se: 0,
                     },
-                    with_alpha(BG_MODAL_HEADER_BOT, 0.98),
+                    with_alpha(BG_MODAL_CANVAS, 0.99),
                 ),
-            );
-            paint_vertical_gradient(
-                ui.painter(),
-                hr,
-                with_alpha(BG_MODAL_HEADER_TOP, 0.98),
-                with_alpha(BG_MODAL_HEADER_BOT, 0.98),
-            );
-            // Signature 2px Tactical Amber trim bar across the top edge of the command console
-            ui.painter().rect_filled(
-                Rect::from_min_max(hr.min, Pos2::new(hr.max.x, hr.min.y + 2.0)),
-                CornerRadius::ZERO,
-                COLOR_UI_ACCENT,
-            );
-            ui.painter().line_segment(
-                [
-                    Pos2::new(hr.min.x + 1.0, hr.min.y + 2.5),
-                    Pos2::new(hr.max.x - 1.0, hr.min.y + 2.5),
-                ],
-                Stroke::new(1.0_f32, BORDER_SPECULAR_TOP),
-            );
-            ui.painter().set(
-                side_slot,
-                egui::Shape::rect_filled(sr, CornerRadius::ZERO, with_alpha(BG_SIDEBAR, 0.98)),
             );
             ui.painter().set(
                 canvas_slot,
@@ -473,617 +470,654 @@ pub(crate) fn render_edit_mode(
                     CornerRadius {
                         nw: 0,
                         ne: 0,
-                        sw: 2,
-                        se: 2,
+                        sw: 0,
+                        se: 8,
                     },
-                    with_alpha(BG_FOOTER, 0.98),
+                    with_alpha(BG_FOOTER, 0.99),
                 ),
             );
 
+            let update_badge = snap.available_update_version.as_ref().map(|_| {
+                if snap.update_required {
+                    COLOR_DANGER
+                } else {
+                    COLOR_OK
+                }
+            });
+
             ui.allocate_ui_with_layout(
                 modal_size,
-                egui::Layout::top_down(egui::Align::Min),
+                egui::Layout::left_to_right(egui::Align::Min),
                 |ui| {
                     ui.set_min_size(modal_size);
                     ui.set_max_size(modal_size);
                     ui.set_clip_rect(modal_rect);
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-                    // ── Top Header Bar (draggable; double-click re-centers) ──
-                    egui::Frame::new()
-                        .fill(Color32::TRANSPARENT)
-                        .inner_margin(egui::Margin {
-                            left: 14,
-                            right: 14,
-                            top: 9,
-                            bottom: 7,
-                        })
-                        .show(ui, |ui| {
-                            ui.set_min_size(Vec2::new(modal_w - 28.0, hdr_h - 16.0));
-                            ui.set_max_size(Vec2::new(modal_w - 28.0, hdr_h - 16.0));
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 7.0;
-                                paint_brand_insignia(ui, 15.0);
-                                ui.label(rt_accent("WTBOT", 13.5, COLOR_TEXT_BRIGHT));
-                                ui.label(rt_mono("//", 11.5, COLOR_UI_ACCENT));
-                                ui.label(rt_ui(st.title, 12.5, COLOR_LABEL));
-                                // Recessed hardware version tag
-                                let ver_txt = format!("v{}", env!("CARGO_PKG_VERSION"));
-                                let ver_g = ui.painter().layout_no_wrap(
-                                    ver_txt.clone(),
-                                    font_mono(9.5),
-                                    COLOR_MUTED,
+                    // ── Left Full-Height Navigation Sidebar ──
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(sidebar_w, modal_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_min_size(Vec2::new(sidebar_w, modal_h));
+                            ui.set_max_size(Vec2::new(sidebar_w, modal_h));
+                            ui.spacing_mut().item_spacing.y = 0.0;
+
+                            // Quiet draggable brand header (`46px`)
+                            let (brand_r, brand_resp) = ui.allocate_exact_size(
+                                Vec2::new(sidebar_w, hdr_h),
+                                Sense::click_and_drag(),
+                            );
+                            if brand_resp.double_clicked() {
+                                state.modal_pos = None;
+                            } else if brand_resp.dragged() {
+                                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                                state.modal_pos = Some(clamp_floating_pos(
+                                    current_pos + brand_resp.drag_delta(),
+                                    modal_size,
+                                    screen,
+                                ));
+                            } else if brand_resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                            }
+                            if ui.is_rect_visible(brand_r) {
+                                let p = ui.painter();
+                                let title_g = p.layout_no_wrap(
+                                    "WTBot".to_owned(),
+                                    font_ui(14.5),
+                                    COLOR_TEXT_BRIGHT,
                                 );
-                                let (vr, _) = ui.allocate_exact_size(
-                                    Vec2::new((ver_g.size().x + 9.0).ceil(), 16.0),
-                                    Sense::hover(),
+                                let ver_g = p.layout_no_wrap(
+                                    env!("CARGO_PKG_VERSION").to_owned(),
+                                    font_mono(10.0),
+                                    COLOR_DIM,
                                 );
-                                if ui.is_rect_visible(vr) {
-                                    ui.painter().rect_filled(
-                                        vr,
-                                        CornerRadius::same(2),
-                                        BG_BADGE_SUBTLE,
-                                    );
-                                    ui.painter().rect_stroke(
-                                        vr,
-                                        CornerRadius::same(2),
-                                        Stroke::new(1.0_f32, BORDER_WELL_SUBTLE),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                    ui.painter().galley(
-                                        Pos2::new(
-                                            (vr.center().x - ver_g.size().x * 0.5).round(),
-                                            (vr.center().y - ver_g.size().y * 0.5).round(),
-                                        ),
-                                        ver_g,
-                                        COLOR_MUTED,
-                                    );
-                                }
-
-                                let studio_btn_w = if allow_layout_editor {
-                                    wt_measure_small_button_width(ui, &[st.hud_studio_btn], 88.0)
-                                        + 17.5
-                                        + 8.0
-                                } else {
-                                    0.0
-                                };
-                                let right_reserve = studio_btn_w + 54.0;
-                                let drag_w = (ui.available_width() - right_reserve).max(12.0);
-                                let (_dr, drag_resp) = ui.allocate_exact_size(
-                                    Vec2::new(drag_w, 24.0),
-                                    Sense::click_and_drag(),
+                                let base_x = brand_r.min.x + 16.0;
+                                let title_y = (brand_r.center().y - title_g.size().y * 0.5).round();
+                                let title_w = title_g.size().x;
+                                p.galley(Pos2::new(base_x, title_y), title_g, COLOR_TEXT_BRIGHT);
+                                p.galley(
+                                    Pos2::new(
+                                        (base_x + title_w + 6.0).round(),
+                                        (brand_r.center().y - ver_g.size().y * 0.5 + 1.0).round(),
+                                    ),
+                                    ver_g,
+                                    COLOR_DIM,
                                 );
-                                if drag_resp.double_clicked() {
-                                    state.modal_pos = None;
-                                } else if drag_resp.dragged() {
-                                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-                                    state.modal_pos = Some(clamp_floating_pos(
-                                        current_pos + drag_resp.drag_delta(),
-                                        modal_size,
-                                        screen,
-                                    ));
-                                } else if drag_resp.hovered() {
-                                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
-                                }
+                            }
 
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                        if wt_close_button(ui)
-                                            .on_hover_text(st.save_and_close_tip)
-                                            .clicked()
-                                        {
-                                            actions.push(UiAction::CloseEditMode);
-                                        }
-                                        if allow_layout_editor
-                                            && wt_small_button_vec_icon(
-                                                ui,
-                                                st.hud_studio_btn,
-                                                WtButtonTone::PrimaryBlue,
-                                                Some(WtAtlasIcon::BtnEdit),
-                                                Some(WtFontGlyph::CursorLayout),
-                                                WtUiIcon::NavHudLayout,
-                                            )
-                                            .on_hover_text(st.hud_studio_tip)
-                                            .clicked()
-                                        {
-                                            *layout_editor = true;
-                                        }
-                                    },
-                                );
-                            });
-                        });
+                            ui.add_space(4.0);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            if wt_nav_tab_styled(
+                                ui,
+                                *active_tab == SettingsTab::Overview,
+                                st.tab_general,
+                                None,
+                                None,
+                                Some(WtFontGlyph::Gear),
+                                Some(WtUiIcon::NavGeneral),
+                            ) {
+                                *active_tab = SettingsTab::Overview;
+                            }
+                            if wt_nav_tab_styled(
+                                ui,
+                                *active_tab == SettingsTab::HudLayout,
+                                st.tab_hud_layout,
+                                None,
+                                Some(WtAtlasIcon::BtnEdit),
+                                Some(WtFontGlyph::CursorLayout),
+                                Some(WtUiIcon::NavHudLayout),
+                            ) {
+                                *active_tab = SettingsTab::HudLayout;
+                            }
+                            if wt_nav_tab_styled(
+                                ui,
+                                *active_tab == SettingsTab::Hotkeys,
+                                st.tab_hotkeys,
+                                None,
+                                Some(WtAtlasIcon::PresetMouseKeyboard),
+                                Some(WtFontGlyph::ControlsWheel),
+                                Some(WtUiIcon::NavHotkeys),
+                            ) {
+                                *active_tab = SettingsTab::Hotkeys;
+                            }
+                            if wt_nav_tab_styled(
+                                ui,
+                                *active_tab == SettingsTab::BattleAudio,
+                                st.tab_battle_audio,
+                                None,
+                                None,
+                                Some(WtFontGlyph::CrossedSabers),
+                                Some(WtUiIcon::NavBattleAudio),
+                            ) {
+                                *active_tab = SettingsTab::BattleAudio;
+                            }
+                            if wt_nav_tab_styled(
+                                ui,
+                                *active_tab == SettingsTab::DisplayStartup,
+                                st.tab_display,
+                                None,
+                                None,
+                                Some(WtFontGlyph::Monitor),
+                                Some(WtUiIcon::NavDisplay),
+                            ) {
+                                *active_tab = SettingsTab::DisplayStartup;
+                            }
+                            if wt_nav_tab_styled(
+                                ui,
+                                *active_tab == SettingsTab::BackupShare,
+                                st.tab_backup_share,
+                                None,
+                                None,
+                                Some(WtFontGlyph::SyncArrows),
+                                Some(WtUiIcon::NavBackup),
+                            ) {
+                                *active_tab = SettingsTab::BackupShare;
+                            }
+                            if wt_nav_tab_styled(
+                                ui,
+                                *active_tab == SettingsTab::Updates,
+                                st.tab_updates,
+                                update_badge,
+                                Some(WtAtlasIcon::Refresh),
+                                Some(WtFontGlyph::SyncArrows),
+                                Some(WtUiIcon::NavUpdates),
+                            ) {
+                                *active_tab = SettingsTab::Updates;
+                            }
 
-                    // ── Middle Split: Left Rail + Flat Tabular Settings Pane ──
-                    let content_w = (modal_w - sidebar_w).max(320.0);
-                    let update_badge = snap.available_update_version.as_ref().map(|_| {
-                        if snap.update_required {
-                            COLOR_DANGER
-                        } else {
-                            COLOR_OK
-                        }
-                    });
-
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::ZERO;
-
-                        // Left Navigation Rail
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(sidebar_w, body_h),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_min_size(Vec2::new(sidebar_w, body_h));
-                                ui.set_max_size(Vec2::new(sidebar_w, body_h));
-                                ui.spacing_mut().item_spacing.y = 0.0;
-
-                                ui.add_space(8.0);
-                                if wt_nav_tab_styled(
-                                    ui,
-                                    *active_tab == SettingsTab::Overview,
-                                    st.tab_general,
-                                    None,
-                                    None,
-                                    Some(WtFontGlyph::Gear),
-                                    Some(WtUiIcon::NavGeneral),
-                                ) {
-                                    *active_tab = SettingsTab::Overview;
-                                }
-                                if wt_nav_tab_styled(
-                                    ui,
-                                    *active_tab == SettingsTab::HudLayout,
-                                    st.tab_hud_layout,
-                                    None,
-                                    Some(WtAtlasIcon::BtnEdit),
-                                    Some(WtFontGlyph::CursorLayout),
-                                    Some(WtUiIcon::NavHudLayout),
-                                ) {
-                                    *active_tab = SettingsTab::HudLayout;
-                                }
-                                if wt_nav_tab_styled(
-                                    ui,
-                                    *active_tab == SettingsTab::Hotkeys,
-                                    st.tab_hotkeys,
-                                    None,
-                                    Some(WtAtlasIcon::PresetMouseKeyboard),
-                                    Some(WtFontGlyph::ControlsWheel),
-                                    Some(WtUiIcon::NavHotkeys),
-                                ) {
-                                    *active_tab = SettingsTab::Hotkeys;
-                                }
-                                if wt_nav_tab_styled(
-                                    ui,
-                                    *active_tab == SettingsTab::BattleAudio,
-                                    st.tab_battle_audio,
-                                    None,
-                                    None,
-                                    Some(WtFontGlyph::CrossedSabers),
-                                    Some(WtUiIcon::NavBattleAudio),
-                                ) {
-                                    *active_tab = SettingsTab::BattleAudio;
-                                }
-                                if wt_nav_tab_styled(
-                                    ui,
-                                    *active_tab == SettingsTab::DisplayStartup,
-                                    st.tab_display,
-                                    None,
-                                    None,
-                                    Some(WtFontGlyph::Monitor),
-                                    Some(WtUiIcon::NavDisplay),
-                                ) {
-                                    *active_tab = SettingsTab::DisplayStartup;
-                                }
-                                if wt_nav_tab_styled(
-                                    ui,
-                                    *active_tab == SettingsTab::BackupShare,
-                                    st.tab_backup_share,
-                                    None,
-                                    None,
-                                    Some(WtFontGlyph::SyncArrows),
-                                    Some(WtUiIcon::NavBackup),
-                                ) {
-                                    *active_tab = SettingsTab::BackupShare;
-                                }
-                                if wt_nav_tab_styled(
-                                    ui,
-                                    *active_tab == SettingsTab::Updates,
-                                    st.tab_updates,
-                                    update_badge,
-                                    Some(WtAtlasIcon::Refresh),
-                                    Some(WtFontGlyph::SyncArrows),
-                                    Some(WtUiIcon::NavUpdates),
-                                ) {
-                                    *active_tab = SettingsTab::Updates;
-                                }
-
-                                // Pinned bottom: armored telemetry status bay + Quit button
-                                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                                    let st_frame = egui::Frame::new()
-                                        .fill(Color32::TRANSPARENT)
-                                        .inner_margin(egui::Margin::symmetric(10, 10))
-                                        .show(ui, |ui| {
-                                            let bay_w = (sidebar_w - 20.0).max(110.0);
-                                            ui.set_min_width(bay_w);
-                                            ui.spacing_mut().item_spacing.y = 7.0;
-
-                                            if wt_small_button_fixed_vec_icon(
-                                                ui,
-                                                bay_w,
-                                                true,
-                                                st.quit_overlay,
-                                                WtButtonTone::GhostDanger,
-                                                None,
-                                                Some(WtFontGlyph::ExitDoor),
-                                                WtUiIcon::ExitPower,
-                                            )
-                                            .on_hover_text(st.quit_overlay_tip)
-                                            .clicked()
-                                            {
-                                                actions.push(UiAction::ExitOverlay);
-                                            }
-
-                                            // Recessed telemetry status bay
-                                            let bay_resp = egui::Frame::new()
-                                                .fill(BG_STATUS_BAY)
-                                                .stroke(Stroke::new(1.0_f32, BORDER_CARD))
-                                                .corner_radius(CornerRadius::same(2))
-                                                .inner_margin(egui::Margin::symmetric(8, 6))
-                                                .show(ui, |ui| {
-                                                    ui.set_min_width((bay_w - 18.0).max(90.0));
-                                                    ui.set_max_width((bay_w - 18.0).max(90.0));
-                                                    ui.spacing_mut().item_spacing.y = 3.0;
-                                                    let mon_txt = snap
-                                                        .active_monitor_name
-                                                        .as_deref()
-                                                        .unwrap_or(cmn.auto);
-                                                    paint_sidebar_status_row(
-                                                        ui, COLOR_DIM, mon_txt,
-                                                    );
-
-                                                    let (srv_col, srv_txt) = match &snap.connection
-                                                    {
-                                                        ConnectionState::Connected => (
-                                                            COLOR_OK,
-                                                            snap.member.as_ref().map_or_else(
-                                                                || st.online.to_owned(),
-                                                                |m| format!("[{}]", m.clan_tag),
-                                                            ),
-                                                        ),
-                                                        ConnectionState::Connecting => {
-                                                            (COLOR_WARN, st.connecting.to_owned())
-                                                        }
-                                                        ConnectionState::Revoked { .. } => {
-                                                            (COLOR_DANGER, st.revoked.to_owned())
-                                                        }
-                                                        ConnectionState::Disconnected => {
-                                                            (COLOR_DIM, st.local_hud.to_owned())
-                                                        }
-                                                    };
-                                                    paint_sidebar_status_row(ui, srv_col, &srv_txt);
-
-                                                    let (wt_col, wt_txt) = if snap.in_battle {
-                                                        (COLOR_OK, st.wt_battle)
-                                                    } else if snap.wt_connected {
-                                                        (COLOR_OK, st.wt_hangar)
-                                                    } else {
-                                                        (COLOR_WARN, st.wt_waiting)
-                                                    };
-                                                    paint_sidebar_status_row(ui, wt_col, wt_txt);
-                                                });
-                                            let br = bay_resp.response.rect;
-                                            ui.painter().rect_filled(
-                                                Rect::from_min_max(
-                                                    br.min,
-                                                    Pos2::new(br.min.x + 2.0, br.max.y),
-                                                ),
-                                                CornerRadius::ZERO,
-                                                with_alpha(COLOR_UI_ACCENT, 0.72),
-                                            );
-                                        });
-                                    let font_txt = if snap.wt_fonts_loaded {
-                                        st.fonts_wt_ttf
-                                    } else {
-                                        st.fonts_system_fallback
-                                    };
-                                    let wt_mon =
-                                        snap.wt_monitor_name.as_deref().unwrap_or(st.not_detected);
-                                    st_frame.response.on_hover_text(format!(
-                                        "{}: {wt_mon}\n{}: {font_txt}",
-                                        st.sidebar_hover_display, st.sidebar_hover_fonts
-                                    ));
-                                });
-                            },
-                        );
-
-                        // Right Settings Pane (strictly clipped & fixed width so tabs never jump)
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(content_w, body_h),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_min_size(Vec2::new(content_w, body_h));
-                                ui.set_max_size(Vec2::new(content_w, body_h));
-                                ui.set_clip_rect(cr);
-                                egui::Frame::new()
+                            // Pinned bottom: quiet live status lines + Quit button
+                            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                                let st_frame = egui::Frame::new()
                                     .fill(Color32::TRANSPARENT)
-                                    .inner_margin(egui::Margin {
-                                        left: 20,
-                                        right: 12,
-                                        top: 14,
-                                        bottom: 12,
-                                    })
+                                    .inner_margin(egui::Margin::symmetric(12, 12))
                                     .show(ui, |ui| {
-                                        // Reserve steady non-floating scrollbar gutter (~12px)
-                                        let scroll_h = (body_h - 26.0).max(160.0);
-                                        let inner_w = (content_w - 44.0).max(260.0);
-                                        egui::ScrollArea::vertical()
-                                            .id_salt(("settings_scroll", *active_tab as u8))
-                                            .max_height(scroll_h)
-                                            .max_width(content_w - 32.0)
-                                            .auto_shrink([false, false])
-                                            .show(ui, |ui| {
-                                                ui.set_min_width(inner_w);
-                                                ui.set_max_width(inner_w);
-                                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
-                                                match *active_tab {
-                                                    SettingsTab::Overview => {
-                                                        render_general_tab(
-                                                            ui,
-                                                            snap,
-                                                            config,
-                                                            lang,
-                                                            actions,
-                                                            &mut output.interactive_rects,
-                                                        );
-                                                    }
-                                                    SettingsTab::HudLayout => {
-                                                        render_hud_layout_tab(
-                                                            ui,
-                                                            config,
-                                                            workspace,
-                                                            lang,
-                                                            state,
-                                                            actions,
-                                                            &mut output.interactive_rects,
-                                                        );
-                                                    }
-                                                    SettingsTab::Hotkeys => {
-                                                        render_hotkeys_tab(
-                                                            ui,
-                                                            snap,
-                                                            config,
-                                                            workspace,
-                                                            lang,
-                                                            &mut state.hotkeys,
-                                                            actions,
-                                                            &mut output.interactive_rects,
-                                                        );
-                                                    }
-                                                    SettingsTab::BattleAudio => {
-                                                        render_battle_audio_tab(
-                                                            ui, snap, config, lang, actions,
-                                                        );
-                                                    }
-                                                    SettingsTab::DisplayStartup => {
-                                                        render_display_startup_tab(
-                                                            ui,
-                                                            snap,
-                                                            config,
-                                                            lang,
-                                                            actions,
-                                                            &mut output.interactive_rects,
-                                                        );
-                                                    }
-                                                    SettingsTab::BackupShare => {
-                                                        render_backup_share_tab(
-                                                            ui,
-                                                            ctx,
-                                                            snap,
-                                                            config,
-                                                            workspace,
-                                                            lang,
-                                                            &mut state.backup,
-                                                            actions,
-                                                        );
-                                                    }
-                                                    SettingsTab::Updates => {
-                                                        render_updates_tab(
-                                                            ui, snap, config, lang, actions,
-                                                        );
-                                                    }
-                                                }
-                                                ui.add_space(6.0);
-                                            });
-                                    });
-                            },
-                        );
-                    });
+                                        let bay_w = (sidebar_w - 24.0).max(110.0);
+                                        ui.set_min_width(bay_w);
+                                        ui.set_max_width(bay_w);
+                                        ui.spacing_mut().item_spacing.y = 2.0;
 
-                    // ── Minimal Bottom Bar ──
-                    egui::Frame::new()
-                        .fill(Color32::TRANSPARENT)
-                        .inner_margin(egui::Margin::symmetric(16, 8))
-                        .show(ui, |ui| {
-                            let inner_w = (modal_w - 32.0).max(220.0);
-                            let st_studio = &lang.text().studio;
-                            let done_w = wt_measure_small_button_width(ui, &[cmn.done], 68.0);
-                            let redo_w =
-                                wt_measure_small_button_width(ui, &[st_studio.redo_btn], 46.0);
-                            let undo_w =
-                                wt_measure_small_button_width(ui, &[st_studio.undo_btn], 46.0);
-                            let show_saved = state
-                                .last_saved_at
-                                .is_some_and(|t| t.elapsed() < Duration::from_millis(2500));
-                            let saved_w = if show_saved {
-                                wt_measure_text_width(ui, cmn.saved, font_ui(11.0)).ceil() + 8.0
-                            } else {
-                                0.0
-                            };
-                            let right_w = (done_w + redo_w + undo_w + saved_w + 20.0)
-                                .clamp(190.0, (inner_w * 0.62).max(210.0));
-                            let left_w = (inner_w - right_w - 12.0).max(80.0);
-                            ui.set_min_size(Vec2::new(inner_w, foot_h - 16.0));
-                            ui.set_max_size(Vec2::new(inner_w, foot_h - 16.0));
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(left_w, 24.0),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.set_min_width(left_w);
-                                        ui.set_max_width(left_w);
-                                        if let Some(banner) = &snap.status_banner {
-                                            let col = if banner.is_error() {
-                                                COLOR_DANGER
-                                            } else {
-                                                COLOR_GOLD
-                                            };
-                                            let text = banner.render(lang);
-                                            let overflows =
-                                                wt_measure_text_width(ui, &text, font_ui(11.5))
-                                                    > left_w + 0.5;
-                                            let lr = ui.add(
-                                                egui::Label::new(rt_ui(&text, 11.5, col))
-                                                    .truncate(),
-                                            );
-                                            if overflows {
-                                                lr.on_hover_text(text);
-                                            }
-                                        } else {
-                                            ui.spacing_mut().item_spacing.x = 5.0;
-                                            let hints: [(Option<String>, &str); 3] = [
-                                                (
-                                                    config.hotkeys.display_edit_mode(),
-                                                    st.footer_settings,
-                                                ),
-                                                (
-                                                    config.hotkeys.display_toggle_visibility(),
-                                                    st.footer_hide,
-                                                ),
-                                                (
-                                                    config.hotkeys.display_capture_scoreboard(),
-                                                    st.footer_capture,
-                                                ),
-                                            ];
-                                            let mut used_w = 0.0_f32;
-                                            for (idx, (hk_opt, lbl)) in
-                                                hints.into_iter().enumerate()
-                                            {
-                                                let Some(hk) = hk_opt else {
-                                                    continue;
-                                                };
-                                                let cap_w = (wt_measure_text_width(
-                                                    ui,
-                                                    &hk,
-                                                    font_mono(10.0),
-                                                ) + 11.0)
-                                                    .ceil();
-                                                let lbl_w =
-                                                    wt_measure_text_width(ui, lbl, font_ui(11.0))
-                                                        .ceil();
-                                                let sep_w = if idx > 0 && used_w > 0.0 {
-                                                    10.0
-                                                } else {
-                                                    0.0
-                                                };
-                                                let need = sep_w + cap_w + 5.0 + lbl_w;
-                                                if used_w + need > left_w {
-                                                    break;
-                                                }
-                                                if sep_w > 0.0 {
-                                                    ui.add_space(5.0);
-                                                }
-                                                wt_keycap_badge(ui, &hk, false, COLOR_UI_ACCENT);
-                                                ui.label(rt_ui(lbl, 11.0, COLOR_MUTED));
-                                                used_w += need;
-                                            }
-                                        }
-                                    },
-                                );
-
-                                ui.add_space(12.0);
-
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(right_w, 24.0),
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.set_min_width(right_w);
-                                        ui.set_max_width(right_w);
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        if wt_small_button_fixed(
+                                        if wt_small_button_fixed_vec_icon(
                                             ui,
-                                            done_w,
+                                            bay_w,
                                             true,
-                                            cmn.done,
-                                            WtButtonTone::PrimaryBlue,
+                                            st.quit_overlay,
+                                            WtButtonTone::GhostDanger,
+                                            None,
+                                            Some(WtFontGlyph::ExitDoor),
+                                            WtUiIcon::ExitPower,
                                         )
-                                        .on_hover_text(st.save_and_close_tip)
+                                        .on_hover_text(st.quit_overlay_tip)
                                         .clicked()
                                         {
-                                            actions.push(UiAction::CloseEditMode);
+                                            actions.push(UiAction::ExitOverlay);
                                         }
-                                        if wt_small_button_fixed(
-                                            ui,
-                                            redo_w,
-                                            !state.settings_redo.is_empty(),
-                                            st_studio.redo_btn,
-                                            WtButtonTone::Standard,
-                                        )
-                                        .on_hover_text(st.redo_tip)
-                                        .clicked()
-                                            && state.redo_settings(config, workspace)
-                                        {
-                                            undo_redo_acted = true;
-                                            actions.push(UiAction::SaveConfigQuiet);
-                                            actions.push(UiAction::SaveHudWorkspaceQuiet);
-                                        }
-                                        if wt_small_button_fixed(
-                                            ui,
-                                            undo_w,
-                                            !state.settings_undo.is_empty(),
-                                            st_studio.undo_btn,
-                                            WtButtonTone::Standard,
-                                        )
-                                        .on_hover_text(st.undo_tip)
-                                        .clicked()
-                                            && state.undo_settings(config, workspace)
-                                        {
-                                            undo_redo_acted = true;
-                                            actions.push(UiAction::SaveConfigQuiet);
-                                            actions.push(UiAction::SaveHudWorkspaceQuiet);
-                                        }
-                                        // Schedule a single expiration repaint instead of periodic 500ms polling.
-                                        if let Some(saved_at) = state.last_saved_at {
-                                            let elapsed = saved_at.elapsed();
-                                            let window = Duration::from_millis(2500);
-                                            if elapsed < window {
-                                                ctx.request_repaint_after(
-                                                    window.saturating_sub(elapsed),
-                                                );
-                                                ui.label(rt_ui(cmn.saved, 11.0, COLOR_OK));
+
+                                        ui.add_space(6.0);
+
+                                        let mon_txt =
+                                            snap.active_monitor_name.as_deref().unwrap_or(cmn.auto);
+                                        paint_sidebar_status_row(ui, COLOR_DIM, mon_txt);
+
+                                        let (srv_col, srv_txt) = match &snap.connection {
+                                            ConnectionState::Connected => (
+                                                COLOR_OK,
+                                                snap.member.as_ref().map_or_else(
+                                                    || st.online.to_owned(),
+                                                    |m| format!("[{}]", m.clan_tag),
+                                                ),
+                                            ),
+                                            ConnectionState::Connecting => {
+                                                (COLOR_WARN, st.connecting.to_owned())
                                             }
-                                        }
-                                    },
-                                );
+                                            ConnectionState::Revoked { .. } => {
+                                                (COLOR_DANGER, st.revoked.to_owned())
+                                            }
+                                            ConnectionState::Disconnected => {
+                                                (COLOR_DIM, st.local_hud.to_owned())
+                                            }
+                                        };
+                                        paint_sidebar_status_row(ui, srv_col, &srv_txt);
+
+                                        let (wt_col, wt_txt) = if snap.in_battle {
+                                            (COLOR_OK, st.wt_battle)
+                                        } else if snap.wt_connected {
+                                            (COLOR_OK, st.wt_hangar)
+                                        } else {
+                                            (COLOR_WARN, st.wt_waiting)
+                                        };
+                                        paint_sidebar_status_row(ui, wt_col, wt_txt);
+
+                                        ui.add_space(6.0);
+
+                                        let (div_r, _) = ui.allocate_exact_size(
+                                            Vec2::new(bay_w, 1.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().line_segment(
+                                            [
+                                                Pos2::new(div_r.min.x, div_r.center().y),
+                                                Pos2::new(div_r.max.x, div_r.center().y),
+                                            ],
+                                            Stroke::new(1.0_f32, BORDER_RULE),
+                                        );
+                                    });
+                                let font_txt = if snap.wt_fonts_loaded {
+                                    st.fonts_wt_ttf
+                                } else {
+                                    st.fonts_system_fallback
+                                };
+                                let wt_mon =
+                                    snap.wt_monitor_name.as_deref().unwrap_or(st.not_detected);
+                                st_frame.response.on_hover_text(format!(
+                                    "{}: {wt_mon}\n{}: {font_txt}",
+                                    st.sidebar_hover_display, st.sidebar_hover_fonts
+                                ));
                             });
-                        });
+                        },
+                    );
+
+                    // ── Right Pane: Active Page Header + Grouped Card Canvas + Action Footer ──
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(content_w, modal_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_min_size(Vec2::new(content_w, modal_h));
+                            ui.set_max_size(Vec2::new(content_w, modal_h));
+                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                            // Active Page Header (`46px`, draggable; double-click re-centers)
+                            egui::Frame::new()
+                                .fill(Color32::TRANSPARENT)
+                                .inner_margin(egui::Margin {
+                                    left: 18,
+                                    right: 14,
+                                    top: 11,
+                                    bottom: 11,
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_min_size(Vec2::new(content_w - 32.0, hdr_h - 22.0));
+                                    ui.set_max_size(Vec2::new(content_w - 32.0, hdr_h - 22.0));
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.label(rt_accent(
+                                            active_page_title,
+                                            15.5,
+                                            COLOR_TEXT_BRIGHT,
+                                        ));
+
+                                        let studio_btn_w = if allow_layout_editor {
+                                            wt_measure_small_button_width(
+                                                ui,
+                                                &[st.hud_studio_btn],
+                                                88.0,
+                                            ) + 17.5
+                                                + 8.0
+                                        } else {
+                                            0.0
+                                        };
+                                        let right_reserve = studio_btn_w + 46.0;
+                                        let drag_w =
+                                            (ui.available_width() - right_reserve).max(12.0);
+                                        let (_dr, drag_resp) = ui.allocate_exact_size(
+                                            Vec2::new(drag_w, 24.0),
+                                            Sense::click_and_drag(),
+                                        );
+                                        if drag_resp.double_clicked() {
+                                            state.modal_pos = None;
+                                        } else if drag_resp.dragged() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                                            state.modal_pos = Some(clamp_floating_pos(
+                                                current_pos + drag_resp.drag_delta(),
+                                                modal_size,
+                                                screen,
+                                            ));
+                                        } else if drag_resp.hovered() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                                        }
+
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                if wt_close_button(ui)
+                                                    .on_hover_text(st.save_and_close_tip)
+                                                    .clicked()
+                                                {
+                                                    actions.push(UiAction::CloseEditMode);
+                                                }
+                                                if allow_layout_editor
+                                                    && wt_small_button_vec_icon(
+                                                        ui,
+                                                        st.hud_studio_btn,
+                                                        WtButtonTone::PrimaryBlue,
+                                                        Some(WtAtlasIcon::BtnEdit),
+                                                        Some(WtFontGlyph::CursorLayout),
+                                                        WtUiIcon::NavHudLayout,
+                                                    )
+                                                    .on_hover_text(st.hud_studio_tip)
+                                                    .clicked()
+                                                {
+                                                    *layout_editor = true;
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+
+                            // Scrollable Settings Pane
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(content_w, body_h),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_min_size(Vec2::new(content_w, body_h));
+                                    ui.set_max_size(Vec2::new(content_w, body_h));
+                                    ui.set_clip_rect(cr);
+                                    egui::Frame::new()
+                                        .fill(Color32::TRANSPARENT)
+                                        .inner_margin(egui::Margin {
+                                            left: 18,
+                                            right: 10,
+                                            top: 14,
+                                            bottom: 12,
+                                        })
+                                        .show(ui, |ui| {
+                                            // Reserve steady non-floating scrollbar gutter (~12px)
+                                            let scroll_h = (body_h - 26.0).max(160.0);
+                                            let inner_w = (content_w - 40.0).max(260.0);
+                                            egui::ScrollArea::vertical()
+                                                .id_salt(("settings_scroll", *active_tab as u8))
+                                                .max_height(scroll_h)
+                                                .max_width(content_w - 28.0)
+                                                .auto_shrink([false, false])
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width(inner_w);
+                                                    ui.set_max_width(inner_w);
+                                                    ui.spacing_mut().item_spacing =
+                                                        Vec2::new(8.0, 0.0);
+                                                    match *active_tab {
+                                                        SettingsTab::Overview => {
+                                                            render_general_tab(
+                                                                ui,
+                                                                snap,
+                                                                config,
+                                                                lang,
+                                                                actions,
+                                                                &mut output.interactive_rects,
+                                                            );
+                                                        }
+                                                        SettingsTab::HudLayout => {
+                                                            render_hud_layout_tab(
+                                                                ui,
+                                                                config,
+                                                                workspace,
+                                                                lang,
+                                                                state,
+                                                                actions,
+                                                                &mut output.interactive_rects,
+                                                            );
+                                                        }
+                                                        SettingsTab::Hotkeys => {
+                                                            render_hotkeys_tab(
+                                                                ui,
+                                                                snap,
+                                                                config,
+                                                                workspace,
+                                                                lang,
+                                                                &mut state.hotkeys,
+                                                                actions,
+                                                                &mut output.interactive_rects,
+                                                            );
+                                                        }
+                                                        SettingsTab::BattleAudio => {
+                                                            render_battle_audio_tab(
+                                                                ui, snap, config, lang, actions,
+                                                            );
+                                                        }
+                                                        SettingsTab::DisplayStartup => {
+                                                            render_display_startup_tab(
+                                                                ui,
+                                                                snap,
+                                                                config,
+                                                                lang,
+                                                                actions,
+                                                                &mut output.interactive_rects,
+                                                            );
+                                                        }
+                                                        SettingsTab::BackupShare => {
+                                                            render_backup_share_tab(
+                                                                ui,
+                                                                ctx,
+                                                                snap,
+                                                                config,
+                                                                workspace,
+                                                                lang,
+                                                                &mut state.backup,
+                                                                actions,
+                                                            );
+                                                        }
+                                                        SettingsTab::Updates => {
+                                                            render_updates_tab(
+                                                                ui, snap, config, lang, actions,
+                                                            );
+                                                        }
+                                                    }
+                                                    ui.add_space(6.0);
+                                                });
+                                        });
+                                },
+                            );
+
+                            // Right-Pane Bottom Action Footer (`40px`)
+                            egui::Frame::new()
+                                .fill(Color32::TRANSPARENT)
+                                .inner_margin(egui::Margin::symmetric(16, 8))
+                                .show(ui, |ui| {
+                                    let inner_w = (content_w - 32.0).max(220.0);
+                                    let st_studio = &lang.text().studio;
+                                    let done_w =
+                                        wt_measure_small_button_width(ui, &[cmn.done], 68.0);
+                                    let redo_w = wt_measure_small_button_width(
+                                        ui,
+                                        &[st_studio.redo_btn],
+                                        46.0,
+                                    );
+                                    let undo_w = wt_measure_small_button_width(
+                                        ui,
+                                        &[st_studio.undo_btn],
+                                        46.0,
+                                    );
+                                    let show_saved = state
+                                        .last_saved_at
+                                        .is_some_and(|t| t.elapsed() < Duration::from_millis(2500));
+                                    let saved_w = if show_saved {
+                                        wt_measure_text_width(ui, cmn.saved, font_ui(11.0)).ceil()
+                                            + 8.0
+                                    } else {
+                                        0.0
+                                    };
+                                    let right_w = (done_w + redo_w + undo_w + saved_w + 20.0)
+                                        .clamp(190.0, (inner_w * 0.65).max(210.0));
+                                    let left_w = (inner_w - right_w - 10.0).max(60.0);
+                                    ui.set_min_size(Vec2::new(inner_w, foot_h - 16.0));
+                                    ui.set_max_size(Vec2::new(inner_w, foot_h - 16.0));
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(left_w, 24.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.set_min_width(left_w);
+                                                ui.set_max_width(left_w);
+                                                if let Some(banner) = &snap.status_banner {
+                                                    let col = if banner.is_error() {
+                                                        COLOR_DANGER
+                                                    } else {
+                                                        COLOR_GOLD
+                                                    };
+                                                    let text = banner.render(lang);
+                                                    let overflows = wt_measure_text_width(
+                                                        ui,
+                                                        &text,
+                                                        font_ui(11.5),
+                                                    ) > left_w + 0.5;
+                                                    let lr = ui.add(
+                                                        egui::Label::new(rt_ui(&text, 11.5, col))
+                                                            .truncate(),
+                                                    );
+                                                    if overflows {
+                                                        lr.on_hover_text(text);
+                                                    }
+                                                } else {
+                                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                                    let hints: [(Option<String>, &str); 3] = [
+                                                        (
+                                                            config.hotkeys.display_edit_mode(),
+                                                            st.footer_settings,
+                                                        ),
+                                                        (
+                                                            config
+                                                                .hotkeys
+                                                                .display_toggle_visibility(),
+                                                            st.footer_hide,
+                                                        ),
+                                                        (
+                                                            config
+                                                                .hotkeys
+                                                                .display_capture_scoreboard(),
+                                                            st.footer_capture,
+                                                        ),
+                                                    ];
+                                                    let mut used_w = 0.0_f32;
+                                                    for (idx, (hk_opt, lbl)) in
+                                                        hints.into_iter().enumerate()
+                                                    {
+                                                        let Some(hk) = hk_opt else {
+                                                            continue;
+                                                        };
+                                                        let cap_w = (wt_measure_text_width(
+                                                            ui,
+                                                            &hk,
+                                                            font_mono(10.0),
+                                                        ) + 11.0)
+                                                            .ceil();
+                                                        let lbl_w = wt_measure_text_width(
+                                                            ui,
+                                                            lbl,
+                                                            font_ui(11.0),
+                                                        )
+                                                        .ceil();
+                                                        let sep_w = if idx > 0 && used_w > 0.0 {
+                                                            10.0
+                                                        } else {
+                                                            0.0
+                                                        };
+                                                        let need = sep_w + cap_w + 5.0 + lbl_w;
+                                                        if used_w + need > left_w {
+                                                            break;
+                                                        }
+                                                        if sep_w > 0.0 {
+                                                            ui.add_space(5.0);
+                                                        }
+                                                        wt_keycap_badge(
+                                                            ui,
+                                                            &hk,
+                                                            false,
+                                                            COLOR_UI_ACCENT,
+                                                        );
+                                                        ui.label(rt_ui(lbl, 11.0, COLOR_MUTED));
+                                                        used_w += need;
+                                                    }
+                                                }
+                                            },
+                                        );
+
+                                        ui.add_space(10.0);
+
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(right_w, 24.0),
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.set_min_width(right_w);
+                                                ui.set_max_width(right_w);
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                if wt_small_button_fixed(
+                                                    ui,
+                                                    done_w,
+                                                    true,
+                                                    cmn.done,
+                                                    WtButtonTone::PrimaryBlue,
+                                                )
+                                                .on_hover_text(st.save_and_close_tip)
+                                                .clicked()
+                                                {
+                                                    actions.push(UiAction::CloseEditMode);
+                                                }
+                                                if wt_small_button_fixed(
+                                                    ui,
+                                                    redo_w,
+                                                    !state.settings_redo.is_empty(),
+                                                    st_studio.redo_btn,
+                                                    WtButtonTone::Standard,
+                                                )
+                                                .on_hover_text(st.redo_tip)
+                                                .clicked()
+                                                    && state.redo_settings(config, workspace)
+                                                {
+                                                    undo_redo_acted = true;
+                                                    actions.push(UiAction::SaveConfigQuiet);
+                                                    actions.push(UiAction::SaveHudWorkspaceQuiet);
+                                                }
+                                                if wt_small_button_fixed(
+                                                    ui,
+                                                    undo_w,
+                                                    !state.settings_undo.is_empty(),
+                                                    st_studio.undo_btn,
+                                                    WtButtonTone::Standard,
+                                                )
+                                                .on_hover_text(st.undo_tip)
+                                                .clicked()
+                                                    && state.undo_settings(config, workspace)
+                                                {
+                                                    undo_redo_acted = true;
+                                                    actions.push(UiAction::SaveConfigQuiet);
+                                                    actions.push(UiAction::SaveHudWorkspaceQuiet);
+                                                }
+                                                // Schedule a single expiration repaint instead of periodic 500ms polling.
+                                                if let Some(saved_at) = state.last_saved_at {
+                                                    let elapsed = saved_at.elapsed();
+                                                    let window = Duration::from_millis(2500);
+                                                    if elapsed < window {
+                                                        ctx.request_repaint_after(
+                                                            window.saturating_sub(elapsed),
+                                                        );
+                                                        ui.label(rt_ui(cmn.saved, 11.0, COLOR_OK));
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                        },
+                    );
                 },
             );
 
-            ui.painter().line_segment(
-                [
-                    Pos2::new(modal_rect.min.x, hr.max.y),
-                    Pos2::new(modal_rect.max.x, hr.max.y),
-                ],
-                Stroke::new(1.0_f32, BORDER_RULE),
-            );
             ui.painter().line_segment(
                 [Pos2::new(sr.max.x, sr.min.y), Pos2::new(sr.max.x, sr.max.y)],
                 Stroke::new(1.0_f32, BORDER_RULE),
             );
             ui.painter().line_segment(
                 [
-                    Pos2::new(modal_rect.min.x, fr.min.y),
+                    Pos2::new(sr.max.x, hr.max.y),
+                    Pos2::new(modal_rect.max.x, hr.max.y),
+                ],
+                Stroke::new(1.0_f32, BORDER_RULE),
+            );
+            ui.painter().line_segment(
+                [
+                    Pos2::new(sr.max.x, fr.min.y),
                     Pos2::new(modal_rect.max.x, fr.min.y),
                 ],
                 Stroke::new(1.0_f32, BORDER_RULE),
@@ -1225,22 +1259,24 @@ fn render_general_tab(
         UiLanguageSetting::Auto => auto_label,
         UiLanguageSetting::Fixed(fixed) => fixed.selector_label().to_owned(),
     };
-    wt_flat_row(ui, st.language_label, Some(st.language_tip), 236.0, |ui| {
-        let w = ui.available_width();
-        let (_changed, popup_rect) = wt_dropdown(
-            ui,
-            "overlay_ui_language_dropdown",
-            &current_lang_label,
-            w,
-            &mut config.overlay.language,
-            &lang_options,
-        );
-        if let Some(pr) = popup_rect {
-            interactive_rects.push(pr);
-        }
+    wt_settings_card(ui, |ui| {
+        wt_flat_row(ui, st.language_label, Some(st.language_tip), 236.0, |ui| {
+            let w = ui.available_width();
+            let (_changed, popup_rect) = wt_dropdown(
+                ui,
+                "overlay_ui_language_dropdown",
+                &current_lang_label,
+                w,
+                &mut config.overlay.language,
+                &lang_options,
+            );
+            if let Some(pr) = popup_rect {
+                interactive_rects.push(pr);
+            }
+        });
     });
 
-    wt_group_header(ui, st.grp_connection_identity, 16.0);
+    wt_group_header(ui, st.grp_connection_identity, 14.0);
 
     let (status_text, status_col) = match &snap.connection {
         ConnectionState::Connected => {
@@ -1263,233 +1299,240 @@ fn render_general_tab(
         ),
         ConnectionState::Disconnected => (st.status_local_waiting.to_owned(), COLOR_MUTED),
     };
-    wt_flat_row(ui, st.room_status, Some(st.room_status_tip), 320.0, |ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        if wt_small_button_icon(
-            ui,
-            st.reconnect,
-            WtButtonTone::Standard,
-            Some(WtAtlasIcon::Refresh),
-            Some(WtFontGlyph::SyncArrows),
-        )
-        .on_hover_text(st.reconnect_tip)
-        .clicked()
-        {
-            actions.push(UiAction::ReconnectServer);
-        }
-        ui.add(egui::Label::new(rt_ui(status_text, 11.5, status_col)).truncate());
-    });
-
-    // Discord OAuth2 / Link Code / WT IRC Verification controls (required for restricted servers
-    // and optional for linking a Discord account on open-access servers).
-    if config.server_url().is_some() {
-        let has_token = config.session_token().is_some();
-        let needs_wt_verify = snap.member.as_ref().is_some_and(|m| m.wt_account.is_none())
-            || matches!(
-                &snap.connection,
-                ConnectionState::Revoked { reason } if reason.eq_ignore_ascii_case("wt_link_required")
-            );
-        wt_flat_row_wrapped(ui, true, st.auth_label, None, 340.0, |ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            if has_token
-                && wt_small_button_enabled(
-                    ui,
-                    !snap.auth_in_progress,
-                    st.logout_btn,
-                    WtButtonTone::GhostDanger,
-                )
-                .clicked()
+    wt_settings_card(ui, |ui| {
+        wt_flat_row(ui, st.room_status, Some(st.room_status_tip), 320.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if wt_small_button_icon(
+                ui,
+                st.reconnect,
+                WtButtonTone::Standard,
+                Some(WtAtlasIcon::Refresh),
+                Some(WtFontGlyph::SyncArrows),
+            )
+            .on_hover_text(st.reconnect_tip)
+            .clicked()
             {
-                actions.push(UiAction::LogoutSession);
+                actions.push(UiAction::ReconnectServer);
             }
-            if has_token
-                && needs_wt_verify
-                && wt_small_button_enabled(
+            ui.add(egui::Label::new(rt_ui(status_text, 11.5, status_col)).truncate());
+        });
+
+        // Discord OAuth2 / Link Code / WT IRC Verification controls (required for restricted servers
+        // and optional for linking a Discord account on open-access servers).
+        if config.server_url().is_some() {
+            let has_token = config.session_token().is_some();
+            let needs_wt_verify = snap.member.as_ref().is_some_and(|m| m.wt_account.is_none())
+                || matches!(
+                    &snap.connection,
+                    ConnectionState::Revoked { reason } if reason.eq_ignore_ascii_case("wt_link_required")
+                );
+            wt_flat_row_wrapped(ui, true, st.auth_label, None, 340.0, |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if has_token
+                    && wt_small_button_enabled(
+                        ui,
+                        !snap.auth_in_progress,
+                        st.logout_btn,
+                        WtButtonTone::GhostDanger,
+                    )
+                    .clicked()
+                {
+                    actions.push(UiAction::LogoutSession);
+                }
+                if has_token
+                    && needs_wt_verify
+                    && wt_small_button_enabled(
+                        ui,
+                        !snap.auth_in_progress,
+                        st.wt_verify_btn,
+                        WtButtonTone::Standard,
+                    )
+                    .clicked()
+                {
+                    actions.push(UiAction::StartWtVerify);
+                }
+                if wt_small_button_enabled(
                     ui,
                     !snap.auth_in_progress,
-                    st.wt_verify_btn,
+                    "/overlay link",
                     WtButtonTone::Standard,
                 )
                 .clicked()
-            {
-                actions.push(UiAction::StartWtVerify);
+                {
+                    actions.push(UiAction::StartDiscordLinkCode);
+                }
+                if wt_small_button_enabled(
+                    ui,
+                    !snap.auth_in_progress,
+                    st.discord_oauth_btn,
+                    WtButtonTone::PrimaryBlue,
+                )
+                .clicked()
+                {
+                    actions.push(UiAction::StartDiscordOAuth);
+                }
+            });
+            if let Some(code) = &snap.active_link_code {
+                wt_flat_row(ui, st.link_code_label, None, 320.0, |ui| {
+                    ui.label(rt_mono(format!("/overlay link {code}"), 11.5, COLOR_GOLD));
+                });
             }
-            if wt_small_button_enabled(
+            if let Some(code) = &snap.active_wt_verify_code {
+                wt_flat_row(ui, st.wt_irc_label, None, 320.0, |ui| {
+                    ui.label(rt_mono(code, 11.5, COLOR_GOLD));
+                });
+            }
+        }
+
+        if let Some(local_id) = &snap.local_wt_identity {
+            let streamer_tag = if local_id.streamer_mode == Some(true) {
+                id_t.streamer_tag
+            } else {
+                ""
+            };
+            let src_lbl = lang.identity_source_label(local_id.source);
+            let (val_text, val_col, tip) = if local_id.not_logged_in {
+                (
+                    format!("{}: {})", id_t.login_screen_last, local_id.display_label()),
+                    COLOR_WARN,
+                    st.login_screen_tip.to_owned(),
+                )
+            } else {
+                let badge = if local_id.verified_live {
+                    id_t.live_badge
+                } else {
+                    src_lbl
+                };
+                let col = if local_id.verified_live {
+                    COLOR_OK
+                } else {
+                    COLOR_TEXT
+                };
+                (
+                    format!("{} ({badge}){streamer_tag}", local_id.display_label()),
+                    col,
+                    format!(
+                        "{} ({src_lbl}, {}: {}, {}: {}).",
+                        id_t.detected_tip_prefix,
+                        id_t.verified_live_field,
+                        local_id.verified_live,
+                        id_t.candidates_field,
+                        local_id.candidate_count
+                    ),
+                )
+            };
+            wt_flat_row(ui, st.detected_wt, Some(&tip), 320.0, |ui| {
+                ui.add(egui::Label::new(rt_ui(val_text, 11.5, val_col)).truncate());
+            });
+        } else {
+            wt_flat_row(
                 ui,
-                !snap.auth_in_progress,
-                "/overlay link",
+                st.detected_wt,
+                Some(st.detected_wt_waiting_tip),
+                320.0,
+                |ui| {
+                    ui.label(rt_ui(st.waiting_for_wt, 11.5, COLOR_MUTED));
+                },
+            );
+        }
+
+        let url_trimmed = config.server.url.trim();
+        let can_reset_default = !url_trimmed.is_empty() && url_trimmed != DEFAULT_SERVER_URL;
+        let placeholder_url = if DEFAULT_SERVER_URL.is_empty() {
+            "https://wtbot.example.com"
+        } else {
+            DEFAULT_SERVER_URL
+        };
+        wt_flat_row(ui, st.server_url, Some(st.server_url_tip), 350.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            let ctrl_avail = ui.available_width();
+            let def_w = wt_measure_small_button_width(ui, &[cmn.default], 56.0);
+            let apply_w = wt_measure_small_button_width(ui, &[cmn.apply], 54.0);
+            if wt_small_button_fixed(
+                ui,
+                def_w,
+                can_reset_default,
+                cmn.default,
                 WtButtonTone::Standard,
             )
             .clicked()
             {
-                actions.push(UiAction::StartDiscordLinkCode);
+                DEFAULT_SERVER_URL.clone_into(&mut config.server.url);
+                actions.push(UiAction::SaveConfig);
             }
-            if wt_small_button_enabled(
-                ui,
-                !snap.auth_in_progress,
-                st.discord_oauth_btn,
-                WtButtonTone::PrimaryBlue,
-            )
-            .clicked()
+            if wt_small_button_fixed(ui, apply_w, true, cmn.apply, WtButtonTone::Standard)
+                .on_hover_text(st.server_url_apply_tip)
+                .clicked()
             {
-                actions.push(UiAction::StartDiscordOAuth);
+                actions.push(UiAction::SaveConfig);
             }
+            // Keep input width strictly invariant within available row space.
+            let input_w = (ctrl_avail - def_w - apply_w - 10.0).max(110.0);
+            wt_text_input(ui, &mut config.server.url, placeholder_url, input_w);
         });
-        if let Some(code) = &snap.active_link_code {
-            wt_flat_row(ui, st.link_code_label, None, 320.0, |ui| {
-                ui.label(rt_mono(format!("/overlay link {code}"), 11.5, COLOR_GOLD));
-            });
-        }
-        if let Some(code) = &snap.active_wt_verify_code {
-            wt_flat_row(ui, st.wt_irc_label, None, 320.0, |ui| {
-                ui.label(rt_mono(code, 11.5, COLOR_GOLD));
-            });
-        }
-    }
-
-    if let Some(local_id) = &snap.local_wt_identity {
-        let streamer_tag = if local_id.streamer_mode == Some(true) {
-            id_t.streamer_tag
-        } else {
-            ""
-        };
-        let src_lbl = lang.identity_source_label(local_id.source);
-        let (val_text, val_col, tip) = if local_id.not_logged_in {
-            (
-                format!("{}: {})", id_t.login_screen_last, local_id.display_label()),
-                COLOR_WARN,
-                st.login_screen_tip.to_owned(),
-            )
-        } else {
-            let badge = if local_id.verified_live {
-                id_t.live_badge
-            } else {
-                src_lbl
-            };
-            let col = if local_id.verified_live {
-                COLOR_OK
-            } else {
-                COLOR_TEXT
-            };
-            (
-                format!("{} ({badge}){streamer_tag}", local_id.display_label()),
-                col,
-                format!(
-                    "{} ({src_lbl}, {}: {}, {}: {}).",
-                    id_t.detected_tip_prefix,
-                    id_t.verified_live_field,
-                    local_id.verified_live,
-                    id_t.candidates_field,
-                    local_id.candidate_count
-                ),
-            )
-        };
-        wt_flat_row(ui, st.detected_wt, Some(&tip), 320.0, |ui| {
-            ui.add(egui::Label::new(rt_ui(val_text, 11.5, val_col)).truncate());
-        });
-    } else {
-        wt_flat_row(
-            ui,
-            st.detected_wt,
-            Some(st.detected_wt_waiting_tip),
-            320.0,
-            |ui| {
-                ui.label(rt_ui(st.waiting_for_wt, 11.5, COLOR_MUTED));
-            },
-        );
-    }
-
-    let url_trimmed = config.server.url.trim();
-    let can_reset_default = !url_trimmed.is_empty() && url_trimmed != DEFAULT_SERVER_URL;
-    let placeholder_url = if DEFAULT_SERVER_URL.is_empty() {
-        "https://wtbot.example.com"
-    } else {
-        DEFAULT_SERVER_URL
-    };
-    wt_flat_row(ui, st.server_url, Some(st.server_url_tip), 350.0, |ui| {
-        ui.spacing_mut().item_spacing.x = 5.0;
-        let ctrl_avail = ui.available_width();
-        let def_w = wt_measure_small_button_width(ui, &[cmn.default], 56.0);
-        let apply_w = wt_measure_small_button_width(ui, &[cmn.apply], 54.0);
-        if wt_small_button_fixed(
-            ui,
-            def_w,
-            can_reset_default,
-            cmn.default,
-            WtButtonTone::Standard,
-        )
-        .clicked()
-        {
-            DEFAULT_SERVER_URL.clone_into(&mut config.server.url);
-            actions.push(UiAction::SaveConfig);
-        }
-        if wt_small_button_fixed(ui, apply_w, true, cmn.apply, WtButtonTone::Standard)
-            .on_hover_text(st.server_url_apply_tip)
-            .clicked()
-        {
-            actions.push(UiAction::SaveConfig);
-        }
-        // Keep input width strictly invariant within available row space.
-        let input_w = (ctrl_avail - def_w - apply_w - 10.0).max(110.0);
-        wt_text_input(ui, &mut config.server.url, placeholder_url, input_w);
     });
 
     wt_group_header(ui, st.grp_quick_actions, 14.0);
-    wt_flat_row_wrapped(ui, true, st.actions_label, None, 360.0, |ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        if snap.permissions().contains(Capability::ManageRoom)
-            && wt_small_button_icon(
+    wt_settings_card(ui, |ui| {
+        wt_flat_row_wrapped(ui, true, st.actions_label, None, 360.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if snap.permissions().contains(Capability::ManageRoom)
+                && wt_small_button_icon(
+                    ui,
+                    st.reset_room,
+                    WtButtonTone::GhostDanger,
+                    Some(WtAtlasIcon::Trash),
+                    None,
+                )
+                .clicked()
+            {
+                actions.push(UiAction::ResetRoom);
+            }
+            if wt_small_button_icon(
                 ui,
-                st.reset_room,
-                WtButtonTone::GhostDanger,
-                Some(WtAtlasIcon::Trash),
+                st.hide_show,
+                WtButtonTone::Standard,
                 None,
+                Some(WtFontGlyph::SlashedEye),
             )
             .clicked()
-        {
-            actions.push(UiAction::ResetRoom);
-        }
-        if wt_small_button_icon(
-            ui,
-            st.hide_show,
-            WtButtonTone::Standard,
-            None,
-            Some(WtFontGlyph::SlashedEye),
-        )
-        .clicked()
-        {
-            actions.push(UiAction::ToggleOverlayVisibility);
-        }
-        let can_force = snap.scout_state != ScoutState::Needed
-            && snap.permissions().contains(Capability::ForceRescout);
-        let cap_label = if snap.capture_in_progress {
-            st.capturing
-        } else if snap.wants_flags_refresh && snap.scout_state == ScoutState::Ready && !can_force {
-            st.refresh_flags_btn
-        } else {
-            st.capture_tab_btn
-        };
-        // Lock button width across all capture states so starting capture never shifts siblings.
-        let cap_w = wt_measure_small_button_width(
-            ui,
-            &[st.capture_tab_btn, st.refresh_flags_btn, st.capturing],
-            88.0,
-        ) + 16.0;
-        if wt_small_button_fixed_icon(
-            ui,
-            cap_w,
-            !snap.capture_in_progress,
-            cap_label,
-            WtButtonTone::Standard,
-            Some(WtAtlasIcon::Scouting),
-            Some(WtFontGlyph::Binoculars),
-        )
-        .clicked()
-        {
-            actions.push(UiAction::ManualTabCapture {
-                force_refresh: can_force,
-            });
-        }
+            {
+                actions.push(UiAction::ToggleOverlayVisibility);
+            }
+            let can_force = snap.scout_state != ScoutState::Needed
+                && snap.permissions().contains(Capability::ForceRescout);
+            let cap_label = if snap.capture_in_progress {
+                st.capturing
+            } else if snap.wants_flags_refresh
+                && snap.scout_state == ScoutState::Ready
+                && !can_force
+            {
+                st.refresh_flags_btn
+            } else {
+                st.capture_tab_btn
+            };
+            // Lock button width across all capture states so starting capture never shifts siblings.
+            let cap_w = wt_measure_small_button_width(
+                ui,
+                &[st.capture_tab_btn, st.refresh_flags_btn, st.capturing],
+                88.0,
+            ) + 16.0;
+            if wt_small_button_fixed_icon(
+                ui,
+                cap_w,
+                !snap.capture_in_progress,
+                cap_label,
+                WtButtonTone::Standard,
+                Some(WtAtlasIcon::Scouting),
+                Some(WtFontGlyph::Binoculars),
+            )
+            .clicked()
+            {
+                actions.push(UiAction::ManualTabCapture {
+                    force_refresh: can_force,
+                });
+            }
+        });
     });
 }
 
@@ -1505,7 +1548,6 @@ fn render_hud_layout_tab(
 ) {
     let st = &lang.text().settings;
     let cmn = &lang.text().common;
-    let avail_w = ui.available_width().max(260.0);
 
     // ── Active Profile & Appearance (no duplicate HUD Studio CTA; header CTA is always visible) ──
     wt_group_header(ui, st.grp_atomic_hud, 0.0);
@@ -1532,218 +1574,234 @@ fn render_hud_layout_tab(
     let mut reset_active_profile = false;
     let mut clone_active_profile = false;
 
-    wt_flat_row(
-        ui,
-        st.active_hud_profile,
-        Some(st.active_hud_profile_tip),
-        360.0,
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            let ctrl_avail = ui.available_width();
-            if wt_small_button_fixed(ui, 24.0, can_delete_profile, "X", WtButtonTone::GhostDanger)
+    wt_settings_card(ui, |ui| {
+        wt_flat_row(
+            ui,
+            st.active_hud_profile,
+            Some(st.active_hud_profile_tip),
+            360.0,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let ctrl_avail = ui.available_width();
+                if wt_small_button_fixed(
+                    ui,
+                    24.0,
+                    can_delete_profile,
+                    "X",
+                    WtButtonTone::GhostDanger,
+                )
                 .on_hover_text(st.delete_profile_tip)
                 .clicked()
-            {
-                delete_active_profile = true;
-            }
-            let rst_w = wt_measure_small_button_width(ui, &[cmn.reset], 50.0);
-            if wt_small_button_fixed(ui, rst_w, true, cmn.reset, WtButtonTone::Standard)
-                .on_hover_text(st.reset_active_tip)
-                .clicked()
-            {
-                reset_active_profile = true;
-            }
-            let clone_w = wt_measure_small_button_width(ui, &[st.clone_btn], 50.0);
-            if wt_small_button_fixed(ui, clone_w, true, st.clone_btn, WtButtonTone::Standard)
-                .on_hover_text(st.new_clone_profile_tip)
-                .clicked()
-            {
-                clone_active_profile = true;
-            }
-            let dd_w = (ctrl_avail - 24.0 - rst_w - clone_w - 15.0).max(120.0);
-            let (changed, popup_r) = wt_dropdown(
-                ui,
-                "active_hud_profile_dropdown",
-                &active_label,
-                dd_w,
-                &mut workspace.active_profile_id,
-                &profile_options,
-            );
-            if let Some(pr) = popup_r {
-                interactive_rects.push(pr);
-            }
-            if changed {
-                actions.push(UiAction::SaveHudWorkspaceQuiet);
-            }
-        },
-    );
-    if reset_active_profile {
-        let cur = workspace.active_profile().clone();
-        let origin_id = cur
-            .source_template_id
-            .clone()
-            .unwrap_or_else(|| cur.id.clone());
-        let mut replacement = builtin_templates()
-            .into_iter()
-            .find(|p| p.id == origin_id || p.id == cur.id)
-            .unwrap_or_else(overlay_core::hud_presets::preset_default_tactical);
-        let matched_tpl_id = replacement.id.clone();
-        replacement.id = cur.id;
-        replacement.name = cur.name;
-        replacement.source_template_id = Some(matched_tpl_id);
-        *workspace.active_profile_mut() = replacement;
-        actions.push(UiAction::SaveHudWorkspaceQuiet);
-    }
-    if clone_active_profile {
-        workspace.duplicate_active_profile();
-        actions.push(UiAction::SaveHudWorkspaceQuiet);
-    }
-    if delete_active_profile && workspace.profiles.len() > 1 {
-        let remove_id = workspace.active_profile_id.clone();
-        workspace.profiles.retain(|p| p.id != remove_id);
-        workspace.sanitize();
-        actions.push(UiAction::SaveHudWorkspaceQuiet);
-    }
-
-    wt_flat_row(
-        ui,
-        st.new_clone_profile,
-        Some(st.new_clone_profile_tip),
-        270.0,
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            let ctrl_avail = ui.available_width();
-            let blank_w = wt_measure_small_button_width(ui, &[st.blank_plus_btn], 64.0);
-            if wt_small_button_fixed(ui, blank_w, true, st.blank_plus_btn, WtButtonTone::Standard)
-                .clicked()
-            {
-                let name = std::mem::take(&mut state.new_profile_name);
-                workspace.create_blank_profile(&name);
-                actions.push(UiAction::SaveHudWorkspaceQuiet);
-            }
-            let input_w = (ctrl_avail - blank_w - 5.0).max(100.0);
-            wt_text_input(
-                ui,
-                &mut state.new_profile_name,
-                st.new_profile_placeholder,
-                input_w,
-            );
-        },
-    );
-
-    wt_flat_row(
-        ui,
-        st.master_hud_opacity,
-        Some(st.master_hud_opacity_tip),
-        236.0,
-        |ui| {
-            let w = ui.available_width();
-            let prof = workspace.active_profile_mut();
-            let lbl = format!("{:.0}%", prof.master_opacity * 100.0);
-            wt_slider_f32(
-                ui,
-                &mut prof.master_opacity,
-                0.10..=1.0,
-                Some(0.01),
-                &lbl,
-                w,
-            );
-        },
-    );
-
-    wt_flat_row(ui, st.ui_scale, Some(st.ui_scale_tip), 236.0, |ui| {
-        let w = ui.available_width();
-        let mut shown_scale = state.draft_ui_scale.unwrap_or(config.overlay.ui_scale);
-        let lbl = format!("{:.0}%", shown_scale * 100.0);
-        let resp = wt_slider_f32(ui, &mut shown_scale, 0.75..=2.0, Some(0.05), &lbl, w);
-        if resp.dragged() {
-            state.draft_ui_scale = Some(shown_scale);
-        } else if resp.drag_stopped() || resp.changed() {
-            config.overlay.ui_scale = shown_scale.clamp(0.75, 2.0);
-            state.draft_ui_scale = None;
+                {
+                    delete_active_profile = true;
+                }
+                let rst_w = wt_measure_small_button_width(ui, &[cmn.reset], 50.0);
+                if wt_small_button_fixed(ui, rst_w, true, cmn.reset, WtButtonTone::Standard)
+                    .on_hover_text(st.reset_active_tip)
+                    .clicked()
+                {
+                    reset_active_profile = true;
+                }
+                let clone_w = wt_measure_small_button_width(ui, &[st.clone_btn], 50.0);
+                if wt_small_button_fixed(ui, clone_w, true, st.clone_btn, WtButtonTone::Standard)
+                    .on_hover_text(st.new_clone_profile_tip)
+                    .clicked()
+                {
+                    clone_active_profile = true;
+                }
+                let dd_w = (ctrl_avail - 24.0 - rst_w - clone_w - 15.0).max(120.0);
+                let (changed, popup_r) = wt_dropdown(
+                    ui,
+                    "active_hud_profile_dropdown",
+                    &active_label,
+                    dd_w,
+                    &mut workspace.active_profile_id,
+                    &profile_options,
+                );
+                if let Some(pr) = popup_r {
+                    interactive_rects.push(pr);
+                }
+                if changed {
+                    actions.push(UiAction::SaveHudWorkspaceQuiet);
+                }
+            },
+        );
+        if reset_active_profile {
+            let cur = workspace.active_profile().clone();
+            let origin_id = cur
+                .source_template_id
+                .clone()
+                .unwrap_or_else(|| cur.id.clone());
+            let mut replacement = builtin_templates()
+                .into_iter()
+                .find(|p| p.id == origin_id || p.id == cur.id)
+                .unwrap_or_else(overlay_core::hud_presets::preset_default_tactical);
+            let matched_tpl_id = replacement.id.clone();
+            replacement.id = cur.id;
+            replacement.name = cur.name;
+            replacement.source_template_id = Some(matched_tpl_id);
+            *workspace.active_profile_mut() = replacement;
+            actions.push(UiAction::SaveHudWorkspaceQuiet);
         }
+        if clone_active_profile {
+            workspace.duplicate_active_profile();
+            actions.push(UiAction::SaveHudWorkspaceQuiet);
+        }
+        if delete_active_profile && workspace.profiles.len() > 1 {
+            let remove_id = workspace.active_profile_id.clone();
+            workspace.profiles.retain(|p| p.id != remove_id);
+            workspace.sanitize();
+            actions.push(UiAction::SaveHudWorkspaceQuiet);
+        }
+
+        wt_flat_row(
+            ui,
+            st.new_clone_profile,
+            Some(st.new_clone_profile_tip),
+            270.0,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let ctrl_avail = ui.available_width();
+                let blank_w = wt_measure_small_button_width(ui, &[st.blank_plus_btn], 64.0);
+                if wt_small_button_fixed(
+                    ui,
+                    blank_w,
+                    true,
+                    st.blank_plus_btn,
+                    WtButtonTone::Standard,
+                )
+                .clicked()
+                {
+                    let name = std::mem::take(&mut state.new_profile_name);
+                    workspace.create_blank_profile(&name);
+                    actions.push(UiAction::SaveHudWorkspaceQuiet);
+                }
+                let input_w = (ctrl_avail - blank_w - 5.0).max(100.0);
+                wt_text_input(
+                    ui,
+                    &mut state.new_profile_name,
+                    st.new_profile_placeholder,
+                    input_w,
+                );
+            },
+        );
+
+        wt_flat_row(
+            ui,
+            st.master_hud_opacity,
+            Some(st.master_hud_opacity_tip),
+            236.0,
+            |ui| {
+                let w = ui.available_width();
+                let prof = workspace.active_profile_mut();
+                let lbl = format!("{:.0}%", prof.master_opacity * 100.0);
+                wt_slider_f32(
+                    ui,
+                    &mut prof.master_opacity,
+                    0.10..=1.0,
+                    Some(0.01),
+                    &lbl,
+                    w,
+                );
+            },
+        );
+
+        wt_flat_row(ui, st.ui_scale, Some(st.ui_scale_tip), 236.0, |ui| {
+            let w = ui.available_width();
+            let mut shown_scale = state.draft_ui_scale.unwrap_or(config.overlay.ui_scale);
+            let lbl = format!("{:.0}%", shown_scale * 100.0);
+            let resp = wt_slider_f32(ui, &mut shown_scale, 0.75..=2.0, Some(0.05), &lbl, w);
+            if resp.dragged() {
+                state.draft_ui_scale = Some(shown_scale);
+            } else if resp.drag_stopped() || resp.changed() {
+                config.overlay.ui_scale = shown_scale.clamp(0.75, 2.0);
+                state.draft_ui_scale = None;
+            }
+        });
     });
 
     // ── Auto-Switch by Vehicle (always rendered, dimmed when OFF -> zero vertical jump) ──
-    wt_group_header(ui, st.grp_auto_switch, 16.0);
-    wt_flat_row(
-        ui,
-        st.enable_auto_switch,
-        Some(st.enable_auto_switch_tip),
-        50.0,
-        |ui| {
-            if wt_toggle_switch(ui, &mut workspace.bindings.enabled).changed() {
-                actions.push(UiAction::SaveHudWorkspaceQuiet);
-            }
-        },
-    );
-    let auto_enabled = workspace.bindings.enabled;
-    let mut bind_opts: Vec<(Option<String>, String)> =
-        Vec::with_capacity(workspace.profiles.len() + 1);
-    bind_opts.push((None, st.use_active_profile.to_owned()));
-    for p in &workspace.profiles {
-        let display_name = lang
-            .template_meta(&p.id)
-            .map_or_else(|| p.name.clone(), |(n, _)| n.to_owned());
-        bind_opts.push((Some(p.id.clone()), display_name));
-    }
-    let resolve_name =
-        |opt: &Option<String>, profiles: &[overlay_core::hud_schema::HudProfile]| -> String {
-            match opt {
-                None => st.use_active_profile.to_owned(),
-                Some(id) => profiles.iter().find(|p| &p.id == id).map_or_else(
-                    || id.clone(),
-                    |p| {
-                        lang.template_meta(&p.id)
-                            .map_or_else(|| p.name.clone(), |(n, _)| n.to_owned())
-                    },
-                ),
-            }
-        };
-    let air_lbl = resolve_name(&workspace.bindings.air_profile_id, &workspace.profiles);
-    let heli_lbl = resolve_name(&workspace.bindings.heli_profile_id, &workspace.profiles);
-    let gnd_lbl = resolve_name(&workspace.bindings.ground_profile_id, &workspace.profiles);
-    let hng_lbl = resolve_name(&workspace.bindings.hangar_profile_id, &workspace.profiles);
+    wt_group_header(ui, st.grp_auto_switch, 14.0);
+    wt_settings_card(ui, |ui| {
+        wt_flat_row(
+            ui,
+            st.enable_auto_switch,
+            Some(st.enable_auto_switch_tip),
+            50.0,
+            |ui| {
+                if wt_toggle_switch(ui, &mut workspace.bindings.enabled).changed() {
+                    actions.push(UiAction::SaveHudWorkspaceQuiet);
+                }
+            },
+        );
+        let auto_enabled = workspace.bindings.enabled;
+        let mut bind_opts: Vec<(Option<String>, String)> =
+            Vec::with_capacity(workspace.profiles.len() + 1);
+        bind_opts.push((None, st.use_active_profile.to_owned()));
+        for p in &workspace.profiles {
+            let display_name = lang
+                .template_meta(&p.id)
+                .map_or_else(|| p.name.clone(), |(n, _)| n.to_owned());
+            bind_opts.push((Some(p.id.clone()), display_name));
+        }
+        let resolve_name =
+            |opt: &Option<String>, profiles: &[overlay_core::hud_schema::HudProfile]| -> String {
+                match opt {
+                    None => st.use_active_profile.to_owned(),
+                    Some(id) => profiles.iter().find(|p| &p.id == id).map_or_else(
+                        || id.clone(),
+                        |p| {
+                            lang.template_meta(&p.id)
+                                .map_or_else(|| p.name.clone(), |(n, _)| n.to_owned())
+                        },
+                    ),
+                }
+            };
+        let air_lbl = resolve_name(&workspace.bindings.air_profile_id, &workspace.profiles);
+        let heli_lbl = resolve_name(&workspace.bindings.heli_profile_id, &workspace.profiles);
+        let gnd_lbl = resolve_name(&workspace.bindings.ground_profile_id, &workspace.profiles);
+        let hng_lbl = resolve_name(&workspace.bindings.hangar_profile_id, &workspace.profiles);
 
-    for (id_salt, row_lbl, slot, cur_lbl) in [
-        (
-            "bind_air",
-            st.aircraft_profile,
-            &mut workspace.bindings.air_profile_id,
-            air_lbl,
-        ),
-        (
-            "bind_heli",
-            st.helicopter_profile,
-            &mut workspace.bindings.heli_profile_id,
-            heli_lbl,
-        ),
-        (
-            "bind_ground",
-            st.ground_profile,
-            &mut workspace.bindings.ground_profile_id,
-            gnd_lbl,
-        ),
-        (
-            "bind_hangar",
-            st.hangar_profile,
-            &mut workspace.bindings.hangar_profile_id,
-            hng_lbl,
-        ),
-    ] {
-        wt_flat_row_enabled(ui, auto_enabled, row_lbl, None, 236.0, |ui| {
-            let w = ui.available_width();
-            let (ch, pr) = wt_dropdown(ui, id_salt, &cur_lbl, w, slot, &bind_opts);
-            if let Some(r) = pr {
-                interactive_rects.push(r);
-            }
-            if ch {
-                actions.push(UiAction::SaveHudWorkspaceQuiet);
-            }
-        });
-    }
+        for (id_salt, row_lbl, slot, cur_lbl) in [
+            (
+                "bind_air",
+                st.aircraft_profile,
+                &mut workspace.bindings.air_profile_id,
+                air_lbl,
+            ),
+            (
+                "bind_heli",
+                st.helicopter_profile,
+                &mut workspace.bindings.heli_profile_id,
+                heli_lbl,
+            ),
+            (
+                "bind_ground",
+                st.ground_profile,
+                &mut workspace.bindings.ground_profile_id,
+                gnd_lbl,
+            ),
+            (
+                "bind_hangar",
+                st.hangar_profile,
+                &mut workspace.bindings.hangar_profile_id,
+                hng_lbl,
+            ),
+        ] {
+            wt_flat_row_enabled(ui, auto_enabled, row_lbl, None, 236.0, |ui| {
+                let w = ui.available_width();
+                let (ch, pr) = wt_dropdown(ui, id_salt, &cur_lbl, w, slot, &bind_opts);
+                if let Some(r) = pr {
+                    interactive_rects.push(r);
+                }
+                if ch {
+                    actions.push(UiAction::SaveHudWorkspaceQuiet);
+                }
+            });
+        }
+    });
 
-    // ── Templates (fixed 2-column grid strictly within `avail_w` — never overflows modal!) ──
+    // ── Templates (fixed 2-column grid strictly within card width — never overflows modal!) ──
     wt_group_header(
         ui,
         &format!(
@@ -1751,68 +1809,143 @@ fn render_hud_layout_tab(
             st.my_templates_prefix,
             workspace.user_templates.len()
         ),
-        16.0,
+        14.0,
     );
-    wt_flat_row(
-        ui,
-        st.create_template,
-        Some(st.create_template_tip),
-        340.0,
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            let ctrl_avail = ui.available_width();
-            let blank_w = wt_measure_small_button_width(ui, &[st.blank_plus_btn], 60.0);
-            let save_w = wt_measure_small_button_width(ui, &[st.save_active_btn], 86.0);
-            if wt_small_button_fixed(ui, blank_w, true, st.blank_plus_btn, WtButtonTone::Standard)
+    let col_gap = 8.0_f32;
+    let action_btn_w = 26.0_f32;
+    let mut load_tmpl: Option<overlay_core::hud_schema::HudProfile> = None;
+    let mut delete_tmpl_id: Option<String> = None;
+    wt_settings_card(ui, |ui| {
+        let grid_inner_w = (ui.available_width() - 16.0).max(220.0);
+        let col_w = ((grid_inner_w - col_gap) * 0.5).floor().max(100.0);
+        let main_btn_w = (col_w - action_btn_w - 4.0).max(72.0);
+        wt_flat_row(
+            ui,
+            st.create_template,
+            Some(st.create_template_tip),
+            340.0,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let ctrl_avail = ui.available_width();
+                let blank_w = wt_measure_small_button_width(ui, &[st.blank_plus_btn], 60.0);
+                let save_w = wt_measure_small_button_width(ui, &[st.save_active_btn], 86.0);
+                if wt_small_button_fixed(
+                    ui,
+                    blank_w,
+                    true,
+                    st.blank_plus_btn,
+                    WtButtonTone::Standard,
+                )
                 .on_hover_text(st.blank_template_tip)
                 .clicked()
-            {
-                let name = std::mem::take(&mut state.new_template_name);
-                workspace.create_blank_template(&name, "");
-                actions.push(UiAction::SaveHudWorkspaceQuiet);
-            }
-            if wt_small_button_fixed(
-                ui,
-                save_w,
-                true,
-                st.save_active_btn,
-                WtButtonTone::PrimaryBlue,
-            )
-            .on_hover_text(st.save_active_tip)
-            .clicked()
-            {
-                let name = std::mem::take(&mut state.new_template_name);
-                workspace.save_active_as_template(&name, "");
-                actions.push(UiAction::SaveHudWorkspaceQuiet);
-            }
-            let input_w = (ctrl_avail - blank_w - save_w - 10.0).max(96.0);
-            wt_text_input(
-                ui,
-                &mut state.new_template_name,
-                st.template_name_placeholder,
-                input_w,
-            );
-        },
-    );
+                {
+                    let name = std::mem::take(&mut state.new_template_name);
+                    workspace.create_blank_template(&name, "");
+                    actions.push(UiAction::SaveHudWorkspaceQuiet);
+                }
+                if wt_small_button_fixed(
+                    ui,
+                    save_w,
+                    true,
+                    st.save_active_btn,
+                    WtButtonTone::PrimaryBlue,
+                )
+                .on_hover_text(st.save_active_tip)
+                .clicked()
+                {
+                    let name = std::mem::take(&mut state.new_template_name);
+                    workspace.save_active_as_template(&name, "");
+                    actions.push(UiAction::SaveHudWorkspaceQuiet);
+                }
+                let input_w = (ctrl_avail - blank_w - save_w - 10.0).max(96.0);
+                wt_text_input(
+                    ui,
+                    &mut state.new_template_name,
+                    st.template_name_placeholder,
+                    input_w,
+                );
+            },
+        );
 
-    let grid_inner_w = (avail_w - 16.0).max(240.0);
-    let col_gap = 8.0_f32;
-    let col_w = ((grid_inner_w - col_gap) * 0.5).floor().max(110.0);
-    let action_btn_w = 26.0_f32;
-    let main_btn_w = (col_w - action_btn_w - 4.0).max(80.0);
+        if !workspace.user_templates.is_empty() {
+            egui::Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(col_gap, 6.0);
+                    for pair in workspace.user_templates.chunks(2) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = col_gap;
+                            for tmpl in pair {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(col_w, 24.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        if wt_small_button_fixed(
+                                            ui,
+                                            main_btn_w,
+                                            true,
+                                            &format!("{} ({})", tmpl.name, tmpl.nodes.len()),
+                                            WtButtonTone::Standard,
+                                        )
+                                        .on_hover_text(format!(
+                                            "{} '{}'\n{}",
+                                            st.load_template_hover_prefix,
+                                            tmpl.name,
+                                            tmpl.description
+                                        ))
+                                        .clicked()
+                                        {
+                                            load_tmpl = Some(tmpl.clone());
+                                        }
+                                        if wt_small_button_fixed(
+                                            ui,
+                                            action_btn_w,
+                                            true,
+                                            "X",
+                                            WtButtonTone::GhostDanger,
+                                        )
+                                        .on_hover_text(st.delete_template_tip)
+                                        .clicked()
+                                        {
+                                            delete_tmpl_id = Some(tmpl.id.clone());
+                                        }
+                                    },
+                                );
+                            }
+                        });
+                    }
+                });
+        }
+    });
+    if let Some(tmpl) = load_tmpl {
+        workspace.switch_or_instantiate_template(&tmpl);
+        actions.push(UiAction::SaveHudWorkspaceQuiet);
+    }
+    if let Some(id) = delete_tmpl_id {
+        workspace.delete_user_template(&id);
+        actions.push(UiAction::SaveHudWorkspaceQuiet);
+    }
 
-    if !workspace.user_templates.is_empty() {
-        let mut load_tmpl: Option<overlay_core::hud_schema::HudProfile> = None;
-        let mut delete_tmpl_id: Option<String> = None;
+    wt_group_header(ui, st.grp_builtin_templates, 14.0);
+    let factory_templates = builtin_templates();
+    wt_settings_card(ui, |ui| {
+        let grid_inner_w = (ui.available_width() - 16.0).max(220.0);
+        let col_w = ((grid_inner_w - col_gap) * 0.5).floor().max(100.0);
+        let main_btn_w = (col_w - action_btn_w - 4.0).max(72.0);
         egui::Frame::new()
             .fill(Color32::TRANSPARENT)
             .inner_margin(egui::Margin::symmetric(8, 6))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(col_gap, 6.0);
-                for pair in workspace.user_templates.chunks(2) {
+                for pair in factory_templates.chunks(2) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = col_gap;
                         for tmpl in pair {
+                            let (t_name, t_desc) = lang
+                                .template_meta(&tmpl.id)
+                                .unwrap_or((tmpl.name.as_str(), tmpl.description.as_str()));
                             ui.allocate_ui_with_layout(
                                 Vec2::new(col_w, 24.0),
                                 egui::Layout::left_to_right(egui::Align::Center),
@@ -1822,28 +1955,27 @@ fn render_hud_layout_tab(
                                         ui,
                                         main_btn_w,
                                         true,
-                                        &format!("{} ({})", tmpl.name, tmpl.nodes.len()),
+                                        t_name,
                                         WtButtonTone::Standard,
                                     )
-                                    .on_hover_text(format!(
-                                        "{} '{}'\n{}",
-                                        st.load_template_hover_prefix, tmpl.name, tmpl.description
-                                    ))
+                                    .on_hover_text(t_desc)
                                     .clicked()
                                     {
-                                        load_tmpl = Some(tmpl.clone());
+                                        workspace.switch_or_instantiate_template(tmpl);
+                                        actions.push(UiAction::SaveHudWorkspaceQuiet);
                                     }
                                     if wt_small_button_fixed(
                                         ui,
                                         action_btn_w,
                                         true,
-                                        "X",
-                                        WtButtonTone::GhostDanger,
+                                        "+",
+                                        WtButtonTone::Standard,
                                     )
-                                    .on_hover_text(st.delete_template_tip)
+                                    .on_hover_text(st.duplicate_template_tip)
                                     .clicked()
                                     {
-                                        delete_tmpl_id = Some(tmpl.id.clone());
+                                        workspace.apply_template_as_new_profile(tmpl);
+                                        actions.push(UiAction::SaveHudWorkspaceQuiet);
                                     }
                                 },
                             );
@@ -1851,67 +1983,7 @@ fn render_hud_layout_tab(
                     });
                 }
             });
-        if let Some(tmpl) = load_tmpl {
-            workspace.switch_or_instantiate_template(&tmpl);
-            actions.push(UiAction::SaveHudWorkspaceQuiet);
-        }
-        if let Some(id) = delete_tmpl_id {
-            workspace.delete_user_template(&id);
-            actions.push(UiAction::SaveHudWorkspaceQuiet);
-        }
-    }
-
-    wt_group_header(ui, st.grp_builtin_templates, 16.0);
-    let factory_templates = builtin_templates();
-    egui::Frame::new()
-        .fill(Color32::TRANSPARENT)
-        .inner_margin(egui::Margin::symmetric(8, 6))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(col_gap, 6.0);
-            for pair in factory_templates.chunks(2) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = col_gap;
-                    for tmpl in pair {
-                        let (t_name, t_desc) = lang
-                            .template_meta(&tmpl.id)
-                            .unwrap_or((tmpl.name.as_str(), tmpl.description.as_str()));
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(col_w, 24.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                if wt_small_button_fixed(
-                                    ui,
-                                    main_btn_w,
-                                    true,
-                                    t_name,
-                                    WtButtonTone::Standard,
-                                )
-                                .on_hover_text(t_desc)
-                                .clicked()
-                                {
-                                    workspace.switch_or_instantiate_template(tmpl);
-                                    actions.push(UiAction::SaveHudWorkspaceQuiet);
-                                }
-                                if wt_small_button_fixed(
-                                    ui,
-                                    action_btn_w,
-                                    true,
-                                    "+",
-                                    WtButtonTone::Standard,
-                                )
-                                .on_hover_text(st.duplicate_template_tip)
-                                .clicked()
-                                {
-                                    workspace.apply_template_as_new_profile(tmpl);
-                                    actions.push(UiAction::SaveHudWorkspaceQuiet);
-                                }
-                            },
-                        );
-                    }
-                });
-            }
-        });
+    });
 }
 
 fn render_battle_audio_tab(
@@ -1924,118 +1996,122 @@ fn render_battle_audio_tab(
     let st = &lang.text().settings;
     wt_group_header(ui, st.grp_battle_capture, 0.0);
 
-    wt_flat_row(
-        ui,
-        st.kill_feed_language,
-        Some(st.kill_feed_language_tip),
-        180.0,
-        |ui| {
-            let opts = [
-                (GameLocale::En, st.kill_feed_en, false),
-                (GameLocale::Ru, st.kill_feed_ru, false),
-            ];
-            wt_segmented_control(ui, &mut config.war_thunder.locale, &opts);
-        },
-    );
+    wt_settings_card(ui, |ui| {
+        wt_flat_row(
+            ui,
+            st.kill_feed_language,
+            Some(st.kill_feed_language_tip),
+            180.0,
+            |ui| {
+                let opts = [
+                    (GameLocale::En, st.kill_feed_en, false),
+                    (GameLocale::Ru, st.kill_feed_ru, false),
+                ];
+                wt_segmented_control(ui, &mut config.war_thunder.locale, &opts);
+            },
+        );
 
-    wt_flat_row(
-        ui,
-        st.share_self_telemetry,
-        Some(st.share_self_telemetry_tip),
-        50.0,
-        |ui| {
-            wt_toggle_switch(ui, &mut config.squadron.share_self_telemetry);
-        },
-    );
+        wt_flat_row(
+            ui,
+            st.share_self_telemetry,
+            Some(st.share_self_telemetry_tip),
+            50.0,
+            |ui| {
+                wt_toggle_switch(ui, &mut config.squadron.share_self_telemetry);
+            },
+        );
 
-    wt_flat_row(
-        ui,
-        st.auto_capture_tab,
-        Some(st.auto_capture_tab_tip),
-        50.0,
-        |ui| {
-            wt_toggle_switch(ui, &mut config.capture.auto_capture_tab);
-        },
-    );
+        wt_flat_row(
+            ui,
+            st.auto_capture_tab,
+            Some(st.auto_capture_tab_tip),
+            50.0,
+            |ui| {
+                wt_toggle_switch(ui, &mut config.capture.auto_capture_tab);
+            },
+        );
 
-    // Always render Tab hold delay (dimmed when auto-capture is OFF) -> zero vertical jump.
-    wt_flat_row_enabled(
-        ui,
-        config.capture.auto_capture_tab,
-        st.tab_hold_delay,
-        Some(st.tab_hold_delay_tip),
-        236.0,
-        |ui| {
-            let w = ui.available_width();
-            #[allow(clippy::cast_precision_loss)]
-            let mut ms_f = config.capture.tab_hold_ms as f32;
-            let lbl = format!(
-                "{} {}",
-                config.capture.tab_hold_ms,
-                lang.text().hotkeys.ms_unit
-            );
-            if wt_slider_f32(ui, &mut ms_f, 100.0..=1_500.0, Some(20.0), &lbl, w).changed() {
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                {
-                    config.capture.tab_hold_ms = ms_f.round() as u64;
+        // Always render Tab hold delay (dimmed when auto-capture is OFF) -> zero vertical jump.
+        wt_flat_row_enabled(
+            ui,
+            config.capture.auto_capture_tab,
+            st.tab_hold_delay,
+            Some(st.tab_hold_delay_tip),
+            236.0,
+            |ui| {
+                let w = ui.available_width();
+                #[allow(clippy::cast_precision_loss)]
+                let mut ms_f = config.capture.tab_hold_ms as f32;
+                let lbl = format!(
+                    "{} {}",
+                    config.capture.tab_hold_ms,
+                    lang.text().hotkeys.ms_unit
+                );
+                if wt_slider_f32(ui, &mut ms_f, 100.0..=1_500.0, Some(20.0), &lbl, w).changed() {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    {
+                        config.capture.tab_hold_ms = ms_f.round() as u64;
+                    }
                 }
-            }
-        },
-    );
+            },
+        );
 
-    #[cfg(target_os = "linux")]
-    {
-        let evdev_tip = if snap.evdev_active {
-            st.wayland_evdev_active_tip
-        } else {
-            st.wayland_evdev_inactive_tip
-        };
-        wt_flat_row(ui, st.wayland_evdev, Some(evdev_tip), 150.0, |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            wt_toggle_switch(ui, &mut config.capture.wayland_evdev_tab);
-            let (txt, col) = if snap.evdev_active {
-                (st.active_lower, COLOR_OK)
+        #[cfg(target_os = "linux")]
+        {
+            let evdev_tip = if snap.evdev_active {
+                st.wayland_evdev_active_tip
             } else {
-                (st.inactive_lower, COLOR_WARN)
+                st.wayland_evdev_inactive_tip
             };
-            ui.label(rt_mono(txt, 10.5, col));
-        });
-    }
-
-    wt_group_header(ui, st.grp_tactical_audio, 16.0);
-
-    wt_flat_row(
-        ui,
-        st.audio_alerts,
-        Some(st.audio_alerts_tip),
-        180.0,
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            wt_toggle_switch(ui, &mut config.audio.enabled);
-            let (lbl, tone) = if snap.audio_muted {
-                (st.unmute, WtButtonTone::DangerCrimson)
-            } else {
-                (st.mute, WtButtonTone::Standard)
-            };
-            // Fixed width across Mute/Unmute and disabled when audio is OFF -> zero shift/clutter.
-            let mute_w = wt_measure_small_button_width(ui, &[st.mute, st.unmute], 68.0);
-            if wt_small_button_fixed(ui, mute_w, config.audio.enabled, lbl, tone).clicked() {
-                actions.push(UiAction::ToggleAudioMute);
-            }
-        },
-    );
-
-    // Always render Volume & Triggers (dimmed when audio is OFF) -> zero vertical jump.
-    wt_flat_row_enabled(ui, config.audio.enabled, st.volume, None, 236.0, |ui| {
-        let w = ui.available_width();
-        let lbl = format!("{:.0}%", config.audio.volume * 100.0);
-        wt_slider_f32(ui, &mut config.audio.volume, 0.0..=1.0, Some(0.05), &lbl, w);
+            wt_flat_row(ui, st.wayland_evdev, Some(evdev_tip), 150.0, |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                wt_toggle_switch(ui, &mut config.capture.wayland_evdev_tab);
+                let (txt, col) = if snap.evdev_active {
+                    (st.active_lower, COLOR_OK)
+                } else {
+                    (st.inactive_lower, COLOR_WARN)
+                };
+                ui.label(rt_mono(txt, 10.5, col));
+            });
+        }
     });
-    wt_flat_row_wrapped(ui, config.audio.enabled, st.triggers, None, 330.0, |ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        wt_toggle_chip(ui, &mut config.audio.alert_commander_ping, st.trigger_ping);
-        wt_toggle_chip(ui, &mut config.audio.alert_action, st.trigger_action);
-        wt_toggle_chip(ui, &mut config.audio.alert_critical, st.trigger_critical);
+
+    wt_group_header(ui, st.grp_tactical_audio, 14.0);
+
+    wt_settings_card(ui, |ui| {
+        wt_flat_row(
+            ui,
+            st.audio_alerts,
+            Some(st.audio_alerts_tip),
+            180.0,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                wt_toggle_switch(ui, &mut config.audio.enabled);
+                let (lbl, tone) = if snap.audio_muted {
+                    (st.unmute, WtButtonTone::DangerCrimson)
+                } else {
+                    (st.mute, WtButtonTone::Standard)
+                };
+                // Fixed width across Mute/Unmute and disabled when audio is OFF -> zero shift/clutter.
+                let mute_w = wt_measure_small_button_width(ui, &[st.mute, st.unmute], 68.0);
+                if wt_small_button_fixed(ui, mute_w, config.audio.enabled, lbl, tone).clicked() {
+                    actions.push(UiAction::ToggleAudioMute);
+                }
+            },
+        );
+
+        // Always render Volume & Triggers (dimmed when audio is OFF) -> zero vertical jump.
+        wt_flat_row_enabled(ui, config.audio.enabled, st.volume, None, 236.0, |ui| {
+            let w = ui.available_width();
+            let lbl = format!("{:.0}%", config.audio.volume * 100.0);
+            wt_slider_f32(ui, &mut config.audio.volume, 0.0..=1.0, Some(0.05), &lbl, w);
+        });
+        wt_flat_row_wrapped(ui, config.audio.enabled, st.triggers, None, 330.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            wt_toggle_chip(ui, &mut config.audio.alert_commander_ping, st.trigger_ping);
+            wt_toggle_chip(ui, &mut config.audio.alert_action, st.trigger_action);
+            wt_toggle_chip(ui, &mut config.audio.alert_critical, st.trigger_critical);
+        });
     });
 }
 
@@ -2066,171 +2142,175 @@ fn render_display_startup_tab(
         monitor_options.push((mon.name.clone(), mon.label.clone()));
     }
 
-    wt_flat_row(
-        ui,
-        st.target_screen,
-        Some(st.target_screen_tip),
-        236.0,
-        |ui| {
-            let w = ui.available_width();
-            let (_changed, popup_rect) = wt_dropdown(
-                ui,
-                "target_monitor_dropdown",
-                &selected_label,
-                w,
-                &mut config.overlay.monitor,
-                &monitor_options,
-            );
-            if let Some(pr) = popup_rect {
-                interactive_rects.push(pr);
-            }
-        },
-    );
+    wt_settings_card(ui, |ui| {
+        wt_flat_row(
+            ui,
+            st.target_screen,
+            Some(st.target_screen_tip),
+            236.0,
+            |ui| {
+                let w = ui.available_width();
+                let (_changed, popup_rect) = wt_dropdown(
+                    ui,
+                    "target_monitor_dropdown",
+                    &selected_label,
+                    w,
+                    &mut config.overlay.monitor,
+                    &monitor_options,
+                );
+                if let Some(pr) = popup_rect {
+                    interactive_rects.push(pr);
+                }
+            },
+        );
 
-    let active_txt = snap.active_monitor_name.as_deref().unwrap_or(cmn.default);
-    let wt_txt = snap.wt_monitor_name.as_deref().unwrap_or(cmn.none);
-    wt_flat_row(ui, st.detected_screens, None, 280.0, |ui| {
-        ui.add(
-            egui::Label::new(rt_mono(
-                format!("{}: {active_txt}  ·  WT: {wt_txt}", st.overlay_label),
-                11.0,
-                COLOR_MUTED,
-            ))
-            .truncate(),
+        let active_txt = snap.active_monitor_name.as_deref().unwrap_or(cmn.default);
+        let wt_txt = snap.wt_monitor_name.as_deref().unwrap_or(cmn.none);
+        wt_flat_row(ui, st.detected_screens, None, 280.0, |ui| {
+            ui.add(
+                egui::Label::new(rt_mono(
+                    format!("{}: {active_txt}  ·  WT: {wt_txt}", st.overlay_label),
+                    11.0,
+                    COLOR_MUTED,
+                ))
+                .truncate(),
+            );
+        });
+
+        wt_flat_row(
+            ui,
+            st.display_mode,
+            Some(st.display_mode_tip),
+            210.0,
+            |ui| {
+                let prev_mode = config.overlay.display_mode;
+                let opts = [
+                    (DisplayMode::Overlay, st.mode_overlay, false),
+                    (DisplayMode::Windowed, st.mode_windowed, false),
+                ];
+                wt_segmented_control(ui, &mut config.overlay.display_mode, &opts);
+                if config.overlay.display_mode != prev_mode {
+                    // Reset any legacy explicit `overlay.backend` override so `display_mode` takes effect.
+                    config.overlay.backend = overlay_core::config::OverlayBackend::Auto;
+                }
+            },
+        );
+
+        let is_overlay_mode = config.overlay.display_mode == DisplayMode::Overlay;
+        wt_flat_row_enabled(
+            ui,
+            is_overlay_mode,
+            st.hide_unfocused,
+            Some(st.hide_unfocused_tip),
+            50.0,
+            |ui| {
+                wt_toggle_switch(ui, &mut config.overlay.hide_when_unfocused);
+            },
+        );
+
+        // Windowed-mode companion defaults live cleanly under Display instead of cluttering HUD & Layout.
+        let is_windowed_mode = config.overlay.display_mode == DisplayMode::Windowed;
+        wt_flat_row_enabled(
+            ui,
+            is_windowed_mode,
+            st.legacy_opacity,
+            Some(st.legacy_opacity_tip),
+            236.0,
+            |ui| {
+                let w = ui.available_width();
+                let lbl = format!("{:.0}%", config.overlay.opacity * 100.0);
+                wt_slider_f32(
+                    ui,
+                    &mut config.overlay.opacity,
+                    0.0..=0.95,
+                    Some(0.01),
+                    &lbl,
+                    w,
+                );
+            },
+        );
+        wt_flat_row_enabled(
+            ui,
+            is_windowed_mode,
+            st.ground_alerts_only,
+            Some(st.ground_alerts_only_tip),
+            50.0,
+            |ui| {
+                wt_toggle_switch(ui, &mut config.hud.ground_alerts_only);
+            },
         );
     });
 
-    wt_flat_row(
-        ui,
-        st.display_mode,
-        Some(st.display_mode_tip),
-        210.0,
-        |ui| {
-            let prev_mode = config.overlay.display_mode;
-            let opts = [
-                (DisplayMode::Overlay, st.mode_overlay, false),
-                (DisplayMode::Windowed, st.mode_windowed, false),
-            ];
-            wt_segmented_control(ui, &mut config.overlay.display_mode, &opts);
-            if config.overlay.display_mode != prev_mode {
-                // Reset any legacy explicit `overlay.backend` override so `display_mode` takes effect.
-                config.overlay.backend = overlay_core::config::OverlayBackend::Auto;
-            }
-        },
-    );
+    wt_group_header(ui, st.grp_startup, 14.0);
 
-    let is_overlay_mode = config.overlay.display_mode == DisplayMode::Overlay;
-    wt_flat_row_enabled(
-        ui,
-        is_overlay_mode,
-        st.hide_unfocused,
-        Some(st.hide_unfocused_tip),
-        50.0,
-        |ui| {
-            wt_toggle_switch(ui, &mut config.overlay.hide_when_unfocused);
-        },
-    );
+    wt_settings_card(ui, |ui| {
+        wt_flat_row(
+            ui,
+            st.launch_with_wt,
+            Some(st.launch_with_wt_tip),
+            50.0,
+            |ui| {
+                let mut auto_launch = config.startup.auto_launch_with_game;
+                if wt_toggle_switch(ui, &mut auto_launch).changed() {
+                    actions.push(UiAction::SetAutoLaunchWithGame(auto_launch));
+                }
+            },
+        );
 
-    // Windowed-mode companion defaults live cleanly under Display instead of cluttering HUD & Layout.
-    let is_windowed_mode = config.overlay.display_mode == DisplayMode::Windowed;
-    wt_flat_row_enabled(
-        ui,
-        is_windowed_mode,
-        st.legacy_opacity,
-        Some(st.legacy_opacity_tip),
-        236.0,
-        |ui| {
-            let w = ui.available_width();
-            let lbl = format!("{:.0}%", config.overlay.opacity * 100.0);
-            wt_slider_f32(
-                ui,
-                &mut config.overlay.opacity,
-                0.0..=0.95,
-                Some(0.01),
-                &lbl,
-                w,
-            );
-        },
-    );
-    wt_flat_row_enabled(
-        ui,
-        is_windowed_mode,
-        st.ground_alerts_only,
-        Some(st.ground_alerts_only_tip),
-        50.0,
-        |ui| {
-            wt_toggle_switch(ui, &mut config.hud.ground_alerts_only);
-        },
-    );
+        // Always render Close with WT (dimmed when Launch with WT is OFF) -> zero vertical jump.
+        wt_flat_row_enabled(
+            ui,
+            config.startup.auto_launch_with_game,
+            st.close_with_wt,
+            Some(st.close_with_wt_tip),
+            50.0,
+            |ui| {
+                wt_toggle_switch(ui, &mut config.startup.auto_close_with_game);
+            },
+        );
 
-    wt_group_header(ui, st.grp_startup, 16.0);
-
-    wt_flat_row(
-        ui,
-        st.launch_with_wt,
-        Some(st.launch_with_wt_tip),
-        50.0,
-        |ui| {
-            let mut auto_launch = config.startup.auto_launch_with_game;
-            if wt_toggle_switch(ui, &mut auto_launch).changed() {
-                actions.push(UiAction::SetAutoLaunchWithGame(auto_launch));
-            }
-        },
-    );
-
-    // Always render Close with WT (dimmed when Launch with WT is OFF) -> zero vertical jump.
-    wt_flat_row_enabled(
-        ui,
-        config.startup.auto_launch_with_game,
-        st.close_with_wt,
-        Some(st.close_with_wt_tip),
-        50.0,
-        |ui| {
-            wt_toggle_switch(ui, &mut config.startup.auto_close_with_game);
-        },
-    );
-
-    wt_flat_row_wrapped(
-        ui,
-        true,
-        st.watcher_status,
-        Some(st.watcher_status_tip),
-        320.0,
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if snap.watcher_active
-                && !config.startup.auto_launch_with_game
-                && wt_small_button(ui, st.stop_btn, WtButtonTone::GhostDanger).clicked()
-            {
-                actions.push(UiAction::StopBackgroundWatcher);
-            }
-            let watcher_txt = if snap.watcher_active {
-                st.running
-            } else {
-                st.stopped
-            };
-            let watcher_col = if snap.watcher_active {
-                COLOR_OK
-            } else {
-                COLOR_MUTED
-            };
-            ui.label(rt_mono(watcher_txt, 11.0, watcher_col));
-            ui.label(rt_ui("·", 11.0, COLOR_DIM));
-            ui.label(rt_mono(
-                format!(
-                    "{}: {}",
-                    st.autostart_prefix,
-                    snap.autostart_status.label(lang)
-                ),
-                11.0,
-                if snap.autostart_registered {
+        wt_flat_row_wrapped(
+            ui,
+            true,
+            st.watcher_status,
+            Some(st.watcher_status_tip),
+            320.0,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if snap.watcher_active
+                    && !config.startup.auto_launch_with_game
+                    && wt_small_button(ui, st.stop_btn, WtButtonTone::GhostDanger).clicked()
+                {
+                    actions.push(UiAction::StopBackgroundWatcher);
+                }
+                let watcher_txt = if snap.watcher_active {
+                    st.running
+                } else {
+                    st.stopped
+                };
+                let watcher_col = if snap.watcher_active {
                     COLOR_OK
                 } else {
                     COLOR_MUTED
-                },
-            ));
-        },
-    );
+                };
+                ui.label(rt_mono(watcher_txt, 11.0, watcher_col));
+                ui.label(rt_ui("·", 11.0, COLOR_DIM));
+                ui.label(rt_mono(
+                    format!(
+                        "{}: {}",
+                        st.autostart_prefix,
+                        snap.autostart_status.label(lang)
+                    ),
+                    11.0,
+                    if snap.autostart_registered {
+                        COLOR_OK
+                    } else {
+                        COLOR_MUTED
+                    },
+                ));
+            },
+        );
+    });
 }
 
 fn render_updates_tab(
@@ -2244,28 +2324,6 @@ fn render_updates_tab(
     wt_group_header(ui, st.grp_client_build, 0.0);
 
     let busy = snap.update_check_in_progress || snap.update_apply_in_progress;
-    wt_flat_row_wrapped(
-        ui,
-        true,
-        st.installed_version,
-        Some(st.installed_version_tip),
-        320.0,
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if wt_small_button(ui, st.releases_btn, WtButtonTone::Standard).clicked() {
-                actions.push(UiAction::OpenReleasesPage);
-            }
-            if wt_small_button_enabled(ui, !busy, st.check_btn, WtButtonTone::Standard).clicked() {
-                actions.push(UiAction::CheckForUpdates);
-            }
-            ui.label(rt_mono(
-                format!("v{} ({})", env!("CARGO_PKG_VERSION"), current_target_key()),
-                11.0,
-                COLOR_TEXT_BRIGHT,
-            ));
-        },
-    );
-
     let (state_col, state_txt) = if snap.update_apply_in_progress {
         (COLOR_WARN, st.state_downloading.to_owned())
     } else if snap.update_check_in_progress {
@@ -2290,44 +2348,71 @@ fn render_updates_tab(
     } else {
         (COLOR_OK, st.state_up_to_date.to_owned())
     };
-    wt_flat_row_wrapped(ui, true, st.status_label, None, 370.0, |ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        if let Some(ver) = &snap.available_update_version {
-            if snap.manual_update_required {
-                if wt_small_button(ui, st.open_releases_page, WtButtonTone::PrimaryBlue)
-                    .on_hover_text(st.manual_update_note)
-                    .clicked()
-                {
+    wt_settings_card(ui, |ui| {
+        wt_flat_row_wrapped(
+            ui,
+            true,
+            st.installed_version,
+            Some(st.installed_version_tip),
+            320.0,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if wt_small_button(ui, st.releases_btn, WtButtonTone::Standard).clicked() {
                     actions.push(UiAction::OpenReleasesPage);
                 }
-            } else if snap.in_battle {
-                let lbl = format!("{} v{ver}", st.force_update_in_battle);
-                if wt_small_button_enabled(ui, !busy, &lbl, WtButtonTone::DangerCrimson)
-                    .on_hover_text(st.force_update_in_battle_tip)
+                if wt_small_button_enabled(ui, !busy, st.check_btn, WtButtonTone::Standard)
                     .clicked()
                 {
-                    actions.push(UiAction::ApplyUpdate {
-                        force_in_battle: true,
-                    });
+                    actions.push(UiAction::CheckForUpdates);
                 }
-            } else {
-                let lbl = format!("{} v{ver}", st.install_prefix);
-                if wt_small_button_enabled(ui, !busy, &lbl, WtButtonTone::PrimaryBlue).clicked() {
-                    actions.push(UiAction::ApplyUpdate {
-                        force_in_battle: false,
-                    });
+                ui.label(rt_mono(
+                    format!("v{} ({})", env!("CARGO_PKG_VERSION"), current_target_key()),
+                    11.0,
+                    COLOR_TEXT_BRIGHT,
+                ));
+            },
+        );
+
+        wt_flat_row_wrapped(ui, true, st.status_label, None, 370.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if let Some(ver) = &snap.available_update_version {
+                if snap.manual_update_required {
+                    if wt_small_button(ui, st.open_releases_page, WtButtonTone::PrimaryBlue)
+                        .on_hover_text(st.manual_update_note)
+                        .clicked()
+                    {
+                        actions.push(UiAction::OpenReleasesPage);
+                    }
+                } else if snap.in_battle {
+                    let lbl = format!("{} v{ver}", st.force_update_in_battle);
+                    if wt_small_button_enabled(ui, !busy, &lbl, WtButtonTone::DangerCrimson)
+                        .on_hover_text(st.force_update_in_battle_tip)
+                        .clicked()
+                    {
+                        actions.push(UiAction::ApplyUpdate {
+                            force_in_battle: true,
+                        });
+                    }
+                } else {
+                    let lbl = format!("{} v{ver}", st.install_prefix);
+                    if wt_small_button_enabled(ui, !busy, &lbl, WtButtonTone::PrimaryBlue).clicked()
+                    {
+                        actions.push(UiAction::ApplyUpdate {
+                            force_in_battle: false,
+                        });
+                    }
                 }
             }
-        }
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-        ui.label(rt_mono(
-            lang.format_elapsed_since(now_ms, snap.last_update_check_ms),
-            10.5,
-            COLOR_DIM,
-        ));
-        ui.label(rt_ui(&state_txt, 12.0, state_col));
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            ui.label(rt_mono(
+                lang.format_elapsed_since(now_ms, snap.last_update_check_ms),
+                10.5,
+                COLOR_DIM,
+            ));
+            ui.label(rt_ui(&state_txt, 12.0, state_col));
+        });
     });
 
     if let Some(notes) = &snap.available_update_notes
@@ -2337,8 +2422,8 @@ fn render_updates_tab(
         egui::Frame::new()
             .fill(BG_WELL)
             .stroke(Stroke::new(1.0_f32, BORDER_WELL_SUBTLE))
-            .corner_radius(CornerRadius::same(2))
-            .inner_margin(egui::Margin::symmetric(8, 6))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(egui::Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.add(egui::Label::new(rt_ui(notes.trim(), 11.5, COLOR_TEXT)).wrap());
@@ -2347,42 +2432,44 @@ fn render_updates_tab(
 
     wt_group_header(ui, st.grp_auto_update_policy, 14.0);
 
-    wt_flat_row(
-        ui,
-        st.automatic_checks,
-        Some(st.automatic_checks_tip),
-        50.0,
-        |ui| {
-            wt_toggle_switch(ui, &mut config.updater.check_on_startup);
-        },
-    );
+    wt_settings_card(ui, |ui| {
+        wt_flat_row(
+            ui,
+            st.automatic_checks,
+            Some(st.automatic_checks_tip),
+            50.0,
+            |ui| {
+                wt_toggle_switch(ui, &mut config.updater.check_on_startup);
+            },
+        );
 
-    wt_flat_row_enabled(
-        ui,
-        config.updater.check_on_startup,
-        st.check_interval,
-        None,
-        210.0,
-        |ui| {
-            let opts = [
-                (15_u64, st.interval_15m, false),
-                (30, st.interval_30m, false),
-                (60, st.interval_1h, false),
-                (360, st.interval_6h, false),
-            ];
-            wt_segmented_control(ui, &mut config.updater.check_interval_minutes, &opts);
-        },
-    );
+        wt_flat_row_enabled(
+            ui,
+            config.updater.check_on_startup,
+            st.check_interval,
+            None,
+            210.0,
+            |ui| {
+                let opts = [
+                    (15_u64, st.interval_15m, false),
+                    (30, st.interval_30m, false),
+                    (60, st.interval_1h, false),
+                    (360, st.interval_6h, false),
+                ];
+                wt_segmented_control(ui, &mut config.updater.check_interval_minutes, &opts);
+            },
+        );
 
-    wt_flat_row(
-        ui,
-        st.auto_install_hangar,
-        Some(st.auto_install_hangar_tip),
-        50.0,
-        |ui| {
-            wt_toggle_switch(ui, &mut config.updater.auto_apply_in_hangar);
-        },
-    );
+        wt_flat_row(
+            ui,
+            st.auto_install_hangar,
+            Some(st.auto_install_hangar_tip),
+            50.0,
+            |ui| {
+                wt_toggle_switch(ui, &mut config.updater.auto_apply_in_hangar);
+            },
+        );
+    });
 
     ui.add_space(8.0);
     ui.label(rt_mono(

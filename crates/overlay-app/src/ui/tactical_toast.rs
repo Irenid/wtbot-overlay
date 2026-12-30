@@ -11,8 +11,8 @@ use overlay_core::permissions::Capability;
 use overlay_core::state::AppSnapshot;
 
 use super::theme::{
-    COLOR_GOLD, COLOR_TEXT, COLOR_TEXT_BRIGHT, battle_toast_fill, font_accent, hud_frame,
-    rt_accent, rt_body, severity_color, with_alpha,
+    BORDER_PANEL, COLOR_GOLD, COLOR_TEXT, COLOR_TEXT_BRIGHT, battle_toast_fill, font_accent,
+    hud_frame, rt_accent, rt_body, severity_color, with_alpha,
 };
 use super::wt_widgets::{paint_panel_chrome, wt_hud_label};
 
@@ -62,12 +62,16 @@ fn render_wt_toast_card(
 ) {
     let resp = egui::Frame::new()
         .fill(battle_toast_fill(opacity))
-        .corner_radius(CornerRadius::ZERO)
+        .stroke(egui::Stroke::new(
+            1.0_f32,
+            with_alpha(BORDER_PANEL, opacity.clamp(0.45, 1.0)),
+        ))
+        .corner_radius(CornerRadius::same(5))
         .inner_margin(egui::Margin {
-            left: 11,
-            right: 9,
-            top: 5,
-            bottom: 6,
+            left: 10,
+            right: 10,
+            top: 6,
+            bottom: 7,
         })
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -76,27 +80,17 @@ fn render_wt_toast_card(
 
     let rect = resp.response.rect;
     let painter = ui.painter();
-    painter.rect_filled(
-        Rect::from_min_max(rect.min, Pos2::new(rect.min.x + 3.0, rect.max.y)),
-        CornerRadius::ZERO,
-        accent_color,
-    );
-    painter.line_segment(
-        [
-            Pos2::new(rect.min.x + 3.0, rect.min.y + 0.5),
-            Pos2::new(rect.max.x, rect.min.y + 0.5),
-        ],
-        egui::Stroke::new(1.0_f32, with_alpha(accent_color, 0.36)),
-    );
     if let Some(frac) = ttl_frac {
-        let bar_w = (rect.width() - 3.0) * frac;
+        let inset = 4.0_f32;
+        let max_w = (rect.width() - inset * 2.0).max(0.0);
+        let bar_w = max_w * frac;
         if bar_w > 1.0 {
             painter.rect_filled(
                 Rect::from_min_max(
-                    Pos2::new(rect.min.x + 3.0, rect.max.y - 1.8),
-                    Pos2::new(rect.min.x + 3.0 + bar_w, rect.max.y),
+                    Pos2::new(rect.min.x + inset, rect.max.y - 2.5),
+                    Pos2::new(rect.min.x + inset + bar_w, rect.max.y - 1.0),
                 ),
-                CornerRadius::ZERO,
+                CornerRadius::same(1),
                 with_alpha(accent_color, 0.85),
             );
         }

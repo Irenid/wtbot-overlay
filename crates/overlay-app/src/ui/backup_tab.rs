@@ -21,14 +21,14 @@ use overlay_core::storage::{
 
 use super::edit_mode::UiAction;
 use super::theme::{
-    BG_SETTINGS_CARD, BG_WELL, BORDER_SPECULAR_TOP, BORDER_WELL_SUBTLE, COLOR_DANGER, COLOR_DIM,
+    BG_SETTINGS_CARD, BG_WELL, BORDER_CARD, BORDER_WELL_SUBTLE, COLOR_DANGER, COLOR_DIM,
     COLOR_GOLD, COLOR_MUTED, COLOR_OK, COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_UI_ACCENT, COLOR_WARN,
     font_mono, rt_accent, rt_micro, rt_mono, rt_ui, with_alpha,
 };
 use super::wt_widgets::{
-    WtButtonTone, paint_hud_micro_pill, wt_flat_row, wt_group_header,
-    wt_measure_small_button_width, wt_segmented_control, wt_slider_f32, wt_small_button,
-    wt_small_button_enabled, wt_text_input, wt_toggle_chip, wt_toggle_switch,
+    WtButtonTone, wt_flat_row, wt_group_header, wt_measure_small_button_width, wt_micro_tag,
+    wt_segmented_control, wt_slider_f32, wt_small_button, wt_small_button_enabled, wt_text_input,
+    wt_toggle_chip, wt_toggle_switch,
 };
 
 /// Transient UI state for the Backup & Share Settings tab.
@@ -155,16 +155,11 @@ fn render_backup_entry_row(
             _ => COLOR_UI_ACCENT,
         },
     };
-    let card_resp = egui::Frame::new()
+    egui::Frame::new()
         .fill(BG_SETTINGS_CARD)
-        .stroke(Stroke::new(1.0_f32, BORDER_WELL_SUBTLE))
-        .corner_radius(CornerRadius::same(2))
-        .inner_margin(egui::Margin {
-            left: 11,
-            right: 8,
-            top: 5,
-            bottom: 5,
-        })
+        .stroke(Stroke::new(1.0_f32, BORDER_CARD))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
             let row_w = ui.available_width().max(200.0);
             ui.set_min_width(row_w);
@@ -193,7 +188,7 @@ fn render_backup_entry_row(
                             } else {
                                 ui.label(rt_mono(&date_txt, 10.5, COLOR_TEXT_BRIGHT));
                             }
-                            paint_hud_micro_pill(ui, reason_txt, badge_col, 1.0);
+                            wt_micro_tag(ui, reason_txt, badge_col);
                             ui.label(rt_mono(&size_txt, 10.0, COLOR_DIM));
                         });
                         ui.add(
@@ -231,19 +226,6 @@ fn render_backup_entry_row(
                 );
             });
         });
-    let cr = card_resp.response.rect;
-    ui.painter().rect_filled(
-        egui::Rect::from_min_max(cr.min, egui::Pos2::new(cr.min.x + 2.5, cr.max.y)),
-        CornerRadius::ZERO,
-        badge_col,
-    );
-    ui.painter().line_segment(
-        [
-            egui::Pos2::new(cr.min.x + 3.0, cr.min.y + 1.0),
-            egui::Pos2::new(cr.max.x - 1.0, cr.min.y + 1.0),
-        ],
-        Stroke::new(1.0_f32, BORDER_SPECULAR_TOP),
-    );
 }
 
 #[allow(clippy::too_many_arguments)]
