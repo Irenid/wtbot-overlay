@@ -941,7 +941,7 @@ mod tests {
     fn ally_trail_tracker_records_paths_stops_minute_marks_and_kia_death() {
         let mut tracker = AllyTrailTracker::new();
         let make_ally = |alive: bool, x: f32, y: f32| AllyStatus {
-            display_name: "Horvate".to_owned(),
+            display_name: "player1".to_owned(),
             wt_user_id: Some("158058688".to_owned()),
             in_battle: true,
             is_squadmate: true,
@@ -989,7 +989,7 @@ mod tests {
             true,
         );
 
-        let trail = tracker.trail_for("Horvate").expect("trail");
+        let trail = tracker.trail_for("player1").expect("trail");
         assert!(trail.points.len() >= 6);
         let stops = trail.detect_stops(45, 0.015);
         assert_eq!(stops.len(), 1);
@@ -1000,10 +1000,10 @@ mod tests {
         assert_eq!(marks[1].minute, 2);
         let death = trail.death.expect("death mark");
         assert_eq!(death.died_at_sec, 160);
-        assert_eq!(tracker.death_time_for("Horvate"), Some(160));
+        assert_eq!(tracker.death_time_for("player1"), Some(160));
 
         // New battle generation resets cleanly
         tracker.update(true, Some(2), 5, &[], None, None, true);
-        assert!(tracker.trail_for("Horvate").is_none());
+        assert!(tracker.trail_for("player1").is_none());
     }
 }

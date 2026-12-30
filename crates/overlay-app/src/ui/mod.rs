@@ -1684,11 +1684,11 @@ mod tests {
         snap.wt_monitor_name = Some("DP-1".to_owned());
         snap.member = Some(MemberSessionInfo {
             discord_user_id: "1".to_owned(),
-            display_name: "Eternal man".to_owned(),
+            display_name: "player1".to_owned(),
             clan_tag: "WLILY".to_owned(),
             wt_account: Some(WtAccountStatus {
                 wt_user_id: "1001".to_owned(),
-                nick: "Eternal man".to_owned(),
+                nick: "player1".to_owned(),
                 in_roster: true,
                 roster_role: Some("commander".to_owned()),
                 verified_via: Some("irc".to_owned()),
@@ -1820,7 +1820,7 @@ mod tests {
                 OverlayEnemyLiveView {
                     row: 1,
                     user_id: "e1".to_owned(),
-                    nick: "Valkyrie_Ace".to_owned(),
+                    nick: "player6".to_owned(),
                     status: EnemyLiveStatus::Alive,
                     crit_elapsed_sec: None,
                     confirmed_vehicle_id: Some("f_15e".to_owned()),
@@ -1835,7 +1835,7 @@ mod tests {
                 OverlayEnemyLiveView {
                     row: 2,
                     user_id: "e2".to_owned(),
-                    nick: "IronWolf_99".to_owned(),
+                    nick: "player7".to_owned(),
                     status: EnemyLiveStatus::Crit,
                     crit_elapsed_sec: Some(18),
                     confirmed_vehicle_id: None,
@@ -1850,7 +1850,7 @@ mod tests {
                 OverlayEnemyLiveView {
                     row: 3,
                     user_id: "e3".to_owned(),
-                    nick: "SturmPanzer".to_owned(),
+                    nick: "player8".to_owned(),
                     status: EnemyLiveStatus::Dead,
                     crit_elapsed_sec: None,
                     confirmed_vehicle_id: Some("leopard_2a7v".to_owned()),
@@ -1865,7 +1865,7 @@ mod tests {
                 OverlayEnemyLiveView {
                     row: 4,
                     user_id: "e4".to_owned(),
-                    nick: "SkyWatch".to_owned(),
+                    nick: "player9".to_owned(),
                     status: EnemyLiveStatus::Unspawned,
                     crit_elapsed_sec: None,
                     confirmed_vehicle_id: None,
@@ -1914,7 +1914,7 @@ mod tests {
                 EnemyPlayerForecast {
                     row: 0,
                     user_id: "e1".to_owned(),
-                    nick: "Valkyrie_Ace".to_owned(),
+                    nick: "player6".to_owned(),
                     probable_fake_name: None,
                     confirmed_vehicle: Some(PredictedVehicle {
                         id: "f_15e".to_owned(),
@@ -1937,7 +1937,7 @@ mod tests {
                 EnemyPlayerForecast {
                     row: 1,
                     user_id: "e2".to_owned(),
-                    nick: "IronWolf_99".to_owned(),
+                    nick: "player7".to_owned(),
                     probable_fake_name: None,
                     confirmed_vehicle: None,
                     class_chances: HashMap::new(),
@@ -1969,7 +1969,7 @@ mod tests {
                 EnemyPlayerForecast {
                     row: 2,
                     user_id: "e3".to_owned(),
-                    nick: "SturmPanzer".to_owned(),
+                    nick: "player8".to_owned(),
                     probable_fake_name: None,
                     confirmed_vehicle: Some(PredictedVehicle {
                         id: "leopard_2a7v".to_owned(),
@@ -1992,8 +1992,8 @@ mod tests {
                 EnemyPlayerForecast {
                     row: 3,
                     user_id: "e4".to_owned(),
-                    nick: "SkyWatch".to_owned(),
-                    probable_fake_name: Some("Anon77".to_owned()),
+                    nick: "player9".to_owned(),
+                    probable_fake_name: Some("player10".to_owned()),
                     confirmed_vehicle: None,
                     class_chances: HashMap::new(),
                     top_vehicles: vec![PredictedVehicle {
@@ -2092,7 +2092,7 @@ mod tests {
                 player_markers: vec![
                     PlayerOpeningMarker {
                         row: 0,
-                        nick: "Valkyrie_Ace".to_owned(),
+                        nick: "player6".to_owned(),
                         x: 0.24,
                         y: 0.26,
                         chance: 0.68,
@@ -2100,7 +2100,7 @@ mod tests {
                     },
                     PlayerOpeningMarker {
                         row: 1,
-                        nick: "IronWolf_99".to_owned(),
+                        nick: "player7".to_owned(),
                         x: 0.64,
                         y: 0.22,
                         chance: 0.74,
@@ -2108,7 +2108,7 @@ mod tests {
                     },
                     PlayerOpeningMarker {
                         row: 2,
-                        nick: "SturmPanzer".to_owned(),
+                        nick: "player8".to_owned(),
                         x: 0.52,
                         y: 0.46,
                         chance: 0.62,
@@ -2200,7 +2200,7 @@ mod tests {
         });
         snap.allies = vec![
             AllyStatus {
-                display_name: "Eternal man".to_owned(),
+                display_name: "player1".to_owned(),
                 wt_user_id: Some("1001".to_owned()),
                 in_battle: true,
                 is_squadmate: true,
@@ -2226,7 +2226,7 @@ mod tests {
                 crew_total: None,
             },
             AllyStatus {
-                display_name: "Horvate".to_owned(),
+                display_name: "player2".to_owned(),
                 wt_user_id: Some("1002".to_owned()),
                 in_battle: true,
                 is_squadmate: true,
@@ -2252,7 +2252,7 @@ mod tests {
                 crew_total: Some(3),
             },
             AllyStatus {
-                display_name: "Venukbr".to_owned(),
+                display_name: "player3".to_owned(),
                 wt_user_id: Some("1003".to_owned()),
                 in_battle: true,
                 is_squadmate: true,
@@ -2278,7 +2278,7 @@ mod tests {
                 crew_total: Some(3),
             },
             AllyStatus {
-                display_name: "luntiknelegal".to_owned(),
+                display_name: "player4".to_owned(),
                 wt_user_id: Some("1004".to_owned()),
                 in_battle: true,
                 is_squadmate: false,
@@ -2304,7 +2304,7 @@ mod tests {
                 crew_total: None,
             },
             AllyStatus {
-                display_name: "san4oyse".to_owned(),
+                display_name: "player5".to_owned(),
                 wt_user_id: Some("1005".to_owned()),
                 in_battle: false,
                 is_squadmate: true,
@@ -2342,7 +2342,7 @@ mod tests {
                 severity: TacticalSeverity::Action,
                 trigger: "enemy_cas".to_owned(),
                 title: "Release SPAA reserve — enemy F-15E AGM confirmed".to_owned(),
-                detail: "Keep Pantsir radar in TWS sector NW; cover B cap push.".to_owned(),
+                detail: "Keep Pantsir-S1 radar in TWS sector NW; cover Zone B assault.".to_owned(),
                 same_nation_slotted_only: true,
                 runway_takeoff_note: false,
                 expires_at_ms: 0,
@@ -2351,7 +2351,7 @@ mod tests {
                 id: "c1".to_owned(),
                 kind: "cap_contest".to_owned(),
                 severity: TacticalSeverity::Critical,
-                title: "POINT B CONTESTED — ENEMY PUSH".to_owned(),
+                title: "ZONE B CONTESTED — ENEMY ADVANCE".to_owned(),
                 detail: "2 ground units spotted near D5; smoke & crossfire from A.".to_owned(),
                 created_at_ms: 0,
                 expires_at_ms: 0,
@@ -2361,11 +2361,11 @@ mod tests {
         snap.last_commander_ping = Some(OverlayCommanderPingView {
             action: CommanderActionKind::Ping,
             actor_discord_user_id: "1".to_owned(),
-            actor_display_name: "Eternal man".to_owned(),
+            actor_display_name: "player1".to_owned(),
             match_key: Some("m1".to_owned()),
             decision_id: None,
             sector: Some("D5".to_owned()),
-            note: Some("Focus Pantsir then collapse B".to_owned()),
+            note: Some("Concentrate fire on Pantsir-S1, then assault Zone B".to_owned()),
             at_ms: 0,
         });
         snap.hangar_checklist = Some(HangarChecklistView {
@@ -2376,7 +2376,7 @@ mod tests {
                 severity: TacticalSeverity::Action,
                 code: "ordnance".to_owned(),
                 vehicle_id: Some("su_30sm".to_owned()),
-                message: "Verify Kh-38MT preset before queue".to_owned(),
+                message: "Verify Kh-38MT armament preset before queue".to_owned(),
             }],
             air_loadout_roles: vec![AirLoadoutRoleView {
                 vehicle_id: "Su-30SM".to_owned(),
@@ -2390,12 +2390,12 @@ mod tests {
             }),
             clanmates_online: vec![
                 ClanmateRadarEntry {
-                    nick: "Eternal man".to_owned(),
+                    nick: "player1".to_owned(),
                     status: "hangar".to_owned(),
                     source: "overlay".to_owned(),
                 },
                 ClanmateRadarEntry {
-                    nick: "Horvate".to_owned(),
+                    nick: "player2".to_owned(),
                     status: "hangar".to_owned(),
                     source: "overlay".to_owned(),
                 },
@@ -2410,7 +2410,7 @@ mod tests {
             seats: vec![
                 OverlaySetupHintSeat {
                     wt_user_id: Some("1001".to_owned()),
-                    nick: "Eternal man".to_owned(),
+                    nick: "player1".to_owned(),
                     role: "CAP".to_owned(),
                     vehicle_id: Some("su_30sm".to_owned()),
                     vehicle_name: "Su-30SM".to_owned(),
@@ -2419,7 +2419,7 @@ mod tests {
                 },
                 OverlaySetupHintSeat {
                     wt_user_id: Some("1002".to_owned()),
-                    nick: "Horvate".to_owned(),
+                    nick: "player2".to_owned(),
                     role: "MBT".to_owned(),
                     vehicle_id: Some("t_90m".to_owned()),
                     vehicle_name: "T-90M".to_owned(),
@@ -2428,7 +2428,7 @@ mod tests {
                 },
                 OverlaySetupHintSeat {
                     wt_user_id: Some("1003".to_owned()),
-                    nick: "luntiknelegal".to_owned(),
+                    nick: "player3".to_owned(),
                     role: "SPAA".to_owned(),
                     vehicle_id: Some("pantsir_s1".to_owned()),
                     vehicle_name: "Pantsir-S1".to_owned(),
@@ -2438,16 +2438,18 @@ mod tests {
             ],
             reslot_hints: Vec::new(),
             playbook_gate_b: Some("2 CAP high NW, 4 MBT split A/B".to_owned()),
-            playbook_gate_c: Some("Hold Pantsir reserve until first enemy air".to_owned()),
-            nash_mix_summary: Some("60% air-heavy / 40% ground rush".to_owned()),
+            playbook_gate_c: Some(
+                "Hold Pantsir-S1 in reserve until first enemy aircraft".to_owned(),
+            ),
+            nash_mix_summary: Some("60% air-heavy / 40% rapid ground assault".to_owned()),
             updated_at_ms: 0,
         });
         snap.post_battle_debrief = Some(OverlayPostBattleDebriefView {
             session_id: "598561a2000e9173".to_owned(),
             battle_summary: "WIN vs [NASHI] · Seversk-13 (+18 PSR)".to_owned(),
             highlights: vec![
-                "Air superiority secured at 01:45 (3-0 air kills)".to_owned(),
-                "Reserve SPAA denied enemy CAS wave at 03:20".to_owned(),
+                "Air superiority secured at 01:45 (3–0 air victories)".to_owned(),
+                "Reserve SPAA disrupted enemy CAS strike at 03:20".to_owned(),
             ],
             replay_timestamp_sec: Some(105),
             at_ms: 0,

@@ -987,7 +987,7 @@ pub(crate) fn render_scout_panel(
                                 for (idx, (cls, nick, veh, col, pct, sector)) in [
                                     (
                                         VehicleClass::Fighter,
-                                        "Valkyrie_Ace",
+                                        "player4",
                                         "F-15E",
                                         COLOR_OK,
                                         conf_sample.as_str(),
@@ -995,7 +995,7 @@ pub(crate) fn render_scout_panel(
                                     ),
                                     (
                                         VehicleClass::Spaa,
-                                        "IronWolf_99",
+                                        "player5",
                                         "Pantsir-S1",
                                         COLOR_TEXT_BRIGHT,
                                         "78%",
@@ -1003,7 +1003,7 @@ pub(crate) fn render_scout_panel(
                                     ),
                                     (
                                         VehicleClass::Tank,
-                                        "SturmPanzer",
+                                        "player6",
                                         "Leopard 2A7V",
                                         COLOR_TEXT_BRIGHT,
                                         "64%",

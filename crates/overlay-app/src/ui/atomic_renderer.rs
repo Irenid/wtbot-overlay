@@ -4282,21 +4282,9 @@ fn render_atomic_enemy_roster(
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = rcfg.row_spacing;
                 for (cls, nick, veh, pct, role) in [
-                    (
-                        VehicleClass::Fighter,
-                        "Valkyrie_Ace",
-                        "F-15E",
-                        "100%",
-                        "CAS",
-                    ),
-                    (VehicleClass::Spaa, "IronWolf_99", "Pantsir-S1", "78%", ""),
-                    (
-                        VehicleClass::Tank,
-                        "SturmPanzer",
-                        "Leopard 2A7V",
-                        "100%",
-                        "",
-                    ),
+                    (VehicleClass::Fighter, "player4", "F-15E", "100%", "CAS"),
+                    (VehicleClass::Spaa, "player5", "Pantsir-S1", "78%", ""),
+                    (VehicleClass::Tank, "player6", "Leopard 2A7V", "100%", ""),
                 ] {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
@@ -4702,7 +4690,7 @@ fn render_atomic_ally_roster(
                 for (idx, (cls, name, veh, sec, info, ncol)) in [
                     (
                         VehicleClass::Fighter,
-                        "Eternal man",
+                        "player1",
                         "Su-30SM",
                         "C4",
                         sample_alt.as_str(),
@@ -4710,7 +4698,7 @@ fn render_atomic_ally_roster(
                     ),
                     (
                         VehicleClass::Tank,
-                        "Horvate",
+                        "player2",
                         "T-90M",
                         "E5",
                         sample_rep.as_str(),
@@ -4718,7 +4706,7 @@ fn render_atomic_ally_roster(
                     ),
                     (
                         VehicleClass::Spaa,
-                        "Venukbr",
+                        "player3",
                         "Pantsir-S1",
                         "F3",
                         "3/3",
@@ -5377,7 +5365,7 @@ fn render_atomic_hangar_queue(
             );
             styled_label(
                 ui,
-                &format!("{} (4): Eternal man, Horvate, Venukbr", h.online),
+                &format!("{} (3): player1, player2, player3", h.online),
                 lbl_font,
                 style.label_color32(),
                 style,
@@ -5418,14 +5406,14 @@ fn render_atomic_setup_table(
                 );
                 styled_label(
                     ui,
-                    "CAP  Eternal man — Su-30SM",
+                    "CAP  player1 — Su-30SM",
                     lbl_font.clone(),
                     style.text_color32(),
                     style,
                 );
                 styled_label(
                     ui,
-                    "MBT  Horvate — T-90M",
+                    "MBT  player2 — T-90M",
                     lbl_font,
                     style.label_color32(),
                     style,

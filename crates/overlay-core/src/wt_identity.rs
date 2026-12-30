@@ -136,7 +136,7 @@ pub struct LocalWtIdentity {
 }
 
 impl LocalWtIdentity {
-    /// Compact label such as `Venukbr (#82922922)` or `#82922922`.
+    /// Compact label such as `player1 (#10000001)` or `#10000001`.
     pub fn display_label(&self) -> String {
         match self.nick.as_deref().map(str::trim) {
             Some(nick) if !nick.is_empty() => format!("{nick} (#{})", self.wt_user_id),
@@ -340,7 +340,7 @@ pub fn parse_steam_library_paths(vdf_text: &str) -> Vec<String> {
     paths
 }
 
-/// Splits a client replay `author` string (e.g. `"┾WLILY┿ Venukbr"` or `"[ABC] Pilot"`)
+/// Splits a client replay `author` string (e.g. `"┾WLILY┿ player1"` or `"[ABC] player2"`)
 /// into `(clan_tag, pure_nick)` without falsely splitting space-containing console nicks.
 pub fn split_author_clan_and_nick(raw_author: &str) -> (Option<String>, String) {
     let trimmed = raw_author.trim();
@@ -936,24 +936,24 @@ mod tests {
     #[test]
     fn splits_author_clan_tags_without_breaking_console_nicks() {
         assert_eq!(
-            split_author_clan_and_nick("┾WLILY┿ Venukbr"),
-            (Some("┾WLILY┿".to_owned()), "Venukbr".to_owned())
+            split_author_clan_and_nick("┾WLILY┿ player1"),
+            (Some("┾WLILY┿".to_owned()), "player1".to_owned())
         );
         assert_eq!(
-            split_author_clan_and_nick("[ALPHA] AcePilot"),
-            (Some("[ALPHA]".to_owned()), "AcePilot".to_owned())
+            split_author_clan_and_nick("[ALPHA] player2"),
+            (Some("[ALPHA]".to_owned()), "player2".to_owned())
         );
         assert_eq!(
-            split_author_clan_and_nick("=123= John Doe@live"),
-            (Some("=123=".to_owned()), "John Doe@live".to_owned())
+            split_author_clan_and_nick("=123= player3 name@live"),
+            (Some("=123=".to_owned()), "player3 name@live".to_owned())
         );
         assert_eq!(
-            split_author_clan_and_nick("John Doe@live"),
-            (None, "John Doe@live".to_owned())
+            split_author_clan_and_nick("player3 name@live"),
+            (None, "player3 name@live".to_owned())
         );
         assert_eq!(
-            split_author_clan_and_nick("SoloPlayer"),
-            (None, "SoloPlayer".to_owned())
+            split_author_clan_and_nick("player4"),
+            (None, "player4".to_owned())
         );
     }
 
@@ -973,13 +973,13 @@ mod tests {
         let blk = encode_test_fat_blk(&[
             ("timePlayed", "412"),
             ("authorUserId", "82922922"),
-            ("author", "┾WLILY┿ Venukbr"),
+            ("author", "┾WLILY┿ player1"),
         ]);
         let author = parse_wrpl_results_blk_author(&blk).expect("author parsed");
         assert_eq!(author.wt_user_id, "82922922");
         assert_eq!(author.clan_tag.as_deref(), Some("┾WLILY┿"));
-        assert_eq!(author.nick.as_deref(), Some("Venukbr"));
-        assert_eq!(author.raw_author.as_deref(), Some("┾WLILY┿ Venukbr"));
+        assert_eq!(author.nick.as_deref(), Some("player1"));
+        assert_eq!(author.raw_author.as_deref(), Some("┾WLILY┿ player1"));
     }
 
     #[test]
@@ -1154,12 +1154,12 @@ mod tests {
         let premade_blk = build_replay_blk(
             &[
                 ("authorUserId", TestVal::Str("82922922")),
-                ("author", TestVal::Str("┾WLILY┿ Venukbr")),
+                ("author", TestVal::Str("┾WLILY┿ player1")),
             ],
             &[
                 &[
                     ("userId", TestVal::Str("82922922")),
-                    ("name", TestVal::Str("Venukbr")),
+                    ("name", TestVal::Str("player1")),
                     ("clanTag", TestVal::Str("┾WLILY┿")),
                     ("team", TestVal::Int(1)),
                     ("squadId", TestVal::Int(4096)),
@@ -1167,7 +1167,7 @@ mod tests {
                 ],
                 &[
                     ("userId", TestVal::Str("158058688")),
-                    ("name", TestVal::Str("Horvate")),
+                    ("name", TestVal::Str("player2")),
                     ("clanTag", TestVal::Str("┾WLILY┿")),
                     ("team", TestVal::Int(1)),
                     ("squadId", TestVal::Int(4096)),
@@ -1175,7 +1175,7 @@ mod tests {
                 ],
                 &[
                     ("userId", TestVal::Str("9990001")),
-                    ("name", TestVal::Str("RandomAlly")),
+                    ("name", TestVal::Str("player3")),
                     ("team", TestVal::Int(1)),
                     ("squadId", TestVal::Int(1)),
                     ("autoSquad", TestVal::Bool(true)),

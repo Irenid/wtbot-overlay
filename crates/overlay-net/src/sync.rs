@@ -879,18 +879,22 @@ mod tests {
         let mut batcher = HudMsgBatcher::new();
         batcher.push(HudMsgStream::Damage, 0, "Zero ID damage");
         batcher.push(HudMsgStream::Damage, 0, "Zero ID duplicate");
-        batcher.push(HudMsgStream::Damage, 10, "Alpha (F-16C) shot down Beta");
+        batcher.push(
+            HudMsgStream::Damage,
+            10,
+            "player1 (F-16C) shot down player2",
+        );
         batcher.push(HudMsgStream::Event, 1, "Zone A captured");
         batcher.push(HudMsgStream::Event, 1, "Zone A duplicate");
         batcher.push(HudMsgStream::Damage, 11, "   ");
-        batcher.push(HudMsgStream::Damage, 12, "Gamma destroyed Delta");
+        batcher.push(HudMsgStream::Damage, 12, "player3 destroyed player4");
         assert_eq!(
             batcher.drain_batch(),
             vec![
                 "Zero ID damage".to_owned(),
-                "Alpha (F-16C) shot down Beta".to_owned(),
+                "player1 (F-16C) shot down player2".to_owned(),
                 "Zone A captured".to_owned(),
-                "Gamma destroyed Delta".to_owned(),
+                "player3 destroyed player4".to_owned(),
             ]
         );
         assert_eq!(batcher.drain_batch(), Vec::<String>::new());

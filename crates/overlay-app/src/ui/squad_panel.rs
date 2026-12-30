@@ -623,7 +623,7 @@ pub(crate) fn render_squad_panel(
                                 for (idx, (cls, name, veh, sector, extra, name_col, extra_col)) in [
                                     (
                                         VehicleClass::Fighter,
-                                        "Eternal man",
+                                        "player1",
                                         "Su-30SM",
                                         "C4",
                                         sample_alt.as_str(),
@@ -632,7 +632,7 @@ pub(crate) fn render_squad_panel(
                                     ),
                                     (
                                         VehicleClass::Tank,
-                                        "Horvate",
+                                        "player2",
                                         "T-90M",
                                         "E5",
                                         sample_rep.as_str(),
@@ -641,7 +641,7 @@ pub(crate) fn render_squad_panel(
                                     ),
                                     (
                                         VehicleClass::Spaa,
-                                        "Venukbr",
+                                        "player3",
                                         "Pantsir-S1",
                                         "F3",
                                         "3/3",

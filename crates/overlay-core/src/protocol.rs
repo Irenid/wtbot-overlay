@@ -1247,7 +1247,7 @@ mod tests {
             "matchFingerprint": "map:abcdef123456",
             "mapGeneration": 7,
             "scoutState": "ready",
-            "submittedBy": "Cmd",
+            "submittedBy": "player1",
             "scout": {
                 "revision": 2,
                 "brCap": 12.7,
@@ -1258,7 +1258,7 @@ mod tests {
                 "players": [{
                     "row": 0,
                     "userId": "101",
-                    "nick": "AcePilot",
+                    "nick": "player2",
                     "probableFakeName": null,
                     "confirmedVehicle": null,
                     "classChances": {"F": 0.8, "H": 0.0, "T": 0.15, "S": 0.05},
@@ -1286,7 +1286,7 @@ mod tests {
                 "matchKey": "gen:7:1700000000",
                 "battleElapsedSec": 42,
                 "zones": [{"zoneKey": "label:A", "label": "A", "owner": "enemy", "contested": true, "captureProgress": 0.6, "capturingSide": "friendly", "ownedElapsedSec": 12, "contestedElapsedSec": 4}],
-                "enemies": [{"row": 0, "userId": "101", "nick": "AcePilot", "status": "crit", "critElapsedSec": 11, "groundOnly": false}],
+                "enemies": [{"row": 0, "userId": "101", "nick": "player2", "status": "crit", "critElapsedSec": 11, "groundOnly": false}],
                 "allySummary": {"connectedCount": 8, "spawnedCount": 7, "unspawnedCount": 1, "aliveCount": 7, "deadCount": 0, "aliveSpaaCount": 1, "aliveAirCount": 2},
                 "wantsFlagsRefresh": true,
                 "wantsFlagsRefreshReason": "unattributed_capture",

@@ -1720,7 +1720,7 @@ fn paint_edit_mode_preview_map(
         );
     }
 
-    // Sample 3-ally trails synced with Squadron preview (`Eternal man`, `Horvate`, `Venukbr`)
+    // Sample 3-ally trails synced with Squadron preview (`player1`, `player2`, `player3`)
     if config.squadron.show_ally_trails {
         let paths: [&[(f32, f32)]; 3] = [
             &[(0.84, 0.38), (0.70, 0.24), (0.52, 0.22), (0.44, 0.36)],
@@ -1740,14 +1740,14 @@ fn paint_edit_mode_preview_map(
                 continue;
             };
             if idx == 1 {
-                // Horvate: repairing amber ring + dwell stop
+                // player2: repairing amber ring + dwell stop
                 painter.circle_filled(last, 9.5, with_alpha(col, 0.22));
                 painter.circle_stroke(last, 9.5, Stroke::new(1.3_f32, COLOR_WARN));
             }
             painter.circle_filled(last, 4.2, col);
             painter.circle_stroke(last, 4.2, Stroke::new(1.2_f32, rgba_const(12, 14, 18, 220)));
         }
-        // Minute badge on Horvate's route
+        // Minute badge on player2's route
         let m2 = pt(0.68, 0.42);
         painter.circle_filled(m2, 6.0, rgba_const(16, 19, 13, 215));
         painter.circle_stroke(m2, 6.0, Stroke::new(1.3_f32, ally_palette_color(1, 3)));

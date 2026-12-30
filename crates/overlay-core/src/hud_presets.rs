@@ -50,7 +50,7 @@ impl CatalogCategory {
             Self::EnemyIntel => "Enemy Intel",
             Self::Squadron => "Squadron",
             Self::Map => "Tactical Map",
-            Self::CalloutsFeed => "Callouts & Feed",
+            Self::CalloutsFeed => "Reports & Feed",
             Self::Hangar => "Hangar & Setup",
             Self::CustomDecor => "Custom & Shapes",
         }
@@ -565,7 +565,7 @@ pub fn preset_default_tactical() -> HudProfile {
     nodes.push(attach_to(
         HudNode {
             id: "tank_crew_pips".to_owned(),
-            name: "Crew Pips (Damaged)".to_owned(),
+            name: "Crew Indicators (Damaged)".to_owned(),
             style: StyleSpec {
                 text_color: ColorSource::gradient(
                     "crew_ratio",
@@ -1020,7 +1020,7 @@ pub fn preset_default_tactical() -> HudProfile {
     // ── Group 6: Tactical Callouts & Commander Ping (Top-Right) ─────────────
     nodes.push(HudNode {
         id: "grp_callouts".to_owned(),
-        name: "Callouts & Pings".to_owned(),
+        name: "Reports & Designations".to_owned(),
         parent_id: None,
         order: 5,
         enabled: true,
@@ -1047,7 +1047,7 @@ pub fn preset_default_tactical() -> HudProfile {
     nodes.push(attach_to(
         HudNode {
             id: "w_cmd_ping".to_owned(),
-            name: "Commander Ping".to_owned(),
+            name: "Commander Designation".to_owned(),
             style: StyleSpec {
                 background: FillStyle::Solid {
                     color: ColorSource::static_rgba(RgbaColor::rgba(16, 22, 29, 128)),
@@ -1065,7 +1065,7 @@ pub fn preset_default_tactical() -> HudProfile {
     nodes.push(attach_to(
         HudNode {
             id: "w_tactical_feed".to_owned(),
-            name: "Tactical Callouts".to_owned(),
+            name: "Tactical Reports".to_owned(),
             style: StyleSpec {
                 background: FillStyle::Solid {
                     color: ColorSource::static_rgba(RgbaColor::rgba(16, 22, 29, 128)),
@@ -1143,7 +1143,7 @@ pub fn preset_default_tactical() -> HudProfile {
     nodes.push(attach_to(
         HudNode {
             id: "w_hangar_queue".to_owned(),
-            name: "Queue & Clanmates".to_owned(),
+            name: "Queue & Squadron".to_owned(),
             style: StyleSpec {
                 background: FillStyle::None,
                 ..StyleSpec::default()
@@ -1756,7 +1756,7 @@ pub fn preset_squadron_commander() -> HudProfile {
     let mut base = preset_default_tactical();
     "squadron_commander".clone_into(&mut base.id);
     "Squadron Commander".clone_into(&mut base.name);
-    "Expanded tactical map, live kill feed, full enemy & ally rosters"
+    "Expanded tactical map, live battle log, full enemy & ally rosters"
         .clone_into(&mut base.description);
     base.source_template_id = Some("squadron_commander".to_owned());
 
@@ -1769,7 +1769,7 @@ pub fn preset_squadron_commander() -> HudProfile {
 
     base.nodes.push(HudNode {
         id: "cmd_killfeed".to_owned(),
-        name: "Kill Feed Log".to_owned(),
+        name: "Battle Log".to_owned(),
         anchor: Anchor9::BottomCenter,
         offset: [0.0, -24.0],
         size: [Some(380.0), None],
@@ -2519,7 +2519,7 @@ pub fn widget_catalog() -> &'static [CatalogEntry] {
         CatalogEntry {
             key: "damaged_modules",
             name: "Damaged Modules",
-            description: "Tank damaged module tags (BARREL, BREECH, ENG, TRACK...)",
+            description: "Tank damaged module tags (BARREL, BREECH, ENGINE, TRACK...)",
             category: CatalogCategory::Alerts,
             build: || HudNode {
                 id: "dmg_modules".to_owned(),
@@ -2542,12 +2542,12 @@ pub fn widget_catalog() -> &'static [CatalogEntry] {
         },
         CatalogEntry {
             key: "crew_pips",
-            name: "Crew Pips",
+            name: "Crew Indicators",
             description: "Segmented ground crew indicator blocks",
             category: CatalogCategory::Alerts,
             build: || HudNode {
                 id: "crew_pips".to_owned(),
-                name: "Crew Pips".to_owned(),
+                name: "Crew Indicators".to_owned(),
                 style: StyleSpec {
                     text_color: ColorSource::static_rgba(RgbaColor::OK),
                     font_family: FontChoice::Accent,
@@ -2720,7 +2720,7 @@ pub fn widget_catalog() -> &'static [CatalogEntry] {
         CatalogEntry {
             key: "enemies_count",
             name: "Enemies Force Counter",
-            description: "Alive enemies, KIA & Crit counters",
+            description: "Alive enemies, KIA & critically damaged counters",
             category: CatalogCategory::BattleForce,
             build: || HudNode {
                 id: "enemies_cnt".to_owned(),
@@ -2871,7 +2871,7 @@ pub fn widget_catalog() -> &'static [CatalogEntry] {
         CatalogEntry {
             key: "squad_header",
             name: "Squadron Header",
-            description: "Clan tag and alive/hangar tally",
+            description: "Squadron tag and alive/hangar tally",
             category: CatalogCategory::Squadron,
             build: || HudNode {
                 id: "squad_hdr".to_owned(),
@@ -2929,12 +2929,12 @@ pub fn widget_catalog() -> &'static [CatalogEntry] {
         // ── Callouts & Feed ─────────────────────────────────────────────────
         CatalogEntry {
             key: "commander_ping",
-            name: "Commander Ping",
-            description: "Latest commander sector ping & note",
+            name: "Commander Designation",
+            description: "Latest commander sector designation & note",
             category: CatalogCategory::CalloutsFeed,
             build: || HudNode {
                 id: "cmd_ping".to_owned(),
-                name: "Commander Ping".to_owned(),
+                name: "Commander Designation".to_owned(),
                 size: [Some(300.0), None],
                 style: StyleSpec {
                     background: FillStyle::Solid {
@@ -2949,12 +2949,12 @@ pub fn widget_catalog() -> &'static [CatalogEntry] {
         },
         CatalogEntry {
             key: "tactical_callouts",
-            name: "Tactical Callouts",
+            name: "Tactical Reports",
             description: "Gate B/C/D live advice & critical alerts",
             category: CatalogCategory::CalloutsFeed,
             build: || HudNode {
                 id: "callouts".to_owned(),
-                name: "Tactical Callouts".to_owned(),
+                name: "Tactical Reports".to_owned(),
                 size: [Some(300.0), None],
                 style: StyleSpec {
                     background: FillStyle::Solid {
@@ -2973,12 +2973,12 @@ pub fn widget_catalog() -> &'static [CatalogEntry] {
         },
         CatalogEntry {
             key: "kill_feed",
-            name: "Kill Feed Log",
-            description: "Live scrolling /hudmsg battle feed",
+            name: "Battle Log",
+            description: "Live scrolling /hudmsg battle log",
             category: CatalogCategory::CalloutsFeed,
             build: || HudNode {
                 id: "kill_feed".to_owned(),
-                name: "Kill Feed".to_owned(),
+                name: "Battle Log".to_owned(),
                 size: [Some(360.0), None],
                 style: StyleSpec {
                     background: FillStyle::Solid {
@@ -3034,7 +3034,7 @@ pub fn widget_catalog() -> &'static [CatalogEntry] {
         CatalogEntry {
             key: "prebattle_setup",
             name: "Pre-Battle Setup Plan",
-            description: "Squadron setup seats, win probability & 1-click confirm",
+            description: "Squadron setup seats, win probability & one-click confirm",
             category: CatalogCategory::Hangar,
             build: || HudNode {
                 id: "setup_plan".to_owned(),
@@ -3052,7 +3052,7 @@ pub fn widget_catalog() -> &'static [CatalogEntry] {
         CatalogEntry {
             key: "debrief",
             name: "Post-Battle Debrief",
-            description: "Last battle summary, highlights & 1-click replay jump",
+            description: "Last battle summary, highlights & one-click replay jump",
             category: CatalogCategory::Hangar,
             build: || HudNode {
                 id: "debrief".to_owned(),

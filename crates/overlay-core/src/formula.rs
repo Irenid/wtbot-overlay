@@ -2206,7 +2206,7 @@ pub const VARIABLE_CATALOG: &[VariableDescriptor] = &[
     },
     VariableDescriptor {
         name: "enemies.crit",
-        label: "Enemies Critted",
+        label: "Enemies Critically Damaged",
         unit: "",
         category: VarCategory::Battle,
         sim_min: 0.0,
@@ -2370,7 +2370,7 @@ pub const VARIABLE_CATALOG: &[VariableDescriptor] = &[
     },
     VariableDescriptor {
         name: "advice.crit",
-        label: "Critical Callouts Active",
+        label: "Critical Reports Active",
         unit: "",
         category: VarCategory::Scout,
         sim_min: 0.0,

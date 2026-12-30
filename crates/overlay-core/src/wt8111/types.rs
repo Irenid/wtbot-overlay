@@ -1443,9 +1443,9 @@ mod tests {
 
         // /gamechat parsing across EN & RU squad chat modes.
         let chat_raw = r#"[
-            {"id": 0, "msg": "hi team", "sender": "RandomBlue", "enemy": false, "mode": "Team", "time": 10},
-            {"id": 1, "msg": "go A", "sender": "┾WLILY┿ Horvate", "enemy": false, "mode": "Отряд", "time": 12},
-            {"id": 2, "msg": "omw", "sender": "Wingman", "enemy": false, "mode": "Squad", "time": 15}
+            {"id": 0, "msg": "hi team", "sender": "player3", "enemy": false, "mode": "Team", "time": 10},
+            {"id": 1, "msg": "go A", "sender": "┾WLILY┿ player1", "enemy": false, "mode": "Отряд", "time": 12},
+            {"id": 2, "msg": "omw", "sender": "player2", "enemy": false, "mode": "Squad", "time": 15}
         ]"#;
         let mut cursor = None;
         let msgs = parse_gamechat_json(chat_raw, &mut cursor);
@@ -1456,7 +1456,7 @@ mod tests {
             .filter(|m| !m.enemy && is_squad_chat_mode(&m.mode))
             .map(|m| m.sender.as_str())
             .collect();
-        assert_eq!(squad_senders, vec!["Horvate", "Wingman"]);
+        assert_eq!(squad_senders, vec!["player1", "player2"]);
         assert_eq!(parse_gamechat_json(chat_raw, &mut cursor), Vec::new());
     }
 }

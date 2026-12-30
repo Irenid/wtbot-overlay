@@ -7904,7 +7904,7 @@ fn sample_battle_state() -> OverlayBattleStateView {
             OverlayEnemyLiveView {
                 row: 1,
                 user_id: "e1".to_owned(),
-                nick: "Valkyrie_Ace".to_owned(),
+                nick: "player4".to_owned(),
                 status: EnemyLiveStatus::Alive,
                 crit_elapsed_sec: None,
                 confirmed_vehicle_id: Some("f_15e".to_owned()),
@@ -7919,7 +7919,7 @@ fn sample_battle_state() -> OverlayBattleStateView {
             OverlayEnemyLiveView {
                 row: 2,
                 user_id: "e2".to_owned(),
-                nick: "IronWolf_99".to_owned(),
+                nick: "player5".to_owned(),
                 status: EnemyLiveStatus::Crit,
                 crit_elapsed_sec: Some(18),
                 confirmed_vehicle_id: None,
@@ -7934,7 +7934,7 @@ fn sample_battle_state() -> OverlayBattleStateView {
             OverlayEnemyLiveView {
                 row: 3,
                 user_id: "e3".to_owned(),
-                nick: "SturmPanzer".to_owned(),
+                nick: "player6".to_owned(),
                 status: EnemyLiveStatus::Dead,
                 crit_elapsed_sec: None,
                 confirmed_vehicle_id: Some("leopard_2a7v".to_owned()),
@@ -7985,7 +7985,7 @@ fn sample_scout_view() -> OverlayScoutView {
             EnemyPlayerForecast {
                 row: 0,
                 user_id: "e1".to_owned(),
-                nick: "Valkyrie_Ace".to_owned(),
+                nick: "player4".to_owned(),
                 probable_fake_name: None,
                 confirmed_vehicle: Some(PredictedVehicle {
                     id: "f_15e".to_owned(),
@@ -8008,7 +8008,7 @@ fn sample_scout_view() -> OverlayScoutView {
             EnemyPlayerForecast {
                 row: 1,
                 user_id: "e2".to_owned(),
-                nick: "IronWolf_99".to_owned(),
+                nick: "player5".to_owned(),
                 probable_fake_name: None,
                 confirmed_vehicle: None,
                 class_chances: HashMap::new(),
@@ -8031,7 +8031,7 @@ fn sample_scout_view() -> OverlayScoutView {
             EnemyPlayerForecast {
                 row: 2,
                 user_id: "e3".to_owned(),
-                nick: "SturmPanzer".to_owned(),
+                nick: "player6".to_owned(),
                 probable_fake_name: None,
                 confirmed_vehicle: Some(PredictedVehicle {
                     id: "leopard_2a7v".to_owned(),
@@ -8101,7 +8101,7 @@ fn sample_allies(lang: UiLanguage) -> Vec<AllyStatus> {
             crew_total: None,
         },
         AllyStatus {
-            display_name: "Horvate".to_owned(),
+            display_name: "player2".to_owned(),
             wt_user_id: Some("1002".to_owned()),
             in_battle: true,
             is_squadmate: true,
@@ -8127,7 +8127,7 @@ fn sample_allies(lang: UiLanguage) -> Vec<AllyStatus> {
             crew_total: Some(3),
         },
         AllyStatus {
-            display_name: "Venukbr".to_owned(),
+            display_name: "player3".to_owned(),
             wt_user_id: Some("1003".to_owned()),
             in_battle: true,
             is_squadmate: true,
@@ -8216,7 +8216,7 @@ fn sample_hangar_checklist(lang: UiLanguage) -> HangarChecklistView {
                 source: "overlay".to_owned(),
             },
             ClanmateRadarEntry {
-                nick: "Horvate".to_owned(),
+                nick: "player2".to_owned(),
                 status: "hangar".to_owned(),
                 source: "overlay".to_owned(),
             },
@@ -8244,7 +8244,7 @@ fn sample_setup_hints(lang: UiLanguage) -> OverlaySetupHintsView {
             },
             OverlaySetupHintSeat {
                 wt_user_id: Some("1002".to_owned()),
-                nick: "Horvate".to_owned(),
+                nick: "player2".to_owned(),
                 role: "MBT".to_owned(),
                 vehicle_id: Some("t_90m".to_owned()),
                 vehicle_name: "T-90M".to_owned(),

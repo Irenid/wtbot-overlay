@@ -128,7 +128,7 @@ async fn spawn_mock_wt8111(recorded: Arc<Mutex<MockServerState>>) -> u16 {
                     write_http_response(&mut stream, "200 OK", "application/json", body).await;
                 } else if path.starts_with("/gamechat") {
                     let body = if path.contains("lastId=0") {
-                        r#"[{"id":0,"msg":"pushing A","sender":"┾WLILY┿ Horvate","enemy":false,"mode":"Squad","time":14}]"#.as_bytes()
+                        r#"[{"id":0,"msg":"pushing A","sender":"┾WLILY┿ player2","enemy":false,"mode":"Squad","time":14}]"#.as_bytes()
                     } else {
                         b"[]".as_slice()
                     };
@@ -144,7 +144,7 @@ async fn spawn_mock_wt8111(recorded: Arc<Mutex<MockServerState>>) -> u16 {
                     write_http_response(&mut stream, "200 OK", "application/json", body).await;
                 } else if path.starts_with("/hudmsg") {
                     let body = if path.contains("lastEvt=0&lastDmg=0") {
-                        br#"{"events":[{"id":0,"msg":"Enemy air spotted"}],"damage":[{"id":1,"msg":"Ally (F-16C) destroyed Enemy (Su-27)"}]}"#.as_slice()
+                        br#"{"events":[{"id":0,"msg":"Enemy air spotted"}],"damage":[{"id":1,"msg":"player1 (F-16C) destroyed player3 (Su-27)"}]}"#.as_slice()
                     } else {
                         br#"{"events":[],"damage":[]}"#.as_slice()
                     };
@@ -205,7 +205,7 @@ async fn spawn_mock_overlay_server(recorded: Arc<Mutex<MockServerState>>) -> u16
                 } else if path == "/api/overlay/v1/me" {
                     let resp = concat!(
                         "{\"ok\":true,\"protocolVersion\":1,\"protocolMinor\":1,\"minClientVersion\":\"0.1.0\",\"oauthEnabled\":true,",
-                        "\"member\":{\"discordUserId\":\"1\",\"displayName\":\"Ace\",\"clanTag\":\"TEST\",\"wtAccount\":{\"wtUserId\":\"999\",\"nick\":\"AcePilot\",\"inRoster\":true,\"rosterRole\":\"Commander\"},",
+                        "\"member\":{\"discordUserId\":\"1\",\"displayName\":\"player1\",\"clanTag\":\"TEST\",\"wtAccount\":{\"wtUserId\":\"999\",\"nick\":\"player1\",\"inRoster\":true,\"rosterRole\":\"Commander\"},",
                         "\"permissions\":[\"connect\",\"view_scout\",\"view_positions\",\"view_allies\",\"view_setup_hints\",\"submit_telemetry\",\"submit_scout_image\",\"manage_room\"]},",
                         "\"room\":{\"activeMatchKey\":\"m-42\",\"matchFingerprint\":\"fp-42\",\"scoutState\":\"ready\",\"connectedMembers\":4,\"activeRoomCount\":1}}"
                     );
@@ -223,7 +223,7 @@ async fn spawn_mock_overlay_server(recorded: Arc<Mutex<MockServerState>>) -> u16
                     let sse_payload = concat!(
                         "id: 1\n",
                         "event: room_snapshot\n",
-                        "data: {\"clanTag\":\"TEST\",\"matchKey\":\"m-42\",\"matchFingerprint\":\"fp-42\",\"mapGeneration\":42,\"scoutState\":\"ready\",\"submittedBy\":\"Ace\",\"scout\":null,\"allies\":[],",
+                        "data: {\"clanTag\":\"TEST\",\"matchKey\":\"m-42\",\"matchFingerprint\":\"fp-42\",\"mapGeneration\":42,\"scoutState\":\"ready\",\"submittedBy\":\"player1\",\"scout\":null,\"allies\":[],",
                         "\"battleState\":{\"matchKey\":\"m-42\",\"battleElapsedSec\":95,\"zones\":[],\"enemies\":[],\"allySummary\":{\"connectedCount\":8,\"spawnedCount\":6,\"unspawnedCount\":2,\"aliveCount\":7,\"deadCount\":1,\"aliveSpaaCount\":1,\"aliveAirCount\":3},\"wantsFlagsRefresh\":true,\"wantsFlagsRefreshReason\":\"missing_flags\",\"enemyFlagsRead\":0,\"recentEvents\":[]},",
                         "\"tacticalAdvice\":{\"matchKey\":\"m-42\",\"gate\":\"B\",\"battleElapsedSec\":95,\"unspawnedAllyCount\":2,\"recommendations\":[],\"callouts\":[{\"id\":\"c1\",\"kind\":\"info\",\"severity\":\"INFO\",\"title\":\"Initial snapshot\",\"detail\":\"\",\"createdAtMs\":900,\"expiresAtMs\":9999999999999}],\"activeTriggers\":[]},",
                         "\"hangarChecklist\":{\"maxBr\":12.7,\"ready\":true,\"checkedAtMs\":1000,\"issues\":[],\"airLoadoutRoles\":[],\"clanmatesOnline\":[]},",
@@ -233,7 +233,7 @@ async fn spawn_mock_overlay_server(recorded: Arc<Mutex<MockServerState>>) -> u16
                         "data: {\"matchKey\":\"m-42\",\"gate\":\"C\",\"battleElapsedSec\":110,\"unspawnedAllyCount\":1,\"recommendations\":[],\"callouts\":[{\"id\":\"c2\",\"kind\":\"air_threat\",\"severity\":\"CRITICAL\",\"title\":\"Enemy CAP inbound\",\"detail\":\"2 fighters high\",\"createdAtMs\":1000,\"expiresAtMs\":9999999999999}],\"activeTriggers\":[\"air_threat\"]}\n\n",
                         "id: 3\n",
                         "event: commander_ping\n",
-                        "data: {\"action\":\"ping\",\"actorDiscordUserId\":\"1\",\"actorDisplayName\":\"Cmdr\",\"matchKey\":\"m-42\",\"sector\":\"A\",\"note\":\"Spawn SPAA\",\"atMs\":1001}\n\n",
+                        "data: {\"action\":\"ping\",\"actorDiscordUserId\":\"1\",\"actorDisplayName\":\"player1\",\"matchKey\":\"m-42\",\"sector\":\"A\",\"note\":\"Spawn SPAA\",\"atMs\":1001}\n\n",
                         "id: 4\n",
                         "event: post_battle_debrief\n",
                         "data: {\"sessionId\":\"deadbeef12345678\",\"battleSummary\":\"Clean air win\",\"highlights\":[\"Good energy retention\"],\"replayTimestampSec\":142,\"atMs\":1002}\n\n"
@@ -245,7 +245,7 @@ async fn spawn_mock_overlay_server(recorded: Arc<Mutex<MockServerState>>) -> u16
                     if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) {
                         recorded.lock().expect("lock").heartbeats.push(json);
                     }
-                    let resp = br#"{"ok":true,"matchFingerprint":"fp-42","wantsFlagsRefresh":true,"scoutState":"ready","detectedWtAccount":{"wtUserId":"999","nick":"AcePilot","clanTag":"TEST","inRoster":true}}"#;
+                    let resp = br#"{"ok":true,"matchFingerprint":"fp-42","wantsFlagsRefresh":true,"scoutState":"ready","detectedWtAccount":{"wtUserId":"999","nick":"player1","clanTag":"TEST","inRoster":true}}"#;
                     write_http_response(&mut stream, "200 OK", "application/json", resp).await;
                 } else if path == "/api/overlay/v1/hudmsg" {
                     if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) {
@@ -317,7 +317,7 @@ async fn end_to_end_protocol_v1_1_poller_sse_sync_and_actions() {
     let open_resp = anon_client
         .open_session(&OpenAuthRequest {
             wt_user_id: Some("999".to_owned()),
-            wt_nick: Some("AcePilot".to_owned()),
+            wt_nick: Some("player1".to_owned()),
             verified_live: Some(true),
             device_name: "e2e-host".to_owned(),
         })
@@ -505,7 +505,7 @@ async fn end_to_end_protocol_v1_1_poller_sse_sync_and_actions() {
         snap.local_wt_identity
             .as_ref()
             .and_then(|id| id.nick.as_deref()),
-        Some("AcePilot")
+        Some("player1")
     );
     assert_eq!(
         snap.local_wt_identity.as_ref().and_then(|id| id.in_roster),
@@ -528,7 +528,7 @@ async fn end_to_end_protocol_v1_1_poller_sse_sync_and_actions() {
         rec.heartbeats.iter().any(|hb| {
             hb["squadChatSenders"]
                 .as_array()
-                .is_some_and(|senders| senders.iter().any(|s| s == "Horvate"))
+                .is_some_and(|senders| senders.iter().any(|s| s == "player2"))
         }),
         "heartbeat must stream squadChatSenders from /gamechat"
     );
