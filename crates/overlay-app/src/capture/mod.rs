@@ -17,7 +17,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use overlay_core::capture_verify::looks_like_scoreboard;
 use overlay_core::config::{ClientConfig, OverlayBackend};
-use overlay_core::protocol::{DEFAULT_PROXY_CHUNK_BYTES, MAX_SCOUT_IMAGE_BYTES};
+#[cfg(target_os = "linux")]
+use overlay_core::protocol::DEFAULT_PROXY_CHUNK_BYTES;
+use overlay_core::protocol::MAX_SCOUT_IMAGE_BYTES;
 
 /// Native screen capture implementation chosen for the active platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
