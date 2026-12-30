@@ -50,8 +50,9 @@ use super::theme::{
     format_duration_mmss, severity_color, with_alpha,
 };
 use super::wt_widgets::{
-    WtButtonTone, WtStatusIcon, paint_class_icon, paint_color_swatch, paint_right_chevron,
-    paint_status_icon, soft_shadow_shape_rounded, wt_small_button, wt_small_button_icon,
+    WtButtonTone, WtStatusIcon, layout_single_line_elided, paint_class_icon, paint_color_swatch,
+    paint_right_chevron, paint_status_icon, soft_shadow_shape_rounded, wt_small_button,
+    wt_small_button_icon,
 };
 use crate::wt_icons::{
     WtAtlasIcon, WtFontGlyph, has_icon_asset, paint_wt_flag, paint_wt_glyph, paint_wt_icon,
@@ -67,6 +68,7 @@ pub(crate) struct AtomicHudRuntime {
     pub(crate) last_measured_sizes: HashMap<String, [f32; 2]>,
     pub(crate) last_root_z_order: Vec<String>,
     pub(crate) last_profile_id: Option<String>,
+    pub(crate) last_language: Option<UiLanguage>,
     pub(crate) start_instant: Instant,
 }
 
@@ -78,6 +80,7 @@ impl Default for AtomicHudRuntime {
             last_measured_sizes: HashMap::new(),
             last_root_z_order: Vec::new(),
             last_profile_id: None,
+            last_language: None,
             start_instant: Instant::now(),
         }
     }
@@ -124,6 +127,11 @@ pub(crate) fn render_atomic_profile(
         runtime.last_measured_sizes.clear();
         runtime.last_root_z_order.clear();
         runtime.last_profile_id = Some(profile.id.clone());
+    }
+    if runtime.last_language != Some(lang) {
+        runtime.last_measured_sizes.clear();
+        runtime.last_language = Some(lang);
+        ctx.request_repaint();
     }
     let screen = ctx.screen_rect();
     let viewport = [screen.width().max(1.0), screen.height().max(1.0)];
@@ -627,13 +635,23 @@ fn render_group_children(
     let child_indices = profile.child_indices(&group_node.id);
     if child_indices.is_empty() {
         if opts.studio_mode {
-            let (r, _) = ui.allocate_exact_size(Vec2::new(110.0, 26.0), Sense::hover());
+            let empty_lbl = format!("{} {}", group_node.name, lang.text().common.empty_suffix);
+            let font = font_for_choice(FontChoice::Micro, 10.5);
+            let text_w = ui
+                .painter()
+                .layout_no_wrap(empty_lbl.clone(), font.clone(), Color32::PLACEHOLDER)
+                .size()
+                .x;
+            let (r, _) = ui.allocate_exact_size(
+                Vec2::new((text_w + 16.0).ceil().max(110.0), 26.0),
+                Sense::hover(),
+            );
             paint_styled_text(
                 ui.painter(),
                 r.center(),
                 Align2::CENTER_CENTER,
-                &format!("{} {}", group_node.name, lang.text().common.empty_suffix),
-                font_for_choice(FontChoice::Micro, 10.5),
+                &empty_lbl,
+                font,
                 with_alpha(COLOR_MUTED, 0.85),
                 group_style,
             );
@@ -791,7 +809,7 @@ fn render_group_children(
             collapse_hidden,
         } => {
             let cols = usize::from((*columns).clamp(1, 12));
-            egui::Grid::new(("atomic_grid", group_node.id.as_str()))
+            egui::Grid::new(("atomic_grid", group_node.id.as_str(), lang as u8))
                 .num_columns(cols)
                 .spacing([*gap_x, *gap_y])
                 .show(ui, |ui| {
@@ -927,7 +945,7 @@ fn styled_label(
     }
 }
 
-/// Allocates and paints a fixed-width clipped styled cell.
+/// Allocates and paints a fixed-width elided styled cell (clean `…` truncation, never mid-glyph).
 fn styled_cell(
     ui: &mut egui::Ui,
     width: f32,
@@ -940,17 +958,23 @@ fn styled_cell(
     let (rect, _) =
         ui.allocate_exact_size(Vec2::new(width.max(8.0), height.max(13.0)), Sense::hover());
     if ui.is_rect_visible(rect) {
-        let clip = ui.painter().with_clip_rect(rect);
+        let max_w = (rect.width() - 2.0).max(6.0);
+        let galley = layout_single_line_elided(ui.painter(), text, font.clone(), color, max_w);
+        let elided_str = if galley.elided {
+            galley.text().to_owned()
+        } else {
+            text.to_owned()
+        };
         let (x, align) = match style.text_align {
             TextAlign::Inherit | TextAlign::Left => (rect.min.x + 1.0, Align2::LEFT_CENTER),
             TextAlign::Center => (rect.center().x, Align2::CENTER_CENTER),
             TextAlign::Right => (rect.max.x - 1.0, Align2::RIGHT_CENTER),
         };
         paint_styled_text(
-            &clip,
+            ui.painter(),
             Pos2::new(x, rect.center().y),
             align,
-            text,
+            &elided_str,
             font,
             color,
             style,

@@ -105,15 +105,24 @@ fn ground_has_actionable_telemetry(snap: &AppSnapshot, t: &LocalVehicleTelemetry
 }
 
 /// Renders one crisp dark-outlined War Thunder HUD metric key (`IAS`, `ALT`, `SEP`, `G`, `WEP`).
+/// Dynamically measures the localized key width so longer labels (`КВАДРАТ`, `ФОРСАЖ`) never
+/// collide with the value column in `egui::Grid`.
 fn hud_metric_label(ui: &mut egui::Ui, key: &str, key_color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(36.0, 15.0), Sense::hover());
+    let font = font_body(12.0);
+    let measured_w = ui
+        .painter()
+        .layout_no_wrap(key.to_owned(), font.clone(), key_color)
+        .size()
+        .x;
+    let width = (measured_w + 4.0).ceil().max(36.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 15.0), Sense::hover());
     if ui.is_rect_visible(rect) {
         paint_hud_text(
             ui.painter(),
             Pos2::new(rect.min.x, rect.center().y),
             Align2::LEFT_CENTER,
             key,
-            font_body(12.0),
+            font,
             key_color,
         );
     }
@@ -301,11 +310,16 @@ fn render_telemetry_metrics_grid(
     let cmn = &lang.text().common;
     let h = &lang.text().hud;
 
-    egui::Grid::new(if frameless {
-        "wtrti_metrics_frameless"
-    } else {
-        "wtrti_metrics"
-    })
+    // Include `lang as u8` in the Grid ID so switching languages immediately recomputes column
+    // widths instead of retaining the previous language's cached column width in `egui::Memory`.
+    egui::Grid::new((
+        if frameless {
+            "wtrti_metrics_frameless"
+        } else {
+            "wtrti_metrics"
+        },
+        lang as u8,
+    ))
     .num_columns(2)
     .min_col_width(36.0)
     .spacing([7.0, 1.5])

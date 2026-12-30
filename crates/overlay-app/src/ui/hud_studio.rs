@@ -63,10 +63,11 @@ use super::theme::{
     with_alpha,
 };
 use super::wt_widgets::{
-    WtButtonTone, soft_shadow_shape_rounded, wt_close_button, wt_dropdown_trigger_button,
-    wt_labeled_slider_f32, wt_measure_small_button_width, wt_segmented_control,
-    wt_segmented_control_fill, wt_slider_f32, wt_small_button, wt_small_button_fixed,
-    wt_text_input, wt_toggle_chip, wt_toggle_chip_icon, wt_toggle_switch,
+    WtButtonTone, layout_single_line_elided, soft_shadow_shape_rounded, wt_close_button,
+    wt_dropdown_trigger_button, wt_header_with_meta, wt_labeled_slider_f32,
+    wt_measure_small_button_width, wt_segmented_control, wt_segmented_control_fill, wt_slider_f32,
+    wt_small_button, wt_small_button_fixed, wt_text_input, wt_toggle_chip, wt_toggle_chip_icon,
+    wt_toggle_switch,
 };
 use crate::wt_icons::{WtAtlasIcon, WtFontGlyph};
 
@@ -363,6 +364,11 @@ impl HudStudioState {
         self.active_guides.clear();
         self.context_menu = None;
         self.last_undo_coalesce = None;
+    }
+
+    /// Invalidates cached language-dependent chrome measurements on runtime locale switches.
+    pub(crate) fn on_language_changed(&mut self) {
+        self.last_toolbar_size = Vec2::ZERO;
     }
 
     /// Marks the current frame's mutation as a discrete edit step (button click, add/delete/
@@ -925,7 +931,20 @@ fn render_shortcuts_modal(
 ) -> Rect {
     let st = &lang.text().studio;
     let cmn = &lang.text().common;
-    let w = 470.0_f32.min((screen.width() - 32.0).max(300.0));
+    let max_line_w = ctx.fonts(|fonts| {
+        st.shortcuts_body
+            .lines()
+            .map(|line| {
+                fonts
+                    .layout_no_wrap(line.to_owned(), font_mono(10.5), Color32::PLACEHOLDER)
+                    .size()
+                    .x
+            })
+            .fold(446.0_f32, f32::max)
+    });
+    let w = (max_line_w + 32.0)
+        .ceil()
+        .clamp(320.0, (screen.width() - 32.0).max(320.0));
     let pos = Pos2::new(
         (screen.center().x - w * 0.5).round(),
         (screen.center().y - 165.0).max(screen.min.y + 48.0).round(),
@@ -2164,8 +2183,20 @@ fn render_zen_floating_pill(
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        let (_, grip) =
-                            ui.allocate_exact_size(Vec2::new(92.0, 20.0), Sense::click_and_drag());
+                        let grip_w = (ui
+                            .painter()
+                            .layout_no_wrap(
+                                st.clean_view.to_owned(),
+                                font_accent(10.5),
+                                Color32::PLACEHOLDER,
+                            )
+                            .size()
+                            .x
+                            + 12.0)
+                            .ceil()
+                            .max(92.0);
+                        let (_, grip) = ui
+                            .allocate_exact_size(Vec2::new(grip_w, 20.0), Sense::click_and_drag());
                         if grip.hovered() {
                             ctx.set_cursor_icon(egui::CursorIcon::Grab);
                         }
@@ -2343,6 +2374,79 @@ fn render_studio_toolbar(
         base_alpha
     };
 
+    // Language- and viewport-adaptive toolbar budget:
+    // - On wide screens (e.g. 1920p), stays comfortably single-row with 174px profile trigger.
+    // - On narrower viewports or longer locales (e.g. 1280x720 in RU), smoothly compacts profile
+    //   trigger & item gaps so all controls stay on 1 row inside `screen.width() - 24px`.
+    // - On ultra-narrow viewports (e.g. < 1040px or high ui_scale), wraps gracefully inside
+    //   `max_bar_w` so `Done` never clips off-screen.
+    let prev_opts = [
+        (StudioPreviewMode::Auto, st.preview_auto, false),
+        (StudioPreviewMode::Air, st.preview_air, false),
+        (StudioPreviewMode::Ground, st.preview_tank, false),
+        (StudioPreviewMode::Heli, st.preview_heli, false),
+        (StudioPreviewMode::Hangar, st.preview_hangar, false),
+        (StudioPreviewMode::LiveOnly, st.preview_live, false),
+    ];
+    let (grip_w, est_natural_total) = ctx.fonts(|fonts| {
+        let m_ui = |s: &str| {
+            fonts
+                .layout_no_wrap(s.to_owned(), font_ui(11.5), Color32::PLACEHOLDER)
+                .size()
+                .x
+        };
+        let grip = (fonts
+            .layout_no_wrap(
+                st.studio_grip.to_owned(),
+                font_accent(11.0),
+                Color32::PLACEHOLDER,
+            )
+            .size()
+            .x
+            + 12.0)
+            .ceil()
+            .max(66.0);
+        let seg_sum: f32 = prev_opts
+            .iter()
+            .map(|(_, lbl, _)| (m_ui(lbl) + 14.0).ceil().max(34.0))
+            .sum::<f32>()
+            + 9.0;
+        let chips_sum: f32 = [
+            st.snap_chip,
+            st.grid_chip,
+            st.all_chip,
+            st.lib_chip,
+            st.insp_chip,
+        ]
+        .iter()
+        .map(|s| (m_ui(s) + 22.0).ceil().max(44.0))
+        .sum();
+        let btns_sum: f32 = [
+            (st.undo_btn, 46.0_f32),
+            (st.redo_btn, 46.0),
+            (st.zen_btn, 42.0),
+            (st.shortcuts_btn, 42.0),
+            (st.cfg_btn, 42.0),
+            (cmn.done, 60.0),
+        ]
+        .iter()
+        .map(|(s, min_w)| (m_ui(s) + 20.0).ceil().max(*min_w))
+        .sum();
+        // 16px frame margins + 174px profile + 5 separators (~35px) + 19 gaps (~95px)
+        let total = 16.0 + grip + 174.0 + seg_sum + chips_sum + btns_sum + 35.0 + 95.0;
+        (grip, total)
+    });
+    let excess = (est_natural_total - max_bar_w).max(0.0);
+    let compact_toolbar = excess > 0.5;
+    let prof_btn_w = if compact_toolbar {
+        (174.0 - excess * 0.7).clamp(108.0, 174.0)
+    } else {
+        174.0
+    };
+    let item_gap = if compact_toolbar { 2.5_f32 } else { 5.0_f32 };
+    let est_compact_total = est_natural_total - (174.0 - prof_btn_w) - (5.0 - item_gap) * 19.0;
+    let wrap_toolbar = est_compact_total > max_bar_w;
+
     let area = egui::Area::new(egui::Id::new("hud_studio_top_toolbar"))
         .current_pos(current_pos)
         .movable(false)
@@ -2361,12 +2465,19 @@ fn render_studio_toolbar(
                 .inner_margin(egui::Margin::symmetric(8, 6))
                 .show(ui, |ui| {
                     ui.set_min_height(24.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
+                    let inner_max_w = (max_bar_w - 16.0).max(260.0);
+                    ui.set_max_width(inner_max_w);
+                    let layout = if wrap_toolbar {
+                        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true)
+                    } else {
+                        egui::Layout::left_to_right(egui::Align::Center)
+                    };
+                    ui.with_layout(layout, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(item_gap, 4.0);
 
                         // Draggable toolbar grip (double-click re-centers)
-                        let (grip_r, grip_resp) =
-                            ui.allocate_exact_size(Vec2::new(72.0, 24.0), Sense::click_and_drag());
+                        let (grip_r, grip_resp) = ui
+                            .allocate_exact_size(Vec2::new(grip_w, 24.0), Sense::click_and_drag());
                         if grip_resp.double_clicked() {
                             studio.toolbar_pos = None;
                         } else if grip_resp.dragged() {
@@ -2379,16 +2490,26 @@ fn render_studio_toolbar(
                         } else if grip_resp.hovered() {
                             ctx.set_cursor_icon(egui::CursorIcon::Grab);
                         }
-                        ui.painter().text(
-                            grip_r.center(),
-                            Align2::CENTER_CENTER,
+                        let grip_galley = layout_single_line_elided(
+                            ui.painter(),
                             st.studio_grip,
                             font_accent(11.0),
+                            with_alpha(COLOR_TEXT_BRIGHT, if drag_dim { 0.45 } else { 1.0 }),
+                            (grip_r.width() - 4.0).max(20.0),
+                        );
+                        ui.painter().galley(
+                            Pos2::new(
+                                (grip_r.center().x - grip_galley.size().x * 0.5).round(),
+                                (grip_r.center().y - grip_galley.size().y * 0.5).round(),
+                            ),
+                            grip_galley,
                             with_alpha(COLOR_TEXT_BRIGHT, if drag_dim { 0.45 } else { 1.0 }),
                         );
                         let _ = grip_resp.on_hover_text(st.studio_grip_tip);
 
-                        paint_toolbar_sep(ui);
+                        if !compact_toolbar {
+                            paint_toolbar_sep(ui);
+                        }
 
                         // Fixed-width Profile selector popover with right-pinned vector chevron
                         // (never shifts toolbar or clips chevron when profile names differ)
@@ -2398,7 +2519,7 @@ fn render_studio_toolbar(
                             .map_or_else(|| active_prof.name.clone(), |(n, _)| n.to_owned());
                         let prof_btn = wt_dropdown_trigger_button(
                             ui,
-                            174.0,
+                            prof_btn_w,
                             &active_name,
                             studio.profile_picker_open,
                         )
@@ -2422,20 +2543,16 @@ fn render_studio_toolbar(
                             extra_chrome_rects.push(pr);
                         }
 
-                        paint_toolbar_sep(ui);
+                        if !compact_toolbar {
+                            paint_toolbar_sep(ui);
+                        }
 
                         // Preview mode switcher (constant-font segmented strip -> zero width shift)
-                        let prev_opts = [
-                            (StudioPreviewMode::Auto, st.preview_auto, false),
-                            (StudioPreviewMode::Air, st.preview_air, false),
-                            (StudioPreviewMode::Ground, st.preview_tank, false),
-                            (StudioPreviewMode::Heli, st.preview_heli, false),
-                            (StudioPreviewMode::Hangar, st.preview_hangar, false),
-                            (StudioPreviewMode::LiveOnly, st.preview_live, false),
-                        ];
                         wt_segmented_control(ui, &mut studio.simulator.preview_mode, &prev_opts);
 
-                        paint_toolbar_sep(ui);
+                        if !compact_toolbar {
+                            paint_toolbar_sep(ui);
+                        }
 
                         // Canvas quick toggles (Snap / Grid / All)
                         {
@@ -2452,7 +2569,9 @@ fn render_studio_toolbar(
                         }
                         wt_toggle_chip(ui, &mut studio.show_hidden_widgets, st.all_chip);
 
-                        paint_toolbar_sep(ui);
+                        if !compact_toolbar {
+                            paint_toolbar_sep(ui);
+                        }
 
                         // History controls (fixed width, always present — workspace-wide Undo/Redo)
                         let undo_w = wt_measure_small_button_width(ui, &[st.undo_btn], 46.0);
@@ -2482,7 +2601,9 @@ fn render_studio_toolbar(
                             let _ = studio.redo_workspace(workspace);
                         }
 
-                        paint_toolbar_sep(ui);
+                        if !compact_toolbar {
+                            paint_toolbar_sep(ui);
+                        }
 
                         // Panel visibility & Zen / Keys / Settings / Done
                         wt_toggle_chip(ui, &mut studio.show_left_drawer, st.lib_chip);
@@ -2547,7 +2668,8 @@ fn render_studio_toolbar(
 
     let measured = area.response.rect.size();
     if (measured.x - studio.last_toolbar_size.x).abs() > 1.0 {
-        studio.last_toolbar_size = Vec2::new(measured.x.round(), bar_h);
+        studio.last_toolbar_size = Vec2::new(measured.x.round(), measured.y.max(bar_h).round());
+        ctx.request_repaint();
     }
     area.response.rect
 }
@@ -2652,7 +2774,8 @@ fn render_profile_popover(
                         set_t.new_profile_placeholder,
                         232.0,
                     );
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                         if wt_small_button(ui, set_t.blank_plus_btn, WtButtonTone::PrimaryBlue)
                             .clicked()
                         {
@@ -2792,14 +2915,31 @@ fn show_floating_studio_window(
                         } else if drag_resp.hovered() {
                             ctx.set_cursor_icon(egui::CursorIcon::Grab);
                         }
-                        ui.painter().with_clip_rect(drag_r).text(
-                            Pos2::new(drag_r.min.x, drag_r.center().y),
-                            Align2::LEFT_CENTER,
-                            format!(":: {title}"),
+                        let hdr_title = format!(":: {title}");
+                        let hdr_col =
+                            with_alpha(COLOR_TEXT_BRIGHT, if drag_dim { 0.45 } else { 1.0 });
+                        let hdr_galley = layout_single_line_elided(
+                            ui.painter(),
+                            &hdr_title,
                             font_accent(11.5),
-                            with_alpha(COLOR_TEXT_BRIGHT, if drag_dim { 0.45 } else { 1.0 }),
+                            hdr_col,
+                            drag_r.width().max(24.0),
                         );
-                        let _ = drag_resp.on_hover_text(st.drag_window_tip);
+                        let hdr_elided = hdr_galley.elided;
+                        ui.painter().galley(
+                            Pos2::new(
+                                drag_r.min.x,
+                                (drag_r.center().y - hdr_galley.size().y * 0.5).round(),
+                            ),
+                            hdr_galley,
+                            hdr_col,
+                        );
+                        if hdr_elided {
+                            let _ =
+                                drag_resp.on_hover_text(format!("{title}\n{}", st.drag_window_tip));
+                        } else {
+                            let _ = drag_resp.on_hover_text(st.drag_window_tip);
+                        }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_space(8.0);
@@ -3103,22 +3243,36 @@ fn render_widget_palette(
                         ),
                         egui::StrokeKind::Inside,
                     );
-                    let clip = p.with_clip_rect(Rect::from_min_max(
-                        Pos2::new(row_r.min.x + 8.0, row_r.min.y + 3.0),
-                        Pos2::new(row_r.max.x - 22.0, row_r.max.y - 3.0),
-                    ));
-                    clip.text(
-                        Pos2::new(row_r.min.x + 10.0, row_r.min.y + 12.0),
-                        Align2::LEFT_CENTER,
+                    let text_max_w = (row_r.width() - 32.0).max(40.0);
+                    let name_galley = layout_single_line_elided(
+                        p,
                         disp_name,
                         font_ui(11.5),
                         COLOR_TEXT_BRIGHT,
+                        text_max_w,
                     );
-                    clip.text(
-                        Pos2::new(row_r.min.x + 10.0, row_r.min.y + 27.0),
-                        Align2::LEFT_CENTER,
+                    let desc_galley = layout_single_line_elided(
+                        p,
                         disp_desc,
                         font_ui(9.5),
+                        COLOR_MUTED,
+                        text_max_w,
+                    );
+                    let any_elided = name_galley.elided || desc_galley.elided;
+                    p.galley(
+                        Pos2::new(
+                            row_r.min.x + 10.0,
+                            (row_r.min.y + 12.0 - name_galley.size().y * 0.5).round(),
+                        ),
+                        name_galley,
+                        COLOR_TEXT_BRIGHT,
+                    );
+                    p.galley(
+                        Pos2::new(
+                            row_r.min.x + 10.0,
+                            (row_r.min.y + 27.0 - desc_galley.size().y * 0.5).round(),
+                        ),
+                        desc_galley,
                         COLOR_MUTED,
                     );
                     p.text(
@@ -3132,6 +3286,10 @@ fn render_widget_palette(
                             COLOR_MUTED
                         },
                     );
+                    if any_elided {
+                        resp.clone()
+                            .on_hover_text(format!("{disp_name}\n{disp_desc}"));
+                    }
                 }
                 if resp.clicked() {
                     studio.push_undo(profile);
@@ -3303,21 +3461,21 @@ fn render_templates_tab(
                                 }
                             });
                         } else {
-                            ui.horizontal(|ui| {
-                                ui.label(rt_accent(&tmpl.name, 11.5, COLOR_TEXT_BRIGHT));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(rt_mono(
-                                            lang.format_items(tmpl.nodes.len()),
-                                            9.5,
-                                            COLOR_DIM,
-                                        ));
-                                    },
-                                );
-                            });
+                            let items_lbl = lang.format_items(tmpl.nodes.len());
+                            wt_header_with_meta(
+                                ui,
+                                &tmpl.name,
+                                font_accent(11.5),
+                                COLOR_TEXT_BRIGHT,
+                                &items_lbl,
+                                font_mono(9.5),
+                                COLOR_DIM,
+                            );
                             if !tmpl.description.trim().is_empty() {
-                                ui.label(rt_micro(&tmpl.description, 9.5, COLOR_MUTED));
+                                ui.add(
+                                    egui::Label::new(rt_micro(&tmpl.description, 9.5, COLOR_MUTED))
+                                        .wrap(),
+                                );
                             }
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
@@ -3391,22 +3549,19 @@ fn render_templates_tab(
                     .show(ui, |ui| {
                         ui.set_min_width((inner_w - 22.0).max(150.0));
                         ui.spacing_mut().item_spacing.y = 3.0;
-                        ui.horizontal(|ui| {
-                            ui.label(rt_ui(disp_name, 11.5, COLOR_TEXT));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(rt_mono(
-                                        lang.format_items(tmpl.nodes.len()),
-                                        9.5,
-                                        COLOR_DIM,
-                                    ));
-                                },
-                            );
-                        });
-                        ui.label(rt_micro(disp_desc, 9.5, COLOR_MUTED));
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
+                        let items_lbl = lang.format_items(tmpl.nodes.len());
+                        wt_header_with_meta(
+                            ui,
+                            disp_name,
+                            font_ui(11.5),
+                            COLOR_TEXT,
+                            &items_lbl,
+                            font_mono(9.5),
+                            COLOR_DIM,
+                        );
+                        ui.add(egui::Label::new(rt_micro(disp_desc, 9.5, COLOR_MUTED)).wrap());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
                             if wt_small_button(ui, st.load_btn, WtButtonTone::Standard).clicked() {
                                 action_load = Some(tmpl.clone());
                             }
@@ -3679,13 +3834,26 @@ fn render_layer_row_recursive(
             } else {
                 COLOR_TEXT
             };
-            p.with_clip_rect(r).text(
-                Pos2::new(r.min.x + 5.0, r.center().y),
-                Align2::LEFT_CENTER,
-                format!("{prefix}{}", node.name),
+            let layer_label = format!("{prefix}{}", node.name);
+            let layer_galley = layout_single_line_elided(
+                p,
+                &layer_label,
                 font_ui(11.0),
                 col,
+                (r.width() - 8.0).max(16.0),
             );
+            let layer_elided = layer_galley.elided;
+            p.galley(
+                Pos2::new(
+                    r.min.x + 5.0,
+                    (r.center().y - layer_galley.size().y * 0.5).round(),
+                ),
+                layer_galley,
+                col,
+            );
+            if layer_elided {
+                resp.clone().on_hover_text(&node.name);
+            }
         }
         if resp.clicked() {
             *click_select = Some((node.id.clone(), ui.ctx().input(|i| i.modifiers.shift)));

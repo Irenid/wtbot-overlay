@@ -35,7 +35,8 @@ use super::theme::{
     COLOR_UI_ACCENT_BRIGHT, COLOR_WARN, font_mono, font_ui, rt_ui, with_alpha,
 };
 use super::wt_widgets::{
-    WtButtonTone, wt_dropdown, wt_flat_row, wt_segmented_control, wt_slider_f32, wt_small_button,
+    WtButtonTone, layout_single_line_elided, wt_dropdown, wt_flat_row,
+    wt_measure_small_button_width, wt_segmented_control, wt_slider_f32, wt_small_button,
     wt_small_button_fixed, wt_text_input, wt_toggle_switch,
 };
 
@@ -466,13 +467,12 @@ fn chord_keycap_pill(
             egui::StrokeKind::Inside,
         );
 
-        let clip = body_rect.shrink2(Vec2::new(4.0, 0.0));
-        let text_galley = ui
-            .painter()
-            .layout_no_wrap(text.to_owned(), font_mono(10.5), text_col);
-        ui.painter().with_clip_rect(clip).galley(
+        let max_text_w = (body_rect.width() - 8.0).max(16.0);
+        let text_galley =
+            layout_single_line_elided(ui.painter(), text, font_mono(10.5), text_col, max_text_w);
+        ui.painter().galley(
             Pos2::new(
-                (body_rect.center().x - text_galley.size().x * 0.5).max(clip.min.x),
+                (body_rect.center().x - text_galley.size().x * 0.5).max(body_rect.min.x + 4.0),
                 body_rect.center().y - text_galley.size().y * 0.5,
             ),
             text_galley,
@@ -661,73 +661,103 @@ pub(crate) fn render_hotkeys_tab(
     // ── Top Toolbar: Search + Add Binding + Add Missing Standards + Reset Defaults ──
     let full_w = ui.available_width().max(260.0);
     let missing_std = missing_standard_bindings_count(&config.hotkeys.bindings);
-    ui.horizontal(|ui| {
-        ui.set_min_width(full_w);
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let btn_reserve = if missing_std > 0 { 304.0 } else { 208.0 };
-        let search_w = (full_w - btn_reserve).clamp(96.0, 220.0);
-        wt_text_input(ui, &mut state.search, ht.search_placeholder, search_w);
+    let mut btns_w = wt_measure_small_button_width(ui, &[ht.reset_defaults_btn], 42.0)
+        + wt_measure_small_button_width(ui, &[ht.add_binding_btn], 42.0)
+        + 5.0;
+    if missing_std > 0 {
+        btns_w += wt_measure_small_button_width(ui, &[ht.add_standard_btn], 42.0) + 5.0;
+    }
+    let single_row_search_w = full_w - btns_w - 8.0;
+    let render_toolbar_buttons = |ui: &mut egui::Ui,
+                                  config: &mut ClientConfig,
+                                  state: &mut HotkeysTabState,
+                                  actions: &mut Vec<UiAction>| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        if wt_small_button(ui, ht.reset_defaults_btn, WtButtonTone::GhostDanger)
+            .on_hover_text(ht.reset_defaults_tip)
+            .clicked()
+        {
+            config.hotkeys.reset_to_defaults();
+            state.cancel_transient_modes();
+            actions.push(UiAction::SetHotkeyRecording(false));
+        }
+        if missing_std > 0
+            && wt_small_button(ui, ht.add_standard_btn, WtButtonTone::Standard)
+                .on_hover_text(ht.add_standard_tip)
+                .clicked()
+        {
+            config.hotkeys.custom_bindings_configured = true;
+            let _ =
+                merge_missing_standard_bindings(&mut config.hotkeys.bindings, MAX_HOTKEY_BINDINGS);
+            config.hotkeys.sync_legacy_mirrors();
+        }
+        if wt_small_button(ui, ht.add_binding_btn, WtButtonTone::PrimaryBlue)
+            .on_hover_text(ht.add_binding_tip)
+            .clicked()
+        {
+            let new_id = next_custom_binding_id(&config.hotkeys.bindings);
+            let default_action = match state.filter {
+                CategoryFilter::Hud => HotkeyAction::CycleHudProfileNext,
+                CategoryFilter::Widgets => HotkeyAction::ToggleMinimap,
+                CategoryFilter::AudioSession => HotkeyAction::ToggleAudioMute,
+                CategoryFilter::Commander => HotkeyAction::CommanderPing {
+                    action: CommanderActionKind::Ping,
+                    sector: String::new(),
+                    note: String::new(),
+                },
+                CategoryFilter::All | CategoryFilter::Core => HotkeyAction::OpenHudStudio,
+            };
+            config.hotkeys.custom_bindings_configured = true;
+            config.hotkeys.bindings.push(HotkeyBinding {
+                id: new_id.clone(),
+                enabled: true,
+                chord: String::new(),
+                extra_chords: Vec::new(),
+                trigger: HotkeyTrigger::OnPress,
+                scope: HotkeyScope::Global,
+                action: default_action,
+                label: String::new(),
+            });
+            state.expanded_binding_id = Some(new_id.clone());
+            state.start_recording(new_id, 0, false);
+            state.search.clear();
+            actions.push(UiAction::SetHotkeyRecording(true));
+        }
+    };
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            if wt_small_button(ui, ht.reset_defaults_btn, WtButtonTone::GhostDanger)
-                .on_hover_text(ht.reset_defaults_tip)
-                .clicked()
-            {
-                config.hotkeys.reset_to_defaults();
-                state.cancel_transient_modes();
-                actions.push(UiAction::SetHotkeyRecording(false));
-            }
-            if missing_std > 0
-                && wt_small_button(ui, ht.add_standard_btn, WtButtonTone::Standard)
-                    .on_hover_text(ht.add_standard_tip)
-                    .clicked()
-            {
-                config.hotkeys.custom_bindings_configured = true;
-                let _ = merge_missing_standard_bindings(
-                    &mut config.hotkeys.bindings,
-                    MAX_HOTKEY_BINDINGS,
-                );
-                config.hotkeys.sync_legacy_mirrors();
-            }
-            if wt_small_button(ui, ht.add_binding_btn, WtButtonTone::PrimaryBlue)
-                .on_hover_text(ht.add_binding_tip)
-                .clicked()
-            {
-                let new_id = next_custom_binding_id(&config.hotkeys.bindings);
-                let default_action = match state.filter {
-                    CategoryFilter::Hud => HotkeyAction::CycleHudProfileNext,
-                    CategoryFilter::Widgets => HotkeyAction::ToggleMinimap,
-                    CategoryFilter::AudioSession => HotkeyAction::ToggleAudioMute,
-                    CategoryFilter::Commander => HotkeyAction::CommanderPing {
-                        action: CommanderActionKind::Ping,
-                        sector: String::new(),
-                        note: String::new(),
-                    },
-                    CategoryFilter::All | CategoryFilter::Core => HotkeyAction::OpenHudStudio,
-                };
-                config.hotkeys.custom_bindings_configured = true;
-                config.hotkeys.bindings.push(HotkeyBinding {
-                    id: new_id.clone(),
-                    enabled: true,
-                    chord: String::new(),
-                    extra_chords: Vec::new(),
-                    trigger: HotkeyTrigger::OnPress,
-                    scope: HotkeyScope::Global,
-                    action: default_action,
-                    label: String::new(),
-                });
-                state.expanded_binding_id = Some(new_id.clone());
-                state.start_recording(new_id, 0, false);
-                state.search.clear();
-                actions.push(UiAction::SetHotkeyRecording(true));
-            }
+    if single_row_search_w >= 110.0 {
+        ui.horizontal(|ui| {
+            ui.set_min_width(full_w);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            wt_text_input(
+                ui,
+                &mut state.search,
+                ht.search_placeholder,
+                single_row_search_w.min(220.0),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                render_toolbar_buttons(ui, config, state, actions);
+            });
         });
-    });
+    } else {
+        wt_text_input(ui, &mut state.search, ht.search_placeholder, full_w);
+        ui.add_space(5.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+            render_toolbar_buttons(ui, config, state, actions);
+        });
+    }
 
     ui.add_space(8.0);
 
     // ── Category Filter Bar (true single-select segmented strip) + Active Input Engine Pill ──
+    let (eng_lbl, eng_tip, eng_col) = engine_badge_info(snap, config, lang);
+    let eng_galley = ui
+        .painter()
+        .layout_no_wrap(eng_lbl.to_owned(), font_mono(9.5), eng_col);
+    let eng_w = eng_galley.size().x + 8.0;
+    let filters_max_w = (full_w - eng_w - 8.0).max(160.0);
+
     ui.horizontal(|ui| {
         ui.set_min_width(full_w);
         ui.spacing_mut().item_spacing.x = 8.0;
@@ -739,16 +769,17 @@ pub(crate) fn render_hotkeys_tab(
             (CategoryFilter::AudioSession, ht.cat_audio_session, false),
             (CategoryFilter::Commander, ht.cat_commander, false),
         ];
-        wt_segmented_control(ui, &mut state.filter, &filters);
+        ui.allocate_ui_with_layout(
+            Vec2::new(filters_max_w, 24.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_max_width(filters_max_w);
+                wt_segmented_control(ui, &mut state.filter, &filters);
+            },
+        );
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let (eng_lbl, eng_tip, eng_col) = engine_badge_info(snap, config, lang);
-            let font = font_mono(9.5);
-            let galley = ui
-                .painter()
-                .layout_no_wrap(eng_lbl.to_owned(), font, eng_col);
-            let (rect, resp) =
-                ui.allocate_exact_size(Vec2::new(galley.size().x + 8.0, 18.0), Sense::hover());
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(eng_w, 18.0), Sense::hover());
             if ui.is_rect_visible(rect) {
                 ui.painter()
                     .rect_filled(rect, CornerRadius::same(2), BG_BADGE_SUBTLE);
@@ -760,10 +791,10 @@ pub(crate) fn render_hotkeys_tab(
                 );
                 ui.painter().galley(
                     Pos2::new(
-                        (rect.center().x - galley.size().x * 0.5).round(),
-                        (rect.center().y - galley.size().y * 0.5).round(),
+                        (rect.center().x - eng_galley.size().x * 0.5).round(),
+                        (rect.center().y - eng_galley.size().y * 0.5).round(),
                     ),
-                    galley,
+                    eng_galley,
                     eng_col,
                 );
             }
@@ -1306,11 +1337,12 @@ fn render_binding_drawer(
                 .map(|&id| (id.to_owned(), lang.hotkey_action_label(id).to_owned()))
                 .collect();
             wt_flat_row(ui, ht.action_label, None, 240.0, |ui| {
+                let w = ui.available_width();
                 let (ch, pr) = wt_dropdown(
                     ui,
                     format!("hk_action_{}", binding.id),
                     &current_action_lbl,
-                    240.0,
+                    w,
                     &mut kind_id,
                     &action_options,
                 );
@@ -1363,11 +1395,12 @@ fn render_binding_drawer(
                             },
                         );
                     wt_flat_row(ui, ht.profile_target_label, None, 240.0, |ui| {
+                        let w = ui.available_width();
                         let (ch, pr) = wt_dropdown(
                             ui,
                             format!("hk_prof_{}", binding.id),
                             &cur_lbl,
-                            240.0,
+                            w,
                             profile_id,
                             &prof_opts,
                         );
@@ -1381,6 +1414,7 @@ fn render_binding_drawer(
                 }
                 HotkeyAction::SwitchHudProfileSlot { slot } => {
                     wt_flat_row(ui, ht.profile_slot_label, None, 220.0, |ui| {
+                        let w = ui.available_width();
                         let mut val = f32::from(*slot);
                         let target_name = workspace
                             .profiles
@@ -1393,8 +1427,7 @@ fn render_binding_drawer(
                             Some(name) => format!("#{slot} ({name})"),
                             None => format!("#{slot}"),
                         };
-                        if wt_slider_f32(ui, &mut val, 1.0..=9.0, Some(1.0), &lbl, 220.0).changed()
-                        {
+                        if wt_slider_f32(ui, &mut val, 1.0..=9.0, Some(1.0), &lbl, w).changed() {
                             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                             {
                                 *slot = val.round().clamp(1.0, 9.0) as u8;
@@ -1420,11 +1453,12 @@ fn render_binding_drawer(
                         .find(|n| n.id == *node_id)
                         .map_or_else(|| ht.node_select_placeholder.to_owned(), |n| n.name.clone());
                     wt_flat_row(ui, ht.node_target_label, None, 240.0, |ui| {
+                        let w = ui.available_width();
                         let (ch, pr) = wt_dropdown(
                             ui,
                             format!("hk_node_{}", binding.id),
                             &cur_lbl,
-                            240.0,
+                            w,
                             node_id,
                             &node_opts,
                         );
@@ -1445,15 +1479,14 @@ fn render_binding_drawer(
                 }
                 HotkeyAction::AdjustHudOpacity { delta_pct } => {
                     wt_flat_row(ui, ht.opacity_delta_label, None, 210.0, |ui| {
+                        let w = ui.available_width();
                         let mut val = f32::from(*delta_pct);
                         let lbl = if *delta_pct > 0 {
                             format!("+{delta_pct}%")
                         } else {
                             format!("{delta_pct}%")
                         };
-                        if wt_slider_f32(ui, &mut val, -50.0..=50.0, Some(5.0), &lbl, 210.0)
-                            .changed()
-                        {
+                        if wt_slider_f32(ui, &mut val, -50.0..=50.0, Some(5.0), &lbl, w).changed() {
                             #[allow(clippy::cast_possible_truncation)]
                             let mut next = val.round() as i8;
                             if next == 0 {
@@ -1487,11 +1520,12 @@ fn render_binding_drawer(
                     ];
                     let cur_cmd = commander_kind_label(*action, cmd_t).to_owned();
                     wt_flat_row(ui, ht.commander_action_label, None, 220.0, |ui| {
+                        let w = ui.available_width();
                         let (ch, pr) = wt_dropdown(
                             ui,
                             format!("hk_cmd_{}", binding.id),
                             &cur_cmd,
-                            220.0,
+                            w,
                             action,
                             &cmd_opts,
                         );
@@ -1503,12 +1537,14 @@ fn render_binding_drawer(
                         }
                     });
                     wt_flat_row(ui, ht.sector_label, None, 220.0, |ui| {
-                        if wt_text_input(ui, sector, cmd_t.sector_placeholder, 220.0).changed() {
+                        let w = ui.available_width();
+                        if wt_text_input(ui, sector, cmd_t.sector_placeholder, w).changed() {
                             changed = true;
                         }
                     });
                     wt_flat_row(ui, ht.note_label, None, 220.0, |ui| {
-                        if wt_text_input(ui, note, cmd_t.note_placeholder, 220.0).changed() {
+                        let w = ui.available_width();
+                        if wt_text_input(ui, note, cmd_t.note_placeholder, w).changed() {
                             changed = true;
                         }
                     });
@@ -1549,10 +1585,11 @@ fn render_binding_drawer(
             match &mut binding.trigger {
                 HotkeyTrigger::Hold { hold_ms } => {
                     wt_flat_row(ui, ht.hold_duration_label, None, 210.0, |ui| {
+                        let w = ui.available_width();
                         #[allow(clippy::cast_precision_loss)]
                         let mut ms_f = *hold_ms as f32;
                         let lbl = format!("{hold_ms} {}", ht.ms_unit);
-                        if wt_slider_f32(ui, &mut ms_f, 100.0..=3_000.0, Some(50.0), &lbl, 210.0)
+                        if wt_slider_f32(ui, &mut ms_f, 100.0..=3_000.0, Some(50.0), &lbl, w)
                             .changed()
                         {
                             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -1565,10 +1602,11 @@ fn render_binding_drawer(
                 }
                 HotkeyTrigger::DoubleTap { window_ms } => {
                     wt_flat_row(ui, ht.double_tap_window_label, None, 210.0, |ui| {
+                        let w = ui.available_width();
                         #[allow(clippy::cast_precision_loss)]
                         let mut ms_f = *window_ms as f32;
                         let lbl = format!("{window_ms} {}", ht.ms_unit);
-                        if wt_slider_f32(ui, &mut ms_f, 150.0..=800.0, Some(25.0), &lbl, 210.0)
+                        if wt_slider_f32(ui, &mut ms_f, 150.0..=800.0, Some(25.0), &lbl, w)
                             .changed()
                         {
                             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

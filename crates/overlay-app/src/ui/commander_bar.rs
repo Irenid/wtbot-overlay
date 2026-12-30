@@ -7,8 +7,10 @@ use overlay_core::protocol::CommanderActionKind;
 use overlay_core::state::AppSnapshot;
 
 use super::edit_mode::UiAction;
-use super::theme::{COLOR_GOLD, rt_accent};
-use super::wt_widgets::{WtButtonTone, wt_small_button, wt_small_button_icon, wt_text_input};
+use super::theme::{COLOR_GOLD, font_ui, rt_accent};
+use super::wt_widgets::{
+    WtButtonTone, wt_measure_text_width, wt_small_button, wt_small_button_icon, wt_text_input,
+};
 use crate::wt_icons::{WtAtlasIcon, WtFontGlyph, has_icon_asset, paint_wt_icon};
 
 /// Persistent input state for quick commander sector pings.
@@ -88,8 +90,14 @@ impl CommanderBarState {
                     note: None,
                 });
             }
-            wt_text_input(ui, &mut self.sector, t.sector_placeholder, 92.0);
-            wt_text_input(ui, &mut self.note, t.note_placeholder, 156.0);
+            let sector_w = (wt_measure_text_width(ui, t.sector_placeholder, font_ui(12.0)) + 26.0)
+                .ceil()
+                .max(92.0);
+            let note_w = (wt_measure_text_width(ui, t.note_placeholder, font_ui(12.0)) + 26.0)
+                .ceil()
+                .max(156.0);
+            wt_text_input(ui, &mut self.sector, t.sector_placeholder, sector_w);
+            wt_text_input(ui, &mut self.note, t.note_placeholder, note_w);
             if wt_small_button_icon(
                 ui,
                 t.ping,

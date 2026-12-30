@@ -26,8 +26,9 @@ use super::theme::{
     rt_mono, rt_ui, with_alpha,
 };
 use super::wt_widgets::{
-    WtButtonTone, wt_flat_row, wt_group_header, wt_segmented_control, wt_slider_f32,
-    wt_small_button, wt_small_button_enabled, wt_text_input, wt_toggle_chip, wt_toggle_switch,
+    WtButtonTone, wt_flat_row, wt_group_header, wt_measure_small_button_width,
+    wt_segmented_control, wt_slider_f32, wt_small_button, wt_small_button_enabled, wt_text_input,
+    wt_toggle_chip, wt_toggle_switch,
 };
 
 /// Transient UI state for the Backup & Share Settings tab.
@@ -151,55 +152,78 @@ fn render_backup_entry_row(
         .corner_radius(CornerRadius::same(2))
         .inner_margin(egui::Margin::symmetric(8, 5))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
-                        if let Some(label) = &entry.label {
-                            ui.label(rt_accent(label, 11.5, COLOR_TEXT_BRIGHT));
-                            ui.label(rt_mono(&date_txt, 10.0, COLOR_MUTED));
-                        } else {
-                            ui.label(rt_mono(&date_txt, 10.5, COLOR_TEXT_BRIGHT));
-                        }
-                        let badge_col = match entry.kind {
-                            BackupKind::Manual => COLOR_OK,
-                            BackupKind::Auto => match entry.reason {
-                                BackupReason::PreImport
-                                | BackupReason::PreRestore
-                                | BackupReason::PreReset => COLOR_GOLD,
-                                _ => COLOR_UI_ACCENT,
-                            },
-                        };
-                        ui.label(rt_micro(format!("[{reason_txt}]"), 9.5, badge_col));
-                        ui.label(rt_mono(&size_txt, 10.0, COLOR_DIM));
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 1.0);
-                        ui.label(rt_micro(&contents_txt, 9.5, COLOR_MUTED));
-                        ui.label(rt_micro(format!("· {age_txt}"), 9.5, COLOR_DIM));
-                    });
-                });
+            let row_w = ui.available_width().max(200.0);
+            ui.set_min_width(row_w);
+            let del_w = wt_measure_small_button_width(ui, &[bt.delete_btn], 42.0);
+            let rst_w = wt_measure_small_button_width(ui, &[bt.restore_btn], 48.0);
+            let btns_w = del_w + rst_w + 5.0;
+            let left_w = (row_w - btns_w - 8.0).max(100.0);
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    if wt_small_button(ui, bt.delete_btn, WtButtonTone::GhostDanger)
-                        .on_hover_text(bt.delete_tip)
-                        .clicked()
-                    {
-                        actions.push(UiAction::DeleteSettingsBackup {
-                            kind: entry.kind,
-                            file_name: entry.file_name.clone(),
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, 32.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_min_width(left_w);
+                        ui.set_max_width(left_w);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            if let Some(label) = &entry.label {
+                                ui.add(
+                                    egui::Label::new(rt_accent(label, 11.5, COLOR_TEXT_BRIGHT))
+                                        .truncate(),
+                                );
+                                ui.label(rt_mono(&date_txt, 10.0, COLOR_MUTED));
+                            } else {
+                                ui.label(rt_mono(&date_txt, 10.5, COLOR_TEXT_BRIGHT));
+                            }
+                            let badge_col = match entry.kind {
+                                BackupKind::Manual => COLOR_OK,
+                                BackupKind::Auto => match entry.reason {
+                                    BackupReason::PreImport
+                                    | BackupReason::PreRestore
+                                    | BackupReason::PreReset => COLOR_GOLD,
+                                    _ => COLOR_UI_ACCENT,
+                                },
+                            };
+                            ui.label(rt_micro(format!("[{reason_txt}]"), 9.5, badge_col));
+                            ui.label(rt_mono(&size_txt, 10.0, COLOR_DIM));
                         });
-                    }
-                    if wt_small_button(ui, bt.restore_btn, WtButtonTone::Standard).clicked() {
-                        actions.push(UiAction::RestoreSettingsBackup {
-                            kind: entry.kind,
-                            file_name: entry.file_name.clone(),
-                        });
-                    }
-                });
+                        ui.add(
+                            egui::Label::new(rt_micro(
+                                format!("{contents_txt}  ·  {age_txt}"),
+                                9.5,
+                                COLOR_MUTED,
+                            ))
+                            .truncate(),
+                        );
+                    },
+                );
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(btns_w, 28.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if wt_small_button(ui, bt.delete_btn, WtButtonTone::GhostDanger)
+                            .on_hover_text(bt.delete_tip)
+                            .clicked()
+                        {
+                            actions.push(UiAction::DeleteSettingsBackup {
+                                kind: entry.kind,
+                                file_name: entry.file_name.clone(),
+                            });
+                        }
+                        if wt_small_button(ui, bt.restore_btn, WtButtonTone::Standard).clicked() {
+                            actions.push(UiAction::RestoreSettingsBackup {
+                                kind: entry.kind,
+                                file_name: entry.file_name.clone(),
+                            });
+                        }
+                    },
+                );
             });
         });
 }

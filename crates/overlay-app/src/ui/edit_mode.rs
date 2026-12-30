@@ -28,13 +28,14 @@ use super::theme::{
     rt_mono, rt_ui, with_alpha,
 };
 use super::wt_widgets::{
-    WtButtonTone, soft_shadow_shape_rounded, wt_close_button, wt_dropdown, wt_flat_row,
-    wt_flat_row_enabled, wt_group_header, wt_measure_small_button_width, wt_nav_tab_icon,
-    wt_segmented_control, wt_slider_f32, wt_small_button, wt_small_button_enabled,
-    wt_small_button_fixed, wt_small_button_fixed_icon, wt_small_button_icon, wt_text_input,
-    wt_toggle_chip, wt_toggle_switch,
+    WtButtonTone, layout_single_line_elided, soft_shadow_shape_rounded, wt_close_button,
+    wt_dropdown, wt_flat_row, wt_flat_row_enabled, wt_flat_row_wrapped, wt_group_header,
+    wt_measure_small_button_width, wt_measure_text_width, wt_nav_tab_icon, wt_segmented_control,
+    wt_slider_f32, wt_small_button, wt_small_button_enabled, wt_small_button_fixed,
+    wt_small_button_fixed_icon, wt_small_button_icon, wt_text_input, wt_toggle_chip,
+    wt_toggle_switch,
 };
-use crate::wt_icons::{WtAtlasIcon, WtFontGlyph};
+use crate::wt_icons::{WtAtlasIcon, WtFontGlyph, has_icon_asset};
 
 const MAX_SETTINGS_UNDO_HISTORY: usize = 32;
 
@@ -243,7 +244,7 @@ fn clamp_floating_pos(pos: Pos2, size: Vec2, screen: Rect) -> Pos2 {
 /// Renders one quiet compact status line in the bottom of the left rail.
 fn paint_sidebar_status_row(ui: &mut egui::Ui, dot_color: Color32, text: &str) {
     let avail_w = ui.available_width().max(80.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 16.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, 16.0), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
@@ -256,13 +257,17 @@ fn paint_sidebar_status_row(ui: &mut egui::Ui, dot_color: Color32, text: &str) {
         CornerRadius::ZERO,
         dot_color,
     );
-    let galley = painter.layout_no_wrap(text.to_owned(), font_ui(11.0), COLOR_MUTED);
-    let clip = Rect::from_min_max(Pos2::new(rect.min.x + 10.0, rect.min.y), rect.max);
-    painter.with_clip_rect(clip).galley(
+    let max_w = (rect.width() - 12.0).max(20.0);
+    let galley = layout_single_line_elided(painter, text, font_ui(11.0), COLOR_MUTED, max_w);
+    let elided = galley.elided;
+    painter.galley(
         Pos2::new(rect.min.x + 10.0, rect.center().y - galley.size().y * 0.5),
         galley,
         COLOR_MUTED,
     );
+    if elided {
+        resp.on_hover_text(text);
+    }
 }
 
 /// Renders the compact `640 × 516` Settings modal (`layout_editor == false`).
@@ -308,7 +313,80 @@ pub(crate) fn render_edit_mode(
     let max_h = (screen.height() - 32.0).max(360.0);
     let modal_w = (screen.width() - 64.0).clamp(620.0_f32.min(max_w), 760.0_f32.min(max_w));
     let modal_h = (screen.height() - 72.0).clamp(460.0_f32.min(max_h), 552.0_f32.min(max_h));
-    let sidebar_w = 156.0_f32;
+    // Language-adaptive left rail width: fits every nav tab + Quit button cleanly in any locale
+    // while staying 100% invariant across all 7 tabs within the active language.
+    let sidebar_w = {
+        let nav_specs: [(&str, Option<WtAtlasIcon>, Option<WtFontGlyph>, bool); 7] = [
+            (st.tab_general, None, Some(WtFontGlyph::Gear), false),
+            (
+                st.tab_hud_layout,
+                Some(WtAtlasIcon::BtnEdit),
+                Some(WtFontGlyph::CursorLayout),
+                false,
+            ),
+            (
+                st.tab_hotkeys,
+                Some(WtAtlasIcon::PresetMouseKeyboard),
+                Some(WtFontGlyph::ControlsWheel),
+                false,
+            ),
+            (
+                st.tab_battle_audio,
+                None,
+                Some(WtFontGlyph::CrossedSabers),
+                false,
+            ),
+            (st.tab_display, None, Some(WtFontGlyph::Monitor), false),
+            (
+                st.tab_backup_share,
+                None,
+                Some(WtFontGlyph::SyncArrows),
+                false,
+            ),
+            (
+                st.tab_updates,
+                Some(WtAtlasIcon::Refresh),
+                Some(WtFontGlyph::SyncArrows),
+                snap.available_update_version.is_some(),
+            ),
+        ];
+        // Resolve icon availability BEFORE locking `ctx.fonts(...)` to avoid re-entrant locks.
+        let nav_resolved: [(&str, f32, f32); 7] =
+            nav_specs.map(|(lbl, atlas, glyph, has_badge)| {
+                let left_pad = if has_icon_asset(ctx, atlas, glyph) {
+                    34.0
+                } else {
+                    16.0
+                };
+                let right_pad = if has_badge { 24.0 } else { 12.0 };
+                (lbl, left_pad, right_pad)
+            });
+        let quit_icon = if has_icon_asset(ctx, None, Some(WtFontGlyph::ExitDoor)) {
+            17.5
+        } else {
+            0.0
+        };
+        let max_tab_w = ctx.fonts(|fonts| {
+            let mut best = 156.0_f32;
+            for (lbl, left_pad, right_pad) in nav_resolved {
+                let text_w = fonts
+                    .layout_no_wrap(lbl.to_owned(), font_ui(12.5), Color32::PLACEHOLDER)
+                    .size()
+                    .x;
+                best = best.max((left_pad + text_w + right_pad).ceil());
+            }
+            let quit_w = fonts
+                .layout_no_wrap(
+                    st.quit_overlay.to_owned(),
+                    font_ui(11.5),
+                    Color32::PLACEHOLDER,
+                )
+                .size()
+                .x;
+            best.max((quit_w + quit_icon + 48.0).ceil())
+        });
+        max_tab_w.clamp(156.0, (modal_w * 0.30).max(180.0))
+    };
     let hdr_h = 40.0_f32;
     let foot_h = 40.0_f32;
     let body_h = (modal_h - hdr_h - foot_h).max(200.0);
@@ -421,7 +499,23 @@ pub(crate) fn render_edit_mode(
                                     COLOR_DIM,
                                 ));
 
-                                let right_reserve = if allow_layout_editor { 144.0 } else { 32.0 };
+                                let studio_btn_w = if allow_layout_editor {
+                                    let icon_w = if has_icon_asset(
+                                        ctx,
+                                        Some(WtAtlasIcon::BtnEdit),
+                                        Some(WtFontGlyph::CursorLayout),
+                                    ) {
+                                        17.5
+                                    } else {
+                                        0.0
+                                    };
+                                    wt_measure_small_button_width(ui, &[st.hud_studio_btn], 88.0)
+                                        + icon_w
+                                        + 8.0
+                                } else {
+                                    0.0
+                                };
+                                let right_reserve = studio_btn_w + 36.0;
                                 let drag_w = (ui.available_width() - right_reserve).max(16.0);
                                 let (_dr, drag_resp) = ui.allocate_exact_size(
                                     Vec2::new(drag_w, 24.0),
@@ -754,8 +848,23 @@ pub(crate) fn render_edit_mode(
                         .inner_margin(egui::Margin::symmetric(16, 8))
                         .show(ui, |ui| {
                             let inner_w = (modal_w - 32.0).max(220.0);
-                            let right_w = 276.0_f32;
-                            let left_w = (inner_w - right_w - 12.0).max(100.0);
+                            let st_studio = &lang.text().studio;
+                            let done_w = wt_measure_small_button_width(ui, &[cmn.done], 68.0);
+                            let redo_w =
+                                wt_measure_small_button_width(ui, &[st_studio.redo_btn], 46.0);
+                            let undo_w =
+                                wt_measure_small_button_width(ui, &[st_studio.undo_btn], 46.0);
+                            let show_saved = state
+                                .last_saved_at
+                                .is_some_and(|t| t.elapsed() < Duration::from_millis(2500));
+                            let saved_w = if show_saved {
+                                wt_measure_text_width(ui, cmn.saved, font_ui(11.0)).ceil() + 8.0
+                            } else {
+                                0.0
+                            };
+                            let right_w = (done_w + redo_w + undo_w + saved_w + 20.0)
+                                .clamp(190.0, (inner_w * 0.62).max(210.0));
+                            let left_w = (inner_w - right_w - 12.0).max(80.0);
                             ui.set_min_size(Vec2::new(inner_w, foot_h - 16.0));
                             ui.set_max_size(Vec2::new(inner_w, foot_h - 16.0));
                             ui.horizontal(|ui| {
@@ -774,31 +883,41 @@ pub(crate) fn render_edit_mode(
                                                 COLOR_GOLD
                                             };
                                             let text = banner.render(lang);
-                                            ui.add(
-                                                egui::Label::new(rt_ui(text, 11.5, col)).truncate(),
+                                            let overflows =
+                                                wt_measure_text_width(ui, &text, font_ui(11.5))
+                                                    > left_w + 0.5;
+                                            let lr = ui.add(
+                                                egui::Label::new(rt_ui(&text, 11.5, col))
+                                                    .truncate(),
                                             );
+                                            if overflows {
+                                                lr.on_hover_text(text);
+                                            }
                                         } else {
-                                            ui.spacing_mut().item_spacing.x = 5.0;
-                                            let mut items: Vec<(String, &str)> = Vec::new();
+                                            let mut parts: Vec<String> = Vec::new();
                                             if let Some(hk) = config.hotkeys.display_edit_mode() {
-                                                items.push((hk, st.footer_settings));
+                                                parts.push(format!("{hk} {}", st.footer_settings));
                                             }
                                             if let Some(hk) =
                                                 config.hotkeys.display_toggle_visibility()
                                             {
-                                                items.push((hk, st.footer_hide));
+                                                parts.push(format!("{hk} {}", st.footer_hide));
                                             }
                                             if let Some(hk) =
                                                 config.hotkeys.display_capture_scoreboard()
                                             {
-                                                items.push((hk, st.footer_capture));
+                                                parts.push(format!("{hk} {}", st.footer_capture));
                                             }
-                                            for (i, (hk, lbl)) in items.iter().enumerate() {
-                                                if i > 0 {
-                                                    ui.label(rt_ui("·", 11.0, COLOR_DIM));
-                                                }
-                                                ui.label(rt_mono(hk, 10.5, COLOR_LABEL));
-                                                ui.label(rt_ui(*lbl, 11.0, COLOR_DIM));
+                                            let joined = parts.join("  ·  ");
+                                            let overflows =
+                                                wt_measure_text_width(ui, &joined, font_ui(11.0))
+                                                    > left_w + 0.5;
+                                            let lr = ui.add(
+                                                egui::Label::new(rt_ui(&joined, 11.0, COLOR_DIM))
+                                                    .truncate(),
+                                            );
+                                            if overflows {
+                                                lr.on_hover_text(joined);
                                             }
                                         }
                                     },
@@ -813,8 +932,6 @@ pub(crate) fn render_edit_mode(
                                         ui.set_min_width(right_w);
                                         ui.set_max_width(right_w);
                                         ui.spacing_mut().item_spacing.x = 6.0;
-                                        let done_w =
-                                            wt_measure_small_button_width(ui, &[cmn.done], 68.0);
                                         if wt_small_button_fixed(
                                             ui,
                                             done_w,
@@ -827,17 +944,6 @@ pub(crate) fn render_edit_mode(
                                         {
                                             actions.push(UiAction::CloseEditMode);
                                         }
-                                        let st_studio = &lang.text().studio;
-                                        let redo_w = wt_measure_small_button_width(
-                                            ui,
-                                            &[st_studio.redo_btn],
-                                            46.0,
-                                        );
-                                        let undo_w = wt_measure_small_button_width(
-                                            ui,
-                                            &[st_studio.undo_btn],
-                                            46.0,
-                                        );
                                         if wt_small_button_fixed(
                                             ui,
                                             redo_w,
@@ -1042,11 +1148,12 @@ fn render_general_tab(
         UiLanguageSetting::Fixed(fixed) => fixed.selector_label().to_owned(),
     };
     wt_flat_row(ui, st.language_label, Some(st.language_tip), 236.0, |ui| {
+        let w = ui.available_width();
         let (_changed, popup_rect) = wt_dropdown(
             ui,
             "overlay_ui_language_dropdown",
             &current_lang_label,
-            236.0,
+            w,
             &mut config.overlay.language,
             &lang_options,
         );
@@ -1104,7 +1211,7 @@ fn render_general_tab(
                 &snap.connection,
                 ConnectionState::Revoked { reason } if reason.eq_ignore_ascii_case("wt_link_required")
             );
-        wt_flat_row(ui, st.auth_label, None, 320.0, |ui| {
+        wt_flat_row_wrapped(ui, true, st.auth_label, None, 340.0, |ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
             if has_token
                 && wt_small_button_enabled(
@@ -1223,6 +1330,7 @@ fn render_general_tab(
     };
     wt_flat_row(ui, st.server_url, Some(st.server_url_tip), 350.0, |ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
+        let ctrl_avail = ui.available_width();
         let def_w = wt_measure_small_button_width(ui, &[cmn.default], 56.0);
         let apply_w = wt_measure_small_button_width(ui, &[cmn.apply], 54.0);
         if wt_small_button_fixed(
@@ -1243,13 +1351,13 @@ fn render_general_tab(
         {
             actions.push(UiAction::SaveConfig);
         }
-        // Keep input width strictly invariant so typing or clearing never shifts controls.
-        let input_w = (350.0 - def_w - apply_w - 10.0).max(150.0);
+        // Keep input width strictly invariant within available row space.
+        let input_w = (ctrl_avail - def_w - apply_w - 10.0).max(110.0);
         wt_text_input(ui, &mut config.server.url, placeholder_url, input_w);
     });
 
     wt_group_header(ui, st.grp_quick_actions, 14.0);
-    wt_flat_row(ui, st.actions_label, None, 350.0, |ui| {
+    wt_flat_row_wrapped(ui, true, st.actions_label, None, 360.0, |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         if snap.permissions().contains(Capability::ManageRoom)
             && wt_small_button_icon(
@@ -1353,6 +1461,7 @@ fn render_hud_layout_tab(
         360.0,
         |ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
+            let ctrl_avail = ui.available_width();
             if wt_small_button_fixed(ui, 24.0, can_delete_profile, "X", WtButtonTone::GhostDanger)
                 .on_hover_text(st.delete_profile_tip)
                 .clicked()
@@ -1373,7 +1482,7 @@ fn render_hud_layout_tab(
             {
                 clone_active_profile = true;
             }
-            let dd_w = (360.0 - 24.0 - rst_w - clone_w - 15.0).max(140.0);
+            let dd_w = (ctrl_avail - 24.0 - rst_w - clone_w - 15.0).max(120.0);
             let (changed, popup_r) = wt_dropdown(
                 ui,
                 "active_hud_profile_dropdown",
@@ -1425,6 +1534,7 @@ fn render_hud_layout_tab(
         270.0,
         |ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
+            let ctrl_avail = ui.available_width();
             let blank_w = wt_measure_small_button_width(ui, &[st.blank_plus_btn], 64.0);
             if wt_small_button_fixed(ui, blank_w, true, st.blank_plus_btn, WtButtonTone::Standard)
                 .clicked()
@@ -1433,7 +1543,7 @@ fn render_hud_layout_tab(
                 workspace.create_blank_profile(&name);
                 actions.push(UiAction::SaveHudWorkspaceQuiet);
             }
-            let input_w = (270.0 - blank_w - 5.0).max(120.0);
+            let input_w = (ctrl_avail - blank_w - 5.0).max(100.0);
             wt_text_input(
                 ui,
                 &mut state.new_profile_name,
@@ -1449,6 +1559,7 @@ fn render_hud_layout_tab(
         Some(st.master_hud_opacity_tip),
         236.0,
         |ui| {
+            let w = ui.available_width();
             let prof = workspace.active_profile_mut();
             let lbl = format!("{:.0}%", prof.master_opacity * 100.0);
             wt_slider_f32(
@@ -1457,15 +1568,16 @@ fn render_hud_layout_tab(
                 0.10..=1.0,
                 Some(0.01),
                 &lbl,
-                236.0,
+                w,
             );
         },
     );
 
     wt_flat_row(ui, st.ui_scale, Some(st.ui_scale_tip), 236.0, |ui| {
+        let w = ui.available_width();
         let mut shown_scale = state.draft_ui_scale.unwrap_or(config.overlay.ui_scale);
         let lbl = format!("{:.0}%", shown_scale * 100.0);
-        let resp = wt_slider_f32(ui, &mut shown_scale, 0.75..=2.0, Some(0.05), &lbl, 236.0);
+        let resp = wt_slider_f32(ui, &mut shown_scale, 0.75..=2.0, Some(0.05), &lbl, w);
         if resp.dragged() {
             state.draft_ui_scale = Some(shown_scale);
         } else if resp.drag_stopped() || resp.changed() {
@@ -1542,7 +1654,8 @@ fn render_hud_layout_tab(
         ),
     ] {
         wt_flat_row_enabled(ui, auto_enabled, row_lbl, None, 236.0, |ui| {
-            let (ch, pr) = wt_dropdown(ui, id_salt, &cur_lbl, 236.0, slot, &bind_opts);
+            let w = ui.available_width();
+            let (ch, pr) = wt_dropdown(ui, id_salt, &cur_lbl, w, slot, &bind_opts);
             if let Some(r) = pr {
                 interactive_rects.push(r);
             }
@@ -1569,6 +1682,7 @@ fn render_hud_layout_tab(
         340.0,
         |ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
+            let ctrl_avail = ui.available_width();
             let blank_w = wt_measure_small_button_width(ui, &[st.blank_plus_btn], 60.0);
             let save_w = wt_measure_small_button_width(ui, &[st.save_active_btn], 86.0);
             if wt_small_button_fixed(ui, blank_w, true, st.blank_plus_btn, WtButtonTone::Standard)
@@ -1593,7 +1707,7 @@ fn render_hud_layout_tab(
                 workspace.save_active_as_template(&name, "");
                 actions.push(UiAction::SaveHudWorkspaceQuiet);
             }
-            let input_w = (340.0 - blank_w - save_w - 10.0).max(110.0);
+            let input_w = (ctrl_avail - blank_w - save_w - 10.0).max(96.0);
             wt_text_input(
                 ui,
                 &mut state.new_template_name,
@@ -1774,6 +1888,7 @@ fn render_battle_audio_tab(
         Some(st.tab_hold_delay_tip),
         236.0,
         |ui| {
+            let w = ui.available_width();
             #[allow(clippy::cast_precision_loss)]
             let mut ms_f = config.capture.tab_hold_ms as f32;
             let lbl = format!(
@@ -1781,7 +1896,7 @@ fn render_battle_audio_tab(
                 config.capture.tab_hold_ms,
                 lang.text().hotkeys.ms_unit
             );
-            if wt_slider_f32(ui, &mut ms_f, 100.0..=1_500.0, Some(20.0), &lbl, 236.0).changed() {
+            if wt_slider_f32(ui, &mut ms_f, 100.0..=1_500.0, Some(20.0), &lbl, w).changed() {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 {
                     config.capture.tab_hold_ms = ms_f.round() as u64;
@@ -1834,17 +1949,11 @@ fn render_battle_audio_tab(
 
     // Always render Volume & Triggers (dimmed when audio is OFF) -> zero vertical jump.
     wt_flat_row_enabled(ui, config.audio.enabled, st.volume, None, 236.0, |ui| {
+        let w = ui.available_width();
         let lbl = format!("{:.0}%", config.audio.volume * 100.0);
-        wt_slider_f32(
-            ui,
-            &mut config.audio.volume,
-            0.0..=1.0,
-            Some(0.05),
-            &lbl,
-            236.0,
-        );
+        wt_slider_f32(ui, &mut config.audio.volume, 0.0..=1.0, Some(0.05), &lbl, w);
     });
-    wt_flat_row_enabled(ui, config.audio.enabled, st.triggers, None, 310.0, |ui| {
+    wt_flat_row_wrapped(ui, config.audio.enabled, st.triggers, None, 330.0, |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         wt_toggle_chip(ui, &mut config.audio.alert_commander_ping, st.trigger_ping);
         wt_toggle_chip(ui, &mut config.audio.alert_action, st.trigger_action);
@@ -1885,11 +1994,12 @@ fn render_display_startup_tab(
         Some(st.target_screen_tip),
         236.0,
         |ui| {
+            let w = ui.available_width();
             let (_changed, popup_rect) = wt_dropdown(
                 ui,
                 "target_monitor_dropdown",
                 &selected_label,
-                236.0,
+                w,
                 &mut config.overlay.monitor,
                 &monitor_options,
             );
@@ -1902,11 +2012,14 @@ fn render_display_startup_tab(
     let active_txt = snap.active_monitor_name.as_deref().unwrap_or(cmn.default);
     let wt_txt = snap.wt_monitor_name.as_deref().unwrap_or(cmn.none);
     wt_flat_row(ui, st.detected_screens, None, 280.0, |ui| {
-        ui.label(rt_mono(
-            format!("{}: {active_txt}  ·  WT: {wt_txt}", st.overlay_label),
-            11.0,
-            COLOR_MUTED,
-        ));
+        ui.add(
+            egui::Label::new(rt_mono(
+                format!("{}: {active_txt}  ·  WT: {wt_txt}", st.overlay_label),
+                11.0,
+                COLOR_MUTED,
+            ))
+            .truncate(),
+        );
     });
 
     wt_flat_row(
@@ -1949,6 +2062,7 @@ fn render_display_startup_tab(
         Some(st.legacy_opacity_tip),
         236.0,
         |ui| {
+            let w = ui.available_width();
             let lbl = format!("{:.0}%", config.overlay.opacity * 100.0);
             wt_slider_f32(
                 ui,
@@ -1956,7 +2070,7 @@ fn render_display_startup_tab(
                 0.0..=0.95,
                 Some(0.01),
                 &lbl,
-                236.0,
+                w,
             );
         },
     );
@@ -1998,11 +2112,12 @@ fn render_display_startup_tab(
         },
     );
 
-    wt_flat_row(
+    wt_flat_row_wrapped(
         ui,
+        true,
         st.watcher_status,
         Some(st.watcher_status_tip),
-        280.0,
+        320.0,
         |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if snap.watcher_active
@@ -2051,11 +2166,12 @@ fn render_updates_tab(
     wt_group_header(ui, st.grp_client_build, 0.0);
 
     let busy = snap.update_check_in_progress || snap.update_apply_in_progress;
-    wt_flat_row(
+    wt_flat_row_wrapped(
         ui,
+        true,
         st.installed_version,
         Some(st.installed_version_tip),
-        280.0,
+        320.0,
         |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if wt_small_button(ui, st.releases_btn, WtButtonTone::Standard).clicked() {
@@ -2096,7 +2212,7 @@ fn render_updates_tab(
     } else {
         (COLOR_OK, st.state_up_to_date.to_owned())
     };
-    wt_flat_row(ui, st.status_label, None, 370.0, |ui| {
+    wt_flat_row_wrapped(ui, true, st.status_label, None, 370.0, |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         if let Some(ver) = &snap.available_update_version {
             if snap.manual_update_required {

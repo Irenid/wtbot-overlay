@@ -94,6 +94,128 @@ pub(crate) fn paint_vertical_gradient(
     painter.add(egui::Shape::mesh(mesh));
 }
 
+/// Measures the exact single-line width of `text` in `font` (language- and font-agnostic).
+pub(crate) fn wt_measure_text_width(ui: &egui::Ui, text: &str, font: FontId) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
+        .size()
+        .x
+}
+
+/// Lays out single-line text that fits strictly inside `max_width`, cleanly truncating at a
+/// Unicode glyph boundary with `…` (`galley.elided == true`) when `text` exceeds `max_width`.
+pub(crate) fn layout_single_line_elided(
+    painter: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat::simple(font, color),
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(4.0));
+    painter.layout_job(job)
+}
+
+/// Paints drop-shadowed single-line text constrained to `max_width` with clean `…` elision.
+pub(crate) fn paint_shadow_text_elided(
+    painter: &egui::Painter,
+    pos: Pos2,
+    align: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> bool {
+    let shadow_galley =
+        layout_single_line_elided(painter, text, font.clone(), COLOR_SHADOW, max_width);
+    let galley = layout_single_line_elided(painter, text, font, color, max_width);
+    let elided = galley.elided;
+    let draw_pos = align.anchor_size(pos, galley.size()).min;
+    painter.galley(draw_pos + Vec2::new(1.0, 1.0), shadow_galley, COLOR_SHADOW);
+    painter.galley(draw_pos, galley, color);
+    elided
+}
+
+/// Paints dark-halo outlined HUD text constrained to `max_width` with clean `…` elision.
+pub(crate) fn paint_hud_text_elided(
+    painter: &egui::Painter,
+    pos: Pos2,
+    align: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> bool {
+    let halo = rgba_const(10, 12, 14, 150);
+    let shadow_col = rgba_const(0, 0, 0, 195);
+    let galley = layout_single_line_elided(painter, text, font.clone(), color, max_width);
+    let elided = galley.elided;
+    let draw_pos = align.anchor_size(pos, galley.size()).min;
+    let halo_galley = layout_single_line_elided(painter, text, font.clone(), halo, max_width);
+    for off in [
+        Vec2::new(-1.0, 0.0),
+        Vec2::new(1.0, 0.0),
+        Vec2::new(0.0, -1.0),
+        Vec2::new(0.0, 1.0),
+    ] {
+        painter.galley(draw_pos + off, halo_galley.clone(), halo);
+    }
+    let sh_galley = layout_single_line_elided(painter, text, font, shadow_col, max_width);
+    painter.galley(draw_pos + Vec2::new(1.0, 1.2), sh_galley, shadow_col);
+    painter.galley(draw_pos, galley, color);
+    elided
+}
+
+/// Paints a single-line split header with a left-aligned elided title and a right-aligned
+/// metadata label that NEVER collide regardless of active language length.
+pub(crate) fn wt_header_with_meta(
+    ui: &mut egui::Ui,
+    left_text: &str,
+    left_font: FontId,
+    left_color: Color32,
+    right_text: &str,
+    right_font: FontId,
+    right_color: Color32,
+) {
+    let avail_w = ui.available_width().max(48.0);
+    let right_galley = ui
+        .painter()
+        .layout_no_wrap(right_text.to_owned(), right_font, right_color);
+    let right_w = right_galley.size().x.min(avail_w * 0.48);
+    let gap = 8.0_f32;
+    let left_max_w = (avail_w - right_w - gap).max(24.0);
+    let left_galley =
+        layout_single_line_elided(ui.painter(), left_text, left_font, left_color, left_max_w);
+    let elided = left_galley.elided;
+    let row_h = left_galley.size().y.max(right_galley.size().y).max(15.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.galley(
+            Pos2::new(
+                rect.min.x,
+                (rect.center().y - left_galley.size().y * 0.5).round(),
+            ),
+            left_galley,
+            left_color,
+        );
+        p.galley(
+            Pos2::new(
+                (rect.max.x - right_galley.size().x).max(rect.min.x + left_max_w + 4.0),
+                (rect.center().y - right_galley.size().y * 0.5).round(),
+            ),
+            right_galley,
+            right_color,
+        );
+    }
+    if elided {
+        resp.on_hover_text(left_text);
+    }
+}
+
 /// Paints text with a crisp `1px` dark drop shadow so HUD readouts remain effortlessly readable
 /// over bright skies, snow, terrain, and explosions at any scrim opacity.
 pub(crate) fn paint_shadow_text(
@@ -177,17 +299,20 @@ pub(crate) fn wt_hud_cell(
     font: FontId,
     color: Color32,
 ) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     if ui.is_rect_visible(rect) {
-        let clip = ui.painter().with_clip_rect(rect);
-        paint_hud_text(
-            &clip,
+        let elided = paint_hud_text_elided(
+            ui.painter(),
             Pos2::new(rect.min.x + 1.0, rect.center().y),
             Align2::LEFT_CENTER,
             text,
             font,
             color,
+            (width - 2.0).max(8.0),
         );
+        if elided {
+            resp.on_hover_text(text);
+        }
     }
 }
 
@@ -243,17 +368,34 @@ pub(crate) fn wt_panel_header_with_icon(
         .inner_margin(egui::Margin::symmetric(10, 5))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
+            // Lay out right-side controls FIRST so the title gets the exact remaining width and
+            // cleanly truncates with `…` instead of colliding or overflowing in longer languages.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                left_icon(ui);
-                ui.label(
-                    egui::RichText::new(title)
-                        .font(font_accent(13.5))
-                        .color(COLOR_TEXT_BRIGHT),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                right_content(ui);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    right_content(ui);
+                    left_icon(ui);
+                    let title_max = ui.available_width().max(24.0);
+                    let title_galley = layout_single_line_elided(
+                        ui.painter(),
+                        title,
+                        font_accent(13.5),
+                        COLOR_TEXT_BRIGHT,
+                        title_max,
+                    );
+                    let elided = title_galley.elided;
+                    let lr = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(title)
+                                .font(font_accent(13.5))
+                                .color(COLOR_TEXT_BRIGHT),
+                        )
+                        .truncate(),
+                    );
+                    if elided {
+                        lr.on_hover_text(title);
+                    }
                 });
             });
         });
@@ -331,9 +473,20 @@ pub(crate) fn paint_panel_chrome(
 
     if let Some(handle) = edit_handle {
         let font = font_accent(10.5);
-        let galley = painter.layout_no_wrap(handle.to_owned(), font, COLOR_TEXT_BRIGHT);
+        let max_tag_w = rect.width().max(64.0);
+        let natural_w = painter
+            .layout_no_wrap(handle.to_owned(), font.clone(), COLOR_TEXT_BRIGHT)
+            .size()
+            .x;
         let tag_h = 16.0;
-        let tag_w = (galley.size().x + 12.0).clamp(50.0, rect.width().max(50.0));
+        let tag_w = (natural_w + 12.0).clamp(50.0, max_tag_w);
+        let galley = layout_single_line_elided(
+            painter,
+            handle,
+            font,
+            COLOR_TEXT_BRIGHT,
+            (tag_w - 12.0).max(20.0),
+        );
         let tag_rect = Rect::from_min_size(
             Pos2::new(rect.min.x, rect.min.y - tag_h - 1.0),
             Vec2::new(tag_w, tag_h),
@@ -439,14 +592,43 @@ pub(crate) fn wt_flat_row_enabled(
     control_width: f32,
     control: impl FnOnce(&mut egui::Ui),
 ) {
+    wt_flat_row_inner(ui, enabled, label, tooltip, control_width, false, control);
+}
+
+/// Multi-control tabular setting row whose right-side controls wrap cleanly onto a second line
+/// inside `ctrl_w` when localized button/chip labels exceed single-line width (never overflowing
+/// onto the left label).
+pub(crate) fn wt_flat_row_wrapped(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    label: &str,
+    tooltip: Option<&str>,
+    control_width: f32,
+    control: impl FnOnce(&mut egui::Ui),
+) {
+    wt_flat_row_inner(ui, enabled, label, tooltip, control_width, true, control);
+}
+
+fn wt_flat_row_inner(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    label: &str,
+    tooltip: Option<&str>,
+    control_width: f32,
+    wrap_controls: bool,
+    control: impl FnOnce(&mut egui::Ui),
+) {
     let bg_idx = ui.painter().add(egui::Shape::Noop);
     let avail_w = ui.available_width().max(220.0);
     let pad_x = 8.0_f32;
     let inner_w = (avail_w - pad_x * 2.0).max(204.0);
-    let gap = 16.0_f32;
-    let ctrl_w = control_width.clamp(40.0, (inner_w * 0.68).max(110.0));
-    let label_w = (inner_w - ctrl_w - gap).max(96.0);
+    let gap = 12.0_f32;
+    let min_label_w = 96.0_f32;
+    let max_ctrl_w = (inner_w - min_label_w - gap).max(110.0);
+    let ctrl_w = control_width.clamp(40.0, max_ctrl_w);
+    let label_w = (inner_w - ctrl_w - gap).max(min_label_w);
     let row_enabled = enabled && ui.is_enabled();
+    let label_overflows = wt_measure_text_width(ui, label, font_ui(12.5)) > label_w + 0.5;
 
     let row_resp = egui::Frame::new()
         .fill(Color32::TRANSPARENT)
@@ -454,7 +636,7 @@ pub(crate) fn wt_flat_row_enabled(
         .show(ui, |ui| {
             ui.set_min_width(inner_w);
             ui.set_max_width(inner_w);
-            ui.horizontal(|ui| {
+            ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 let lbl_resp = ui
                     .allocate_ui_with_layout(
@@ -472,24 +654,34 @@ pub(crate) fn wt_flat_row_enabled(
                                 .truncate(),
                             );
                             if let Some(tip) = tooltip {
-                                lr.on_hover_text(tip);
+                                if label_overflows {
+                                    lr.on_hover_text(format!("{label}\n{tip}"));
+                                } else {
+                                    lr.on_hover_text(tip);
+                                }
+                            } else if label_overflows {
+                                lr.on_hover_text(label);
                             }
                         },
                     )
                     .response;
                 if let Some(tip) = tooltip {
                     lbl_resp.on_hover_text(tip);
+                } else if label_overflows {
+                    lbl_resp.on_hover_text(label);
                 }
                 ui.add_space(gap);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ctrl_w, 24.0),
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        ui.set_min_width(ctrl_w);
-                        ui.set_max_width(ctrl_w);
-                        ui.add_enabled_ui(row_enabled, control);
-                    },
-                );
+                let ctrl_layout = if wrap_controls {
+                    egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true)
+                } else {
+                    egui::Layout::right_to_left(egui::Align::Center)
+                };
+                ui.allocate_ui_with_layout(Vec2::new(ctrl_w, 24.0), ctrl_layout, |ui| {
+                    ui.set_min_width(ctrl_w);
+                    ui.set_max_width(ctrl_w);
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.add_enabled_ui(row_enabled, control);
+                });
             });
         });
 
@@ -574,15 +766,11 @@ pub(crate) fn wt_nav_tab_icon(
         } else {
             rect.min.x + 16.0
         };
-        let galley = p.layout_no_wrap(label.to_owned(), font, text_col);
-        let clip = Rect::from_min_max(
-            Pos2::new(text_left, rect.min.y),
-            Pos2::new(
-                rect.max.x - if badge_color.is_some() { 24.0 } else { 10.0 },
-                rect.max.y,
-            ),
-        );
-        p.with_clip_rect(clip).galley(
+        let right_pad = if badge_color.is_some() { 24.0 } else { 10.0 };
+        let max_text_w = (rect.max.x - right_pad - text_left).max(20.0);
+        let galley = layout_single_line_elided(p, label, font, text_col, max_text_w);
+        let was_elided = galley.elided;
+        p.galley(
             Pos2::new(
                 text_left.round(),
                 (rect.center().y - galley.size().y * 0.5).round(),
@@ -592,6 +780,9 @@ pub(crate) fn wt_nav_tab_icon(
         );
         if let Some(bcol) = badge_color {
             p.circle_filled(Pos2::new(rect.max.x - 14.0, rect.center().y), 3.0, bcol);
+        }
+        if was_elided {
+            return resp.on_hover_text(label).clicked();
         }
     }
     resp.clicked()
@@ -607,36 +798,45 @@ pub(crate) fn wt_dotted_row(
     shadow: bool,
 ) {
     let avail_w = ui.available_width().max(120.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 16.5), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, 16.5), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
     let painter = ui.painter();
     let k_font = font_body(12.0);
     let v_font = font_accent(12.5);
-    let k_galley = painter.layout_no_wrap(key.to_owned(), k_font.clone(), key_color);
-    let v_galley = painter.layout_no_wrap(value.to_owned(), v_font.clone(), value_color);
+    let v_natural = painter
+        .layout_no_wrap(value.to_owned(), v_font.clone(), value_color)
+        .size()
+        .x;
+    let v_max = v_natural.min((rect.width() * 0.55).max(40.0));
+    let k_max = (rect.width() - v_max - 8.0).max(24.0);
+    let k_galley = layout_single_line_elided(painter, key, k_font.clone(), key_color, k_max);
+    let v_galley = layout_single_line_elided(painter, value, v_font.clone(), value_color, v_max);
+    let any_elided = k_galley.elided || v_galley.elided;
 
     let y = rect.center().y;
     let k_end = rect.min.x + k_galley.size().x;
     let v_start = (rect.max.x - v_galley.size().x).max(k_end + 8.0);
 
     if shadow {
-        paint_shadow_text(
+        paint_shadow_text_elided(
             painter,
             Pos2::new(rect.min.x, y),
             Align2::LEFT_CENTER,
             key,
             k_font,
             key_color,
+            k_max,
         );
-        paint_shadow_text(
+        paint_shadow_text_elided(
             painter,
             Pos2::new(rect.max.x, y),
             Align2::RIGHT_CENTER,
             value,
             v_font,
             value_color,
+            v_max,
         );
     } else {
         painter.galley(
@@ -666,6 +866,10 @@ pub(crate) fn wt_dotted_row(
             );
             x += 5.0;
         }
+    }
+
+    if any_elided {
+        resp.on_hover_text(format!("{key}: {value}"));
     }
 }
 
@@ -826,12 +1030,10 @@ pub(crate) fn wt_dropdown_trigger_button(
 
         let font = font_ui(11.5);
         let tcol = if enabled { COLOR_TEXT } else { COLOR_DIM };
-        let galley = painter.layout_no_wrap(label.to_owned(), font, tcol);
-        let clip_rect = Rect::from_min_max(
-            Pos2::new(rect.min.x + 8.0, rect.min.y),
-            Pos2::new(rect.max.x - 22.0, rect.max.y),
-        );
-        painter.with_clip_rect(clip_rect).galley(
+        let text_max_w = (rect.width() - 30.0).max(16.0);
+        let galley = layout_single_line_elided(painter, label, font, tcol, text_max_w);
+        let was_elided = galley.elided;
+        painter.galley(
             Pos2::new(
                 (rect.min.x + 8.0).round(),
                 (rect.center().y - galley.size().y * 0.5).round(),
@@ -856,6 +1058,9 @@ pub(crate) fn wt_dropdown_trigger_button(
         } else {
             painter.line_segment([Pos2::new(cx - 3.5, cy - 1.8), Pos2::new(cx, cy + 1.8)], st);
             painter.line_segment([Pos2::new(cx, cy + 1.8), Pos2::new(cx + 3.5, cy - 1.8)], st);
+        }
+        if was_elided {
+            return resp.on_hover_text(label);
         }
     }
     resp
@@ -883,16 +1088,16 @@ fn wt_button_inner(
 ) -> Response {
     let enabled = enabled && ui.is_enabled();
     let font = font_ui(if small { 11.5 } else { 12.5 });
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+    let natural_galley =
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), font.clone(), Color32::PLACEHOLDER);
     let show_icon = icon.is_some_and(|(a, g)| has_icon_asset(ui.ctx(), a, g));
     let icon_sz = if small { 12.5 } else { 14.0 };
     let icon_slot = if show_icon { icon_sz + 5.0 } else { 0.0 };
     let pad_x = if small { 10.0 } else { 13.0 };
     let desired = Vec2::new(
         fixed_width.unwrap_or_else(|| {
-            (galley.size().x + icon_slot + pad_x * 2.0)
+            (natural_galley.size().x + icon_slot + pad_x * 2.0)
                 .ceil()
                 .max(if small { 42.0 } else { 68.0 })
         }),
@@ -903,7 +1108,7 @@ fn wt_button_inner(
     } else {
         Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+    let (rect, mut resp) = ui.allocate_exact_size(desired, sense);
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -987,18 +1192,27 @@ fn wt_button_inner(
             );
         }
         // Strictly zero press-offset: text & icon stay pixel-locked across rest/hover/press.
-        let clip = rect.shrink2(Vec2::new(4.0, 0.0));
+        // Cleanly elide with `…` if constrained inside a fixed width so glyphs never clip mid-letter.
+        let inner_min_x = rect.min.x + 4.0;
+        let max_text_w = (rect.width() - 8.0 - icon_slot).max(12.0);
+        let galley = if natural_galley.size().x > max_text_w + 0.5 {
+            layout_single_line_elided(painter, label, font, text_col, max_text_w)
+        } else {
+            natural_galley
+        };
+        let was_elided = galley.elided;
         let content_w = galley.size().x + icon_slot;
-        let content_x = (rect.center().x - content_w * 0.5).max(clip.min.x).round();
+        let content_x = (rect.center().x - content_w * 0.5).max(inner_min_x).round();
         if show_icon && let Some((a, g)) = icon {
             let ic_center = Pos2::new((content_x + icon_sz * 0.5).round(), rect.center().y);
             let _ = paint_wt_icon_at(painter, ui.ctx(), ic_center, a, g, icon_sz, text_col, false);
         }
         let text_x = (content_x + icon_slot).round();
         let text_y = (rect.center().y - galley.size().y * 0.5).round();
-        painter
-            .with_clip_rect(clip)
-            .galley(Pos2::new(text_x, text_y), galley, text_col);
+        painter.galley(Pos2::new(text_x, text_y), galley, text_col);
+        if was_elided {
+            resp = resp.on_hover_text(label);
+        }
     }
 
     resp
@@ -1134,23 +1348,38 @@ fn wt_segmented_control_inner<T: Copy + PartialEq>(
     let font = font_ui(11.5);
 
     let mut measured = Vec::with_capacity(options.len());
-    let mut natural_w = pad * 2.0;
-    for (idx, &(val, label, dot)) in options.iter().enumerate() {
-        let galley =
-            ui.painter()
-                .layout_no_wrap(label.to_owned(), font.clone(), Color32::PLACEHOLDER);
+    let mut natural_sum_segs = 0.0_f32;
+    for &(val, label, dot) in options {
+        let text_w = ui
+            .painter()
+            .layout_no_wrap(label.to_owned(), font.clone(), Color32::PLACEHOLDER)
+            .size()
+            .x;
         let dot_pad = if dot { 7.0 } else { 0.0 };
-        let seg_w = (galley.size().x + 14.0 + dot_pad).ceil().max(36.0);
-        if idx > 0 {
-            natural_w += gap;
-        }
-        natural_w += seg_w;
-        measured.push((val, dot, dot_pad, seg_w, galley));
+        let seg_w = (text_w + 14.0 + dot_pad).ceil().max(34.0);
+        natural_sum_segs += seg_w;
+        measured.push((val, label, dot, dot_pad, seg_w));
     }
 
-    let total_w = fill_width.map_or(natural_w, |fw| fw.max(60.0));
+    let n = measured.len();
+    #[allow(clippy::cast_precision_loss)]
+    let gaps = gap * (n.saturating_sub(1) as f32);
+    let natural_w = pad * 2.0 + gaps + natural_sum_segs;
+
+    // Respect explicit `fill_width`, AND automatically fit inside a bounded parent container
+    // when localized labels make `natural_w` wider than `ui.available_width()`.
+    let bounded_avail = ui.available_width();
+    let target_w = if let Some(fw) = fill_width {
+        fw.max(60.0)
+    } else if bounded_avail.is_finite() && bounded_avail >= 60.0 && natural_w > bounded_avail + 0.5
+    {
+        bounded_avail
+    } else {
+        natural_w
+    };
+
     let (outer_rect, outer_resp) =
-        ui.allocate_exact_size(Vec2::new(total_w, seg_h + pad * 2.0), Sense::hover());
+        ui.allocate_exact_size(Vec2::new(target_w, seg_h + pad * 2.0), Sense::hover());
     if ui.is_rect_visible(outer_rect) {
         let p = ui.painter();
         p.rect_filled(outer_rect, CornerRadius::same(2), BG_WELL);
@@ -1169,28 +1398,46 @@ fn wt_segmented_control_inner<T: Copy + PartialEq>(
         );
     }
 
-    let n = measured.len();
-    let equal_seg_w = if fill_width.is_some() && n > 0 {
+    // Water-filling width distribution:
+    // 1. If `fill_width` is set and equal segments fit EVERY label, keep crisp equal widths.
+    // 2. Otherwise if all natural widths fit inside `usable_w`, distribute surplus evenly so
+    //    longer localized labels get the space they need while short labels never hoard pixels.
+    // 3. Otherwise proportionally compress segments (with a safe floor) and elide with `…`.
+    let usable_w = (outer_rect.width() - pad * 2.0 - gaps).max(24.0);
+    let mut seg_widths: Vec<f32> = Vec::with_capacity(n);
+    if n > 0 {
         #[allow(clippy::cast_precision_loss)]
-        let gaps = gap * (n.saturating_sub(1) as f32);
-        #[allow(clippy::cast_precision_loss)]
-        let w = ((outer_rect.width() - pad * 2.0 - gaps) / n as f32).max(24.0);
-        Some(w)
-    } else {
-        None
-    };
+        let eq_w = usable_w / n as f32;
+        let max_nat = measured.iter().map(|m| m.4).fold(0.0_f32, f32::max);
+        if fill_width.is_some() && max_nat <= eq_w + 0.5 {
+            seg_widths.resize(n, eq_w);
+        } else if natural_sum_segs <= usable_w + 0.5 {
+            let surplus = if fill_width.is_some() {
+                #[allow(clippy::cast_precision_loss)]
+                {
+                    (usable_w - natural_sum_segs).max(0.0) / n as f32
+                }
+            } else {
+                0.0
+            };
+            for m in &measured {
+                seg_widths.push(m.4 + surplus);
+            }
+        } else {
+            let scale = usable_w / natural_sum_segs.max(1.0);
+            for m in &measured {
+                seg_widths.push((m.4 * scale).max(22.0));
+            }
+        }
+    }
 
     let mut cursor_x = outer_rect.min.x + pad;
     let seg_y = outer_rect.min.y + pad;
-    for (idx, (val, dot, dot_pad, nat_w, galley)) in measured.into_iter().enumerate() {
-        let seg_w = if let Some(eq_w) = equal_seg_w {
-            if idx + 1 == n {
-                (outer_rect.max.x - pad - cursor_x).max(20.0)
-            } else {
-                eq_w
-            }
+    for (idx, (val, label, dot, dot_pad, _nat_w)) in measured.into_iter().enumerate() {
+        let seg_w = if idx + 1 == n {
+            (outer_rect.max.x - pad - cursor_x).max(20.0)
         } else {
-            nat_w
+            seg_widths[idx]
         };
         let seg_rect = Rect::from_min_size(Pos2::new(cursor_x, seg_y), Vec2::new(seg_w, seg_h));
         cursor_x += seg_w + gap;
@@ -1249,14 +1496,15 @@ fn wt_segmented_control_inner<T: Copy + PartialEq>(
             } else {
                 COLOR_MUTED
             };
+            let max_text_w = (seg_rect.width() - 6.0 - dot_pad).max(10.0);
+            let galley = layout_single_line_elided(p, label, font.clone(), text_col, max_text_w);
+            let was_elided = galley.elided;
             let content_w = galley.size().x + dot_pad;
-            let clip = seg_rect.shrink2(Vec2::new(3.0, 0.0));
             let start_x = (seg_rect.center().x - content_w * 0.5)
-                .max(clip.min.x)
+                .max(seg_rect.min.x + 3.0)
                 .round();
             let start_y = (seg_rect.center().y - galley.size().y * 0.5).round();
-            p.with_clip_rect(clip)
-                .galley(Pos2::new(start_x, start_y), galley, text_col);
+            p.galley(Pos2::new(start_x, start_y), galley, text_col);
             if dot {
                 p.rect_filled(
                     Rect::from_center_size(
@@ -1269,6 +1517,9 @@ fn wt_segmented_control_inner<T: Copy + PartialEq>(
                     CornerRadius::ZERO,
                     if enabled { COLOR_GOLD } else { COLOR_DIM },
                 );
+            }
+            if was_elided {
+                resp.on_hover_text(label);
             }
         }
     }
@@ -1658,9 +1909,10 @@ pub(crate) fn wt_labeled_slider_f32(
     value_label: &str,
     total_width: f32,
 ) -> Response {
-    let label_w = 108.0_f32;
+    let label_w = (total_width * 0.34).clamp(96.0, 128.0);
     let gap = 8.0_f32;
     let slider_w = (total_width - label_w - gap).max(96.0);
+    let label_overflows = wt_measure_text_width(ui, label, font_ui(11.0)) > label_w + 0.5;
     let mut out_resp = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
@@ -1670,7 +1922,7 @@ pub(crate) fn wt_labeled_slider_f32(
             |ui| {
                 ui.set_min_width(label_w);
                 ui.set_max_width(label_w);
-                ui.add(
+                let lr = ui.add(
                     egui::Label::new(egui::RichText::new(label).font(font_ui(11.0)).color(
                         if ui.is_enabled() {
                             COLOR_LABEL
@@ -1680,6 +1932,9 @@ pub(crate) fn wt_labeled_slider_f32(
                     ))
                     .truncate(),
                 );
+                if label_overflows {
+                    lr.on_hover_text(label);
+                }
             },
         );
         ui.add_space(gap);
@@ -1752,12 +2007,10 @@ pub(crate) fn wt_dropdown<T: PartialEq + Clone>(
 
         let font = font_ui(12.0);
         let tcol = if enabled { COLOR_TEXT } else { COLOR_DIM };
-        let galley = painter.layout_no_wrap(selected_text.to_owned(), font, tcol);
-        let clip_rect = Rect::from_min_max(
-            Pos2::new(rect.min.x + 8.0, rect.min.y),
-            Pos2::new(rect.max.x - 22.0, rect.max.y),
-        );
-        painter.with_clip_rect(clip_rect).galley(
+        let text_max_w = (rect.width() - 30.0).max(16.0);
+        let galley = layout_single_line_elided(painter, selected_text, font, tcol, text_max_w);
+        let was_elided = galley.elided;
+        painter.galley(
             Pos2::new(
                 (rect.min.x + 8.0).round(),
                 (rect.center().y - galley.size().y * 0.5).round(),
@@ -1783,11 +2036,22 @@ pub(crate) fn wt_dropdown<T: PartialEq + Clone>(
             painter.line_segment([Pos2::new(cx - 3.5, cy - 1.8), Pos2::new(cx, cy + 1.8)], st);
             painter.line_segment([Pos2::new(cx, cy + 1.8), Pos2::new(cx + 3.5, cy - 1.8)], st);
         }
+        if was_elided {
+            resp.clone().on_hover_text(selected_text);
+        }
     }
 
     if !enabled {
         return (false, None);
     }
+
+    // Auto-expand popup width to fit the widest localized option (clamped to screen bounds).
+    let widest_opt_w = options
+        .iter()
+        .map(|(_, lbl)| wt_measure_text_width(ui, lbl, font_ui(12.0)))
+        .fold(0.0_f32, f32::max);
+    let max_popup_w = (ui.ctx().screen_rect().width() - 24.0).max(desired.x);
+    let popup_w = desired.x.max((widest_opt_w + 26.0).ceil()).min(max_popup_w);
 
     let mut changed = false;
     let mut popup_rect = None;
@@ -1797,7 +2061,7 @@ pub(crate) fn wt_dropdown<T: PartialEq + Clone>(
         &resp,
         egui::PopupCloseBehavior::CloseOnClickOutside,
         |ui| {
-            ui.set_min_width(desired.x);
+            ui.set_min_width(popup_w);
             let frame_resp = egui::Frame::new()
                 .fill(BG_SETTINGS_CARD)
                 .stroke(Stroke::new(1.0_f32, BORDER_PANEL))
@@ -1810,7 +2074,7 @@ pub(crate) fn wt_dropdown<T: PartialEq + Clone>(
                             ui.spacing_mut().item_spacing.y = 1.0;
                             for (val, label) in options {
                                 let sel = *current == *val;
-                                let item_sz = Vec2::new((desired.x - 6.0).max(110.0), 24.0);
+                                let item_sz = Vec2::new((popup_w - 6.0).max(110.0), 24.0);
                                 let (ir, iresp) = ui.allocate_exact_size(item_sz, Sense::click());
                                 if iresp.hovered() {
                                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1842,12 +2106,16 @@ pub(crate) fn wt_dropdown<T: PartialEq + Clone>(
                                     } else {
                                         COLOR_TEXT
                                     };
-                                    let g = p.layout_no_wrap(label.clone(), font_ui(12.0), tcol);
-                                    let clip = Rect::from_min_max(
-                                        Pos2::new(ir.min.x + 10.0, ir.min.y),
-                                        Pos2::new(ir.max.x - 6.0, ir.max.y),
+                                    let max_w = (ir.width() - 16.0).max(20.0);
+                                    let g = layout_single_line_elided(
+                                        p,
+                                        label,
+                                        font_ui(12.0),
+                                        tcol,
+                                        max_w,
                                     );
-                                    p.with_clip_rect(clip).galley(
+                                    let elided = g.elided;
+                                    p.galley(
                                         Pos2::new(
                                             ir.min.x + 10.0,
                                             ir.center().y - g.size().y * 0.5,
@@ -1855,6 +2123,9 @@ pub(crate) fn wt_dropdown<T: PartialEq + Clone>(
                                         g,
                                         tcol,
                                     );
+                                    if elided {
+                                        iresp.clone().on_hover_text(label);
+                                    }
                                 }
                                 if iresp.clicked() {
                                     if !sel {
