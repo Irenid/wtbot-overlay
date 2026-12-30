@@ -36,8 +36,9 @@ use super::theme::{
     hud_frame, rgba_const, rt_micro, with_alpha,
 };
 use super::wt_widgets::{
-    paint_class_icon_at, paint_corner_reticles, paint_hud_text, paint_panel_chrome,
-    paint_shadow_text, paint_skull_icon_at, wt_panel_header, wt_segmented_control, wt_toggle_chip,
+    paint_class_icon_at, paint_corner_reticles, paint_hud_text, paint_hud_text_elided,
+    paint_panel_chrome, paint_shadow_text, paint_skull_icon_at, wt_panel_header,
+    wt_segmented_control, wt_toggle_chip,
 };
 use crate::wt_icons::{
     WtAtlasIcon, WtFontGlyph, paint_wt_atlas_icon_at, paint_wt_glyph_at, wt_symbols_ready_in_ctx,
@@ -1116,13 +1117,31 @@ impl MiniMapState {
                         Stroke::new(1.4_f32, rgba_const(12, 14, 18, 225)),
                     );
                     if !compact_overlay || snap.allies.len() <= 5 || ally.is_squadmate {
-                        paint_hud_text(
+                        let right_space = (rect.max.x - 4.0 - (pt.x + 6.5)).max(0.0);
+                        let left_space = ((pt.x - 6.5) - (rect.min.x + 4.0)).max(0.0);
+                        let ly = (pt.y - 2.5).clamp(rect.min.y + 13.0, rect.max.y - 3.0);
+                        let (lpos, align, max_w) =
+                            if right_space >= 48.0 || right_space >= left_space {
+                                (
+                                    Pos2::new(pt.x + 6.5, ly),
+                                    Align2::LEFT_BOTTOM,
+                                    right_space.max(16.0),
+                                )
+                            } else {
+                                (
+                                    Pos2::new(pt.x - 6.5, ly),
+                                    Align2::RIGHT_BOTTOM,
+                                    left_space.max(16.0),
+                                )
+                            };
+                        let _ = paint_hud_text_elided(
                             &painter,
-                            pt + Vec2::new(6.5, -2.5),
-                            Align2::LEFT_BOTTOM,
+                            lpos,
+                            align,
                             &ally.display_name,
                             font_accent(9.5),
                             col,
+                            max_w,
                         );
                     }
                 } else {

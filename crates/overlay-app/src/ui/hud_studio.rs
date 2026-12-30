@@ -64,12 +64,12 @@ use super::theme::{
     rgba_const, rt_accent, rt_micro, rt_mono, rt_ui, with_alpha,
 };
 use super::wt_widgets::{
-    WtButtonTone, WtUiIcon, layout_single_line_elided, paint_brand_insignia_at,
-    paint_ui_vector_icon_at, paint_vertical_gradient, soft_shadow_shape_rounded, wt_close_button,
-    wt_dropdown_trigger_button, wt_header_with_meta, wt_labeled_slider_f32,
-    wt_measure_small_button_width, wt_segmented_control, wt_segmented_control_fill, wt_slider_f32,
-    wt_small_button, wt_small_button_fixed, wt_text_input, wt_toggle_chip, wt_toggle_chip_colored,
-    wt_toggle_switch,
+    WtButtonTone, WtUiIcon, bounded_item_max_width, clipped_painter, layout_single_line_elided,
+    paint_brand_insignia_at, paint_ui_vector_icon_at, paint_vertical_gradient,
+    soft_shadow_shape_rounded, wt_close_button, wt_dropdown_trigger_button, wt_header_with_meta,
+    wt_labeled_slider_f32, wt_measure_small_button_width, wt_segmented_control,
+    wt_segmented_control_fill, wt_slider_f32, wt_small_button, wt_small_button_fixed,
+    wt_text_input, wt_toggle_chip, wt_toggle_chip_colored, wt_toggle_switch,
 };
 use crate::wt_icons::{WtAtlasIcon, WtFontGlyph};
 
@@ -2033,13 +2033,30 @@ fn paint_corner_brackets(painter: &egui::Painter, rect: Rect, color: Color32) {
 }
 
 fn paint_canvas_tag(painter: &egui::Painter, top_left: Pos2, label: &str, accent: Color32) {
-    let galley = painter.layout_no_wrap(label.to_owned(), font_accent(10.0), COLOR_TEXT_BRIGHT);
+    let clip = painter.clip_rect();
+    let max_tag_w = (clip.width() - 8.0).max(40.0);
+    let natural_w = painter
+        .layout_no_wrap(label.to_owned(), font_accent(10.0), COLOR_TEXT_BRIGHT)
+        .size()
+        .x;
     let tag_h = 16.0;
-    let tag_w = galley.size().x + 13.0;
-    let tag_r = Rect::from_min_size(
-        Pos2::new(top_left.x.max(4.0), (top_left.y - tag_h - 2.0).max(4.0)),
-        Vec2::new(tag_w, tag_h),
+    let tag_w = (natural_w + 13.0).min(max_tag_w);
+    let galley = layout_single_line_elided(
+        painter,
+        label,
+        font_accent(10.0),
+        COLOR_TEXT_BRIGHT,
+        (tag_w - 13.0).max(12.0),
     );
+    let tx = top_left.x.clamp(
+        clip.min.x + 4.0,
+        (clip.max.x - tag_w - 4.0).max(clip.min.x + 4.0),
+    );
+    let ty = (top_left.y - tag_h - 2.0).clamp(
+        clip.min.y + 4.0,
+        (clip.max.y - tag_h - 4.0).max(clip.min.y + 4.0),
+    );
+    let tag_r = Rect::from_min_size(Pos2::new(tx, ty), Vec2::new(tag_w, tag_h));
     painter.rect_filled(tag_r, CornerRadius::same(1), rgba_const(11, 15, 20, 238));
     painter.rect_filled(
         Rect::from_min_max(tag_r.min, Pos2::new(tag_r.min.x + 2.5, tag_r.max.y)),
@@ -2052,7 +2069,7 @@ fn paint_canvas_tag(painter: &egui::Painter, top_left: Pos2, label: &str, accent
         Stroke::new(1.0_f32, with_alpha(accent, 0.55)),
         egui::StrokeKind::Inside,
     );
-    painter.galley(
+    clipped_painter(painter, tag_r).galley(
         Pos2::new(tag_r.min.x + 7.0, tag_r.center().y - galley.size().y * 0.5),
         galley,
         COLOR_TEXT_BRIGHT,
@@ -7184,8 +7201,16 @@ fn tiny_chip_btn(ui: &mut egui::Ui, text: &str, col: Color32) -> bool {
 
 fn tiny_chip_btn_tip(ui: &mut egui::Ui, text: &str, col: Color32, tip: Option<&str>) -> bool {
     let font = font_mono(9.5);
-    let g = ui.painter().layout_no_wrap(text.to_owned(), font, col);
-    let (r, mut resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 8.0, 17.0), Sense::click());
+    let natural_w = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), col)
+        .size()
+        .x;
+    let max_w = bounded_item_max_width(ui).max(16.0);
+    let (r, mut resp) = ui.allocate_exact_size(
+        Vec2::new((natural_w + 8.0).min(max_w), 17.0),
+        Sense::click(),
+    );
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -7211,11 +7236,17 @@ fn tiny_chip_btn_tip(ui: &mut egui::Ui, text: &str, col: Color32, tip: Option<&s
             Stroke::new(1.0_f32, border),
             egui::StrokeKind::Inside,
         );
-        ui.painter().galley(
+        let g =
+            layout_single_line_elided(ui.painter(), text, font, col, (r.width() - 6.0).max(6.0));
+        let elided = g.elided;
+        clipped_painter(ui.painter(), r).galley(
             Pos2::new(r.min.x + 4.0, r.center().y - g.size().y * 0.5),
             g,
             col,
         );
+        if elided && tip.is_none() {
+            resp = resp.on_hover_text(text);
+        }
     }
     if let Some(t) = tip {
         resp = resp.on_hover_text(t);

@@ -52,7 +52,7 @@ impl CommanderBarState {
                     COLOR_GOLD,
                 );
             }
-            ui.label(rt_accent(t.title, 12.5, COLOR_GOLD));
+            ui.add(egui::Label::new(rt_accent(t.title, 12.5, COLOR_GOLD)).truncate());
             if wt_small_button_icon(
                 ui,
                 t.accept_plan,

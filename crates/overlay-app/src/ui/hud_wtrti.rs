@@ -21,8 +21,9 @@ use super::theme::{
     rt_body, rt_micro, with_alpha,
 };
 use super::wt_widgets::{
-    WtStatusIcon, paint_capture_diamond, paint_class_icon, paint_hud_text, paint_micro_gauge,
-    paint_panel_chrome, paint_status_icon, wt_divider, wt_hud_label, wt_panel_header_with_icon,
+    WtStatusIcon, bounded_item_max_width, clipped_painter, paint_capture_diamond, paint_class_icon,
+    paint_hud_text_elided, paint_micro_gauge, paint_panel_chrome, paint_status_icon, wt_clip_ui_x,
+    wt_divider, wt_hud_label, wt_panel_header_with_icon,
 };
 
 fn format_gear(gear: i32) -> String {
@@ -106,7 +107,7 @@ fn ground_has_actionable_telemetry(snap: &AppSnapshot, t: &LocalVehicleTelemetry
 
 /// Renders one crisp dark-outlined War Thunder HUD metric key (`IAS`, `ALT`, `SEP`, `G`, `WEP`).
 /// Dynamically measures the localized key width so longer labels (`КВАДРАТ`, `ФОРСАЖ`) never
-/// collide with the value column in `egui::Grid`.
+/// collide with the value column in `egui::Grid`, eliding cleanly inside narrow frames.
 fn hud_metric_label(ui: &mut egui::Ui, key: &str, key_color: Color32) {
     let font = font_body(12.0);
     let measured_w = ui
@@ -114,16 +115,21 @@ fn hud_metric_label(ui: &mut egui::Ui, key: &str, key_color: Color32) {
         .layout_no_wrap(key.to_owned(), font.clone(), key_color)
         .size()
         .x;
-    let width = (measured_w + 4.0).ceil().max(36.0);
+    let width = (measured_w + 4.0)
+        .ceil()
+        .max(36.0)
+        .min(bounded_item_max_width(ui).max(20.0));
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 15.0), Sense::hover());
     if ui.is_rect_visible(rect) {
-        paint_hud_text(
-            ui.painter(),
+        let cp = clipped_painter(ui.painter(), rect.expand2(Vec2::new(0.0, 2.0)));
+        let _ = paint_hud_text_elided(
+            &cp,
             Pos2::new(rect.min.x, rect.center().y),
             Align2::LEFT_CENTER,
             key,
             font,
             key_color,
+            (rect.width() - 2.0).max(8.0),
         );
     }
 }
@@ -134,15 +140,18 @@ fn hud_metric_value(ui: &mut egui::Ui, value: &str, color: Color32) {
     let galley = ui
         .painter()
         .layout_no_wrap(value.to_owned(), font.clone(), color);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x + 3.0, 15.0), Sense::hover());
+    let width = (galley.size().x + 3.0).min(bounded_item_max_width(ui).max(16.0));
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 15.0), Sense::hover());
     if ui.is_rect_visible(rect) {
-        paint_hud_text(
-            ui.painter(),
+        let cp = clipped_painter(ui.painter(), rect.expand2(Vec2::new(0.0, 2.0)));
+        let _ = paint_hud_text_elided(
+            &cp,
             Pos2::new(rect.min.x + 1.0, rect.center().y),
             Align2::LEFT_CENTER,
             value,
             font,
             color,
+            (rect.width() - 2.0).max(8.0),
         );
     }
 }
@@ -719,10 +728,16 @@ pub(crate) fn render_hud_contents(
         .fill(Color32::TRANSPARENT)
         .inner_margin(egui::Margin::symmetric(10, 7))
         .show(ui, |ui| {
+            wt_clip_ui_x(ui);
             if !snap.in_battle || !t.valid {
                 if snap.in_battle && snap.webui_hud_degraded {
-                    ui.label(rt_accent(h.hud_uninitialized, 12.0, COLOR_WARN));
-                    ui.label(rt_micro(h.hud_uninitialized_hint, 10.5, COLOR_MUTED));
+                    ui.add(
+                        egui::Label::new(rt_accent(h.hud_uninitialized, 12.0, COLOR_WARN)).wrap(),
+                    );
+                    ui.add(
+                        egui::Label::new(rt_micro(h.hud_uninitialized_hint, 10.5, COLOR_MUTED))
+                            .wrap(),
+                    );
                 } else if snap.in_battle && t.in_spawn_screen {
                     ui.horizontal(|ui| {
                         paint_status_icon(
@@ -731,10 +746,20 @@ pub(crate) fn render_hud_contents(
                             COLOR_PARACHUTE,
                             12.0,
                         );
-                        ui.label(rt_body(h.spawn_holding_reserve, 12.0, COLOR_ACCENT));
+                        ui.add(
+                            egui::Label::new(rt_body(h.spawn_holding_reserve, 12.0, COLOR_ACCENT))
+                                .wrap(),
+                        );
                     });
                 } else {
-                    ui.label(rt_micro(h.telemetry_activates_on_spawn, 11.0, COLOR_MUTED));
+                    ui.add(
+                        egui::Label::new(rt_micro(
+                            h.telemetry_activates_on_spawn,
+                            11.0,
+                            COLOR_MUTED,
+                        ))
+                        .wrap(),
+                    );
                 }
                 return;
             }
@@ -744,7 +769,9 @@ pub(crate) fn render_hud_contents(
             if let Some(last_line) = snap.recent_hud_lines.last() {
                 wt_divider(ui);
                 let _ = BORDER_RULE;
-                ui.label(rt_micro(truncate(last_line, 44), 10.5, COLOR_MUTED));
+                ui.add(
+                    egui::Label::new(rt_micro(truncate(last_line, 64), 10.5, COLOR_MUTED)).wrap(),
+                );
             }
         });
 }

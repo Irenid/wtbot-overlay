@@ -14,7 +14,7 @@ use super::theme::{
     COLOR_GOLD, COLOR_TEXT, COLOR_TEXT_BRIGHT, battle_toast_fill, font_accent, hud_frame,
     rt_accent, rt_body, severity_color, with_alpha,
 };
-use super::wt_widgets::{paint_panel_chrome, wt_hud_label};
+use super::wt_widgets::{paint_panel_chrome, wt_clip_ui_x, wt_hud_label};
 
 /// How long a commander ping stays on the transparent HUD overlay before auto-hiding.
 const OVERLAY_PING_TTL_MS: u64 = 30_000;
@@ -71,6 +71,7 @@ fn render_wt_toast_card(
         })
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
+            wt_clip_ui_x(ui);
             body(ui);
         });
 
@@ -168,7 +169,7 @@ pub(crate) fn render_tactical_toast_contents(
             let col = severity_color(callout.severity);
             let ttl = ttl_fraction(callout.created_at_ms, callout.expires_at_ms, now_ms);
             render_wt_toast_card(ui, opacity, col, ttl, |ui| {
-                ui.label(rt_accent(&callout.title, 12.5, COLOR_TEXT_BRIGHT));
+                ui.add(egui::Label::new(rt_accent(&callout.title, 12.5, COLOR_TEXT_BRIGHT)).wrap());
                 if !callout.detail.is_empty() {
                     ui.add(egui::Label::new(rt_body(&callout.detail, 11.5, COLOR_TEXT)).wrap());
                 }
@@ -186,11 +187,14 @@ pub(crate) fn render_tactical_toast_contents(
             let col = severity_color(rec.severity);
             let ttl = ttl_fraction(0, rec.expires_at_ms, now_ms);
             render_wt_toast_card(ui, opacity, col, ttl, |ui| {
-                ui.label(rt_accent(
-                    format!("{} {:?} · {}", cmn.gate, rec.gate, rec.title),
-                    12.5,
-                    COLOR_TEXT_BRIGHT,
-                ));
+                ui.add(
+                    egui::Label::new(rt_accent(
+                        format!("{} {:?} · {}", cmn.gate, rec.gate, rec.title),
+                        12.5,
+                        COLOR_TEXT_BRIGHT,
+                    ))
+                    .wrap(),
+                );
                 if !rec.detail.is_empty() {
                     ui.add(egui::Label::new(rt_body(&rec.detail, 11.5, COLOR_TEXT)).wrap());
                 }
@@ -207,8 +211,10 @@ pub(crate) fn render_tactical_toast_contents(
         let resp = hud_frame(opacity).show(ui, |ui| {
             ui.set_min_width(252.0);
             render_wt_toast_card(ui, opacity.max(0.55), COLOR_GOLD, Some(0.68), |ui| {
-                ui.label(rt_accent(tt.sample_title, 12.0, COLOR_TEXT_BRIGHT));
-                ui.label(rt_body(tt.sample_detail, 11.5, COLOR_TEXT));
+                ui.add(
+                    egui::Label::new(rt_accent(tt.sample_title, 12.0, COLOR_TEXT_BRIGHT)).wrap(),
+                );
+                ui.add(egui::Label::new(rt_body(tt.sample_detail, 11.5, COLOR_TEXT)).wrap());
             });
         });
         paint_panel_chrome(ui.painter(), resp.response.rect, true, Some(tt.edit_handle));

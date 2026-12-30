@@ -36,9 +36,9 @@ use super::theme::{
     with_alpha,
 };
 use super::wt_widgets::{
-    WtButtonTone, layout_single_line_elided, wt_dropdown, wt_flat_row,
-    wt_measure_small_button_width, wt_segmented_control, wt_slider_f32, wt_small_button,
-    wt_small_button_fixed, wt_text_input, wt_toggle_switch,
+    WtButtonTone, bounded_item_max_width, clipped_painter, layout_single_line_elided, wt_clip_ui_x,
+    wt_dropdown, wt_flat_row, wt_measure_small_button_width, wt_segmented_control, wt_slider_f32,
+    wt_small_button, wt_small_button_fixed, wt_text_input, wt_toggle_switch,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -325,11 +325,15 @@ const fn scope_short_badge(scope: HotkeyScope, lang: UiLanguage) -> Option<&'sta
 
 fn paint_micro_pill(ui: &mut egui::Ui, text: &str, text_color: Color32, fill: Color32) {
     let font = font_mono(9.5);
-    let galley = ui
+    let natural_w = ui
         .painter()
-        .layout_no_wrap(text.to_owned(), font, text_color);
-    let w = (galley.size().x + 8.0).max(20.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 16.0), Sense::hover());
+        .layout_no_wrap(text.to_owned(), font.clone(), text_color)
+        .size()
+        .x;
+    let w = (natural_w + 8.0)
+        .max(20.0)
+        .min(bounded_item_max_width(ui).max(16.0));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 16.0), Sense::hover());
     if ui.is_rect_visible(rect) {
         ui.painter().rect_filled(rect, CornerRadius::same(2), fill);
         ui.painter().rect_stroke(
@@ -338,14 +342,25 @@ fn paint_micro_pill(ui: &mut egui::Ui, text: &str, text_color: Color32, fill: Co
             Stroke::new(1.0_f32, with_alpha(text_color, 0.35)),
             egui::StrokeKind::Inside,
         );
-        ui.painter().galley(
+        let galley = layout_single_line_elided(
+            ui.painter(),
+            text,
+            font,
+            text_color,
+            (rect.width() - 6.0).max(6.0),
+        );
+        let elided = galley.elided;
+        clipped_painter(ui.painter(), rect).galley(
             Pos2::new(
-                rect.center().x - galley.size().x * 0.5,
+                (rect.center().x - galley.size().x * 0.5).max(rect.min.x + 3.0),
                 rect.center().y - galley.size().y * 0.5,
             ),
             galley,
             text_color,
         );
+        if elided {
+            resp.on_hover_text(text);
+        }
     }
 }
 
@@ -377,8 +392,11 @@ fn chord_keycap_pill(
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_owned(), font_mono(10.5), fg);
-    let body_w = (galley.size().x + 14.0).ceil().clamp(54.0, 148.0);
     let remove_w = if show_remove { 18.0_f32 } else { 0.0 };
+    let max_body_w = (bounded_item_max_width(ui) - remove_w).clamp(32.0, 148.0);
+    let body_w = (galley.size().x + 14.0)
+        .ceil()
+        .clamp(32.0_f32.min(max_body_w), max_body_w);
     let total_w = body_w + remove_w;
     let h = 24.0_f32;
 
@@ -490,10 +508,10 @@ fn chord_keycap_pill(
             egui::StrokeKind::Inside,
         );
 
-        let max_text_w = (body_rect.width() - 8.0).max(16.0);
+        let max_text_w = (body_rect.width() - 8.0).max(12.0);
         let text_galley =
             layout_single_line_elided(ui.painter(), text, font_mono(10.5), text_col, max_text_w);
-        ui.painter().galley(
+        clipped_painter(ui.painter(), body_rect).galley(
             Pos2::new(
                 (body_rect.center().x - text_galley.size().x * 0.5).max(body_rect.min.x + 4.0),
                 body_rect.center().y - text_galley.size().y * 0.5,
@@ -884,7 +902,7 @@ pub(crate) fn render_hotkeys_tab(
 
     if visible_indices.is_empty() {
         ui.add_space(16.0);
-        ui.label(rt_ui(ht.empty_list_hint, 12.0, COLOR_MUTED));
+        ui.add(egui::Label::new(rt_ui(ht.empty_list_hint, 12.0, COLOR_MUTED)).wrap());
         return;
     }
 
@@ -936,6 +954,7 @@ pub(crate) fn render_hotkeys_tab(
             .show(ui, |ui| {
                 ui.set_min_width(inner_w);
                 ui.set_max_width(inner_w);
+                wt_clip_ui_x(ui);
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
 
@@ -1647,7 +1666,7 @@ fn render_binding_drawer(
                     });
                 }
                 HotkeyTrigger::WhileHeld => {
-                    ui.label(rt_ui(ht.while_held_note, 10.5, COLOR_MUTED));
+                    ui.add(egui::Label::new(rt_ui(ht.while_held_note, 10.5, COLOR_MUTED)).wrap());
                 }
                 _ => {}
             }

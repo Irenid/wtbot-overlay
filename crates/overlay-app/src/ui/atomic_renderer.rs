@@ -51,9 +51,10 @@ use super::theme::{
     format_duration_mmss, rgba_const, severity_color, with_alpha,
 };
 use super::wt_widgets::{
-    WtButtonTone, WtStatusIcon, layout_single_line_elided, paint_class_icon, paint_color_swatch,
-    paint_hud_micro_pill, paint_right_chevron, paint_status_icon, soft_shadow_shape_rounded,
-    wt_small_button, wt_small_button_icon,
+    WtButtonTone, WtStatusIcon, bounded_item_max_width, clipped_painter, paint_class_icon,
+    paint_color_swatch, paint_hud_micro_pill, paint_right_chevron, paint_status_icon,
+    soft_shadow_shape_rounded, wt_clip_ui_rect, wt_clip_ui_x, wt_small_button,
+    wt_small_button_icon,
 };
 use crate::wt_icons::{
     WtAtlasIcon, WtFontGlyph, has_icon_asset, paint_wt_flag, paint_wt_glyph, paint_wt_icon,
@@ -551,14 +552,36 @@ fn render_node_in_ui(
         .stroke(Stroke::NONE)
         .inner_margin(margin)
         .show(ui, |ui| {
+            let screen_w = ui.ctx().screen_rect().width().max(120.0);
+            let max_auto_w = (screen_w - pad[1] - pad[3] - 16.0).max(60.0);
+            let origin = ui.cursor().min;
             if let Some(w) = node.size[0] {
                 let inner_w = (w - pad[1] - pad[3]).max(8.0);
                 ui.set_min_width(inner_w);
                 ui.set_max_width(inner_w);
+                let clip = ui.clip_rect();
+                wt_clip_ui_rect(
+                    ui,
+                    Rect::from_min_max(
+                        Pos2::new(origin.x, clip.min.y),
+                        Pos2::new(origin.x + inner_w, clip.max.y),
+                    ),
+                );
+            } else if ui.max_rect().width() > max_auto_w {
+                ui.set_max_width(max_auto_w);
             }
             if let Some(h) = node.size[1] {
-                let inner_h = (h - pad[0] - pad[2]).max(8.0);
+                let inner_h = (h - pad[0] - pad[2]).max(6.0);
                 ui.set_min_height(inner_h);
+                ui.set_max_height(inner_h);
+                let clip = ui.clip_rect();
+                wt_clip_ui_rect(
+                    ui,
+                    Rect::from_min_max(
+                        Pos2::new(clip.min.x, origin.y),
+                        Pos2::new(clip.max.x, origin.y + inner_h),
+                    ),
+                );
             }
 
             match &node.content {
@@ -595,7 +618,13 @@ fn render_node_in_ui(
             }
         });
 
-    let rect = frame_resp.response.rect;
+    let mut rect = frame_resp.response.rect;
+    if let Some(w) = node.size[0] {
+        rect.max.x = rect.min.x + w.max(pad[1] + pad[3] + 8.0);
+    }
+    if let Some(h) = node.size[1] {
+        rect.max.y = rect.min.y + h.max(pad[0] + pad[2] + 6.0);
+    }
     paint_node_backdrop(
         ui.painter(),
         shadow_slot,
@@ -643,17 +672,18 @@ fn render_group_children(
                 .layout_no_wrap(empty_lbl.clone(), font.clone(), Color32::PLACEHOLDER)
                 .size()
                 .x;
-            let (r, _) = ui.allocate_exact_size(
-                Vec2::new((text_w + 16.0).ceil().max(110.0), 26.0),
-                Sense::hover(),
-            );
-            paint_styled_text(
-                ui.painter(),
+            let max_w = bounded_item_max_width(ui);
+            let box_w = (text_w + 16.0).ceil().max(48.0).min(max_w.max(48.0));
+            let (r, _) = ui.allocate_exact_size(Vec2::new(box_w, 26.0), Sense::hover());
+            let cp = clipped_painter(ui.painter(), r);
+            paint_styled_text_elided(
+                &cp,
                 r.center(),
                 Align2::CENTER_CENTER,
                 &empty_lbl,
                 font,
                 with_alpha(COLOR_MUTED, 0.85),
+                (r.width() - 8.0).max(8.0),
                 group_style,
             );
         }
@@ -920,7 +950,114 @@ pub(crate) fn paint_styled_text(
     painter.text(pos, align, text, font, color)
 }
 
-/// Allocates and paints an inline styled text element inside `ui`.
+/// Paints pre-laid-out galleys honoring `OutlineMode`, custom outline width/color, custom drop
+/// shadow offset/color, and cascading alpha. Works identically for single-line elided and wrapped
+/// multi-line text so glyphs NEVER bypass `max_width` constraints.
+fn paint_styled_galley_with_job(
+    painter: &egui::Painter,
+    pos: Pos2,
+    align: Align2,
+    text: &str,
+    font: &FontId,
+    color: Color32,
+    wrap: &egui::text::TextWrapping,
+    style: &ResolvedStyle,
+) -> (Rect, bool) {
+    let build = |col: Color32| {
+        let mut job = egui::text::LayoutJob::single_section(
+            text.to_owned(),
+            egui::TextFormat::simple(font.clone(), col),
+        );
+        job.wrap = wrap.clone();
+        painter.layout_job(job)
+    };
+
+    let main_galley = build(color);
+    let elided = main_galley.elided;
+    let draw_rect = align.anchor_size(pos, main_galley.size());
+    let draw_pos = draw_rect.min;
+    let w = style.outline_width.clamp(0.5, 4.0);
+    let outline_col = rgba_to_color32(style.outline_rgba, style.master_alpha);
+    let shadow_col = rgba_to_color32(style.shadow_rgba, style.master_alpha);
+    let sh = Vec2::new(style.shadow_offset[0], style.shadow_offset[1]);
+
+    match style.outline_mode {
+        OutlineMode::None => {}
+        OutlineMode::ShadowOnly => {
+            let g = build(shadow_col);
+            painter.galley(draw_pos + sh, g, shadow_col);
+        }
+        OutlineMode::Outline4Way => {
+            let g = build(outline_col);
+            for off in [
+                Vec2::new(-w, 0.0),
+                Vec2::new(w, 0.0),
+                Vec2::new(0.0, -w),
+                Vec2::new(0.0, w),
+            ] {
+                painter.galley(draw_pos + off, g.clone(), outline_col);
+            }
+        }
+        OutlineMode::Outline8Way => {
+            let g = build(outline_col);
+            let d = w * 0.72;
+            for off in [
+                Vec2::new(-w, 0.0),
+                Vec2::new(w, 0.0),
+                Vec2::new(0.0, -w),
+                Vec2::new(0.0, w),
+                Vec2::new(-d, -d),
+                Vec2::new(d, -d),
+                Vec2::new(-d, d),
+                Vec2::new(d, d),
+            ] {
+                painter.galley(draw_pos + off, g.clone(), outline_col);
+            }
+        }
+        OutlineMode::Inherit | OutlineMode::OutlineAndShadow => {
+            let g = build(outline_col);
+            for off in [
+                Vec2::new(-w, 0.0),
+                Vec2::new(w, 0.0),
+                Vec2::new(0.0, -w),
+                Vec2::new(0.0, w),
+            ] {
+                painter.galley(draw_pos + off, g.clone(), outline_col);
+            }
+            let sg = build(shadow_col);
+            painter.galley(draw_pos + sh, sg, shadow_col);
+        }
+    }
+    painter.galley(draw_pos, main_galley, color);
+    (draw_rect, elided)
+}
+
+/// Paints single-line styled text strictly elided with `…` to `max_width`.
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
+pub(crate) fn paint_styled_text_elided(
+    painter: &egui::Painter,
+    pos: Pos2,
+    align: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+    style: &ResolvedStyle,
+) -> (Rect, bool) {
+    paint_styled_galley_with_job(
+        painter,
+        pos,
+        align,
+        text,
+        &font,
+        color,
+        &egui::text::TextWrapping::truncate_at_width(max_width.max(4.0)),
+        style,
+    )
+}
+
+/// Allocates and paints an inline styled text element inside `ui`, automatically eliding and
+/// clipping whenever `text` exceeds `bounded_item_max_width(ui)`.
 fn styled_label(
     ui: &mut egui::Ui,
     text: &str,
@@ -928,19 +1065,88 @@ fn styled_label(
     color: Color32,
     style: &ResolvedStyle,
 ) {
-    let galley = ui
+    let natural = ui
         .painter()
         .layout_no_wrap(text.to_owned(), font.clone(), color);
-    let h = galley.size().y.max(13.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x + 2.0, h), Sense::hover());
+    let max_item_w = bounded_item_max_width(ui);
+    let desired_w = (natural.size().x + 2.0).min(max_item_w);
+    let needs_elide = natural.size().x + 2.0 > max_item_w + 0.5;
+    let h = natural.size().y.max(13.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(desired_w, h), Sense::hover());
     if ui.is_rect_visible(rect) {
-        paint_styled_text(
-            ui.painter(),
-            Pos2::new(rect.min.x + 1.0, rect.center().y),
-            Align2::LEFT_CENTER,
+        let cp = clipped_painter(ui.painter(), rect.expand2(Vec2::new(0.0, 2.0)));
+        if needs_elide {
+            let (_, elided) = paint_styled_text_elided(
+                &cp,
+                Pos2::new(rect.min.x + 1.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                text,
+                font,
+                color,
+                (rect.width() - 2.0).max(4.0),
+                style,
+            );
+            if elided {
+                resp.on_hover_text(text);
+            }
+        } else {
+            paint_styled_text(
+                &cp,
+                Pos2::new(rect.min.x + 1.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                text,
+                font,
+                color,
+                style,
+            );
+        }
+    }
+}
+
+/// Allocates and paints multi-line wrapped War Thunder styled text bounded by
+/// `ui.available_width().min(max_auto_w)`, clipping cleanly to the allocated box.
+#[allow(clippy::needless_pass_by_value)]
+fn styled_wrapped_label(
+    ui: &mut egui::Ui,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_auto_w: f32,
+    style: &ResolvedStyle,
+) {
+    let avail_w = ui.available_width();
+    let clip_rem = ui.clip_rect().max.x - ui.cursor().min.x;
+    let bound_w = match (avail_w.is_finite(), clip_rem.is_finite()) {
+        (true, true) => avail_w.min(clip_rem),
+        (true, false) => avail_w,
+        (false, true) => clip_rem,
+        (false, false) => max_auto_w,
+    };
+    let wrap_w = bound_w.min(max_auto_w).max(24.0);
+    let wrap = egui::text::TextWrapping {
+        max_width: (wrap_w - 4.0).max(16.0),
+        break_anywhere: false,
+        ..Default::default()
+    };
+    let mut probe_job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat::simple(font.clone(), color),
+    );
+    probe_job.wrap = wrap.clone();
+    let probe = ui.painter().layout_job(probe_job);
+    let alloc_w = (probe.size().x + 2.0).min(wrap_w).max(8.0);
+    let alloc_h = probe.size().y.max(13.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(alloc_w, alloc_h), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let cp = clipped_painter(ui.painter(), rect.expand2(Vec2::new(0.0, 2.0)));
+        let _ = paint_styled_galley_with_job(
+            &cp,
+            Pos2::new(rect.min.x + 1.0, rect.min.y),
+            Align2::LEFT_TOP,
             text,
-            font,
+            &font,
             color,
+            &wrap,
             style,
         );
     }
@@ -956,30 +1162,29 @@ fn styled_cell(
     color: Color32,
     style: &ResolvedStyle,
 ) {
-    let (rect, _) =
-        ui.allocate_exact_size(Vec2::new(width.max(8.0), height.max(13.0)), Sense::hover());
+    let eff_w = width.min(bounded_item_max_width(ui)).max(8.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(eff_w, height.max(13.0)), Sense::hover());
     if ui.is_rect_visible(rect) {
-        let max_w = (rect.width() - 2.0).max(6.0);
-        let galley = layout_single_line_elided(ui.painter(), text, font.clone(), color, max_w);
-        let elided_str = if galley.elided {
-            galley.text().to_owned()
-        } else {
-            text.to_owned()
-        };
+        let max_w = (rect.width() - 2.0).max(4.0);
         let (x, align) = match style.text_align {
             TextAlign::Inherit | TextAlign::Left => (rect.min.x + 1.0, Align2::LEFT_CENTER),
             TextAlign::Center => (rect.center().x, Align2::CENTER_CENTER),
             TextAlign::Right => (rect.max.x - 1.0, Align2::RIGHT_CENTER),
         };
-        paint_styled_text(
-            ui.painter(),
+        let cp = clipped_painter(ui.painter(), rect.expand2(Vec2::new(0.0, 2.0)));
+        let (_, elided) = paint_styled_text_elided(
+            &cp,
             Pos2::new(x, rect.center().y),
             align,
-            &elided_str,
+            text,
             font,
             color,
+            max_w,
             style,
         );
+        if elided {
+            resp.on_hover_text(text);
+        }
     }
 }
 
@@ -1456,7 +1661,8 @@ fn render_atomic_widget(
                     });
                 }
                 MetricLayout::DottedLeader => {
-                    let w = inner_size_w.unwrap_or(176.0).max(90.0);
+                    let max_w = bounded_item_max_width(ui);
+                    let w = inner_size_w.unwrap_or(176.0).min(max_w).max(24.0);
                     let h = (style.font_size + 4.0).max(16.0);
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
                     if ui.is_rect_visible(rect) {
@@ -1465,22 +1671,32 @@ fn render_atomic_widget(
                         } else {
                             format!("{formatted} {disp_unit}")
                         };
-                        let k_r = paint_styled_text(
-                            ui.painter(),
+                        let cp = clipped_painter(ui.painter(), rect.expand2(Vec2::new(0.0, 2.0)));
+                        let v_natural = ui
+                            .painter()
+                            .layout_no_wrap(full_val.clone(), val_font.clone(), val_col)
+                            .size()
+                            .x;
+                        let v_max = v_natural.min((rect.width() * 0.56).max(16.0));
+                        let k_max = (rect.width() - v_max - 6.0).max(12.0);
+                        let (k_r, _) = paint_styled_text_elided(
+                            &cp,
                             Pos2::new(rect.min.x, rect.center().y),
                             Align2::LEFT_CENTER,
                             label,
                             lbl_font,
                             lbl_col,
+                            k_max,
                             style,
                         );
-                        let v_r = paint_styled_text(
-                            ui.painter(),
+                        let (v_r, _) = paint_styled_text_elided(
+                            &cp,
                             Pos2::new(rect.max.x, rect.center().y),
                             Align2::RIGHT_CENTER,
                             &full_val,
                             val_font,
                             val_col,
+                            v_max,
                             style,
                         );
                         let dot_start = (k_r.max.x + 6.0).ceil();
@@ -1490,7 +1706,7 @@ fn render_atomic_widget(
                             let mut x = dot_start;
                             let dy = (rect.center().y + 3.0).round();
                             while x < dot_end {
-                                ui.painter().rect_filled(
+                                cp.rect_filled(
                                     Rect::from_min_size(Pos2::new(x, dy), Vec2::splat(1.0)),
                                     CornerRadius::ZERO,
                                     dot_col,
@@ -1721,28 +1937,52 @@ fn render_atomic_widget(
                 }
 
                 if !vertical && bar_h >= 11.0 {
+                    let cp = clipped_painter(painter, rect);
                     let txt_font =
                         font_for_choice(style.font_family, (bar_h - 3.0).clamp(9.0, 14.0));
+                    let inner_w = (rect.width() - 8.0).max(8.0);
+                    let vtxt = if *show_value {
+                        Some(lang.format_hud_number(val, format))
+                    } else {
+                        None
+                    };
+                    let val_w = vtxt.as_ref().map_or(0.0, |v| {
+                        painter
+                            .layout_no_wrap(v.clone(), txt_font.clone(), val_col)
+                            .size()
+                            .x
+                            .min(if label.is_empty() {
+                                inner_w
+                            } else {
+                                (inner_w * 0.52).max(12.0)
+                            })
+                    });
                     if !label.is_empty() {
-                        paint_styled_text(
-                            painter,
+                        let lbl_max = if vtxt.is_some() {
+                            (inner_w - val_w - 4.0).max(8.0)
+                        } else {
+                            inner_w
+                        };
+                        let _ = paint_styled_text_elided(
+                            &cp,
                             Pos2::new(rect.min.x + 4.0, rect.center().y),
                             Align2::LEFT_CENTER,
                             label,
                             txt_font.clone(),
                             lbl_col,
+                            lbl_max,
                             style,
                         );
                     }
-                    if *show_value {
-                        let vtxt = lang.format_hud_number(val, format);
-                        paint_styled_text(
-                            painter,
+                    if let Some(vtxt) = vtxt {
+                        let _ = paint_styled_text_elided(
+                            &cp,
                             Pos2::new(rect.max.x - 4.0, rect.center().y),
                             Align2::RIGHT_CENTER,
                             &vtxt,
                             txt_font,
                             val_col,
+                            val_w.max(8.0),
                             style,
                         );
                     }
@@ -1836,6 +2076,8 @@ fn render_atomic_widget(
                         Stroke::new(thick, rgba_to_color32(fill_rgba, style.master_alpha)),
                     );
                 }
+                let text_cp = clipped_painter(painter, rect);
+                let inner_chord = (radius * 1.75).max(16.0).min(rect.width() - 4.0);
                 if *show_value {
                     let vtxt = lang.format_hud_number(val, format);
                     let cy = if label.is_empty() {
@@ -1843,13 +2085,14 @@ fn render_atomic_widget(
                     } else {
                         center.y - style.font_size * 0.48
                     };
-                    paint_styled_text(
-                        painter,
+                    let _ = paint_styled_text_elided(
+                        &text_cp,
                         Pos2::new(center.x, cy),
                         Align2::CENTER_CENTER,
                         &vtxt,
                         val_font,
                         val_col,
+                        inner_chord,
                         style,
                     );
                 }
@@ -1859,13 +2102,14 @@ fn render_atomic_widget(
                     } else {
                         center.y
                     };
-                    paint_styled_text(
-                        painter,
+                    let _ = paint_styled_text_elided(
+                        &text_cp,
                         Pos2::new(center.x, ly),
                         Align2::CENTER_CENTER,
                         label,
                         lbl_font,
                         lbl_col,
+                        inner_chord,
                         style,
                     );
                 }
@@ -1907,28 +2151,51 @@ fn render_atomic_widget(
                 } else {
                     0.0
                 };
+                let text_cp = clipped_painter(painter, rect);
+                let inner_w = (rect.width() - 6.0).max(8.0);
+                let cur_txt = if *show_current {
+                    let cur = runtime.formula_cache.eval_strict(expr, eval_ctx);
+                    Some(cur.map_or_else(|| "—".to_owned(), |v| lang.format_hud_number(v, format)))
+                } else {
+                    None
+                };
+                let cur_w = cur_txt.as_ref().map_or(0.0, |c| {
+                    painter
+                        .layout_no_wrap(c.clone(), val_font.clone(), val_col)
+                        .size()
+                        .x
+                        .min(if label.is_empty() {
+                            inner_w
+                        } else {
+                            (inner_w * 0.52).max(12.0)
+                        })
+                });
                 if !label.is_empty() {
-                    paint_styled_text(
-                        painter,
+                    let lbl_max = if cur_txt.is_some() {
+                        (inner_w - cur_w - 4.0).max(8.0)
+                    } else {
+                        inner_w
+                    };
+                    let _ = paint_styled_text_elided(
+                        &text_cp,
                         Pos2::new(rect.min.x + 3.0, rect.min.y + 7.0),
                         Align2::LEFT_CENTER,
                         label,
                         lbl_font.clone(),
                         lbl_col,
+                        lbl_max,
                         style,
                     );
                 }
-                if *show_current {
-                    let cur = runtime.formula_cache.eval_strict(expr, eval_ctx);
-                    let cur_txt =
-                        cur.map_or_else(|| "—".to_owned(), |v| lang.format_hud_number(v, format));
-                    paint_styled_text(
-                        painter,
+                if let Some(cur_txt) = cur_txt {
+                    let _ = paint_styled_text_elided(
+                        &text_cp,
                         Pos2::new(rect.max.x - 3.0, rect.min.y + 7.0),
                         Align2::RIGHT_CENTER,
                         &cur_txt,
                         val_font,
                         val_col,
+                        cur_w.max(8.0),
                         style,
                     );
                 }
@@ -2047,7 +2314,7 @@ fn render_atomic_widget(
             let h = inner_size_h.unwrap_or(28.0).clamp(20.0, 64.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
             if ui.is_rect_visible(rect) {
-                let painter = ui.painter().with_clip_rect(rect);
+                let painter = clipped_painter(ui.painter(), rect);
                 let tick_rgba = ResolvedStyle::eval_color_rgba(
                     tick_color,
                     style.label_rgba,
@@ -2185,7 +2452,7 @@ fn render_atomic_widget(
                 .clamp(60.0, 260.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
             if ui.is_rect_visible(rect) {
-                let painter = ui.painter().with_clip_rect(rect);
+                let painter = clipped_painter(ui.painter(), rect);
                 let h_rgba = ResolvedStyle::eval_color_rgba(
                     horizon_color,
                     RgbaColor::OK,
@@ -3517,24 +3784,33 @@ fn render_atomic_widget(
 
         WidgetKind::KillFeedLog { max_lines } => {
             let max_n = usize::from((*max_lines).clamp(1, 20));
+            let wrap_cap = inner_size_w.unwrap_or(420.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 1.5;
                 if snap.recent_hud_lines.is_empty() {
                     if opts.studio_mode {
                         let studio_t = &lang.text().studio;
-                        styled_label(
+                        styled_wrapped_label(
                             ui,
                             studio_t.preview_kill_1,
                             lbl_font.clone(),
                             val_col,
+                            wrap_cap,
                             style,
                         );
-                        styled_label(ui, studio_t.preview_kill_2, lbl_font, lbl_col, style);
+                        styled_wrapped_label(
+                            ui,
+                            studio_t.preview_kill_2,
+                            lbl_font,
+                            lbl_col,
+                            wrap_cap,
+                            style,
+                        );
                     }
                 } else {
                     let start = snap.recent_hud_lines.len().saturating_sub(max_n);
                     for line in &snap.recent_hud_lines[start..] {
-                        styled_label(ui, &truncate(line, 58), lbl_font.clone(), val_col, style);
+                        styled_wrapped_label(ui, line, lbl_font.clone(), val_col, wrap_cap, style);
                     }
                 }
             });
@@ -3691,15 +3967,31 @@ fn render_atomic_widget(
                 eval_ctx.any_animated = true;
             }
             if let Some(w) = inner_size_w {
-                styled_cell(
-                    ui,
-                    w,
-                    style.font_size + 4.0,
-                    &rendered,
-                    val_font,
-                    val_col,
-                    style,
-                );
+                if inner_size_h.is_some_and(|h| h < style.font_size * 1.9) {
+                    styled_cell(
+                        ui,
+                        w,
+                        style.font_size + 4.0,
+                        &rendered,
+                        val_font,
+                        val_col,
+                        style,
+                    );
+                } else if rendered.contains('\n') {
+                    styled_wrapped_label(ui, &rendered, val_font, val_col, w, style);
+                } else {
+                    styled_cell(
+                        ui,
+                        w,
+                        style.font_size + 4.0,
+                        &rendered,
+                        val_font,
+                        val_col,
+                        style,
+                    );
+                }
+            } else if rendered.contains('\n') {
+                styled_wrapped_label(ui, &rendered, val_font, val_col, 480.0, style);
             } else {
                 styled_label(ui, &rendered, val_font, val_col, style);
             }
@@ -4333,13 +4625,15 @@ fn paint_custom_capture_diamond(
         Stroke::new(1.1_f32, if contested { contested_col } else { side_col }),
     ));
     let short_lbl: String = label.chars().take(2).collect();
-    paint_styled_text(
-        painter,
+    let cp = clipped_painter(painter, rect.expand2(Vec2::new(2.0, 2.0)));
+    let _ = paint_styled_text_elided(
+        &cp,
         center + Vec2::new(0.0, 0.5),
         Align2::CENTER_CENTER,
         &short_lbl,
         font_for_choice(FontChoice::Accent, (radius * 1.1).clamp(9.0, 18.0)),
         style.text_color32(),
+        (radius * 1.8).max(8.0),
         style,
     );
     if let Some(t) = timer_text {
@@ -4348,13 +4642,15 @@ fn paint_custom_capture_diamond(
         } else {
             style.unit_color32()
         };
-        paint_styled_text(
-            painter,
+        let timer_max = (rect.max.x - (rect.min.x + diamond_box + 2.0)).max(8.0);
+        let _ = paint_styled_text_elided(
+            &cp,
             Pos2::new(rect.min.x + diamond_box + 2.0, rect.center().y),
             Align2::LEFT_CENTER,
             t,
             timer_font,
             tcol,
+            timer_max,
             style,
         );
     }
@@ -5150,9 +5446,14 @@ fn paint_atomic_toast_strip(
     style: &ResolvedStyle,
     body: impl FnOnce(&mut egui::Ui),
 ) {
-    // Lock uniform strip width (`296px` inner -> `320px` outer) with a crisp 3px left avionics
-    // annunciator rail, subtle 1px top specular highlight, and bottom TTL progress bar.
-    let strip_inner_w = 296.0_f32;
+    // Lock uniform strip width (`296px` inner -> `320px` outer), clamping gracefully if the
+    // enclosing node/container is narrower, with crisp 3px left avionics rail & TTL bar.
+    let avail = ui.available_width();
+    let strip_inner_w = if avail.is_finite() && avail < 320.0 {
+        (avail - 24.0).max(40.0)
+    } else {
+        296.0_f32
+    };
     let resp = egui::Frame::new()
         .fill(Color32::TRANSPARENT)
         .corner_radius(CornerRadius::ZERO)
@@ -5165,6 +5466,7 @@ fn paint_atomic_toast_strip(
         .show(ui, |ui| {
             ui.set_min_width(strip_inner_w);
             ui.set_max_width(strip_inner_w);
+            wt_clip_ui_x(ui);
             body(ui);
         });
     let r = resp.response.rect;
@@ -5268,20 +5570,22 @@ fn render_atomic_hangar_checklist(
             ui.add_space(2.0);
             if show_issues {
                 if cl.issues.is_empty() {
-                    styled_label(
+                    styled_wrapped_label(
                         ui,
                         h.all_checks_pass_short,
                         lbl_font.clone(),
                         with_alpha(COLOR_OK, style.master_alpha),
+                        420.0,
                         style,
                     );
                 } else {
                     for issue in cl.issues.iter().take(4) {
-                        styled_label(
+                        styled_wrapped_label(
                             ui,
                             &format!("• {}", issue.message),
                             lbl_font.clone(),
                             with_alpha(severity_color(issue.severity), style.master_alpha),
+                            420.0,
                             style,
                         );
                     }
@@ -5295,11 +5599,12 @@ fn render_atomic_hangar_checklist(
                     .map(|r| format!("{} ({})", r.vehicle_id, r.badge))
                     .collect::<Vec<_>>()
                     .join(", ");
-                styled_label(
+                styled_wrapped_label(
                     ui,
                     &format!("{}: {air_str}", cmn.air),
                     lbl_font,
                     style.accent_color32(),
+                    420.0,
                     style,
                 );
             }
@@ -5390,7 +5695,7 @@ fn render_atomic_hangar_queue(
                             with_alpha(COLOR_OK, style.master_alpha),
                         );
                     }
-                    styled_label(
+                    styled_wrapped_label(
                         ui,
                         &format!(
                             "{} ({}): {}",
@@ -5400,6 +5705,7 @@ fn render_atomic_hangar_queue(
                         ),
                         lbl_font,
                         style.label_color32(),
+                        400.0,
                         style,
                     );
                 });
@@ -5584,7 +5890,7 @@ fn render_atomic_setup_table(
         }
         if show_reslot_hints {
             for hint in hints.reslot_hints.iter().take(2) {
-                styled_label(
+                styled_wrapped_label(
                     ui,
                     &format!(
                         "{} {}: {} ({})",
@@ -5592,35 +5898,39 @@ fn render_atomic_setup_table(
                     ),
                     lbl_font.clone(),
                     with_alpha(COLOR_WARN, style.master_alpha),
+                    420.0,
                     style,
                 );
             }
         }
         if show_playbook {
             if let Some(gb) = &hints.playbook_gate_b {
-                styled_label(
+                styled_wrapped_label(
                     ui,
                     &format!("{} B: {gb}", cmn.gate),
                     lbl_font.clone(),
                     style.unit_color32(),
+                    420.0,
                     style,
                 );
             }
             if let Some(gc) = &hints.playbook_gate_c {
-                styled_label(
+                styled_wrapped_label(
                     ui,
                     &format!("{} C: {gc}", cmn.gate),
                     lbl_font.clone(),
                     style.unit_color32(),
+                    420.0,
                     style,
                 );
             }
             if let Some(nash) = &hints.nash_mix_summary {
-                styled_label(
+                styled_wrapped_label(
                     ui,
                     &format!("{} {nash}", h.mix_prefix),
                     lbl_font,
                     with_alpha(COLOR_ACCENT, style.master_alpha),
+                    420.0,
                     style,
                 );
             }
@@ -5708,7 +6018,7 @@ fn render_atomic_debrief(
             ],
             Stroke::new(1.0_f32, with_alpha(BORDER_RULE, style.master_alpha)),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
             if has_icon_asset(ui.ctx(), None, Some(WtFontGlyph::CheckeredFlag)) {
                 paint_wt_glyph(
@@ -5719,11 +6029,12 @@ fn render_atomic_debrief(
                     true,
                 );
             }
-            styled_label(
+            styled_wrapped_label(
                 ui,
                 &deb.battle_summary,
                 val_font,
                 with_alpha(COLOR_GOLD, style.master_alpha),
+                420.0,
                 style,
             );
         });
@@ -5732,11 +6043,12 @@ fn render_atomic_debrief(
             .iter()
             .take(usize::from(max_highlights.max(1)))
         {
-            styled_label(
+            styled_wrapped_label(
                 ui,
                 &format!("— {line}"),
                 lbl_font.clone(),
                 style.label_color32(),
+                420.0,
                 style,
             );
         }

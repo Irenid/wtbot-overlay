@@ -419,6 +419,7 @@ pub(crate) fn apply_hud_visuals(ctx: &egui::Context) {
         // blinks on frame 1, and floating scrollbar fade jitter on reactive-repaint surfaces.
         style.animation_time = 0.0;
         style.interaction.tooltip_delay = 0.35;
+        style.spacing.tooltip_width = 380.0;
         style.spacing.item_spacing = egui::vec2(6.0, 4.0);
         style.spacing.button_padding = egui::vec2(9.0, 3.0);
         style.spacing.menu_margin = egui::Margin::same(3);

@@ -536,9 +536,10 @@ pub(crate) fn paint_hud_micro_pill(ui: &mut egui::Ui, text: &str, fg: Color32, a
     let a = alpha_mul.clamp(0.0, 1.0);
     let font = font_accent(10.0);
     let fg_c = with_alpha(fg, a);
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg_c);
-    let desired = Vec2::new((galley.size().x + 8.0).ceil(), 14.5);
-    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let natural_w = wt_measure_text_width(ui, text, font.clone());
+    let max_item_w = bounded_item_max_width(ui);
+    let desired_w = (natural_w + 8.0).ceil().min(max_item_w.max(16.0));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(desired_w, 14.5), Sense::hover());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let bg = with_alpha(Color32::from_rgb(10, 14, 19), (0.78 * a).clamp(0.0, 0.85));
@@ -552,14 +553,21 @@ pub(crate) fn paint_hud_micro_pill(ui: &mut egui::Ui, text: &str, fg: Color32, a
             Stroke::new(0.8_f32, rim),
             egui::StrokeKind::Inside,
         );
-        p.galley(
-            Pos2::new(
-                (rect.center().x - galley.size().x * 0.5).round(),
-                (rect.center().y - galley.size().y * 0.5).round(),
-            ),
+        let max_text_w = (rect.width() - 6.0).max(6.0);
+        let galley = layout_single_line_elided(p, text, font, fg_c, max_text_w);
+        let elided = galley.elided;
+        let cp = clipped_painter(p, rect);
+        let draw_x = (rect.center().x - galley.size().x * 0.5)
+            .max(rect.min.x + 3.0)
+            .round();
+        cp.galley(
+            Pos2::new(draw_x, (rect.center().y - galley.size().y * 0.5).round()),
             galley,
             fg_c,
         );
+        if elided {
+            resp.on_hover_text(text);
+        }
     }
 }
 
@@ -625,6 +633,64 @@ pub(crate) fn paint_vertical_gradient(
     });
     mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
     painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Returns a child `Painter` whose clip rect is strictly intersected with `rect` so custom
+/// widgets can NEVER paint past their own borders or break ancestor `ScrollArea`/panel clipping.
+pub(crate) fn clipped_painter(painter: &egui::Painter, rect: Rect) -> egui::Painter {
+    painter.with_clip_rect(rect.intersect(painter.clip_rect()))
+}
+
+/// Returns the safe maximum width available for a single inline item inside `ui`.
+///
+/// Inside wrapping layouts (`horizontal_wrapped`), uses the container's full line width
+/// (`ui.max_rect().width()`) so items wrap onto a new row naturally before truncating; inside
+/// single-line horizontal or vertical layouts, uses `ui.available_width()` so items never spill
+/// past the right border of their enclosing frame.
+pub(crate) fn bounded_item_max_width(ui: &egui::Ui) -> f32 {
+    let clip = ui.clip_rect();
+    let (layout_w, clip_w) = if ui.layout().main_wrap() {
+        (ui.max_rect().width(), clip.width())
+    } else {
+        (ui.available_width(), clip.max.x - ui.cursor().min.x)
+    };
+    let raw = match (layout_w.is_finite(), clip_w.is_finite()) {
+        (true, true) => layout_w.min(clip_w),
+        (true, false) => layout_w,
+        (false, true) => clip_w,
+        (false, false) => ui.ctx().screen_rect().width().max(120.0),
+    };
+    raw.max(12.0)
+}
+
+/// Shrinks `ui`'s clip rect horizontally to `ui.max_rect()` (preserving vertical clipping/scroll)
+/// so nothing rendered inside a bounded container can visually bleed past its left/right frame.
+pub(crate) fn wt_clip_ui_x(ui: &mut egui::Ui) {
+    let max_r = ui.max_rect();
+    let clip = ui.clip_rect();
+    let bounded = Rect::from_min_max(
+        Pos2::new(max_r.min.x.max(clip.min.x), clip.min.y),
+        Pos2::new(max_r.max.x.min(clip.max.x), clip.max.y),
+    );
+    ui.shrink_clip_rect(bounded);
+}
+
+/// Shrinks `ui`'s clip rect to `rect` on both axes (strictly intersected with ancestor clipping).
+pub(crate) fn wt_clip_ui_rect(ui: &mut egui::Ui, rect: Rect) {
+    ui.shrink_clip_rect(rect.intersect(ui.clip_rect()));
+}
+
+/// Renders `frame` and strictly clips its inner `Ui` horizontally to the frame's inner bounds,
+/// preventing child widgets/labels from ever visually escaping the frame border.
+pub(crate) fn wt_clipped_frame<R>(
+    ui: &mut egui::Ui,
+    frame: egui::Frame,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    frame.show(ui, |ui| {
+        wt_clip_ui_x(ui);
+        add_contents(ui)
+    })
 }
 
 /// Measures the exact single-line width of `text` in `font` (language- and font-agnostic).
@@ -714,19 +780,24 @@ pub(crate) fn wt_header_with_meta(
     right_color: Color32,
 ) {
     let avail_w = ui.available_width().max(48.0);
-    let right_galley = ui
-        .painter()
-        .layout_no_wrap(right_text.to_owned(), right_font, right_color);
-    let right_w = right_galley.size().x.min(avail_w * 0.48);
+    let right_max_w = (avail_w * 0.48).max(20.0);
+    let right_galley = layout_single_line_elided(
+        ui.painter(),
+        right_text,
+        right_font,
+        right_color,
+        right_max_w,
+    );
+    let right_w = right_galley.size().x.min(right_max_w);
     let gap = 8.0_f32;
-    let left_max_w = (avail_w - right_w - gap).max(24.0);
+    let left_max_w = (avail_w - right_w - gap).max(20.0);
     let left_galley =
         layout_single_line_elided(ui.painter(), left_text, left_font, left_color, left_max_w);
-    let elided = left_galley.elided;
+    let elided = left_galley.elided || right_galley.elided;
     let row_h = left_galley.size().y.max(right_galley.size().y).max(15.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::hover());
     if ui.is_rect_visible(rect) {
-        let p = ui.painter();
+        let p = clipped_painter(ui.painter(), rect);
         p.galley(
             Pos2::new(
                 rect.min.x,
@@ -745,7 +816,11 @@ pub(crate) fn wt_header_with_meta(
         );
     }
     if elided {
-        resp.on_hover_text(left_text);
+        if right_text.is_empty() {
+            resp.on_hover_text(left_text);
+        } else {
+            resp.on_hover_text(format!("{left_text} — {right_text}"));
+        }
     }
 }
 
@@ -800,24 +875,44 @@ pub(crate) fn paint_hud_text(
     painter.text(pos, align, s, font, color)
 }
 
-/// Allocates and paints an inline frameless HUD label with crisp War Thunder dark outline shadow.
+/// Allocates and paints an inline frameless HUD label with crisp War Thunder dark outline shadow,
+/// automatically eliding inside bounded containers so text never escapes its frame.
 pub(crate) fn wt_hud_label(ui: &mut egui::Ui, text: &str, font: FontId, color: Color32) {
-    let galley = ui
+    let natural = ui
         .painter()
         .layout_no_wrap(text.to_owned(), font.clone(), color);
-    let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(galley.size().x + 2.0, galley.size().y.max(14.0)),
+    let max_item_w = bounded_item_max_width(ui);
+    let desired_w = (natural.size().x + 2.0).min(max_item_w);
+    let needs_elide = natural.size().x + 2.0 > max_item_w + 0.5;
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(desired_w, natural.size().y.max(14.0)),
         Sense::hover(),
     );
     if ui.is_rect_visible(rect) {
-        paint_hud_text(
-            ui.painter(),
-            Pos2::new(rect.min.x + 1.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            text,
-            font,
-            color,
-        );
+        let cp = clipped_painter(ui.painter(), rect.expand2(Vec2::new(0.0, 2.0)));
+        if needs_elide {
+            let elided = paint_hud_text_elided(
+                &cp,
+                Pos2::new(rect.min.x + 1.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                text,
+                font,
+                color,
+                (rect.width() - 2.0).max(6.0),
+            );
+            if elided {
+                resp.on_hover_text(text);
+            }
+        } else {
+            paint_hud_text(
+                &cp,
+                Pos2::new(rect.min.x + 1.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                text,
+                font,
+                color,
+            );
+        }
     }
 }
 
@@ -831,16 +926,18 @@ pub(crate) fn wt_hud_cell(
     font: FontId,
     color: Color32,
 ) {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let eff_w = width.min(bounded_item_max_width(ui)).max(8.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(eff_w, height), Sense::hover());
     if ui.is_rect_visible(rect) {
+        let cp = clipped_painter(ui.painter(), rect.expand2(Vec2::new(0.0, 2.0)));
         let elided = paint_hud_text_elided(
-            ui.painter(),
+            &cp,
             Pos2::new(rect.min.x + 1.0, rect.center().y),
             Align2::LEFT_CENTER,
             text,
             font,
             color,
-            (width - 2.0).max(8.0),
+            (rect.width() - 2.0).max(6.0),
         );
         if elided {
             resp.on_hover_text(text);
@@ -913,6 +1010,7 @@ pub(crate) fn wt_panel_header_with_icon(
                 |ui| {
                     ui.set_min_width(inner_w);
                     ui.set_max_width(inner_w);
+                    wt_clip_ui_rect(ui, ui.max_rect());
                     ui.spacing_mut().item_spacing.x = 6.0;
                     right_content(ui);
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -1035,18 +1133,22 @@ pub(crate) fn paint_panel_chrome(
             .size()
             .x;
         let tag_h = 16.0;
-        let tag_w = (natural_w + 12.0).clamp(50.0, max_tag_w);
+        let clip_r = painter.clip_rect();
+        let avail_tag_w = (clip_r.max.x - rect.min.x.max(clip_r.min.x)).max(40.0);
+        let tag_w = (natural_w + 12.0).clamp(50.0, max_tag_w).min(avail_tag_w);
         let galley = layout_single_line_elided(
             painter,
             handle,
             font,
             COLOR_TEXT_BRIGHT,
-            (tag_w - 12.0).max(20.0),
+            (tag_w - 12.0).max(16.0),
         );
-        let tag_rect = Rect::from_min_size(
-            Pos2::new(rect.min.x, rect.min.y - tag_h - 1.0),
-            Vec2::new(tag_w, tag_h),
-        );
+        let tag_x = rect
+            .min
+            .x
+            .clamp(clip_r.min.x, (clip_r.max.x - tag_w).max(clip_r.min.x));
+        let tag_y = (rect.min.y - tag_h - 1.0).max(clip_r.min.y);
+        let tag_rect = Rect::from_min_size(Pos2::new(tag_x, tag_y), Vec2::new(tag_w, tag_h));
         painter.rect_filled(tag_rect, CornerRadius::same(2), rgba_const(16, 18, 20, 232));
         painter.rect_stroke(
             tag_rect,
@@ -1054,7 +1156,7 @@ pub(crate) fn paint_panel_chrome(
             Stroke::new(1.0_f32, with_alpha(COLOR_UI_ACCENT, 0.55)),
             egui::StrokeKind::Inside,
         );
-        painter.galley(
+        clipped_painter(painter, tag_rect).galley(
             Pos2::new(
                 tag_rect.min.x + 6.0,
                 tag_rect.center().y - galley.size().y * 0.5,
@@ -1076,82 +1178,110 @@ pub(crate) fn wt_divider(ui: &mut egui::Ui) {
     );
 }
 
-/// Tactical Avionics section header: amber vertical accent pip + crisp title + dual-tone rule.
+/// Tactical Avionics section header: amber vertical accent pip + crisp elided title + dual-tone rule.
 pub(crate) fn wt_section_header(ui: &mut egui::Ui, title: &str) {
     ui.add_space(10.0);
-    let full_w = ui.available_width().max(100.0);
-    let row_resp = ui.horizontal(|ui| {
-        ui.set_min_width(full_w);
-        ui.add_space(9.0);
-        ui.label(
-            egui::RichText::new(title)
-                .font(font_accent(13.5))
-                .color(COLOR_TEXT_BRIGHT),
+    let full_w = ui.available_width().max(64.0);
+    let text_max_w = (full_w - 11.0).max(20.0);
+    let galley = layout_single_line_elided(
+        ui.painter(),
+        title,
+        font_accent(13.5),
+        COLOR_TEXT_BRIGHT,
+        text_max_w,
+    );
+    let elided = galley.elided;
+    let row_h = galley.size().y.max(16.0);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(full_w, row_h), Sense::hover());
+    if ui.is_rect_visible(r) {
+        let p = ui.painter();
+        p.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(r.min.x, (r.center().y - 5.5).round()),
+                Vec2::new(3.0, 11.0),
+            ),
+            CornerRadius::ZERO,
+            COLOR_UI_ACCENT,
         );
-    });
-    let r = row_resp.response.rect;
-    let p = ui.painter();
-    p.rect_filled(
-        Rect::from_min_size(
-            Pos2::new(r.min.x, (r.center().y - 5.5).round()),
-            Vec2::new(3.0, 11.0),
-        ),
-        CornerRadius::ZERO,
-        COLOR_UI_ACCENT,
-    );
-    let rule_y = (r.max.y + 4.0).round() + 0.5;
-    p.line_segment(
-        [
-            Pos2::new(r.min.x, rule_y),
-            Pos2::new((r.min.x + 36.0).min(r.min.x + full_w), rule_y),
-        ],
-        Stroke::new(1.2_f32, with_alpha(COLOR_UI_ACCENT, 0.72)),
-    );
-    p.line_segment(
-        [
-            Pos2::new((r.min.x + 36.0).min(r.min.x + full_w), rule_y),
-            Pos2::new(r.min.x + full_w, rule_y),
-        ],
-        Stroke::new(1.0_f32, BORDER_RULE),
-    );
+        clipped_painter(p, r).galley(
+            Pos2::new(
+                (r.min.x + 9.0).round(),
+                (r.center().y - galley.size().y * 0.5).round(),
+            ),
+            galley,
+            COLOR_TEXT_BRIGHT,
+        );
+        let rule_y = (r.max.y + 4.0).round() + 0.5;
+        p.line_segment(
+            [
+                Pos2::new(r.min.x, rule_y),
+                Pos2::new((r.min.x + 36.0).min(r.max.x), rule_y),
+            ],
+            Stroke::new(1.2_f32, with_alpha(COLOR_UI_ACCENT, 0.72)),
+        );
+        p.line_segment(
+            [
+                Pos2::new((r.min.x + 36.0).min(r.max.x), rule_y),
+                Pos2::new(r.max.x, rule_y),
+            ],
+            Stroke::new(1.0_f32, BORDER_RULE),
+        );
+    }
+    if elided {
+        resp.on_hover_text(title);
+    }
     ui.add_space(7.0);
 }
 
-/// Tactical Avionics Settings group header: machined amber vertical tick + tracked label + accent-led rule.
+/// Tactical Avionics Settings group header: machined amber vertical tick + tracked elided label + accent-led rule.
 pub(crate) fn wt_group_header(ui: &mut egui::Ui, title: &str, top_space: f32) {
     if top_space > 0.0 {
         ui.add_space(top_space);
     }
-    let full_w = ui.available_width().max(100.0);
-    let row_resp = ui.horizontal(|ui| {
-        ui.set_min_width(full_w);
-        ui.add_space(9.0);
-        ui.label(
-            egui::RichText::new(title)
-                .font(font_accent(12.0))
-                .color(COLOR_UI_ACCENT_BRIGHT),
+    let full_w = ui.available_width().max(64.0);
+    let text_max_w = (full_w - 11.0).max(20.0);
+    let galley = layout_single_line_elided(
+        ui.painter(),
+        title,
+        font_accent(12.0),
+        COLOR_UI_ACCENT_BRIGHT,
+        text_max_w,
+    );
+    let elided = galley.elided;
+    let row_h = galley.size().y.max(15.0);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(full_w, row_h), Sense::hover());
+    if ui.is_rect_visible(r) {
+        let p = ui.painter();
+        p.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(r.min.x + 1.0, (r.center().y - 5.0).round()),
+                Vec2::new(2.5, 10.0),
+            ),
+            CornerRadius::ZERO,
+            COLOR_UI_ACCENT,
         );
-    });
-    let r = row_resp.response.rect;
-    let p = ui.painter();
-    p.rect_filled(
-        Rect::from_min_size(
-            Pos2::new(r.min.x + 1.0, (r.center().y - 5.0).round()),
-            Vec2::new(2.5, 10.0),
-        ),
-        CornerRadius::ZERO,
-        COLOR_UI_ACCENT,
-    );
-    let y = (r.max.y + 4.0).round() + 0.5;
-    let lead_end = (r.min.x + 28.0).min(r.min.x + full_w);
-    p.line_segment(
-        [Pos2::new(r.min.x, y), Pos2::new(lead_end, y)],
-        Stroke::new(1.0_f32, with_alpha(COLOR_UI_ACCENT, 0.65)),
-    );
-    p.line_segment(
-        [Pos2::new(lead_end, y), Pos2::new(r.min.x + full_w, y)],
-        Stroke::new(1.0_f32, BORDER_RULE),
-    );
+        clipped_painter(p, r).galley(
+            Pos2::new(
+                (r.min.x + 9.0).round(),
+                (r.center().y - galley.size().y * 0.5).round(),
+            ),
+            galley,
+            COLOR_UI_ACCENT_BRIGHT,
+        );
+        let y = (r.max.y + 4.0).round() + 0.5;
+        let lead_end = (r.min.x + 28.0).min(r.max.x);
+        p.line_segment(
+            [Pos2::new(r.min.x, y), Pos2::new(lead_end, y)],
+            Stroke::new(1.0_f32, with_alpha(COLOR_UI_ACCENT, 0.65)),
+        );
+        p.line_segment(
+            [Pos2::new(lead_end, y), Pos2::new(r.max.x, y)],
+            Stroke::new(1.0_f32, BORDER_RULE),
+        );
+    }
+    if elided {
+        resp.on_hover_text(title);
+    }
     ui.add_space(6.0);
 }
 
@@ -1205,13 +1335,13 @@ fn wt_flat_row_inner(
     control: impl FnOnce(&mut egui::Ui),
 ) {
     let bg_idx = ui.painter().add(egui::Shape::Noop);
-    let avail_w = ui.available_width().max(220.0);
+    let avail_w = ui.available_width().max(140.0);
     let pad_x = 8.0_f32;
-    let inner_w = (avail_w - pad_x * 2.0).max(204.0);
+    let inner_w = (avail_w - pad_x * 2.0).max(124.0);
     let gap = 12.0_f32;
-    let min_label_w = 96.0_f32;
-    let max_ctrl_w = (inner_w - min_label_w - gap).max(110.0);
-    let ctrl_w = control_width.clamp(40.0, max_ctrl_w);
+    let min_label_w = (inner_w * 0.34).clamp(48.0, 96.0);
+    let max_ctrl_w = (inner_w - min_label_w - gap).max(48.0);
+    let ctrl_w = control_width.clamp(40.0_f32.min(max_ctrl_w), max_ctrl_w);
     let label_w = (inner_w - ctrl_w - gap).max(min_label_w);
     let row_enabled = enabled && ui.is_enabled();
     let label_overflows = wt_measure_text_width(ui, label, font_ui(12.5)) > label_w + 0.5;
@@ -1222,6 +1352,7 @@ fn wt_flat_row_inner(
         .show(ui, |ui| {
             ui.set_min_width(inner_w);
             ui.set_max_width(inner_w);
+            wt_clip_ui_x(ui);
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 let lbl_resp = ui
@@ -1231,6 +1362,7 @@ fn wt_flat_row_inner(
                         |ui| {
                             ui.set_min_width(label_w);
                             ui.set_max_width(label_w);
+                            wt_clip_ui_rect(ui, ui.max_rect());
                             let lr = ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(label)
@@ -1265,6 +1397,7 @@ fn wt_flat_row_inner(
                 ui.allocate_ui_with_layout(Vec2::new(ctrl_w, 24.0), ctrl_layout, |ui| {
                     ui.set_min_width(ctrl_w);
                     ui.set_max_width(ctrl_w);
+                    wt_clip_ui_x(ui);
                     ui.spacing_mut().item_spacing.y = 4.0;
                     ui.add_enabled_ui(row_enabled, control);
                 });
@@ -1412,7 +1545,7 @@ pub(crate) fn wt_nav_tab_styled(
         let max_text_w = (rect.max.x - right_pad - text_left).max(20.0);
         let galley = layout_single_line_elided(p, label, font, text_col, max_text_w);
         let was_elided = galley.elided;
-        p.galley(
+        clipped_painter(p, rect).galley(
             Pos2::new(
                 text_left.round(),
                 (rect.center().y - galley.size().y * 0.5).round(),
@@ -1462,10 +1595,11 @@ pub(crate) fn wt_dotted_row(
     let y = rect.center().y;
     let k_end = rect.min.x + k_galley.size().x;
     let v_start = (rect.max.x - v_galley.size().x).max(k_end + 8.0);
+    let cp = clipped_painter(painter, rect.expand2(Vec2::new(0.0, 2.0)));
 
     if shadow {
         paint_shadow_text_elided(
-            painter,
+            &cp,
             Pos2::new(rect.min.x, y),
             Align2::LEFT_CENTER,
             key,
@@ -1474,7 +1608,7 @@ pub(crate) fn wt_dotted_row(
             k_max,
         );
         paint_shadow_text_elided(
-            painter,
+            &cp,
             Pos2::new(rect.max.x, y),
             Align2::RIGHT_CENTER,
             value,
@@ -1483,12 +1617,12 @@ pub(crate) fn wt_dotted_row(
             v_max,
         );
     } else {
-        painter.galley(
+        cp.galley(
             Pos2::new(rect.min.x, y - k_galley.size().y * 0.5),
             k_galley,
             key_color,
         );
-        painter.galley(
+        cp.galley(
             Pos2::new(v_start, y - v_galley.size().y * 0.5),
             v_galley,
             value_color,
@@ -1686,7 +1820,8 @@ pub(crate) fn wt_dropdown_trigger_button(
     open: bool,
 ) -> Response {
     let enabled = ui.is_enabled();
-    let desired = Vec2::new(width.max(100.0), 24.0);
+    let max_item_w = bounded_item_max_width(ui);
+    let desired = Vec2::new(width.max(48.0).min(max_item_w.max(48.0)), 24.0);
     let sense = if enabled {
         Sense::click()
     } else {
@@ -1724,10 +1859,10 @@ pub(crate) fn wt_dropdown_trigger_button(
 
         let font = font_ui(11.5);
         let tcol = if enabled { COLOR_TEXT } else { COLOR_DIM };
-        let text_max_w = (rect.width() - 30.0).max(16.0);
+        let text_max_w = (rect.width() - 30.0).max(12.0);
         let galley = layout_single_line_elided(painter, label, font, tcol, text_max_w);
         let was_elided = galley.elided;
-        painter.galley(
+        clipped_painter(painter, rect).galley(
             Pos2::new(
                 (rect.min.x + 8.0).round(),
                 (rect.center().y - galley.size().y * 0.5).round(),
@@ -1791,14 +1926,17 @@ fn wt_button_inner(
     let icon_sz = if small { 12.5 } else { 14.0 };
     let icon_slot = if show_icon { icon_sz + 5.0 } else { 0.0 };
     let pad_x = if small { 10.0 } else { 13.0 };
-    let desired = Vec2::new(
-        fixed_width.unwrap_or_else(|| {
+    let max_item_w = bounded_item_max_width(ui);
+    let desired_w = fixed_width.map_or_else(
+        || {
             (natural_galley.size().x + icon_slot + pad_x * 2.0)
                 .ceil()
                 .max(if small { 42.0 } else { 68.0 })
-        }),
-        if small { 24.0 } else { 28.0 },
+                .min(max_item_w.max(24.0))
+        },
+        |fw| fw.min(max_item_w.max(24.0)),
     );
+    let desired = Vec2::new(desired_w, if small { 24.0 } else { 28.0 });
     let sense = if enabled {
         Sense::click()
     } else {
@@ -2010,7 +2148,7 @@ fn wt_button_inner(
         }
         let text_x = (content_x + icon_slot).round();
         let text_y = (rect.center().y - galley.size().y * 0.5).round();
-        painter.galley(Pos2::new(text_x, text_y), galley, text_col);
+        clipped_painter(painter, rect).galley(Pos2::new(text_x, text_y), galley, text_col);
         if was_elided {
             resp = resp.on_hover_text(label);
         }
@@ -2056,15 +2194,17 @@ pub(crate) fn wt_tab_button_styled(
     fallback_icon: Option<WtUiIcon>,
 ) -> bool {
     let font = font_ui(13.0);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+    let natural_w = wt_measure_text_width(ui, label, font.clone());
     let has_wt_ic = has_icon_asset(ui.ctx(), atlas, glyph);
     let show_icon = has_wt_ic || fallback_icon.is_some();
     let icon_slot = if show_icon { 18.0 } else { 0.0 };
     let badge_w = if badge_color.is_some() { 10.0 } else { 0.0 };
-    let desired = Vec2::new((galley.size().x + icon_slot + 20.0 + badge_w).ceil(), 30.0);
-    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let max_item_w = bounded_item_max_width(ui);
+    let desired_w = (natural_w + icon_slot + 20.0 + badge_w)
+        .ceil()
+        .min(max_item_w.max(28.0));
+    let desired = Vec2::new(desired_w, 30.0);
+    let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -2109,17 +2249,23 @@ pub(crate) fn wt_tab_button_styled(
             }
         }
         let text_x = (start_x + icon_slot).round();
+        let max_text_w = (rect.max.x - 10.0 - badge_w - text_x).max(10.0);
+        let galley = layout_single_line_elided(painter, label, font, text_col, max_text_w);
+        let was_elided = galley.elided;
         let text_pos = Pos2::new(
             text_x,
             (rect.center().y - galley.size().y * 0.5 - 1.0).round(),
         );
         let text_w = galley.size().x;
-        painter.galley(text_pos, galley, text_col);
+        clipped_painter(painter, rect).galley(text_pos, galley, text_col);
 
         if let Some(bcol) = badge_color {
-            let cx = text_x + text_w + 6.0;
+            let cx = (text_x + text_w + 6.0).min(rect.max.x - 5.0);
             let cy = rect.center().y - 1.0;
             painter.circle_filled(Pos2::new(cx, cy), 3.0, bcol);
+        }
+        if was_elided {
+            resp = resp.on_hover_text(label);
         }
     }
 
@@ -2180,11 +2326,11 @@ fn wt_segmented_control_inner<T: Copy + PartialEq>(
     let natural_w = pad * 2.0 + gaps + natural_sum_segs;
 
     // Respect explicit `fill_width`, AND automatically fit inside a bounded parent container
-    // when localized labels make `natural_w` wider than `ui.available_width()`.
-    let bounded_avail = ui.available_width();
+    // when localized labels make `natural_w` wider than available width.
+    let bounded_avail = bounded_item_max_width(ui);
     let target_w = if let Some(fw) = fill_width {
-        fw.max(60.0)
-    } else if bounded_avail.is_finite() && bounded_avail >= 60.0 && natural_w > bounded_avail + 0.5
+        fw.max(48.0).min(bounded_avail.max(48.0))
+    } else if bounded_avail.is_finite() && bounded_avail >= 48.0 && natural_w > bounded_avail + 0.5
     {
         bounded_avail
     } else {
@@ -2326,7 +2472,7 @@ fn wt_segmented_control_inner<T: Copy + PartialEq>(
                 .max(seg_rect.min.x + 3.0)
                 .round();
             let start_y = (seg_rect.center().y - galley.size().y * 0.5).round();
-            p.galley(Pos2::new(start_x, start_y), galley, text_col);
+            clipped_painter(p, seg_rect).galley(Pos2::new(start_x, start_y), galley, text_col);
             if dot {
                 p.rect_filled(
                     Rect::from_center_size(
@@ -2378,18 +2524,21 @@ pub(crate) fn wt_toggle_chip_colored(
 ) -> bool {
     let enabled = ui.is_enabled();
     let font = font_ui(11.5);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+    let natural_w = wt_measure_text_width(ui, label, font.clone());
     let show_icon = has_icon_asset(ui.ctx(), atlas, glyph);
     let extra_w = if show_icon { 28.0 } else { 22.0 };
-    let desired = Vec2::new((galley.size().x + extra_w).ceil().max(44.0), 24.0);
+    let max_item_w = bounded_item_max_width(ui);
+    let desired_w = (natural_w + extra_w)
+        .ceil()
+        .max(44.0)
+        .min(max_item_w.max(28.0));
+    let desired = Vec2::new(desired_w, 24.0);
     let sense = if enabled {
         Sense::click()
     } else {
         Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+    let (rect, mut resp) = ui.allocate_exact_size(desired, sense);
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -2474,7 +2623,10 @@ pub(crate) fn wt_toggle_chip_colored(
             }
             rect.min.x + 15.0
         };
-        p.galley(
+        let max_text_w = (rect.max.x - 5.0 - text_left).max(10.0);
+        let galley = layout_single_line_elided(p, label, font, text_col, max_text_w);
+        let was_elided = galley.elided;
+        clipped_painter(p, rect).galley(
             Pos2::new(
                 text_left.round(),
                 (rect.center().y - galley.size().y * 0.5).round(),
@@ -2482,7 +2634,11 @@ pub(crate) fn wt_toggle_chip_colored(
             galley,
             text_col,
         );
+        if was_elided {
+            resp = resp.on_hover_text(label);
+        }
     }
+    let _ = resp;
     toggled
 }
 
@@ -2646,8 +2802,15 @@ pub(crate) fn wt_slider_f32_col(
     };
     let gap = if has_label { 8.0_f32 } else { 0.0 };
     let pad_x = 3.0_f32;
+    let max_item_w = bounded_item_max_width(ui);
     let min_total_w = (val_col_w + gap + pad_x * 2.0 + 36.0).max(52.0);
-    let desired = Vec2::new(width.max(min_total_w), 24.0);
+    let desired_w = width.max(min_total_w).min(max_item_w.max(52.0));
+    let val_col_w = if has_label {
+        val_col_w.min((desired_w - gap - pad_x * 2.0 - 28.0).max(18.0))
+    } else {
+        0.0
+    };
+    let desired = Vec2::new(desired_w, 24.0);
     let sense = if enabled {
         Sense::click_and_drag()
     } else {
@@ -2784,12 +2947,20 @@ pub(crate) fn wt_slider_f32_col(
             } else {
                 COLOR_LABEL
             };
-            let galley = painter.layout_no_wrap(value_label.to_owned(), font_mono(11.5), text_col);
+            let galley = layout_single_line_elided(
+                painter,
+                value_label,
+                font_mono(11.5),
+                text_col,
+                val_col_w.max(12.0),
+            );
             let readout_clip =
                 Rect::from_min_max(Pos2::new(rect.max.x - val_col_w, rect.min.y), rect.max);
-            painter.with_clip_rect(readout_clip).galley(
+            clipped_painter(painter, readout_clip).galley(
                 Pos2::new(
-                    (rect.max.x - galley.size().x).round(),
+                    (rect.max.x - galley.size().x)
+                        .max(readout_clip.min.x)
+                        .round(),
                     (rect.center().y - galley.size().y * 0.5).round(),
                 ),
                 galley,
@@ -2813,9 +2984,10 @@ pub(crate) fn wt_labeled_slider_f32(
     value_label: &str,
     total_width: f32,
 ) -> Response {
-    let label_w = (total_width * 0.34).clamp(96.0, 128.0);
+    let eff_total = total_width.min(bounded_item_max_width(ui).max(120.0));
+    let label_w = (eff_total * 0.34).clamp(64.0, 128.0);
     let gap = 8.0_f32;
-    let slider_w = (total_width - label_w - gap).max(96.0);
+    let slider_w = (eff_total - label_w - gap).max(56.0);
     let label_overflows = wt_measure_text_width(ui, label, font_ui(11.0)) > label_w + 0.5;
     let mut out_resp = None;
     ui.horizontal(|ui| {
@@ -2826,6 +2998,7 @@ pub(crate) fn wt_labeled_slider_f32(
             |ui| {
                 ui.set_min_width(label_w);
                 ui.set_max_width(label_w);
+                wt_clip_ui_rect(ui, ui.max_rect());
                 let lr = ui.add(
                     egui::Label::new(egui::RichText::new(label).font(font_ui(11.0)).color(
                         if ui.is_enabled() {
@@ -2867,7 +3040,8 @@ pub(crate) fn wt_dropdown<T: PartialEq + Clone>(
 ) -> (bool, Option<Rect>) {
     let enabled = ui.is_enabled();
     let popup_id = ui.make_persistent_id(id_salt);
-    let desired = Vec2::new(width.max(120.0), 24.0);
+    let max_item_w = bounded_item_max_width(ui);
+    let desired = Vec2::new(width.max(48.0).min(max_item_w.max(48.0)), 24.0);
     let sense = if enabled {
         Sense::click()
     } else {
@@ -2911,10 +3085,10 @@ pub(crate) fn wt_dropdown<T: PartialEq + Clone>(
 
         let font = font_ui(12.0);
         let tcol = if enabled { COLOR_TEXT } else { COLOR_DIM };
-        let text_max_w = (rect.width() - 30.0).max(16.0);
+        let text_max_w = (rect.width() - 30.0).max(12.0);
         let galley = layout_single_line_elided(painter, selected_text, font, tcol, text_max_w);
         let was_elided = galley.elided;
-        painter.galley(
+        clipped_painter(painter, rect).galley(
             Pos2::new(
                 (rect.min.x + 8.0).round(),
                 (rect.center().y - galley.size().y * 0.5).round(),
@@ -3019,7 +3193,7 @@ pub(crate) fn wt_dropdown<T: PartialEq + Clone>(
                                         max_w,
                                     );
                                     let elided = g.elided;
-                                    p.galley(
+                                    clipped_painter(p, ir).galley(
                                         Pos2::new(
                                             ir.min.x + 10.0,
                                             ir.center().y - g.size().y * 0.5,
@@ -3056,11 +3230,10 @@ pub(crate) fn wt_dropdown<T: PartialEq + Clone>(
 #[allow(dead_code)]
 pub(crate) fn wt_status_item(ui: &mut egui::Ui, status_color: Color32, text: &str) {
     let font = font_body(12.0);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), font, COLOR_TEXT);
-    let desired = Vec2::new(galley.size().x + 14.0, 20.0);
-    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let natural_w = wt_measure_text_width(ui, text, font.clone());
+    let max_item_w = bounded_item_max_width(ui);
+    let desired = Vec2::new((natural_w + 14.0).min(max_item_w.max(24.0)), 20.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -3069,20 +3242,27 @@ pub(crate) fn wt_status_item(ui: &mut egui::Ui, status_color: Color32, text: &st
             3.0,
             status_color,
         );
-        painter.galley(
+        let max_text_w = (rect.width() - 13.0).max(8.0);
+        let galley = layout_single_line_elided(painter, text, font, COLOR_TEXT, max_text_w);
+        let elided = galley.elided;
+        clipped_painter(painter, rect).galley(
             Pos2::new(rect.min.x + 11.0, rect.center().y - galley.size().y * 0.5),
             galley,
             COLOR_TEXT,
         );
+        if elided {
+            resp.on_hover_text(text);
+        }
     }
 }
 
 /// Renders a crisp tinted inline tactical tag (e.g. `BR 12.7`, `CAS`, `AGM`, `CRIT`).
 pub(crate) fn wt_micro_tag(ui: &mut egui::Ui, text: &str, color: Color32) {
     let font = font_accent(10.0);
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
-    let desired = Vec2::new((galley.size().x + 9.0).ceil(), 15.5);
-    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let natural_w = wt_measure_text_width(ui, text, font.clone());
+    let max_item_w = bounded_item_max_width(ui);
+    let desired = Vec2::new((natural_w + 9.0).ceil().min(max_item_w.max(16.0)), 15.5);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         painter.rect_filled(rect, CornerRadius::same(1), rgba_const(11, 15, 20, 210));
@@ -3093,25 +3273,30 @@ pub(crate) fn wt_micro_tag(ui: &mut egui::Ui, text: &str, color: Color32) {
             Stroke::new(0.8_f32, with_alpha(color, 0.45)),
             egui::StrokeKind::Inside,
         );
-        painter.galley(
-            Pos2::new(
-                (rect.center().x - galley.size().x * 0.5).round(),
-                (rect.center().y - galley.size().y * 0.5).round(),
-            ),
+        let max_text_w = (rect.width() - 6.0).max(6.0);
+        let galley = layout_single_line_elided(painter, text, font, color, max_text_w);
+        let elided = galley.elided;
+        let draw_x = (rect.center().x - galley.size().x * 0.5)
+            .max(rect.min.x + 3.0)
+            .round();
+        clipped_painter(painter, rect).galley(
+            Pos2::new(draw_x, (rect.center().y - galley.size().y * 0.5).round()),
             galley,
             color,
         );
+        if elided {
+            resp.on_hover_text(text);
+        }
     }
 }
 
 /// Renders a tactile 3D-beveled mechanical keycap badge (`Alt+O`, `F9`).
 pub(crate) fn wt_keycap_badge(ui: &mut egui::Ui, text: &str, active: bool, active_color: Color32) {
     let font = font_mono(10.0);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
-    let desired = Vec2::new((galley.size().x + 11.0).ceil(), 18.0);
-    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let natural_w = wt_measure_text_width(ui, text, font.clone());
+    let max_item_w = bounded_item_max_width(ui);
+    let desired = Vec2::new((natural_w + 11.0).ceil().min(max_item_w.max(20.0)), 18.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -3147,14 +3332,23 @@ pub(crate) fn wt_keycap_badge(ui: &mut egui::Ui, text: &str, active: bool, activ
             egui::StrokeKind::Inside,
         );
         let text_col = if active { active_color } else { COLOR_TEXT };
-        painter.galley(
+        let max_text_w = (rect.width() - 8.0).max(8.0);
+        let galley = layout_single_line_elided(painter, text, font, text_col, max_text_w);
+        let elided = galley.elided;
+        let draw_x = (rect.center().x - galley.size().x * 0.5)
+            .max(rect.min.x + 4.0)
+            .round();
+        clipped_painter(painter, rect).galley(
             Pos2::new(
-                (rect.center().x - galley.size().x * 0.5).round(),
+                draw_x,
                 (rect.center().y - galley.size().y * 0.5 - 0.5).round(),
             ),
             galley,
             text_col,
         );
+        if elided {
+            resp.on_hover_text(text);
+        }
     }
 }
 
@@ -3704,15 +3898,54 @@ pub(crate) fn paint_color_swatch(ui: &mut egui::Ui, color: Color32, height: f32)
 
 /// Renders a crisp left-aligned truncated label inside a fixed-width column cell.
 pub(crate) fn wt_left_cell(ui: &mut egui::Ui, width: f32, height: f32, text: egui::RichText) {
+    let eff_w = width.min(bounded_item_max_width(ui)).max(8.0);
+    let raw_str = text.text().to_owned();
     ui.allocate_ui_with_layout(
-        Vec2::new(width, height),
+        Vec2::new(eff_w, height),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
-            ui.set_min_width(width);
-            ui.set_max_width(width);
-            ui.add(egui::Label::new(text).truncate());
+            ui.set_min_width(eff_w);
+            ui.set_max_width(eff_w);
+            wt_clip_ui_rect(ui, ui.max_rect());
+            let resp = ui.add(egui::Label::new(text).truncate());
+            if resp.rect.width() >= eff_w - 1.5 && !raw_str.is_empty() {
+                resp.on_hover_text(raw_str);
+            }
         },
     );
+}
+
+/// Renders a single-line inline label that fits inside `bounded_item_max_width(ui)`, cleanly
+/// eliding with `…` and attaching a full-text hover tooltip when constrained.
+pub(crate) fn wt_inline_label(ui: &mut egui::Ui, text: &str, font: FontId, color: Color32) {
+    let natural = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), color);
+    let max_w = bounded_item_max_width(ui);
+    let desired_w = natural.size().x.min(max_w);
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(desired_w, natural.size().y.max(14.0)),
+        Sense::hover(),
+    );
+    if ui.is_rect_visible(rect) {
+        let galley = if natural.size().x > rect.width() + 0.5 {
+            layout_single_line_elided(ui.painter(), text, font, color, rect.width().max(6.0))
+        } else {
+            natural
+        };
+        let elided = galley.elided;
+        clipped_painter(ui.painter(), rect.expand2(Vec2::new(0.0, 2.0))).galley(
+            Pos2::new(
+                rect.min.x,
+                (rect.center().y - galley.size().y * 0.5).round(),
+            ),
+            galley,
+            color,
+        );
+        if elided {
+            resp.on_hover_text(text);
+        }
+    }
 }
 
 /// Paints a subtle 4px right-pointing chevron (`>`) avoiding `symbols_skyquake` `U+2192` remap.
@@ -3764,6 +3997,7 @@ pub(crate) fn wt_table_header_bar(
         .inner_margin(egui::Margin::symmetric(8, 4))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
+            wt_clip_ui_x(ui);
             content(ui);
         });
     let r = resp.response.rect;
@@ -3786,7 +4020,8 @@ pub(crate) fn wt_text_input(
     width: f32,
 ) -> Response {
     let enabled = ui.is_enabled();
-    let target_w = width.max(60.0);
+    let max_item_w = bounded_item_max_width(ui);
+    let target_w = width.max(48.0).min(max_item_w.max(48.0));
     let mut inner_resp = None;
     let frame_resp = egui::Frame::new()
         .fill(if enabled { BG_WELL } else { BTN_FILL_DISABLED })
@@ -3801,8 +4036,10 @@ pub(crate) fn wt_text_input(
         .corner_radius(CornerRadius::same(2))
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
-            ui.set_min_size(Vec2::new((target_w - 16.0).max(44.0), 18.0));
-            ui.set_max_size(Vec2::new((target_w - 16.0).max(44.0), 18.0));
+            let inner_w = (target_w - 16.0).max(32.0);
+            ui.set_min_size(Vec2::new(inner_w, 18.0));
+            ui.set_max_size(Vec2::new(inner_w, 18.0));
+            wt_clip_ui_rect(ui, ui.max_rect());
             let r = ui.add(
                 egui::TextEdit::singleline(value)
                     .interactive(enabled)
@@ -3813,7 +4050,7 @@ pub(crate) fn wt_text_input(
                             .font(font_ui(12.0))
                             .color(COLOR_DIM),
                     )
-                    .desired_width((target_w - 18.0).max(44.0)),
+                    .desired_width((inner_w - 2.0).max(30.0)),
             );
             inner_resp = Some(r);
         });

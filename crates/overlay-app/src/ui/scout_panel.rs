@@ -24,7 +24,8 @@ use super::theme::{
 };
 use super::wt_widgets::{
     WtStatusIcon, paint_class_icon, paint_panel_chrome, paint_right_chevron, paint_status_icon,
-    wt_hud_cell, wt_hud_label, wt_left_cell, wt_micro_tag, wt_panel_header, wt_table_header_bar,
+    wt_clip_ui_rect, wt_clip_ui_x, wt_hud_cell, wt_hud_label, wt_inline_label, wt_left_cell,
+    wt_micro_tag, wt_panel_header, wt_table_header_bar,
 };
 use crate::wt_icons::{WtFontGlyph, has_icon_asset, paint_wt_flag, paint_wt_glyph};
 
@@ -604,6 +605,7 @@ pub(crate) fn render_scout_panel_contents(
                         .inner_margin(egui::Margin::symmetric(8, 3))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
+                            wt_clip_ui_x(ui);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -643,6 +645,7 @@ pub(crate) fn render_scout_panel_contents(
                                     |ui| {
                                         ui.set_min_width(174.0);
                                         ui.set_max_width(174.0);
+                                        wt_clip_ui_rect(ui, ui.max_rect());
                                         ui.spacing_mut().item_spacing.x = 4.0;
                                         let nick_str =
                                             if let Some(fake) = &player.probable_fake_name {
@@ -757,38 +760,42 @@ pub(crate) fn render_scout_panel_contents(
                                             10.0,
                                         );
                                     }
-                                    ui.label(rt_accent(
+                                    wt_inline_label(
+                                        ui,
                                         &conf.name,
-                                        12.5,
+                                        font_accent(12.5),
                                         if dimmed { COLOR_ENEMY_DIM } else { COLOR_OK },
-                                    ));
+                                    );
                                 } else if let Some(top) = player.top_vehicles.first() {
-                                    ui.label(rt_accent(
+                                    wt_inline_label(
+                                        ui,
                                         &top.name,
-                                        12.5,
+                                        font_accent(12.5),
                                         if dimmed {
                                             COLOR_ENEMY_DIM
                                         } else {
                                             COLOR_TEXT_BRIGHT
                                         },
-                                    ));
-                                    ui.label(rt_body(
-                                        format!("{:.0}%", top.chance * 100.0),
-                                        11.5,
+                                    );
+                                    wt_inline_label(
+                                        ui,
+                                        &format!("{:.0}%", top.chance * 100.0),
+                                        font_body(11.5),
                                         if dimmed { COLOR_DIM } else { COLOR_LABEL },
-                                    ));
+                                    );
                                     if let Some(second) =
                                         player.top_vehicles.get(1).filter(|v| v.chance >= 0.14)
                                     {
-                                        ui.label(rt_micro(
-                                            format!(
+                                        wt_inline_label(
+                                            ui,
+                                            &format!(
                                                 "/ {} {:.0}%",
                                                 second.name,
                                                 second.chance * 100.0
                                             ),
-                                            11.0,
+                                            super::theme::font_micro(11.0),
                                             COLOR_MUTED,
-                                        ));
+                                        );
                                     }
                                 } else {
                                     wt_left_cell(

@@ -21,7 +21,8 @@ use super::theme::{
 };
 use super::wt_widgets::{
     WtStatusIcon, paint_class_icon, paint_color_swatch, paint_panel_chrome, paint_status_icon,
-    wt_hud_cell, wt_hud_label, wt_left_cell, wt_micro_tag, wt_panel_header,
+    wt_clip_ui_rect, wt_clip_ui_x, wt_hud_cell, wt_hud_label, wt_left_cell, wt_micro_tag,
+    wt_panel_header,
 };
 
 fn ally_grid_sector(snap: &AppSnapshot, map_pos: Option<NormalizedMapPos>) -> Option<String> {
@@ -394,6 +395,7 @@ pub(crate) fn render_squad_panel_contents(
                 .inner_margin(egui::Margin::symmetric(8, 3))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
+                    wt_clip_ui_x(ui);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -472,78 +474,100 @@ pub(crate) fn render_squad_panel_contents(
                         };
                         wt_left_cell(ui, 96.0, 15.5, rt_accent(veh, 12.0, veh_col));
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            let info_col = if is_self { COLOR_TEXT } else { COLOR_MUTED };
-                            if is_hangar {
-                                if let Some(src) = ally.squad_source.as_deref() {
-                                    wt_micro_tag(ui, src, COLOR_MUTED);
-                                }
-                                wt_micro_tag(ui, cmn.ready, COLOR_SQUAD);
-                                return;
-                            }
-                            if let Some(sec) = &grid_sector {
-                                wt_micro_tag(ui, sec, COLOR_LABEL);
-                            }
-                            if let Some(fuel) = ally.fuel_pct {
-                                let col = if fuel <= 15 { COLOR_WARN } else { info_col };
-                                ui.label(rt_body(format!("{fuel}%"), 11.5, col));
-                            }
-                            if let Some(alt) = ally.altitude_m {
-                                ui.label(rt_body(
-                                    format!("{alt:.0} {}", cmn.units.m),
-                                    11.5,
-                                    info_col,
-                                ));
-                            }
-                            if matches!(cls, VehicleClass::Fighter | VehicleClass::Helicopter)
-                                && let Some(ias) = ally.ias_kmh
-                                && ias >= 10.0
-                            {
-                                ui.label(rt_body(
-                                    format!("{ias:.0} {}", cmn.units.kmh),
-                                    11.5,
-                                    info_col,
-                                ));
-                            } else if let Some(spd) = ally.ground_speed_kmh
-                                && spd >= 5.0
-                            {
-                                ui.label(rt_body(
-                                    format!("{spd:.0} {}", cmn.units.kmh),
-                                    11.5,
-                                    info_col,
-                                ));
-                            }
-                            if let Some(ammo) = ally.first_stage_ammo
-                                && ammo <= 3
-                                && ally.alive
-                            {
-                                let col = if ammo == 0 { COLOR_DANGER } else { COLOR_WARN };
-                                wt_micro_tag(ui, &format!("{} {ammo}", sq.rack_prefix), col);
-                            }
-                            if let (Some(c), Some(t)) = (ally.crew_current, ally.crew_total)
-                                && c < t
-                            {
-                                let col = if c <= 1 { COLOR_DANGER } else { COLOR_WARN };
-                                ui.label(rt_accent(format!("{c}/{t}"), 11.5, col));
-                            }
-                            for dmg in ally.damaged_modules.iter().take(2) {
-                                wt_micro_tag(ui, lang.damage_module_label(dmg), COLOR_WARN);
-                            }
-                            if ally.ircm {
-                                wt_micro_tag(ui, cmn.ircm, COLOR_ACCENT);
-                            }
-                            if ally.burns {
-                                wt_micro_tag(ui, cmn.fire, COLOR_DANGER);
-                            } else if ally.is_repairing {
-                                let rep_lbl = repair_badge_label(ally.repair_time_sec, lang);
-                                wt_micro_tag(ui, &rep_lbl, COLOR_WARN);
-                            }
-                            if ally.lws {
-                                wt_micro_tag(ui, cmn.lws, COLOR_DANGER);
-                                paint_status_icon(ui, WtStatusIcon::LwsAlert, COLOR_DANGER, 11.0);
-                            }
-                        });
+                        let rem_w = ui.available_width().max(0.0);
+                        if rem_w >= 20.0 {
+                            ui.allocate_ui_with_layout(
+                                egui::Vec2::new(rem_w, 16.0),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.set_min_width(rem_w);
+                                    ui.set_max_width(rem_w);
+                                    wt_clip_ui_rect(ui, ui.max_rect());
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    let info_col = if is_self { COLOR_TEXT } else { COLOR_MUTED };
+                                    if is_hangar {
+                                        if let Some(src) = ally.squad_source.as_deref() {
+                                            wt_micro_tag(ui, src, COLOR_MUTED);
+                                        }
+                                        wt_micro_tag(ui, cmn.ready, COLOR_SQUAD);
+                                        return;
+                                    }
+                                    if let Some(sec) = &grid_sector {
+                                        wt_micro_tag(ui, sec, COLOR_LABEL);
+                                    }
+                                    if let Some(fuel) = ally.fuel_pct {
+                                        let col = if fuel <= 15 { COLOR_WARN } else { info_col };
+                                        ui.label(rt_body(format!("{fuel}%"), 11.5, col));
+                                    }
+                                    if let Some(alt) = ally.altitude_m {
+                                        ui.label(rt_body(
+                                            format!("{alt:.0} {}", cmn.units.m),
+                                            11.5,
+                                            info_col,
+                                        ));
+                                    }
+                                    if matches!(
+                                        cls,
+                                        VehicleClass::Fighter | VehicleClass::Helicopter
+                                    ) && let Some(ias) = ally.ias_kmh
+                                        && ias >= 10.0
+                                    {
+                                        ui.label(rt_body(
+                                            format!("{ias:.0} {}", cmn.units.kmh),
+                                            11.5,
+                                            info_col,
+                                        ));
+                                    } else if let Some(spd) = ally.ground_speed_kmh
+                                        && spd >= 5.0
+                                    {
+                                        ui.label(rt_body(
+                                            format!("{spd:.0} {}", cmn.units.kmh),
+                                            11.5,
+                                            info_col,
+                                        ));
+                                    }
+                                    if let Some(ammo) = ally.first_stage_ammo
+                                        && ammo <= 3
+                                        && ally.alive
+                                    {
+                                        let col = if ammo == 0 { COLOR_DANGER } else { COLOR_WARN };
+                                        wt_micro_tag(
+                                            ui,
+                                            &format!("{} {ammo}", sq.rack_prefix),
+                                            col,
+                                        );
+                                    }
+                                    if let (Some(c), Some(t)) = (ally.crew_current, ally.crew_total)
+                                        && c < t
+                                    {
+                                        let col = if c <= 1 { COLOR_DANGER } else { COLOR_WARN };
+                                        ui.label(rt_accent(format!("{c}/{t}"), 11.5, col));
+                                    }
+                                    for dmg in ally.damaged_modules.iter().take(2) {
+                                        wt_micro_tag(ui, lang.damage_module_label(dmg), COLOR_WARN);
+                                    }
+                                    if ally.ircm {
+                                        wt_micro_tag(ui, cmn.ircm, COLOR_ACCENT);
+                                    }
+                                    if ally.burns {
+                                        wt_micro_tag(ui, cmn.fire, COLOR_DANGER);
+                                    } else if ally.is_repairing {
+                                        let rep_lbl =
+                                            repair_badge_label(ally.repair_time_sec, lang);
+                                        wt_micro_tag(ui, &rep_lbl, COLOR_WARN);
+                                    }
+                                    if ally.lws {
+                                        wt_micro_tag(ui, cmn.lws, COLOR_DANGER);
+                                        paint_status_icon(
+                                            ui,
+                                            WtStatusIcon::LwsAlert,
+                                            COLOR_DANGER,
+                                            11.0,
+                                        );
+                                    }
+                                },
+                            );
+                        }
                     });
                 });
 

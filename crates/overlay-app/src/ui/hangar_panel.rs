@@ -15,8 +15,9 @@ use super::theme::{
     rt_body, rt_micro, self_row_fill, severity_color, zebra_row_fill,
 };
 use super::wt_widgets::{
-    WtButtonTone, paint_panel_chrome, soft_shadow_shape, wt_dotted_row, wt_left_cell, wt_micro_tag,
-    wt_panel_header, wt_section_header, wt_small_button, wt_small_button_icon, wt_table_header_bar,
+    WtButtonTone, paint_panel_chrome, soft_shadow_shape, wt_clip_ui_x, wt_dotted_row,
+    wt_inline_label, wt_left_cell, wt_micro_tag, wt_panel_header, wt_section_header,
+    wt_small_button, wt_small_button_icon, wt_table_header_bar,
 };
 use crate::wt_icons::{WtAtlasIcon, WtFontGlyph, has_icon_asset, paint_wt_glyph, paint_wt_icon};
 
@@ -213,6 +214,7 @@ pub(crate) fn render_hangar_panel_contents(
                             .inner_margin(egui::Margin::symmetric(8, 3))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
+                                wt_clip_ui_x(ui);
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     let role_col = if seat.is_reserve {
@@ -233,17 +235,41 @@ pub(crate) fn render_hangar_panel_contents(
                                         15.0,
                                         rt_body(&seat.nick, 12.0, name_col),
                                     );
-                                    ui.label(rt_accent(
-                                        &seat.vehicle_name,
-                                        12.0,
-                                        if is_self {
-                                            COLOR_GOLD
-                                        } else {
-                                            COLOR_TEXT_BRIGHT
-                                        },
-                                    ));
                                     if seat.is_reserve {
-                                        wt_micro_tag(ui, cmn.reserve, COLOR_WARN);
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                wt_micro_tag(ui, cmn.reserve, COLOR_WARN);
+                                                ui.with_layout(
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        wt_inline_label(
+                                                            ui,
+                                                            &seat.vehicle_name,
+                                                            super::theme::font_accent(12.0),
+                                                            if is_self {
+                                                                COLOR_GOLD
+                                                            } else {
+                                                                COLOR_TEXT_BRIGHT
+                                                            },
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    } else {
+                                        wt_inline_label(
+                                            ui,
+                                            &seat.vehicle_name,
+                                            super::theme::font_accent(12.0),
+                                            if is_self {
+                                                COLOR_GOLD
+                                            } else {
+                                                COLOR_TEXT_BRIGHT
+                                            },
+                                        );
                                     }
                                 });
                             });
@@ -356,7 +382,10 @@ pub(crate) fn render_hangar_panel_contents(
                     if has_icon_asset(ui.ctx(), None, Some(WtFontGlyph::CheckeredFlag)) {
                         paint_wt_glyph(ui, WtFontGlyph::CheckeredFlag, 13.0, COLOR_GOLD, false);
                     }
-                    ui.label(rt_accent(&debrief.battle_summary, 12.5, COLOR_GOLD));
+                    ui.add(
+                        egui::Label::new(rt_accent(&debrief.battle_summary, 12.5, COLOR_GOLD))
+                            .wrap(),
+                    );
                 });
                 for line in debrief.highlights.iter().take(4) {
                     ui.add(egui::Label::new(rt_body(format!("— {line}"), 12.0, COLOR_TEXT)).wrap());
@@ -382,15 +411,18 @@ pub(crate) fn render_hangar_panel_contents(
                         });
                     }
                 } else if let Some(sec) = debrief.replay_timestamp_sec {
-                    ui.label(rt_micro(
-                        format!(
-                            "{} {}",
-                            h.jump_replay_hint_prefix,
-                            format_duration_mmss(sec)
-                        ),
-                        11.0,
-                        COLOR_MUTED,
-                    ));
+                    ui.add(
+                        egui::Label::new(rt_micro(
+                            format!(
+                                "{} {}",
+                                h.jump_replay_hint_prefix,
+                                format_duration_mmss(sec)
+                            ),
+                            11.0,
+                            COLOR_MUTED,
+                        ))
+                        .wrap(),
+                    );
                 }
             }
         });

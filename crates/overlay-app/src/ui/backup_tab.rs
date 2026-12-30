@@ -26,7 +26,7 @@ use super::theme::{
     font_mono, rt_accent, rt_micro, rt_mono, rt_ui, with_alpha,
 };
 use super::wt_widgets::{
-    WtButtonTone, paint_hud_micro_pill, wt_flat_row, wt_group_header,
+    WtButtonTone, paint_hud_micro_pill, wt_clip_ui_x, wt_flat_row, wt_group_header,
     wt_measure_small_button_width, wt_segmented_control, wt_slider_f32, wt_small_button,
     wt_small_button_enabled, wt_text_input, wt_toggle_chip, wt_toggle_switch,
 };
@@ -166,12 +166,13 @@ fn render_backup_entry_row(
             bottom: 5,
         })
         .show(ui, |ui| {
-            let row_w = ui.available_width().max(200.0);
+            let row_w = ui.available_width().max(160.0);
             ui.set_min_width(row_w);
+            wt_clip_ui_x(ui);
             let del_w = wt_measure_small_button_width(ui, &[bt.delete_btn], 42.0);
             let rst_w = wt_measure_small_button_width(ui, &[bt.restore_btn], 48.0);
             let btns_w = del_w + rst_w + 5.0;
-            let left_w = (row_w - btns_w - 8.0).max(100.0);
+            let left_w = (row_w - btns_w - 8.0).max(80.0);
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -181,20 +182,38 @@ fn render_backup_entry_row(
                     |ui| {
                         ui.set_min_width(left_w);
                         ui.set_max_width(left_w);
+                        wt_clip_ui_x(ui);
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             if let Some(label) = &entry.label {
-                                ui.add(
-                                    egui::Label::new(rt_accent(label, 11.5, COLOR_TEXT_BRIGHT))
-                                        .truncate(),
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        ui.label(rt_mono(&size_txt, 10.0, COLOR_DIM));
+                                        paint_hud_micro_pill(ui, reason_txt, badge_col, 1.0);
+                                        ui.label(rt_mono(&date_txt, 10.0, COLOR_MUTED));
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(rt_accent(
+                                                        label,
+                                                        11.5,
+                                                        COLOR_TEXT_BRIGHT,
+                                                    ))
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    },
                                 );
-                                ui.label(rt_mono(&date_txt, 10.0, COLOR_MUTED));
                             } else {
                                 ui.label(rt_mono(&date_txt, 10.5, COLOR_TEXT_BRIGHT));
+                                paint_hud_micro_pill(ui, reason_txt, badge_col, 1.0);
+                                ui.label(rt_mono(&size_txt, 10.0, COLOR_DIM));
                             }
-                            paint_hud_micro_pill(ui, reason_txt, badge_col, 1.0);
-                            ui.label(rt_mono(&size_txt, 10.0, COLOR_DIM));
                         });
                         ui.add(
                             egui::Label::new(rt_micro(
@@ -796,19 +815,18 @@ pub(crate) fn render_backup_share_tab(
             .inner_margin(egui::Margin::symmetric(8, 7))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+                wt_clip_ui_x(ui);
                 ui.spacing_mut().item_spacing.y = 5.0;
 
-                ui.horizontal(|ui| {
-                    let title = if preview.package_name.is_empty() {
-                        format!("{} · {}", bt.preview_title_prefix, preview.kind_id)
-                    } else {
-                        format!(
-                            "{} · {} ({})",
-                            bt.preview_title_prefix, preview.package_name, preview.kind_id
-                        )
-                    };
-                    ui.label(rt_accent(title, 11.5, COLOR_TEXT_BRIGHT));
-                });
+                let title = if preview.package_name.is_empty() {
+                    format!("{} · {}", bt.preview_title_prefix, preview.kind_id)
+                } else {
+                    format!(
+                        "{} · {} ({})",
+                        bt.preview_title_prefix, preview.package_name, preview.kind_id
+                    )
+                };
+                ui.add(egui::Label::new(rt_accent(title, 11.5, COLOR_TEXT_BRIGHT)).wrap());
 
                 // Per-part checkboxes for sections actually present in this package.
                 ui.horizontal_wrapped(|ui| {
@@ -909,11 +927,14 @@ pub(crate) fn render_backup_share_tab(
                         .wrap(),
                     );
                     for q in preview.quarantined_hotkeys.iter().take(4) {
-                        ui.label(rt_mono(
-                            format!("  · {} -> {} ({:?})", q.chord, q.action_kind, q.reason),
-                            9.5,
-                            COLOR_MUTED,
-                        ));
+                        ui.add(
+                            egui::Label::new(rt_mono(
+                                format!("  · {} -> {} ({:?})", q.chord, q.action_kind, q.reason),
+                                9.5,
+                                COLOR_MUTED,
+                            ))
+                            .wrap(),
+                        );
                     }
                     wt_toggle_chip(
                         ui,
@@ -939,7 +960,10 @@ pub(crate) fn render_backup_share_tab(
                 if !preview.custom_text_snippets.is_empty() {
                     ui.add(egui::Label::new(rt_ui(bt.warn_custom_text, 10.0, COLOR_GOLD)).wrap());
                     for snippet in preview.custom_text_snippets.iter().take(4) {
-                        ui.label(rt_mono(format!("  \"{snippet}\""), 9.5, COLOR_TEXT));
+                        ui.add(
+                            egui::Label::new(rt_mono(format!("  \"{snippet}\""), 9.5, COLOR_TEXT))
+                                .wrap(),
+                        );
                     }
                 }
 
