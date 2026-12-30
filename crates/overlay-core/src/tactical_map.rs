@@ -965,6 +965,7 @@ mod tests {
             damaged_modules: Vec::new(),
             crew_current: Some(3),
             crew_total: Some(3),
+            ..AllyStatus::default()
         };
 
         // Move from spawn to cap over 0..90 s, hold at (0.50, 0.50) from 90..155 s, then die at 160 s.

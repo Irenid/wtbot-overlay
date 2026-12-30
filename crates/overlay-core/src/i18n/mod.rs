@@ -1677,6 +1677,13 @@ pub struct SquadText {
     pub rack_short_prefix: &'static str,
     pub squad_tag: &'static str,
     pub hangar_tag: &'static str,
+    pub gunner_short: &'static str,
+    pub driver_short: &'static str,
+    pub heal_short: &'static str,
+    pub reload_short: &'static str,
+    pub broken_suffix: &'static str,
+    pub damaged_suffix: &'static str,
+    pub no_teammates_hint: &'static str,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1908,8 +1915,12 @@ pub struct StudioText {
     pub col_ord: &'static str,
     pub col_sector: &'static str,
     pub col_color: &'static str,
+    pub col_self: &'static str,
     pub col_grid: &'static str,
+    pub col_dist: &'static str,
+    pub col_kills: &'static str,
     pub col_alerts: &'static str,
+    pub col_reload: &'static str,
     pub col_dmg: &'static str,
     pub col_crew: &'static str,
     pub col_ammo: &'static str,

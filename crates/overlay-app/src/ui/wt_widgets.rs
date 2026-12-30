@@ -8,6 +8,7 @@
 
 use egui::epaint::{Mesh, Vertex};
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Stroke, Vec2};
+use overlay_core::i18n::UiLanguage;
 use overlay_core::protocol::{VehicleClass, ZoneOwner};
 
 use crate::wt_icons::{
@@ -23,13 +24,13 @@ use super::theme::{
     BTN_DANGER_BOT, BTN_DANGER_EDGE, BTN_DANGER_FILL, BTN_DANGER_HOVER, BTN_DANGER_TOP, BTN_FILL,
     BTN_FILL_ACTIVE, BTN_FILL_BOT, BTN_FILL_DISABLED, BTN_FILL_HOVER_BOT, BTN_FILL_HOVER_TOP,
     BTN_FILL_TOP, BTN_PRIMARY_ACTIVE, BTN_PRIMARY_BOT, BTN_PRIMARY_FILL, BTN_PRIMARY_HOVER,
-    BTN_PRIMARY_HOVER_BOT, BTN_PRIMARY_HOVER_TOP, BTN_PRIMARY_TEXT, BTN_PRIMARY_TOP, COLOR_DANGER,
-    COLOR_DIM, COLOR_ENEMY, COLOR_FRIENDLY, COLOR_GOLD, COLOR_LABEL, COLOR_MUTED, COLOR_NEUTRAL,
-    COLOR_SHADOW, COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_UI_ACCENT, COLOR_UI_ACCENT_BRIGHT,
-    COLOR_UI_ACCENT_DIM, COLOR_UI_ACCENT_WASH, COLOR_WARN, COLOR_WT_ACCENT, SLIDER_FILL,
-    SLIDER_FILL_ACTIVE, SLIDER_TRACK, TOGGLE_BORDER_OFF, TOGGLE_KNOB_HOVER, TOGGLE_KNOB_OFF,
-    TOGGLE_KNOB_ON, TOGGLE_TRACK_OFF, TOGGLE_TRACK_ON, font_accent, font_body, font_micro,
-    font_mono, font_ui, rgba_const, with_alpha,
+    BTN_PRIMARY_HOVER_BOT, BTN_PRIMARY_HOVER_TOP, BTN_PRIMARY_TEXT, BTN_PRIMARY_TOP, COLOR_ACCENT,
+    COLOR_DANGER, COLOR_DIM, COLOR_ENEMY, COLOR_FRIENDLY, COLOR_GOLD, COLOR_LABEL, COLOR_MUTED,
+    COLOR_NEUTRAL, COLOR_SHADOW, COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_UI_ACCENT,
+    COLOR_UI_ACCENT_BRIGHT, COLOR_UI_ACCENT_DIM, COLOR_UI_ACCENT_WASH, COLOR_WARN, COLOR_WT_ACCENT,
+    SLIDER_FILL, SLIDER_FILL_ACTIVE, SLIDER_TRACK, TOGGLE_BORDER_OFF, TOGGLE_KNOB_HOVER,
+    TOGGLE_KNOB_OFF, TOGGLE_KNOB_ON, TOGGLE_TRACK_OFF, TOGGLE_TRACK_ON, font_accent, font_body,
+    font_micro, font_mono, font_ui, rgba_const, with_alpha,
 };
 
 /// Crisp geometric vector icon vocabulary for Settings navigation, Studio window chrome, and
@@ -595,7 +596,19 @@ pub(crate) enum WtStatusIcon {
     ConfirmedCheck,
     LwsAlert,
     GunBreech,
+    BarrelBroken,
     EngineWarn,
+    TrackBroken,
+    TurretDriveBroken,
+    TransmissionBroken,
+    RocketLauncherBroken,
+    GunnerDown,
+    DriverDown,
+    CrewHeal,
+    CrewHelmet,
+    ReloadWeapon,
+    AmmoRack,
+    KillSkull,
     ScoutingEye,
     CritBlast,
     AceStar,
@@ -3723,18 +3736,17 @@ pub(crate) fn paint_class_icon_at(
     }
 }
 
-/// Paints crisp War Thunder battle status glyphs (parachute reserve, KIA skull, flame, wrench,
-/// LWS laser triangle, gun breech, engine, scouting eye, crit explosion, ACE star).
+/// Paints a status icon centered at `c` without allocating a layout slot.
 /// Prefers synced War Thunder `gameuiskin` atlas sprites and `symbols_skyquake.ttf` glyphs,
-/// falling back to clean procedural shapes offline.
-pub(crate) fn paint_status_icon(ui: &mut egui::Ui, kind: WtStatusIcon, color: Color32, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(size + 4.0, size), Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-    let painter = ui.painter();
-    let c = rect.center();
-
+/// falling back to crisp procedural shapes offline.
+pub(crate) fn paint_status_icon_at(
+    painter: &egui::Painter,
+    ctx: &egui::Context,
+    c: Pos2,
+    kind: WtStatusIcon,
+    color: Color32,
+    size: f32,
+) {
     // 1. Prefer official War Thunder `gameuiskin` sprite or `symbols_skyquake.ttf` glyph.
     let (atlas_opt, glyph_opt): (Option<WtAtlasIcon>, Option<WtFontGlyph>) = match kind {
         WtStatusIcon::ReserveParachute => {
@@ -3746,13 +3758,47 @@ pub(crate) fn paint_status_icon(ui: &mut egui::Ui, kind: WtStatusIcon, color: Co
         WtStatusIcon::ConfirmedCheck => (Some(WtAtlasIcon::Check), Some(WtFontGlyph::Checkmark)),
         WtStatusIcon::LwsAlert => (Some(WtAtlasIcon::LwsAlert), Some(WtFontGlyph::LwsTarget)),
         WtStatusIcon::GunBreech => (Some(WtAtlasIcon::GunState), Some(WtFontGlyph::TankShell)),
+        WtStatusIcon::BarrelBroken => {
+            (Some(WtAtlasIcon::BarrelState), Some(WtFontGlyph::TankShell))
+        }
         WtStatusIcon::EngineWarn => (Some(WtAtlasIcon::EngineState), Some(WtFontGlyph::Fire)),
+        WtStatusIcon::TrackBroken => (Some(WtAtlasIcon::TrackState), Some(WtFontGlyph::Track)),
+        WtStatusIcon::TurretDriveBroken => {
+            (Some(WtAtlasIcon::TurretDriveState), Some(WtFontGlyph::Gear))
+        }
+        WtStatusIcon::TransmissionBroken => (
+            Some(WtAtlasIcon::TransmissionState),
+            Some(WtFontGlyph::ControlsWheel),
+        ),
+        WtStatusIcon::RocketLauncherBroken => (
+            Some(WtAtlasIcon::RocketLauncherState),
+            Some(WtFontGlyph::Rocket),
+        ),
+        WtStatusIcon::GunnerDown => (Some(WtAtlasIcon::CrewGunner), Some(WtFontGlyph::Crosshair)),
+        WtStatusIcon::DriverDown => (
+            Some(WtAtlasIcon::CrewDriver),
+            Some(WtFontGlyph::ControlsWheel),
+        ),
+        WtStatusIcon::CrewHeal => (Some(WtAtlasIcon::CrewHeal), Some(WtFontGlyph::MedicalCross)),
+        WtStatusIcon::CrewHelmet => (Some(WtAtlasIcon::CrewCount), Some(WtFontGlyph::CrewHelmets)),
+        WtStatusIcon::ReloadWeapon => (
+            Some(WtAtlasIcon::ReloadWeapon),
+            Some(WtFontGlyph::Hourglass),
+        ),
+        WtStatusIcon::AmmoRack => (
+            Some(WtAtlasIcon::AmmoIndicator),
+            Some(WtFontGlyph::AmmoBelt),
+        ),
+        WtStatusIcon::KillSkull => (
+            Some(WtAtlasIcon::KillSkull),
+            Some(WtFontGlyph::CrossedSabers),
+        ),
         WtStatusIcon::ScoutingEye => (Some(WtAtlasIcon::Scouting), Some(WtFontGlyph::Binoculars)),
         WtStatusIcon::CritBlast => (None, Some(WtFontGlyph::CritExplosion)),
         WtStatusIcon::AceStar => (None, Some(WtFontGlyph::AceWreath)),
     };
     if let Some(a) = atlas_opt
-        && paint_wt_atlas_icon_at(painter, ui.ctx(), c, a, (size * 1.08).max(10.0), color)
+        && paint_wt_atlas_icon_at(painter, ctx, c, a, (size * 1.08).max(10.0), color)
     {
         return;
     }
@@ -3780,7 +3826,7 @@ pub(crate) fn paint_status_icon(ui: &mut egui::Ui, kind: WtStatusIcon, color: Co
             painter.line_segment([Pos2::new(c.x, c.y - s * 0.10), base], cord);
             painter.line_segment([Pos2::new(c.x + s * 0.72, c.y - s * 0.08), base], cord);
         }
-        WtStatusIcon::KiaCross => {
+        WtStatusIcon::KiaCross | WtStatusIcon::KillSkull => {
             paint_skull_icon_at(painter, c, color, (size * 0.52).max(4.5));
         }
         WtStatusIcon::FireFlame | WtStatusIcon::EngineWarn => {
@@ -3793,7 +3839,7 @@ pub(crate) fn paint_status_icon(ui: &mut egui::Ui, kind: WtStatusIcon, color: Co
             ];
             painter.add(egui::Shape::convex_polygon(flame, color, Stroke::NONE));
         }
-        WtStatusIcon::RepairWrench | WtStatusIcon::GunBreech => {
+        WtStatusIcon::RepairWrench => {
             let st = Stroke::new(1.5_f32, color);
             painter.line_segment(
                 [
@@ -3803,6 +3849,217 @@ pub(crate) fn paint_status_icon(ui: &mut egui::Ui, kind: WtStatusIcon, color: Co
                 st,
             );
             painter.circle_stroke(Pos2::new(c.x + s * 0.46, c.y - s * 0.46), s * 0.34, st);
+        }
+        WtStatusIcon::GunBreech => {
+            let body = Rect::from_center_size(c, Vec2::new(s * 1.45, s * 0.95));
+            painter.rect_stroke(
+                body,
+                CornerRadius::same(1),
+                Stroke::new(1.3_f32, color),
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.4, c.y - s * 0.4),
+                    Pos2::new(c.x + s * 0.4, c.y + s * 0.4),
+                ],
+                Stroke::new(1.2_f32, color),
+            );
+        }
+        WtStatusIcon::BarrelBroken => {
+            let st = Stroke::new(1.6_f32, color);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.85, c.y),
+                    Pos2::new(c.x + s * 0.72, c.y),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + s * 0.72, c.y - s * 0.38),
+                    Pos2::new(c.x + s * 0.72, c.y + s * 0.38),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.85, c.y - s * 0.28),
+                    Pos2::new(c.x - s * 0.85, c.y + s * 0.28),
+                ],
+                st,
+            );
+        }
+        WtStatusIcon::TrackBroken => {
+            let r = Rect::from_center_size(c, Vec2::new(s * 1.80, s * 0.96));
+            painter.rect_stroke(
+                r,
+                CornerRadius::same(3),
+                Stroke::new(1.35_f32, color),
+                egui::StrokeKind::Inside,
+            );
+            painter.circle_filled(Pos2::new(c.x - s * 0.42, c.y), s * 0.22, color);
+            painter.circle_filled(Pos2::new(c.x + s * 0.42, c.y), s * 0.22, color);
+        }
+        WtStatusIcon::TurretDriveBroken => {
+            let st = Stroke::new(1.25_f32, color);
+            painter.circle_stroke(c, s * 0.56, st);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.90, c.y),
+                    Pos2::new(c.x - s * 0.56, c.y),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + s * 0.56, c.y),
+                    Pos2::new(c.x + s * 0.90, c.y),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x, c.y - s * 0.90),
+                    Pos2::new(c.x, c.y - s * 0.56),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x, c.y + s * 0.56),
+                    Pos2::new(c.x, c.y + s * 0.90),
+                ],
+                st,
+            );
+        }
+        WtStatusIcon::TransmissionBroken => {
+            let st = Stroke::new(1.35_f32, color);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.55, c.y - s * 0.65),
+                    Pos2::new(c.x - s * 0.55, c.y + s * 0.65),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + s * 0.55, c.y - s * 0.65),
+                    Pos2::new(c.x + s * 0.55, c.y + s * 0.65),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.55, c.y),
+                    Pos2::new(c.x + s * 0.55, c.y),
+                ],
+                st,
+            );
+            painter.circle_filled(Pos2::new(c.x, c.y), s * 0.22, color);
+        }
+        WtStatusIcon::RocketLauncherBroken => {
+            let st = Stroke::new(1.4_f32, color);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.68, c.y + s * 0.68),
+                    Pos2::new(c.x + s * 0.68, c.y - s * 0.68),
+                ],
+                st,
+            );
+            painter.circle_filled(Pos2::new(c.x + s * 0.62, c.y - s * 0.62), s * 0.24, color);
+        }
+        WtStatusIcon::GunnerDown => {
+            let st = Stroke::new(1.25_f32, color);
+            painter.circle_stroke(c, s * 0.64, st);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.92, c.y),
+                    Pos2::new(c.x - s * 0.30, c.y),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + s * 0.30, c.y),
+                    Pos2::new(c.x + s * 0.92, c.y),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x, c.y - s * 0.92),
+                    Pos2::new(c.x, c.y - s * 0.30),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x, c.y + s * 0.30),
+                    Pos2::new(c.x, c.y + s * 0.92),
+                ],
+                st,
+            );
+        }
+        WtStatusIcon::DriverDown => {
+            let st = Stroke::new(1.3_f32, color);
+            painter.circle_stroke(c, s * 0.72, st);
+            painter.circle_filled(c, s * 0.20, color);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.68, c.y),
+                    Pos2::new(c.x + s * 0.68, c.y),
+                ],
+                st,
+            );
+            painter.line_segment([c, Pos2::new(c.x, c.y + s * 0.68)], st);
+        }
+        WtStatusIcon::CrewHeal => {
+            let st = Stroke::new(2.0_f32, color);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.65, c.y),
+                    Pos2::new(c.x + s * 0.65, c.y),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x, c.y - s * 0.65),
+                    Pos2::new(c.x, c.y + s * 0.65),
+                ],
+                st,
+            );
+        }
+        WtStatusIcon::CrewHelmet => {
+            let dome =
+                Rect::from_center_size(Pos2::new(c.x, c.y - s * 0.12), Vec2::new(s * 1.4, s * 1.0));
+            painter.rect_filled(dome, CornerRadius::same(4), color);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.85, c.y + s * 0.38),
+                    Pos2::new(c.x + s * 0.85, c.y + s * 0.38),
+                ],
+                Stroke::new(1.4_f32, color),
+            );
+        }
+        WtStatusIcon::ReloadWeapon => {
+            let st = Stroke::new(1.3_f32, color);
+            painter.circle_stroke(c, s * 0.66, st);
+            painter.line_segment([c, Pos2::new(c.x, c.y - s * 0.45)], st);
+            painter.line_segment([c, Pos2::new(c.x + s * 0.38, c.y + s * 0.20)], st);
+        }
+        WtStatusIcon::AmmoRack => {
+            let st = Stroke::new(1.5_f32, color);
+            for dy in [-0.45_f32, 0.0, 0.45] {
+                painter.line_segment(
+                    [
+                        Pos2::new(c.x - s * 0.62, c.y + s * dy),
+                        Pos2::new(c.x + s * 0.62, c.y + s * dy),
+                    ],
+                    st,
+                );
+            }
         }
         WtStatusIcon::ConfirmedCheck => {
             let st = Stroke::new(1.7_f32, color);
@@ -3827,6 +4084,213 @@ pub(crate) fn paint_status_icon(ui: &mut egui::Ui, kind: WtStatusIcon, color: Co
         WtStatusIcon::AceStar => {
             painter.circle_filled(c, s * 0.55, color);
         }
+    }
+}
+
+/// Paints crisp War Thunder battle status glyphs (parachute reserve, KIA skull, flame, wrench,
+/// LWS laser triangle, gun breech, engine, track, turret drive, transmission, gunner/driver/heal,
+/// reload, scouting eye, crit explosion, ACE star).
+pub(crate) fn paint_status_icon(ui: &mut egui::Ui, kind: WtStatusIcon, color: Color32, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(size + 4.0, size), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    paint_status_icon_at(ui.painter(), ui.ctx(), rect.center(), kind, color, size);
+}
+
+/// Maps a canonical damaged-module wire code (`BARREL`, `BREECH`, `ENG`, `TRANS`, `TRACK`,
+/// `H-DRV`, `V-DRV`, `RL`) to its official War Thunder status icon and optional short axis mark.
+pub(crate) fn damaged_module_icon_and_axis(code: &str) -> (WtStatusIcon, Option<&'static str>) {
+    match code.trim().to_ascii_uppercase().as_str() {
+        "BARREL" => (WtStatusIcon::BarrelBroken, None),
+        "BREECH" => (WtStatusIcon::GunBreech, None),
+        "ENG" | "ENGINE" => (WtStatusIcon::EngineWarn, None),
+        "TRANS" | "TRANSMISSION" => (WtStatusIcon::TransmissionBroken, None),
+        "TRACK" => (WtStatusIcon::TrackBroken, None),
+        "H-DRV" => (WtStatusIcon::TurretDriveBroken, Some("H")),
+        "V-DRV" => (WtStatusIcon::TurretDriveBroken, Some("V")),
+        "RL" => (WtStatusIcon::RocketLauncherBroken, None),
+        _ => (WtStatusIcon::RepairWrench, None),
+    }
+}
+
+/// Paints a compact War Thunder damaged-module icon chip (`16x14 px`, or `21x14 px` with H/V axis),
+/// tinted red for broken/dead modules and amber for damaged modules, with a localized hover tooltip.
+pub(crate) fn paint_damaged_module_chip(
+    ui: &mut egui::Ui,
+    code: &str,
+    is_critical: bool,
+    alpha: f32,
+    lang: UiLanguage,
+) {
+    let (icon, axis) = damaged_module_icon_and_axis(code);
+    let accent = if is_critical {
+        COLOR_DANGER
+    } else {
+        COLOR_WARN
+    };
+    let chip_w = if axis.is_some() { 22.0 } else { 16.0 };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(chip_w, 14.5), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let bg = rgba_const(16, 20, 25, (195.0 * alpha.clamp(0.0, 1.0)).round() as u8);
+        let fill = with_alpha(accent, (if is_critical { 0.22 } else { 0.14 }) * alpha);
+        p.rect_filled(rect, CornerRadius::same(2), bg);
+        p.rect_filled(rect, CornerRadius::same(2), fill);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(2),
+            Stroke::new(0.85_f32, with_alpha(accent, 0.72 * alpha)),
+            egui::StrokeKind::Inside,
+        );
+        let icon_center = if axis.is_some() {
+            Pos2::new(rect.left() + 7.5, rect.center().y)
+        } else {
+            rect.center()
+        };
+        paint_status_icon_at(
+            p,
+            ui.ctx(),
+            icon_center,
+            icon,
+            with_alpha(accent, alpha),
+            11.0,
+        );
+        if let Some(ax) = axis {
+            p.text(
+                Pos2::new(rect.right() - 4.0, rect.center().y + 0.5),
+                Align2::CENTER_CENTER,
+                ax,
+                font_accent(8.5),
+                with_alpha(accent, alpha),
+            );
+        }
+    }
+    let state_txt = if is_critical {
+        lang.text().squad.broken_suffix
+    } else {
+        lang.text().squad.damaged_suffix
+    };
+    resp.on_hover_text(format!("{} — {state_txt}", lang.damage_module_label(code)));
+}
+
+/// Paints a sleek inline main-gun reload chip with progress bar, reload icon, and `X.Xs` countdown.
+pub(crate) fn paint_reload_chip(
+    ui: &mut egui::Ui,
+    remaining_sec: f32,
+    total_sec: f32,
+    auto_loader: bool,
+    alpha: f32,
+    lang: UiLanguage,
+) {
+    let cmn = &lang.text().common;
+    let total = total_sec.max(remaining_sec).max(0.1);
+    let progress = (1.0 - (remaining_sec / total)).clamp(0.0, 1.0);
+    let accent = if auto_loader {
+        COLOR_ACCENT
+    } else {
+        COLOR_WARN
+    };
+    let label = format!("{remaining_sec:.1}{}", cmn.units.sec);
+    let chip_w = 46.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(chip_w, 14.5), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let bg = rgba_const(16, 20, 25, (195.0 * alpha.clamp(0.0, 1.0)).round() as u8);
+        p.rect_filled(rect, CornerRadius::same(2), bg);
+        let fill_w = (rect.width() * progress).clamp(0.0, rect.width());
+        if fill_w > 0.5 {
+            let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+            p.rect_filled(
+                fill_rect,
+                CornerRadius::same(2),
+                with_alpha(accent, 0.28 * alpha),
+            );
+        }
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(2),
+            Stroke::new(0.85_f32, with_alpha(accent, 0.70 * alpha)),
+            egui::StrokeKind::Inside,
+        );
+        paint_status_icon_at(
+            p,
+            ui.ctx(),
+            Pos2::new(rect.left() + 7.5, rect.center().y),
+            WtStatusIcon::ReloadWeapon,
+            with_alpha(accent, alpha),
+            10.0,
+        );
+        p.text(
+            Pos2::new(rect.right() - 3.5, rect.center().y),
+            Align2::RIGHT_CENTER,
+            &label,
+            font_accent(10.0),
+            with_alpha(COLOR_TEXT_BRIGHT, alpha),
+        );
+    }
+    resp.on_hover_text(format!(
+        "{}: {remaining_sec:.1}{} / {total:.1}{}",
+        lang.text().squad.reload_short,
+        cmn.units.sec,
+        cmn.units.sec
+    ));
+}
+
+/// Paints a unified War Thunder icon + value/timer micro-chip (repair time, gunner/driver down,
+/// crew heal, crew count, low ready-rack, kills, LWS/Fire).
+pub(crate) fn paint_icon_timer_chip(
+    ui: &mut egui::Ui,
+    icon: WtStatusIcon,
+    text: &str,
+    accent: Color32,
+    alpha: f32,
+    tooltip: Option<&str>,
+) {
+    let font = font_accent(10.0);
+    let galley = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font, with_alpha(accent, alpha)));
+    let text_w = galley.size().x;
+    let icon_slot = 13.0_f32;
+    let chip_w = if text.is_empty() {
+        16.0
+    } else {
+        (4.0 + icon_slot + text_w + 4.5).max(24.0)
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(chip_w, 14.5), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let bg = rgba_const(16, 20, 25, (195.0 * alpha.clamp(0.0, 1.0)).round() as u8);
+        p.rect_filled(rect, CornerRadius::same(2), bg);
+        p.rect_filled(
+            rect,
+            CornerRadius::same(2),
+            with_alpha(accent, 0.16 * alpha),
+        );
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(2),
+            Stroke::new(0.85_f32, with_alpha(accent, 0.65 * alpha)),
+            egui::StrokeKind::Inside,
+        );
+        let icon_c = if text.is_empty() {
+            rect.center()
+        } else {
+            Pos2::new(rect.left() + 8.0, rect.center().y)
+        };
+        paint_status_icon_at(p, ui.ctx(), icon_c, icon, with_alpha(accent, alpha), 10.5);
+        if !text.is_empty() {
+            p.galley(
+                Pos2::new(rect.left() + 15.0, rect.center().y - galley.size().y * 0.5),
+                galley,
+                with_alpha(accent, alpha),
+            );
+        }
+    }
+    if let Some(tip) = tooltip {
+        resp.on_hover_text(tip);
     }
 }
 

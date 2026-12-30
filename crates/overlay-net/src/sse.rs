@@ -275,6 +275,7 @@ pub fn apply_sse_frame_with_alerts(
                         s.wants_flags_refresh_reason = refresh_reason;
                         s.scout_view = snap.scout;
                         s.allies = snap.allies;
+                        s.allies_updated_at = Some(std::time::Instant::now());
                         s.battle_state = snap.battle_state;
                         s.tactical_advice = snap.tactical_advice;
                         s.last_commander_ping = snap.last_commander_ping;
@@ -331,6 +332,7 @@ pub fn apply_sse_frame_with_alerts(
                             s.match_fingerprint = ev.match_fingerprint;
                         }
                         s.allies = ev.allies;
+                        s.allies_updated_at = Some(std::time::Instant::now());
                     });
                 }
                 Err(err) => eprintln!("[overlay-sse] failed parsing allies_update: {err}"),
@@ -417,6 +419,7 @@ pub fn apply_sse_frame_with_alerts(
                         }
                         s.scout_view = ev.scout;
                         s.allies = ev.allies;
+                        s.allies_updated_at = Some(std::time::Instant::now());
                         s.battle_state = ev.battle_state;
                         s.tactical_advice = ev.tactical_advice;
                         s.setup_hints = ev.setup_hints;

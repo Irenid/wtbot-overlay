@@ -2169,7 +2169,7 @@ async fn run_coordinator(
                         Wt8111Event::LocalMapReady(map) => {
                             ctx.local_map = Some(map.clone());
                         }
-                        Wt8111Event::HudMessages { .. } => {}
+                        Wt8111Event::HudMessages { .. } | Wt8111Event::UrgentTelemetry => {}
                     }
                 }
 
@@ -2178,7 +2178,10 @@ async fn run_coordinator(
                     guard.as_ref().map(|s| s.wt_forward_tx.clone())
                 };
                 if let Some(tx) = fwd {
-                    if matches!(ev, Wt8111Event::HudMessages { .. }) {
+                    if matches!(
+                        ev,
+                        Wt8111Event::HudMessages { .. } | Wt8111Event::UrgentTelemetry
+                    ) {
                         let _ = tx.try_send(ev);
                     } else {
                         // Lifecycle events (`BattleStarted`/`BattleSwitched`/`BattleEnded`/

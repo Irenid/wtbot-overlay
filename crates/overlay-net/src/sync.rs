@@ -181,11 +181,42 @@ pub fn build_heartbeat_self_status(t: &LocalVehicleTelemetry) -> HeartbeatSelfSt
                 .collect(),
         )
     };
+    let critical_modules = if t.critical_modules.is_empty() {
+        None
+    } else {
+        Some(
+            t.critical_modules
+                .iter()
+                .take(24)
+                .map(|m| truncate_chars(m, 48))
+                .collect(),
+        )
+    };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let repair_time_sec = t
         .repair_time_sec
         .filter(|v| v.is_finite() && *v > 0.0)
         .map(|v| (v.ceil() as u16).min(600));
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let gunner_time_sec = t
+        .gunner_time_sec
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| (v.ceil() as u16).min(120));
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let driver_time_sec = t
+        .driver_time_sec
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| (v.ceil() as u16).min(120));
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let crew_heal_sec = t
+        .crew_heal_sec
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| (v.ceil() as u16).min(120));
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let fuel_remaining_sec = t
+        .fuel_remaining_sec
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| (v.round() as u32).min(86_400));
     HeartbeatSelfStatus {
         alive: t.is_alive(),
         vehicle_type: truncate_chars(t.resolved_vehicle_kind(), 32),
@@ -203,13 +234,30 @@ pub fn build_heartbeat_self_status(t: &LocalVehicleTelemetry) -> HeartbeatSelfSt
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(-200.0, 500.0)),
         fuel_pct: t.fuel_pct().map(|p| p.min(100)),
+        fuel_remaining_sec,
+        climb_ms: t
+            .climb_ms
+            .filter(|v| v.is_finite())
+            .map(|v| (v.clamp(-500.0, 500.0) * 10.0).round() / 10.0),
+        mach: t
+            .mach
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| (v.clamp(0.0, 5.0) * 100.0).round() / 100.0),
         in_spawn_screen: Some(t.in_spawn_screen),
         burns: Some(t.burns),
         is_repairing: Some(t.is_repairing),
         repair_time_sec,
         damaged_modules,
+        critical_modules,
         crew_current: t.crew_current.map(|v| v.min(20)),
         crew_total: t.crew_total.map(|v| v.min(20)),
+        gunner_down: t.gunner_down.then_some(true),
+        gunner_time_sec,
+        driver_down: t.driver_down.then_some(true),
+        driver_time_sec,
+        crew_heal_sec,
+        last_shot_age_ms: t.last_shot_age_ms.map(|v| v.min(60_000)),
+        shot_seq: t.shot_seq.map(|v| v.min(1_000_000_000)),
         lws: t.lws,
         ircm: t.ircm,
         first_stage_ammo: t.first_stage_ammo.map(|v| v.min(200)),
@@ -455,6 +503,7 @@ pub async fn run_sync_loop(
     let mut hud_flush_tick = tokio::time::interval(Duration::from_millis(400));
     hud_flush_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut hangar_hb_counter: u8 = 0;
+    let mut last_urgent_hb_at: Option<tokio::time::Instant> = None;
     let mut last_sent_ui_lang = config_store
         .load()
         .effective_language(store.load().system_language);
@@ -482,6 +531,30 @@ pub async fn run_sync_loop(
                 Wt8111Event::HudMessages { messages, .. } => {
                     for msg in messages {
                         batcher.push(msg.stream, msg.id, &msg.msg);
+                    }
+                }
+                Wt8111Event::UrgentTelemetry => {
+                    let now_i = tokio::time::Instant::now();
+                    let can_send = last_urgent_hb_at
+                        .is_none_or(|t| now_i.duration_since(t) >= Duration::from_millis(550));
+                    if can_send {
+                        let snap = store.load();
+                        if snap.in_battle
+                            && !snap.is_replay_or_test_drive
+                            && snap.permissions().contains(Capability::SubmitTelemetry)
+                        {
+                            last_urgent_hb_at = Some(now_i);
+                            dispatch_heartbeat(
+                                &client,
+                                &config_store,
+                                &store,
+                                &snap,
+                                active_generation,
+                                &mut pending_local_map,
+                                &on_repaint,
+                            )
+                            .await;
+                        }
                     }
                 }
                 other => {
@@ -605,6 +678,21 @@ pub async fn run_sync_loop(
                     Wt8111Event::HudMessages { messages, .. } => {
                         for msg in messages {
                             batcher.push(msg.stream, msg.id, &msg.msg);
+                        }
+                    }
+                    Wt8111Event::UrgentTelemetry => {
+                        let now_i = tokio::time::Instant::now();
+                        let can_send = last_urgent_hb_at
+                            .is_none_or(|t| now_i.duration_since(t) >= Duration::from_millis(550));
+                        if can_send {
+                            let snap = store.load();
+                            if snap.in_battle
+                                && !snap.is_replay_or_test_drive
+                                && snap.permissions().contains(Capability::SubmitTelemetry)
+                            {
+                                last_urgent_hb_at = Some(now_i);
+                                dispatch_heartbeat(&client, &config_store, &store, &snap, active_generation, &mut pending_local_map, &on_repaint).await;
+                            }
                         }
                     }
                 }

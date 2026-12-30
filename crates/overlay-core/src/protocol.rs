@@ -457,7 +457,7 @@ fn default_true() -> bool {
 }
 
 /// Compact teammate/squadmate telemetry item shown in `squad_panel` (`view_allies`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AllyStatus {
     pub display_name: String,
@@ -472,11 +472,19 @@ pub struct AllyStatus {
     pub alive: bool,
     pub vehicle_type: String,
     pub vehicle_name: Option<String>,
+    #[serde(default)]
+    pub vehicle_country: Option<String>,
     pub altitude_m: Option<f32>,
     pub ias_kmh: Option<f32>,
     #[serde(default)]
     pub ground_speed_kmh: Option<f32>,
     pub fuel_pct: Option<u8>,
+    #[serde(default)]
+    pub fuel_remaining_sec: Option<u32>,
+    #[serde(default)]
+    pub climb_ms: Option<f32>,
+    #[serde(default)]
+    pub mach: Option<f32>,
     pub map_pos: Option<NormalizedMapPos>,
     #[serde(default)]
     pub in_spawn_screen: bool,
@@ -497,9 +505,31 @@ pub struct AllyStatus {
     #[serde(default)]
     pub damaged_modules: Vec<String>,
     #[serde(default)]
+    pub critical_modules: Vec<String>,
+    #[serde(default)]
     pub crew_current: Option<u8>,
     #[serde(default)]
     pub crew_total: Option<u8>,
+    #[serde(default)]
+    pub gunner_down: bool,
+    #[serde(default)]
+    pub gunner_time_sec: Option<u16>,
+    #[serde(default)]
+    pub driver_down: bool,
+    #[serde(default)]
+    pub driver_time_sec: Option<u16>,
+    #[serde(default)]
+    pub crew_heal_sec: Option<u16>,
+    #[serde(default)]
+    pub reload_remaining_sec: Option<f32>,
+    #[serde(default)]
+    pub reload_total_sec: Option<f32>,
+    #[serde(default)]
+    pub reload_auto_loader: bool,
+    #[serde(default)]
+    pub kills: u8,
+    #[serde(default)]
+    pub captures: u8,
 }
 
 /// Normalized `[0..1]` squadmate map dot sent in `POST /heartbeat` for automatic battle squad linking.
@@ -566,6 +596,12 @@ pub struct HeartbeatSelfStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fuel_pct: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub fuel_remaining_sec: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub climb_ms: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mach: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub in_spawn_screen: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub burns: Option<bool>,
@@ -576,9 +612,25 @@ pub struct HeartbeatSelfStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub damaged_modules: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub critical_modules: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub crew_current: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crew_total: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gunner_down: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gunner_time_sec: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub driver_down: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub driver_time_sec: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crew_heal_sec: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_shot_age_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shot_seq: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lws: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -5243,12 +5243,16 @@ fn render_inspector_data(
                     ui.label(rt_micro(st.visible_columns, 10.5, COLOR_LABEL));
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        changed |= wt_toggle_chip(ui, &mut acfg.show_self, st.col_self);
                         changed |= wt_toggle_chip(ui, &mut acfg.show_color_swatch, st.col_color);
                         changed |= wt_toggle_chip(ui, &mut acfg.show_status_icon, st.icon_chip);
                         changed |= wt_toggle_chip(ui, &mut acfg.show_nick, st.col_nick);
                         changed |= wt_toggle_chip(ui, &mut acfg.show_vehicle, st.col_vehicle);
+                        changed |= wt_toggle_chip(ui, &mut acfg.show_kills, st.col_kills);
+                        changed |= wt_toggle_chip(ui, &mut acfg.show_distance, st.col_dist);
                         changed |= wt_toggle_chip(ui, &mut acfg.show_sector, st.col_grid);
                         changed |= wt_toggle_chip(ui, &mut acfg.show_alerts, st.col_alerts);
+                        changed |= wt_toggle_chip(ui, &mut acfg.show_reload, st.col_reload);
                         changed |= wt_toggle_chip(ui, &mut acfg.show_damaged_modules, st.col_dmg);
                         changed |= wt_toggle_chip(ui, &mut acfg.show_crew, st.col_crew);
                         changed |= wt_toggle_chip(ui, &mut acfg.show_ammo, st.col_ammo);
@@ -8505,22 +8509,17 @@ fn sample_allies(lang: UiLanguage) -> Vec<AllyStatus> {
             alive: true,
             vehicle_type: "air".to_owned(),
             vehicle_name: Some("Su-30SM".to_owned()),
+            vehicle_country: Some("ussr".to_owned()),
             altitude_m: Some(3420.0),
             ias_kmh: Some(892.0),
-            ground_speed_kmh: None,
             fuel_pct: Some(37),
+            fuel_remaining_sec: Some(245),
+            climb_ms: Some(24.0),
+            mach: Some(0.86),
             map_pos: Some(NormalizedMapPos { x: 0.34, y: 0.62 }),
-            in_spawn_screen: false,
             spawned: Some(true),
-            burns: false,
-            is_repairing: false,
-            repair_time_sec: None,
-            lws: false,
-            ircm: false,
-            first_stage_ammo: None,
-            damaged_modules: Vec::new(),
-            crew_current: None,
-            crew_total: None,
+            kills: 1,
+            ..AllyStatus::default()
         },
         AllyStatus {
             display_name: "player2".to_owned(),
@@ -8531,22 +8530,23 @@ fn sample_allies(lang: UiLanguage) -> Vec<AllyStatus> {
             alive: true,
             vehicle_type: "tank".to_owned(),
             vehicle_name: Some("T-90M".to_owned()),
-            altitude_m: None,
-            ias_kmh: None,
+            vehicle_country: Some("ussr".to_owned()),
             ground_speed_kmh: Some(18.0),
-            fuel_pct: None,
             map_pos: Some(NormalizedMapPos { x: 0.44, y: 0.58 }),
-            in_spawn_screen: false,
             spawned: Some(true),
-            burns: false,
             is_repairing: true,
             repair_time_sec: Some(14),
             lws: true,
-            ircm: false,
             first_stage_ammo: Some(2),
-            damaged_modules: vec!["BREECH".to_owned()],
+            damaged_modules: vec!["BREECH".to_owned(), "TRACK".to_owned(), "BARREL".to_owned()],
+            critical_modules: vec!["BREECH".to_owned(), "TRACK".to_owned()],
             crew_current: Some(2),
             crew_total: Some(3),
+            reload_remaining_sec: Some(4.3),
+            reload_total_sec: Some(7.0),
+            reload_auto_loader: true,
+            kills: 2,
+            ..AllyStatus::default()
         },
         AllyStatus {
             display_name: "player3".to_owned(),
@@ -8555,24 +8555,46 @@ fn sample_allies(lang: UiLanguage) -> Vec<AllyStatus> {
             is_squadmate: true,
             squad_source: Some("msquad".to_owned()),
             alive: true,
-            vehicle_type: "spaa".to_owned(),
-            vehicle_name: Some("Pantsir-S1".to_owned()),
-            altitude_m: None,
-            ias_kmh: None,
+            vehicle_type: "tank".to_owned(),
+            vehicle_name: Some("Leopard 2A7V".to_owned()),
+            vehicle_country: Some("germany".to_owned()),
             ground_speed_kmh: Some(0.0),
-            fuel_pct: None,
-            map_pos: Some(NormalizedMapPos { x: 0.25, y: 0.75 }),
-            in_spawn_screen: false,
+            map_pos: Some(NormalizedMapPos { x: 0.48, y: 0.55 }),
             spawned: Some(true),
-            burns: false,
-            is_repairing: false,
-            repair_time_sec: None,
-            lws: false,
-            ircm: false,
-            first_stage_ammo: None,
-            damaged_modules: Vec::new(),
+            burns: true,
+            is_repairing: true,
+            repair_time_sec: Some(9),
+            damaged_modules: vec!["ENG".to_owned(), "H-DRV".to_owned()],
+            critical_modules: vec!["ENG".to_owned(), "H-DRV".to_owned()],
             crew_current: Some(3),
-            crew_total: Some(3),
+            crew_total: Some(4),
+            gunner_down: true,
+            gunner_time_sec: Some(7),
+            driver_down: true,
+            driver_time_sec: Some(5),
+            kills: 1,
+            ..AllyStatus::default()
+        },
+        AllyStatus {
+            display_name: "player4".to_owned(),
+            wt_user_id: Some("1004".to_owned()),
+            in_battle: true,
+            is_squadmate: true,
+            squad_source: Some("msquad".to_owned()),
+            alive: true,
+            vehicle_type: "air".to_owned(),
+            vehicle_name: Some("F-15E".to_owned()),
+            vehicle_country: Some("usa".to_owned()),
+            altitude_m: Some(4180.0),
+            ias_kmh: Some(960.0),
+            fuel_pct: Some(28),
+            fuel_remaining_sec: Some(195),
+            climb_ms: Some(31.0),
+            mach: Some(0.94),
+            map_pos: Some(NormalizedMapPos { x: 0.25, y: 0.75 }),
+            spawned: Some(true),
+            kills: 1,
+            ..AllyStatus::default()
         },
     ]
 }

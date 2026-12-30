@@ -85,6 +85,7 @@ pub struct LocalVehicleTelemetry {
     pub is_repairing: bool,
     pub repair_time_sec: Option<f32>,
     pub damaged_modules: Vec<String>,
+    pub critical_modules: Vec<String>,
     pub dmg_barrel: bool,
     pub dmg_breech: bool,
     pub dmg_engine: bool,
@@ -93,6 +94,8 @@ pub struct LocalVehicleTelemetry {
     pub dmg_h_drive: bool,
     pub dmg_v_drive: bool,
     pub dmg_rocket_launcher: bool,
+    pub last_shot_age_ms: Option<u32>,
+    pub shot_seq: Option<u32>,
     pub cruise_control: Option<i8>,
     pub has_speed_warning: Option<bool>,
     pub roll_indicator_angle: Option<f32>,
@@ -776,21 +779,21 @@ pub fn extract_capture_zones_with_hues(
     zones
 }
 
-const TANK_MODULE_DAMAGE_KEYS: [(&str, &str); 14] = [
-    ("barrel_dead", "BARREL"),
-    ("barrel_broken", "BARREL"),
-    ("barrel_damaged", "BARREL"),
-    ("breach_dead", "BREECH"),
-    ("breech_broken", "BREECH"),
-    ("breech_damaged", "BREECH"),
-    ("h_drive_dead", "H-DRV"),
-    ("h_drive_broken", "H-DRV"),
-    ("v_drive_broken", "V-DRV"),
-    ("engine_dead", "ENG"),
-    ("engine_broken", "ENG"),
-    ("transmission_broken", "TRANS"),
-    ("track_broken", "TRACK"),
-    ("rocket_launcher_damaged", "RL"),
+const TANK_MODULE_DAMAGE_KEYS: [(&str, &str, bool); 14] = [
+    ("barrel_dead", "BARREL", true),
+    ("barrel_broken", "BARREL", true),
+    ("barrel_damaged", "BARREL", false),
+    ("breach_dead", "BREECH", true),
+    ("breech_broken", "BREECH", true),
+    ("breech_damaged", "BREECH", false),
+    ("h_drive_dead", "H-DRV", true),
+    ("h_drive_broken", "H-DRV", true),
+    ("v_drive_broken", "V-DRV", true),
+    ("engine_dead", "ENG", true),
+    ("engine_broken", "ENG", true),
+    ("transmission_broken", "TRANS", true),
+    ("track_broken", "TRACK", true),
+    ("rocket_launcher_damaged", "RL", false),
 ];
 
 /// Tristate indicator decoder: `< 0` (`-1`) means not equipped (`None`), `0` = `false`, `> 0.5` = `true`.
@@ -1105,7 +1108,7 @@ pub fn parse_vehicle_telemetry_json(
             out.is_repairing = as_f64(obj.get("is_repairing")).is_some_and(|v| v > 0.5)
                 || as_f64(obj.get("is_repairing_auto")).is_some_and(|v| v > 0.5);
             out.repair_time_sec = as_f32(obj.get("repair_time")).filter(|v| *v > 0.0);
-            for (key, label) in TANK_MODULE_DAMAGE_KEYS {
+            for (key, label, is_critical) in TANK_MODULE_DAMAGE_KEYS {
                 if as_f64(obj.get(key)).is_some_and(|v| v > 0.5) {
                     match label {
                         "BARREL" => out.dmg_barrel = true,
@@ -1120,6 +1123,9 @@ pub fn parse_vehicle_telemetry_json(
                     }
                     if !out.damaged_modules.iter().any(|m| m == label) {
                         out.damaged_modules.push(label.to_owned());
+                    }
+                    if is_critical && !out.critical_modules.iter().any(|m| m == label) {
+                        out.critical_modules.push(label.to_owned());
                     }
                 }
             }

@@ -54,6 +54,8 @@ pub enum Wt8111Event {
         map_generation: u64,
         messages: Vec<LocalHudMessage>,
     },
+    /// High-priority combat change (main-gun shot, module break, repair start, fire, gunner/driver loss).
+    UrgentTelemetry,
 }
 
 /// Validates that the configured War Thunder telemetry URL points strictly to loopback.
@@ -406,6 +408,10 @@ struct KinematicsTracker {
     prev_fuel_kg: Option<f32>,
     prev_fuel_at: Option<Instant>,
     ema_burn_kg_per_sec: Option<f32>,
+    prev_first_stage_ammo: Option<u16>,
+    prev_ammo_drop_at: Option<Instant>,
+    last_shot_at: Option<Instant>,
+    shot_seq: u32,
 }
 
 impl KinematicsTracker {
@@ -530,6 +536,52 @@ impl KinematicsTracker {
             self.prev_fuel_at = None;
             self.ema_burn_kg_per_sec = None;
             t.fuel_burn_kg_per_sec = None;
+        }
+
+        // Main-gun shot detection via `first_stage_ammo` 1-round decrements at 10-30 Hz.
+        // Suppresses rapid-fire belt-fed autocannon bursts (< 500 ms between drops) and clears
+        // stale timers on broken breech/barrel or after 30 s.
+        if t.dmg_breech || t.dmg_barrel {
+            self.last_shot_at = None;
+        } else if let Some(curr_ammo) = t.first_stage_ammo {
+            if let Some(prev_ammo) = self.prev_first_stage_ammo {
+                if prev_ammo == curr_ammo.saturating_add(1) {
+                    let is_rapid_burst = self
+                        .prev_ammo_drop_at
+                        .is_some_and(|at| now.duration_since(at) < Duration::from_millis(500));
+                    self.prev_ammo_drop_at = Some(now);
+                    if is_rapid_burst {
+                        self.last_shot_at = None;
+                    } else {
+                        self.last_shot_at = Some(now);
+                        self.shot_seq = self.shot_seq.wrapping_add(1).max(1);
+                    }
+                } else if curr_ammo > prev_ammo {
+                    // Ready-rack replenishment from secondary stowage — not a shot.
+                }
+            }
+            self.prev_first_stage_ammo = Some(curr_ammo);
+        } else {
+            self.prev_first_stage_ammo = None;
+            self.last_shot_at = None;
+        }
+
+        if let Some(shot_at) = self.last_shot_at {
+            let age_ms = now.duration_since(shot_at).as_millis();
+            if age_ms <= 30_000 {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    t.last_shot_age_ms = Some(age_ms as u32);
+                }
+                t.shot_seq = Some(self.shot_seq);
+            } else {
+                self.last_shot_at = None;
+                t.last_shot_age_ms = None;
+                t.shot_seq = None;
+            }
+        } else {
+            t.last_shot_age_ms = None;
+            t.shot_seq = None;
         }
     }
 }
@@ -850,6 +902,7 @@ pub async fn run_wt8111_poller(
         }
 
         let mut pending_hud_ev: Option<Wt8111Event> = None;
+        let mut pending_urgent_ev = false;
 
         if detector.in_battle() {
             let poll_hud = slow_tick.is_multiple_of(4);
@@ -940,6 +993,21 @@ pub async fn run_wt8111_poller(
             );
             if should_enrich_kinematics {
                 kinematics.enrich(&mut telemetry, Instant::now());
+            }
+
+            if prev.in_battle
+                && (telemetry.shot_seq != prev.telemetry.shot_seq
+                    || telemetry.burns != prev.telemetry.burns
+                    || telemetry.is_repairing != prev.telemetry.is_repairing
+                    || telemetry.gunner_down != prev.telemetry.gunner_down
+                    || telemetry.driver_down != prev.telemetry.driver_down
+                    || telemetry.crew_current != prev.telemetry.crew_current
+                    || telemetry.damaged_modules != prev.telemetry.damaged_modules
+                    || telemetry.critical_modules != prev.telemetry.critical_modules
+                    || telemetry.lws != prev.telemetry.lws
+                    || telemetry.is_alive() != prev.telemetry.is_alive())
+            {
+                pending_urgent_ev = true;
             }
 
             let active_url_opt = wt_connected.then(|| active_base.clone());
@@ -1064,6 +1132,9 @@ pub async fn run_wt8111_poller(
             }
             if let Some(ev) = pending_hud_ev {
                 let _ = event_tx.try_send(ev);
+            }
+            if pending_urgent_ev {
+                let _ = event_tx.try_send(Wt8111Event::UrgentTelemetry);
             }
         }
 
@@ -1285,6 +1356,13 @@ fn stabilize_telemetry(
             }
             if parsed.damaged_modules.is_empty() && !prev.damaged_modules.is_empty() {
                 parsed.damaged_modules.clone_from(&prev.damaged_modules);
+            }
+            if parsed.critical_modules.is_empty() && !prev.critical_modules.is_empty() {
+                parsed.critical_modules.clone_from(&prev.critical_modules);
+            }
+            if parsed.last_shot_age_ms.is_none() {
+                parsed.last_shot_age_ms = prev.last_shot_age_ms;
+                parsed.shot_seq = prev.shot_seq;
             }
             if prev.dmg_barrel {
                 parsed.dmg_barrel = true;
@@ -1582,5 +1660,60 @@ mod tests {
         assert_eq!(merged_state.pitch_deg, Some(4.5));
         assert_eq!(merged_state.roll_deg, Some(-2.0));
         assert!(merged_state.dmg_barrel);
+    }
+
+    #[test]
+    fn kinematics_tracker_detects_single_main_gun_shot_and_suppresses_autocannon_bursts() {
+        let mut tracker = KinematicsTracker::default();
+        let t0 = Instant::now();
+
+        let make_tank = |ammo: u16, breech_broken: bool| LocalVehicleTelemetry {
+            valid: true,
+            army: Some("tank".to_owned()),
+            vehicle_name: Some("ussr_t_90m_2020".to_owned()),
+            first_stage_ammo: Some(ammo),
+            dmg_breech: breech_broken,
+            ..LocalVehicleTelemetry::default()
+        };
+
+        // Initial frame observes ready-rack baseline (no shot yet).
+        let mut s0 = make_tank(22, false);
+        tracker.enrich(&mut s0, t0);
+        assert_eq!(s0.shot_seq, None);
+        assert_eq!(s0.last_shot_age_ms, None);
+
+        // Single main-gun shot decrements first_stage_ammo by 1.
+        let mut s1 = make_tank(21, false);
+        tracker.enrich(&mut s1, t0 + Duration::from_secs(2));
+        assert_eq!(s1.shot_seq, Some(1));
+        assert_eq!(s1.last_shot_age_ms, Some(0));
+
+        // 1.5 s later, shot age advances smoothly with same shot_seq.
+        let mut s2 = make_tank(21, false);
+        tracker.enrich(&mut s2, t0 + Duration::from_millis(3_500));
+        assert_eq!(s2.shot_seq, Some(1));
+        assert_eq!(s2.last_shot_age_ms, Some(1_500));
+
+        // Replenishment (+1 shell into ready rack) must NOT trigger a new shot.
+        let mut s3 = make_tank(22, false);
+        tracker.enrich(&mut s3, t0 + Duration::from_millis(4_000));
+        assert_eq!(s3.shot_seq, Some(1));
+
+        // Rapid autocannon burst (< 500 ms between drops) clears main-gun reload timer.
+        let mut b1 = make_tank(21, false);
+        tracker.enrich(&mut b1, t0 + Duration::from_millis(5_000));
+        assert_eq!(b1.shot_seq, Some(2));
+        let mut b2 = make_tank(20, false);
+        tracker.enrich(&mut b2, t0 + Duration::from_millis(5_200));
+        assert_eq!(b2.shot_seq, None);
+        assert_eq!(b2.last_shot_age_ms, None);
+
+        // Broken breech clears any active shot timer cleanly.
+        let mut s4 = make_tank(19, false);
+        tracker.enrich(&mut s4, t0 + Duration::from_millis(7_000));
+        assert_eq!(s4.shot_seq, Some(3));
+        let mut s5 = make_tank(19, true);
+        tracker.enrich(&mut s5, t0 + Duration::from_millis(7_500));
+        assert_eq!(s5.shot_seq, None);
     }
 }

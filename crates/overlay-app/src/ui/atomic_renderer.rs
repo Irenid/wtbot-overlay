@@ -39,6 +39,10 @@ use overlay_core::wt8111::{CaptureZoneSide, HudVehiclePreset};
 
 use super::edit_mode::UiAction;
 use super::minimap_panel::{MiniMapState, active_projection};
+use super::squad_panel::{
+    ally_distance_label, ally_live_reload, ally_live_u16_timer, ally_snapshot_elapsed_sec,
+    is_module_critical,
+};
 use super::telemetry_ctx::{
     FormulaCache, HudEvalContext, ResolvedStyle, SparklineStore, StudioSimulator, eval_visibility,
     font_for_choice, rgba_to_color32,
@@ -52,9 +56,9 @@ use super::theme::{
 };
 use super::wt_widgets::{
     WtButtonTone, WtStatusIcon, bounded_item_max_width, clipped_painter, paint_class_icon,
-    paint_color_swatch, paint_hud_micro_pill, paint_right_chevron, paint_status_icon,
-    soft_shadow_shape_rounded, wt_clip_ui_rect, wt_clip_ui_x, wt_small_button,
-    wt_small_button_icon,
+    paint_color_swatch, paint_damaged_module_chip, paint_hud_micro_pill, paint_icon_timer_chip,
+    paint_reload_chip, paint_right_chevron, paint_status_icon, soft_shadow_shape_rounded,
+    wt_clip_ui_rect, wt_clip_ui_x, wt_small_button, wt_small_button_icon,
 };
 use crate::wt_icons::{
     WtAtlasIcon, WtFontGlyph, has_icon_asset, paint_wt_flag, paint_wt_glyph, paint_wt_icon,
@@ -5036,94 +5040,236 @@ fn render_atomic_ally_roster(
     if snap.allies.is_empty() {
         if studio_mode {
             let sample_alt = format!("3420{}", cmn.units.m);
-            let sample_rep = format!("{} 2/3", cmn.repair_short);
+            let alpha = style.master_alpha;
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = acfg.row_spacing;
-                for (idx, (cls, name, veh, sec, info, ncol)) in [
-                    (
-                        VehicleClass::Fighter,
-                        "player1",
-                        "Su-30SM",
-                        "C4",
-                        sample_alt.as_str(),
-                        COLOR_GOLD,
-                    ),
-                    (
-                        VehicleClass::Tank,
-                        "player2",
-                        "T-90M",
-                        "E5",
-                        sample_rep.as_str(),
-                        COLOR_SQUAD,
-                    ),
-                    (
-                        VehicleClass::Spaa,
-                        "player3",
-                        "Pantsir-S1",
-                        "F3",
-                        "3/3",
-                        COLOR_SQUAD,
-                    ),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        if acfg.show_color_swatch {
-                            paint_color_swatch(
-                                ui,
-                                with_alpha(ally_palette_color(idx, 3), style.master_alpha),
-                                13.0,
-                            );
-                        }
-                        if acfg.show_status_icon {
-                            paint_class_icon(
-                                ui,
-                                cls,
-                                with_alpha(class_color(cls), style.master_alpha),
-                                11.0,
-                            );
-                        }
-                        if acfg.show_nick {
-                            styled_cell(
-                                ui,
-                                acfg.nick_width,
-                                15.0,
-                                name,
-                                style.label_font(),
-                                with_alpha(ncol, style.master_alpha),
-                                style,
-                            );
-                        }
-                        if acfg.show_vehicle {
-                            styled_cell(
-                                ui,
-                                acfg.vehicle_width,
-                                15.0,
-                                veh,
-                                style.font(),
-                                style.text_color32(),
-                                style,
-                            );
-                        }
-                        if acfg.show_sector {
-                            styled_label(ui, sec, style.label_font(), style.label_color32(), style);
-                        }
-                        styled_label(ui, info, style.label_font(), style.unit_color32(), style);
-                    });
-                }
+                // Sample teammate 1: MBT repairing + reloading + broken breech & track
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if acfg.show_color_swatch {
+                        paint_color_swatch(ui, with_alpha(ally_palette_color(0, 3), alpha), 13.0);
+                    }
+                    if acfg.show_status_icon {
+                        paint_status_icon(
+                            ui,
+                            WtStatusIcon::RepairWrench,
+                            with_alpha(COLOR_WARN, alpha),
+                            11.0,
+                        );
+                    }
+                    if acfg.show_nick {
+                        styled_cell(
+                            ui,
+                            acfg.nick_width,
+                            15.0,
+                            "player2",
+                            style.label_font(),
+                            with_alpha(COLOR_SQUAD, alpha),
+                            style,
+                        );
+                    }
+                    if acfg.show_vehicle {
+                        styled_cell(
+                            ui,
+                            acfg.vehicle_width,
+                            15.0,
+                            "T-90M",
+                            style.font(),
+                            style.text_color32(),
+                            style,
+                        );
+                    }
+                    if acfg.show_kills {
+                        paint_icon_timer_chip(
+                            ui,
+                            WtStatusIcon::KillSkull,
+                            "2",
+                            COLOR_TEXT,
+                            alpha,
+                            None,
+                        );
+                    }
+                    if acfg.show_distance {
+                        styled_label(
+                            ui,
+                            &format!("240{}", cmn.units.m),
+                            style.label_font(),
+                            style.unit_color32(),
+                            style,
+                        );
+                    }
+                    if acfg.show_alerts {
+                        paint_icon_timer_chip(
+                            ui,
+                            WtStatusIcon::RepairWrench,
+                            &format!("14{}", cmn.units.sec),
+                            COLOR_WARN,
+                            alpha,
+                            None,
+                        );
+                    }
+                    if acfg.show_reload {
+                        paint_reload_chip(ui, 4.3, 7.0, true, alpha, lang);
+                    }
+                    if acfg.show_damaged_modules {
+                        paint_damaged_module_chip(ui, "BREECH", true, alpha, lang);
+                        paint_damaged_module_chip(ui, "TRACK", true, alpha, lang);
+                    }
+                    if acfg.show_crew {
+                        paint_icon_timer_chip(
+                            ui,
+                            WtStatusIcon::CrewHelmet,
+                            "2/3",
+                            COLOR_WARN,
+                            alpha,
+                            None,
+                        );
+                    }
+                });
+                // Sample teammate 2: SPAA with gunner down + broken engine
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if acfg.show_color_swatch {
+                        paint_color_swatch(ui, with_alpha(ally_palette_color(1, 3), alpha), 13.0);
+                    }
+                    if acfg.show_status_icon {
+                        paint_class_icon(
+                            ui,
+                            VehicleClass::Spaa,
+                            with_alpha(class_color(VehicleClass::Spaa), alpha),
+                            11.0,
+                        );
+                    }
+                    if acfg.show_nick {
+                        styled_cell(
+                            ui,
+                            acfg.nick_width,
+                            15.0,
+                            "player3",
+                            style.label_font(),
+                            with_alpha(COLOR_SQUAD, alpha),
+                            style,
+                        );
+                    }
+                    if acfg.show_vehicle {
+                        styled_cell(
+                            ui,
+                            acfg.vehicle_width,
+                            15.0,
+                            "Pantsir-S1",
+                            style.font(),
+                            style.text_color32(),
+                            style,
+                        );
+                    }
+                    if acfg.show_distance {
+                        styled_label(
+                            ui,
+                            &format!("620{}", cmn.units.m),
+                            style.label_font(),
+                            style.unit_color32(),
+                            style,
+                        );
+                    }
+                    if acfg.show_crew {
+                        paint_icon_timer_chip(
+                            ui,
+                            WtStatusIcon::GunnerDown,
+                            &format!("7{}", cmn.units.sec),
+                            COLOR_DANGER,
+                            alpha,
+                            None,
+                        );
+                    }
+                    if acfg.show_damaged_modules {
+                        paint_damaged_module_chip(ui, "ENG", true, alpha, lang);
+                    }
+                });
+                // Sample teammate 3: Air fighter with altitude, climb & speed
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if acfg.show_color_swatch {
+                        paint_color_swatch(ui, with_alpha(ally_palette_color(2, 3), alpha), 13.0);
+                    }
+                    if acfg.show_status_icon {
+                        paint_class_icon(
+                            ui,
+                            VehicleClass::Fighter,
+                            with_alpha(class_color(VehicleClass::Fighter), alpha),
+                            11.0,
+                        );
+                    }
+                    if acfg.show_nick {
+                        styled_cell(
+                            ui,
+                            acfg.nick_width,
+                            15.0,
+                            "player4",
+                            style.label_font(),
+                            with_alpha(COLOR_SQUAD, alpha),
+                            style,
+                        );
+                    }
+                    if acfg.show_vehicle {
+                        styled_cell(
+                            ui,
+                            acfg.vehicle_width,
+                            15.0,
+                            "Su-30SM",
+                            style.font(),
+                            style.text_color32(),
+                            style,
+                        );
+                    }
+                    if acfg.show_altitude {
+                        styled_label(
+                            ui,
+                            &sample_alt,
+                            style.label_font(),
+                            style.text_color32(),
+                            style,
+                        );
+                    }
+                    if acfg.show_speed {
+                        styled_label(
+                            ui,
+                            &format!("892{}", cmn.units.kmh_short),
+                            style.label_font(),
+                            style.unit_color32(),
+                            style,
+                        );
+                    }
+                });
             });
         }
         return;
     }
 
     let total_allies = snap.allies.len().max(1);
-    let mut ordered: Vec<usize> = (0..snap.allies.len()).collect();
+    let mut ordered: Vec<usize> = (0..snap.allies.len())
+        .filter(|&idx| {
+            let ally = &snap.allies[idx];
+            if !acfg.show_self && is_ally_self(snap, ally) {
+                return false;
+            }
+            match acfg.filter {
+                AllyRosterFilter::SquadmatesOnly => ally.is_squadmate,
+                AllyRosterFilter::InBattleOnly => ally.in_battle,
+                AllyRosterFilter::AliveOnly => ally.in_battle && ally.alive,
+                AllyRosterFilter::All => true,
+            }
+        })
+        .collect();
     ordered.sort_by_key(|&idx| {
         let a = &snap.allies[idx];
         (!a.is_squadmate, !a.in_battle, idx)
     });
+
+    if ordered.is_empty() {
+        return;
+    }
+
+    let elapsed = ally_snapshot_elapsed_sec(snap);
 
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = acfg.row_spacing.clamp(0.0, 12.0);
@@ -5136,12 +5282,6 @@ fn render_atomic_ally_roster(
                 break;
             }
             let ally = &snap.allies[idx];
-            match acfg.filter {
-                AllyRosterFilter::SquadmatesOnly if !ally.is_squadmate => continue,
-                AllyRosterFilter::InBattleOnly if !ally.in_battle => continue,
-                AllyRosterFilter::AliveOnly if !(ally.in_battle && ally.alive) => continue,
-                _ => {}
-            }
             shown += 1;
 
             let is_self = is_ally_self(snap, ally);
@@ -5158,16 +5298,27 @@ fn render_atomic_ally_roster(
                 route_col,
                 if is_kia || is_hangar { 0.45 } else { 1.0 } * style.master_alpha,
             );
-            let sector = if ally.in_battle && !is_kia && !is_reserve {
+            let sector = if acfg.show_sector && ally.in_battle && !is_kia && !is_reserve {
                 ally_grid_sector(snap, ally.map_pos)
             } else {
                 None
             };
+            let dist_lbl =
+                if acfg.show_distance && !is_self && ally.in_battle && !is_kia && !is_reserve {
+                    ally_distance_label(snap, ally, lang)
+                } else {
+                    None
+                };
             let kia_time = if is_kia {
                 minimap.death_time_for(&ally.display_name)
             } else {
                 None
             };
+            let live_repair = ally_live_u16_timer(ally.repair_time_sec, elapsed);
+            let live_gunner = ally_live_u16_timer(ally.gunner_time_sec, elapsed);
+            let live_driver = ally_live_u16_timer(ally.driver_time_sec, elapsed);
+            let live_heal = ally_live_u16_timer(ally.crew_heal_sec, elapsed);
+            let live_reload = ally_live_reload(ally, elapsed);
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
@@ -5215,7 +5366,7 @@ fn render_atomic_ally_roster(
                             with_alpha(COLOR_PARACHUTE, style.master_alpha),
                             11.0,
                         );
-                    } else if ally.is_repairing {
+                    } else if ally.is_repairing || live_repair.is_some() {
                         paint_status_icon(
                             ui,
                             WtStatusIcon::RepairWrench,
@@ -5291,6 +5442,19 @@ fn render_atomic_ally_roster(
                     );
                 }
                 if !is_hangar {
+                    if acfg.show_kills && ally.kills > 0 {
+                        paint_icon_timer_chip(
+                            ui,
+                            WtStatusIcon::KillSkull,
+                            &ally.kills.to_string(),
+                            COLOR_TEXT,
+                            style.master_alpha,
+                            None,
+                        );
+                    }
+                    if let Some(dist) = &dist_lbl {
+                        styled_label(ui, dist, style.label_font(), style.unit_color32(), style);
+                    }
                     if acfg.show_sector
                         && let Some(sec) = &sector
                     {
@@ -5304,65 +5468,103 @@ fn render_atomic_ally_roster(
                     }
                     if acfg.show_alerts {
                         if ally.lws {
-                            paint_status_icon(
+                            paint_icon_timer_chip(
                                 ui,
                                 WtStatusIcon::LwsAlert,
-                                with_alpha(COLOR_DANGER, style.master_alpha),
-                                10.5,
+                                cmn.lws,
+                                COLOR_DANGER,
+                                style.master_alpha,
+                                None,
                             );
-                            paint_hud_micro_pill(ui, cmn.lws, COLOR_DANGER, style.master_alpha);
                         }
                         if ally.burns {
-                            paint_status_icon(
+                            paint_icon_timer_chip(
                                 ui,
                                 WtStatusIcon::FireFlame,
-                                with_alpha(COLOR_DANGER, style.master_alpha),
-                                10.5,
+                                cmn.fire,
+                                COLOR_DANGER,
+                                style.master_alpha,
+                                None,
                             );
-                            paint_hud_micro_pill(ui, cmn.fire, COLOR_DANGER, style.master_alpha);
-                        } else if ally.is_repairing {
-                            paint_status_icon(
+                        }
+                        if ally.is_repairing || live_repair.is_some() {
+                            let lbl = live_repair.map_or_else(
+                                || cmn.repair_short.to_owned(),
+                                |s| format!("{s}{}", cmn.units.sec),
+                            );
+                            paint_icon_timer_chip(
                                 ui,
                                 WtStatusIcon::RepairWrench,
-                                with_alpha(COLOR_WARN, style.master_alpha),
-                                10.5,
+                                &lbl,
+                                COLOR_WARN,
+                                style.master_alpha,
+                                Some(cmn.repair_full),
                             );
-                            let lbl = ally.repair_time_sec.filter(|&s| s > 0).map_or_else(
-                                || cmn.repair_short.to_owned(),
-                                |s| format!("{} {s}{}", cmn.repair_short, cmn.units.sec),
-                            );
-                            paint_hud_micro_pill(ui, &lbl, COLOR_WARN, style.master_alpha);
                         }
                         if ally.ircm {
                             paint_hud_micro_pill(ui, cmn.ircm, COLOR_ACCENT, style.master_alpha);
                         }
                     }
-                    if acfg.show_damaged_modules {
-                        for dmg in ally.damaged_modules.iter().take(2) {
-                            let dmg_lc = dmg.to_ascii_lowercase();
-                            if dmg_lc.contains("breech")
-                                || dmg_lc.contains("cannon")
-                                || dmg_lc.contains("gun")
-                            {
-                                paint_status_icon(
-                                    ui,
-                                    WtStatusIcon::GunBreech,
-                                    with_alpha(COLOR_WARN, style.master_alpha),
-                                    10.5,
-                                );
-                            } else if dmg_lc.contains("engine") {
-                                paint_status_icon(
-                                    ui,
-                                    WtStatusIcon::EngineWarn,
-                                    with_alpha(COLOR_WARN, style.master_alpha),
-                                    10.5,
-                                );
-                            }
-                            paint_hud_micro_pill(
+                    if acfg.show_reload
+                        && let Some((rem, tot)) = live_reload
+                    {
+                        paint_reload_chip(
+                            ui,
+                            rem,
+                            tot,
+                            ally.reload_auto_loader,
+                            style.master_alpha,
+                            lang,
+                        );
+                    }
+                    if acfg.show_crew {
+                        if ally.gunner_down || live_gunner.is_some() {
+                            let lbl = live_gunner.map_or_else(
+                                || sq.gunner_short.to_owned(),
+                                |s| format!("{s}{}", cmn.units.sec),
+                            );
+                            paint_icon_timer_chip(
                                 ui,
-                                lang.damage_module_label(dmg),
+                                WtStatusIcon::GunnerDown,
+                                &lbl,
+                                COLOR_DANGER,
+                                style.master_alpha,
+                                Some(sq.gunner_short),
+                            );
+                        }
+                        if ally.driver_down || live_driver.is_some() {
+                            let lbl = live_driver.map_or_else(
+                                || sq.driver_short.to_owned(),
+                                |s| format!("{s}{}", cmn.units.sec),
+                            );
+                            paint_icon_timer_chip(
+                                ui,
+                                WtStatusIcon::DriverDown,
+                                &lbl,
                                 COLOR_WARN,
                                 style.master_alpha,
+                                Some(sq.driver_short),
+                            );
+                        }
+                        if let Some(heal) = live_heal {
+                            paint_icon_timer_chip(
+                                ui,
+                                WtStatusIcon::CrewHeal,
+                                &format!("{heal}{}", cmn.units.sec),
+                                COLOR_ACCENT,
+                                style.master_alpha,
+                                Some(sq.heal_short),
+                            );
+                        }
+                    }
+                    if acfg.show_damaged_modules {
+                        for dmg in ally.damaged_modules.iter().take(6) {
+                            paint_damaged_module_chip(
+                                ui,
+                                dmg,
+                                is_module_critical(ally, dmg),
+                                style.master_alpha,
+                                lang,
                             );
                         }
                     }
@@ -5371,19 +5573,28 @@ fn render_atomic_ally_roster(
                         && c < t
                     {
                         let col = if c <= 1 { COLOR_DANGER } else { COLOR_WARN };
-                        paint_hud_micro_pill(ui, &format!("{c}/{t}"), col, style.master_alpha);
+                        paint_icon_timer_chip(
+                            ui,
+                            WtStatusIcon::CrewHelmet,
+                            &format!("{c}/{t}"),
+                            col,
+                            style.master_alpha,
+                            None,
+                        );
                     }
                     if acfg.show_ammo
                         && let Some(ammo) = ally.first_stage_ammo
-                        && ammo <= 3
+                        && ammo <= 4
                         && ally.alive
                     {
                         let col = if ammo == 0 { COLOR_DANGER } else { COLOR_WARN };
-                        paint_hud_micro_pill(
+                        paint_icon_timer_chip(
                             ui,
-                            &format!("{}{ammo}", sq.rack_short_prefix),
+                            WtStatusIcon::AmmoRack,
+                            &ammo.to_string(),
                             col,
                             style.master_alpha,
+                            Some(sq.rack_prefix),
                         );
                     }
                     if acfg.show_altitude
@@ -5398,17 +5609,41 @@ fn render_atomic_ally_roster(
                         );
                     }
                     if acfg.show_speed {
-                        if matches!(cls, VehicleClass::Fighter | VehicleClass::Helicopter)
-                            && let Some(ias) = ally.ias_kmh
-                            && ias >= 10.0
-                        {
-                            styled_label(
-                                ui,
-                                &format!("{ias:.0}{}", cmn.units.kmh_short),
-                                style.label_font(),
-                                style.unit_color32(),
-                                style,
-                            );
+                        if matches!(cls, VehicleClass::Fighter | VehicleClass::Helicopter) {
+                            if let Some(vy) = ally.climb_ms
+                                && vy.abs() >= 8.0
+                            {
+                                let col = if vy > 0.0 { COLOR_OK } else { COLOR_WARN };
+                                let sign = if vy > 0.0 { "+" } else { "" };
+                                styled_label(
+                                    ui,
+                                    &format!("{sign}{vy:.0}{}", cmn.units.ms),
+                                    style.label_font(),
+                                    with_alpha(col, style.master_alpha),
+                                    style,
+                                );
+                            }
+                            if let Some(m) = ally.mach
+                                && m >= 0.75
+                            {
+                                styled_label(
+                                    ui,
+                                    &format!("M{m:.2}"),
+                                    style.label_font(),
+                                    style.unit_color32(),
+                                    style,
+                                );
+                            } else if let Some(ias) = ally.ias_kmh
+                                && ias >= 10.0
+                            {
+                                styled_label(
+                                    ui,
+                                    &format!("{ias:.0}{}", cmn.units.kmh_short),
+                                    style.label_font(),
+                                    style.unit_color32(),
+                                    style,
+                                );
+                            }
                         } else if let Some(spd) = ally.ground_speed_kmh
                             && spd >= 8.0
                         {
@@ -5421,17 +5656,29 @@ fn render_atomic_ally_roster(
                             );
                         }
                     }
-                    if acfg.show_fuel
-                        && let Some(fuel) = ally.fuel_pct
-                    {
-                        let col = if fuel <= 15 { COLOR_WARN } else { COLOR_MUTED };
-                        styled_label(
-                            ui,
-                            &format!("{fuel}%"),
-                            style.label_font(),
-                            with_alpha(col, style.master_alpha),
-                            style,
-                        );
+                    if acfg.show_fuel {
+                        if let Some(rem) = ally.fuel_remaining_sec.filter(|&s| s > 0 && s < 300) {
+                            let lbl = match ally.fuel_pct {
+                                Some(f) => format!("{f}% {}", format_duration_mmss(rem)),
+                                None => format_duration_mmss(rem),
+                            };
+                            styled_label(
+                                ui,
+                                &lbl,
+                                style.label_font(),
+                                with_alpha(COLOR_WARN, style.master_alpha),
+                                style,
+                            );
+                        } else if let Some(fuel) = ally.fuel_pct {
+                            let col = if fuel <= 15 { COLOR_WARN } else { COLOR_MUTED };
+                            styled_label(
+                                ui,
+                                &format!("{fuel}%"),
+                                style.label_font(),
+                                with_alpha(col, style.master_alpha),
+                                style,
+                            );
+                        }
                     }
                 }
             });
@@ -6193,7 +6440,7 @@ fn infer_ally_class(vehicle_type: &str) -> VehicleClass {
         "heli" | "helicopter" => VehicleClass::Helicopter,
         "spaa" | "aa" | "sam" => VehicleClass::Spaa,
         "drone" | "uav" => VehicleClass::Drone,
-        "tank" | "ground" => VehicleClass::Tank,
+        "tank" | "ground" | "light" | "medium" | "heavy" | "td" => VehicleClass::Tank,
         _ => VehicleClass::Unknown,
     }
 }

@@ -1,6 +1,7 @@
 //! Lock-free immutable UI state snapshots published by background tasks (`ArcSwap`).
 
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
@@ -147,6 +148,8 @@ pub struct AppSnapshot {
     pub wants_flags_refresh_reason: Option<String>,
     pub scout_view: Option<OverlayScoutView>,
     pub allies: Vec<AllyStatus>,
+    /// Monotonic timestamp when `allies` was last refreshed from SSE (drives smooth local countdowns).
+    pub allies_updated_at: Option<Instant>,
     pub battle_state: Option<OverlayBattleStateView>,
     pub tactical_advice: Option<TacticalAdviceView>,
     pub last_commander_ping: Option<OverlayCommanderPingView>,
@@ -245,6 +248,7 @@ impl Default for AppSnapshot {
             wants_flags_refresh_reason: None,
             scout_view: None,
             allies: Vec::new(),
+            allies_updated_at: None,
             battle_state: None,
             tactical_advice: None,
             last_commander_ping: None,

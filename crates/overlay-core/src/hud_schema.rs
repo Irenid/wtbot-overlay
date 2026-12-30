@@ -22,7 +22,7 @@ use crate::storage::{
 use crate::wt8111::HudVehiclePreset;
 
 /// Current JSON schema version for `hud_layout.json`.
-pub const HUD_SCHEMA_VERSION: u32 = 1;
+pub const HUD_SCHEMA_VERSION: u32 = 2;
 /// Maximum group nesting depth enforced during sanitization.
 pub const MAX_GROUP_DEPTH: usize = 8;
 /// Maximum nodes allowed in a single profile (guards against corrupted imports).
@@ -480,12 +480,17 @@ pub enum AllyRosterFilter {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AllyRosterConfig {
+    /// When `false` (default), hides the local player's own row from the Squadron Roster.
+    pub show_self: bool,
     pub show_color_swatch: bool,
     pub show_status_icon: bool,
     pub show_nick: bool,
     pub show_vehicle: bool,
     pub show_sector: bool,
+    pub show_distance: bool,
+    pub show_kills: bool,
     pub show_alerts: bool,
+    pub show_reload: bool,
     pub show_damaged_modules: bool,
     pub show_crew: bool,
     pub show_ammo: bool,
@@ -503,12 +508,16 @@ pub struct AllyRosterConfig {
 impl Default for AllyRosterConfig {
     fn default() -> Self {
         Self {
+            show_self: false,
             show_color_swatch: true,
             show_status_icon: true,
             show_nick: true,
             show_vehicle: true,
-            show_sector: true,
+            show_sector: false,
+            show_distance: true,
+            show_kills: true,
             show_alerts: true,
+            show_reload: true,
             show_damaged_modules: true,
             show_crew: true,
             show_ammo: true,
@@ -1997,6 +2006,25 @@ fn slugify_hud_id(raw: &str, fallback: &str) -> String {
 
 impl HudWorkspace {
     pub fn sanitize(&mut self) {
+        // v1 -> v2 migration: hide self and grid-square sector in Squadron Roster by default
+        // and enable the new reload, distance, and kills teammate telemetry columns.
+        if self.schema_version < 2 {
+            for profile in self
+                .profiles
+                .iter_mut()
+                .chain(self.user_templates.iter_mut())
+            {
+                for node in &mut profile.nodes {
+                    if let NodeContent::Widget(WidgetKind::AllyRoster(r)) = &mut node.content {
+                        r.show_self = false;
+                        r.show_sector = false;
+                        r.show_reload = true;
+                        r.show_distance = true;
+                        r.show_kills = true;
+                    }
+                }
+            }
+        }
         self.schema_version = HUD_SCHEMA_VERSION;
         if self.profiles.is_empty() {
             let preserved_templates = std::mem::take(&mut self.user_templates);
@@ -2997,5 +3025,60 @@ mod tests {
         restored.sanitize();
         assert_eq!(restored.user_templates.len(), 25);
         assert_eq!(restored.user_templates[0].name, "Renamed Air Pro");
+    }
+
+    #[test]
+    fn v1_to_v2_migration_hides_self_and_grid_sector_on_ally_roster_and_preserves_v2_overrides() {
+        let mut ws = HudWorkspace {
+            schema_version: 1,
+            ..HudWorkspace::default()
+        };
+        let mut found = false;
+        for profile in &mut ws.profiles {
+            for node in &mut profile.nodes {
+                if let NodeContent::Widget(WidgetKind::AllyRoster(r)) = &mut node.content {
+                    r.show_self = true;
+                    r.show_sector = true;
+                    r.show_reload = false;
+                    r.show_distance = false;
+                    r.show_kills = false;
+                    found = true;
+                }
+            }
+        }
+        assert!(found, "default workspace must include an AllyRoster node");
+
+        ws.sanitize();
+        assert_eq!(ws.schema_version, HUD_SCHEMA_VERSION);
+        for profile in &ws.profiles {
+            for node in &profile.nodes {
+                if let NodeContent::Widget(WidgetKind::AllyRoster(r)) = &node.content {
+                    assert!(!r.show_self);
+                    assert!(!r.show_sector);
+                    assert!(r.show_reload);
+                    assert!(r.show_distance);
+                    assert!(r.show_kills);
+                }
+            }
+        }
+
+        // Once migrated to v2, explicit user toggles remain preserved across sanitize().
+        for profile in &mut ws.profiles {
+            for node in &mut profile.nodes {
+                if let NodeContent::Widget(WidgetKind::AllyRoster(r)) = &mut node.content {
+                    r.show_self = true;
+                    r.show_sector = true;
+                }
+            }
+        }
+        ws.sanitize();
+        for profile in &ws.profiles {
+            for node in &profile.nodes {
+                if let NodeContent::Widget(WidgetKind::AllyRoster(r)) = &node.content {
+                    assert!(r.show_self);
+                    assert!(r.show_sector);
+                }
+            }
+        }
     }
 }
