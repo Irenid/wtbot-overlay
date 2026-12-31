@@ -684,6 +684,8 @@ pub async fn run_wt8111_poller(
     };
     let http = match Client::builder()
         .timeout(Duration::from_millis(800))
+        .tcp_nodelay(true)
+        .pool_idle_timeout(Duration::from_secs(30))
         .no_proxy()
         .build()
     {
@@ -695,11 +697,14 @@ pub async fn run_wt8111_poller(
     };
     let map_img_http = Client::builder()
         .timeout(Duration::from_secs(4))
+        .tcp_nodelay(true)
+        .pool_idle_timeout(Duration::from_secs(30))
         .no_proxy()
         .build()
         .unwrap_or_else(|_| http.clone());
     let probe_http = Client::builder()
         .timeout(Duration::from_millis(300))
+        .tcp_nodelay(true)
         .no_proxy()
         .build()
         .unwrap_or_else(|_| http.clone());
@@ -713,6 +718,7 @@ pub async fn run_wt8111_poller(
     let mut sent_map_richness: (usize, usize) = (0, 0);
     let mut fetched_map_img_gen: Option<u64> = None;
     let mut last_map_img_attempt: Option<Instant> = None;
+    let mut map_img_task: Option<(u64, tokio::task::JoinHandle<Option<Vec<u8>>>)> = None;
     let mut slow_tick: u64 = 0;
     let mut active_base_miss_streak: u8 = 0;
     let mut deferred_battle_start: Option<(Wt8111Event, u8)> = None;
@@ -738,7 +744,29 @@ pub async fn run_wt8111_poller(
 
     loop {
         if *shutdown.borrow() {
+            if let Some((_, handle)) = map_img_task.take() {
+                handle.abort();
+            }
             return;
+        }
+
+        // Collect completed background `/map.img` download without ever blocking the 20 Hz loop.
+        if map_img_task
+            .as_ref()
+            .is_some_and(|(_, handle)| handle.is_finished())
+            && let Some((img_gen, handle)) = map_img_task.take()
+            && let Ok(Some(bytes)) = handle.await
+            && detector.active_generation() == Some(img_gen)
+            && looks_like_map_image_bytes(&bytes)
+        {
+            fetched_map_img_gen = Some(img_gen);
+            store.update(|s| {
+                if s.map_generation == Some(img_gen) {
+                    s.map_image_generation = Some(img_gen);
+                    s.map_image_bytes = Some(Arc::new(bytes));
+                }
+            });
+            on_repaint();
         }
 
         // React to live `local_api_url` edits in Settings without requiring an overlay restart.
@@ -820,6 +848,9 @@ pub async fn run_wt8111_poller(
                         pending_urgent_retry = false;
                         fetched_map_img_gen = None;
                         last_map_img_attempt = None;
+                        if let Some((_, handle)) = map_img_task.take() {
+                            handle.abort();
+                        }
                         cached_map_pos = None;
                         cached_objective = None;
                         cached_map_info = None;
@@ -849,6 +880,9 @@ pub async fn run_wt8111_poller(
                         pending_urgent_retry = false;
                         fetched_map_img_gen = None;
                         last_map_img_attempt = None;
+                        if let Some((_, handle)) = map_img_task.take() {
+                            handle.abort();
+                        }
                         cached_map_pos = None;
                         cached_objective = None;
                         cached_map_info = None;
@@ -891,6 +925,9 @@ pub async fn run_wt8111_poller(
                         pending_hud_backlog.clear();
                         pending_urgent_retry = false;
                         fetched_map_img_gen = None;
+                        if let Some((_, handle)) = map_img_task.take() {
+                            handle.abort();
+                        }
                         cached_map_pos = None;
                         cached_objective = None;
                         cached_map_info = None;
@@ -917,9 +954,17 @@ pub async fn run_wt8111_poller(
 
                 if let Some(info) = map_info {
                     cached_map_info = Some(info.clone());
-                    if let Some(obj_raw) =
-                        fetch_text(&http, &format!("{active_base}/map_obj.json")).await
-                    {
+                    let obj_url = format!("{active_base}/map_obj.json");
+                    let mission_url = format!("{active_base}/mission.json");
+                    let need_objective = cached_objective.is_none();
+                    let (obj_raw, mission_raw) = tokio::join!(fetch_text(&http, &obj_url), async {
+                        if need_objective {
+                            fetch_text(&http, &mission_url).await
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(obj_raw) = obj_raw {
                         last_map_obj_empty = obj_raw.trim().is_empty();
                         let objects = parse_map_objects_json(&obj_raw);
                         if !objects.is_empty() {
@@ -960,16 +1005,12 @@ pub async fn run_wt8111_poller(
                             }
                         }
                     }
-                    if cached_objective.is_none()
-                        && let Some(m_raw) =
-                            fetch_text(&http, &format!("{active_base}/mission.json")).await
-                    {
+                    if let Some(m_raw) = mission_raw {
                         cached_objective =
                             parse_mission_json(&m_raw).and_then(|m| m.primary_objective);
                     }
-                    // Fetch local `/map.img` whenever TacticalMiniMap is active in either legacy settings,
-                    // Windowed mode, or any enabled `TacticalMap` widget in the active Atomic HUD workspace.
-                    // Retry with a 2 s cooldown on transient failures rather than leaving the map black all match.
+                    // Fetch local `/map.img` asynchronously off the 20 Hz loop so large minimaps
+                    // never stall `BattleStarted`, `/state`, `/indicators`, or `/hudmsg` polling.
                     let cfg_now = config_store.load();
                     let hud_has_map =
                         config_store
@@ -994,21 +1035,19 @@ pub async fn run_wt8111_poller(
                         last_map_img_attempt.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
                     if wants_map_img
                         && fetched_map_img_gen != Some(info.map_generation)
+                        && map_img_task.is_none()
                         && map_img_retry_ready
                     {
                         last_map_img_attempt = Some(Instant::now());
                         let img_url = format!("{active_base}/map.img?gen={}", info.map_generation);
-                        if let Some(bytes) =
-                            fetch_bytes_capped(&map_img_http, &img_url, MAX_MAP_IMAGE_BYTES).await
-                            && looks_like_map_image_bytes(&bytes)
-                        {
-                            fetched_map_img_gen = Some(info.map_generation);
-                            store.update(|s| {
-                                s.map_image_generation = Some(info.map_generation);
-                                s.map_image_bytes = Some(Arc::new(bytes));
-                            });
-                            on_repaint();
-                        }
+                        let img_client = map_img_http.clone();
+                        let img_gen = info.map_generation;
+                        map_img_task = Some((
+                            img_gen,
+                            tokio::spawn(async move {
+                                fetch_bytes_capped(&img_client, &img_url, MAX_MAP_IMAGE_BYTES).await
+                            }),
+                        ));
                     }
                 }
             } else {
@@ -1055,7 +1094,8 @@ pub async fn run_wt8111_poller(
         let mut pending_urgent_ev = false;
 
         if detector.in_battle() {
-            let poll_hud = slow_tick.is_multiple_of(4);
+            // Poll `/hudmsg` at 10 Hz (every 2nd tick) so kill-feed confirmations reach the squad ~100 ms sooner.
+            let poll_hud = slow_tick.is_multiple_of(2);
             let poll_chat = slow_tick.is_multiple_of(10);
             let state_url = format!("{active_base}/state");
             let indicators_url = format!("{active_base}/indicators");

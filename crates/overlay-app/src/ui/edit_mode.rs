@@ -15,7 +15,9 @@ use overlay_core::hud_schema::HudWorkspace;
 use overlay_core::i18n::{UiLanguage, UiLanguageSetting};
 use overlay_core::permissions::Capability;
 use overlay_core::protocol::{CommanderActionKind, ScoutState};
-use overlay_core::state::{AppSnapshot, ConnectionState, SettingsTab, WorkspaceTab};
+use overlay_core::state::{
+    AppSnapshot, ConnectionState, ConnectionTransport, SettingsTab, WorkspaceTab,
+};
 use overlay_core::storage::PortableSettings;
 use overlay_core::wt8111::HudVehiclePreset;
 use overlay_net::updater::current_target_key;
@@ -1284,16 +1286,31 @@ fn render_general_tab(
 
     let (status_text, status_col) = match &snap.connection {
         ConnectionState::Connected => {
+            let link_tag = match (
+                snap.connection_metrics.transport,
+                snap.connection_metrics.rtt_ms,
+            ) {
+                (ConnectionTransport::WebSocket, Some(ms)) => format!(" · WS {ms}ms"),
+                (ConnectionTransport::WebSocket, None) => " · WS".to_owned(),
+                (ConnectionTransport::Sse, Some(ms)) => format!(" · SSE {ms}ms"),
+                (ConnectionTransport::Sse, None) => " · SSE".to_owned(),
+                (ConnectionTransport::None, _) => String::new(),
+            };
+            let col = if snap.connection_metrics.degraded {
+                COLOR_WARN
+            } else {
+                COLOR_OK
+            };
             if let Some(member) = &snap.member {
                 (
                     format!(
-                        "{} · [{}] {}",
-                        st.status_connected, member.clan_tag, member.display_name
+                        "{} · [{}] {}{}",
+                        st.status_connected, member.clan_tag, member.display_name, link_tag
                     ),
-                    COLOR_OK,
+                    col,
                 )
             } else {
-                (st.status_connected.to_owned(), COLOR_OK)
+                (format!("{}{}", st.status_connected, link_tag), col)
             }
         }
         ConnectionState::Connecting => (st.status_connecting.to_owned(), COLOR_WARN),

@@ -1,11 +1,14 @@
-//! Async HTTP client for `/api/overlay/v1/*` (Protocol v1.1).
+//! Async HTTP/WebSocket client for `/api/overlay/v1/*` (Protocol v1.2).
 
+use std::io::Read as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use flate2::read::{GzDecoder, ZlibDecoder};
+use futures_util::{StreamExt as _, stream};
 use overlay_core::config::normalize_server_url;
 use overlay_core::crash::{CrashReportV1, MAX_CRASH_REPORT_BYTES};
 use overlay_core::i18n::UiLanguage;
@@ -19,6 +22,8 @@ use overlay_core::protocol::{
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::ws::WsBridge;
 
 /// Structured HTTP or transport error returned by `/api/overlay/v1/*` calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +87,10 @@ impl ApiEndpoints {
 
     pub fn stream(&self) -> String {
         format!("{}/api/overlay/v1/stream", self.base)
+    }
+
+    pub fn ws(&self) -> String {
+        format!("{}/api/overlay/v1/ws", self.base)
     }
 
     pub fn heartbeat(&self) -> String {
@@ -280,49 +289,98 @@ pub struct CommanderActionResponse {
     pub ping: OverlayCommanderPingView,
 }
 
-/// Async HTTPS client bound to a configured `/api/overlay/v1/*` server.
+/// Async HTTPS/WebSocket client bound to a configured `/api/overlay/v1/*` server.
 #[derive(Debug, Clone)]
 pub struct OverlayApiClient {
     endpoints: ApiEndpoints,
     http: Client,
     sse_http: Client,
+    ws_http: Client,
+    upload_http: Client,
     token: Option<String>,
     accept_language: Arc<AtomicU8>,
     /// Learned per-request body limit for chunked lossless image uploads (`0` = unknown/single-shot).
     chunk_limit: Arc<AtomicUsize>,
     upload_seq: Arc<AtomicU64>,
+    /// Stable per-session client instance ID so rapid reconnects evict stale streams cleanly.
+    instance_id: Arc<String>,
+    /// Active full-duplex WebSocket multiplex bridge shared across all clones of this client.
+    ws_bridge: Arc<WsBridge>,
 }
 
 impl OverlayApiClient {
     pub fn new(server_base: &str, token: Option<String>) -> Result<Self, String> {
         let normalized_base = normalize_server_url(server_base)?;
+        let ua = concat!("wtbot-overlay/", env!("CARGO_PKG_VERSION"));
+        // Keep pooled sockets strictly shorter than the server's 65 s keep-alive timeout
+        // so clients never race a server FIN and hit `IncompleteMessage` on reuse.
         let http = Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(20))
-            .user_agent(concat!("wtbot-overlay/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(15))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(15))
+            .pool_idle_timeout(Duration::from_secs(50))
+            .pool_max_idle_per_host(8)
+            .user_agent(ua)
             .build()
             .map_err(|err| format!("failed to build HTTPS client: {err}"))?;
         // Dedicated streaming client without a total response timeout so long-lived SSE
-        // connections are never forcibly killed after 20 s.
+        // connections are never forcibly killed.
         let sse_http = Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .user_agent(concat!("wtbot-overlay/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(6))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(15))
+            .pool_idle_timeout(Duration::from_secs(50))
+            .user_agent(ua)
             .build()
             .map_err(|err| format!("failed to build SSE HTTPS client: {err}"))?;
+        // HTTP/1.1-only upgrade client for RFC 6455 WebSocket handshakes (broadest proxy compatibility).
+        let ws_http = Client::builder()
+            .http1_only()
+            .connect_timeout(Duration::from_secs(6))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(15))
+            .user_agent(ua)
+            .build()
+            .map_err(|err| format!("failed to build WebSocket HTTPS client: {err}"))?;
+        // Out-of-band parallel upload pool for lossless scoreboard PNGs (never blocks real-time WS/SSE).
+        let upload_http = Client::builder()
+            .connect_timeout(Duration::from_secs(8))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(15))
+            .pool_idle_timeout(Duration::from_secs(50))
+            .pool_max_idle_per_host(6)
+            .user_agent(ua)
+            .build()
+            .map_err(|err| format!("failed to build upload HTTPS client: {err}"))?;
+        let raw_id = crate::ws::random_bytes_16();
+        let mut instance_hex = String::with_capacity(24);
+        for b in &raw_id[..12] {
+            use std::fmt::Write as _;
+            let _ = write!(instance_hex, "{b:02x}");
+        }
         Ok(Self {
             endpoints: ApiEndpoints::new(&normalized_base),
             http,
             sse_http,
+            ws_http,
+            upload_http,
             token: token.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()),
             accept_language: Arc::new(AtomicU8::new(UiLanguage::En.as_u8())),
             chunk_limit: Arc::new(AtomicUsize::new(0)),
             upload_seq: Arc::new(AtomicU64::new(1)),
+            instance_id: Arc::new(instance_hex),
+            ws_bridge: Arc::new(WsBridge::new()),
         })
     }
 
-    /// Updates the BCP-47 `Accept-Language` header shared across all clones of this client.
+    /// Updates the BCP-47 `Accept-Language` header shared across all clones of this client,
+    /// pushing an inline `lang` update immediately when connected over WebSocket.
     pub fn set_language(&self, lang: UiLanguage) {
-        self.accept_language.store(lang.as_u8(), Ordering::Relaxed);
+        let prev = self.accept_language.swap(lang.as_u8(), Ordering::AcqRel);
+        if prev != lang.as_u8() {
+            let _ = self.ws_bridge.notify_language(lang);
+        }
     }
 
     /// Returns the active UI language advertised via HTTP `Accept-Language`.
@@ -347,6 +405,34 @@ impl OverlayApiClient {
 
     pub fn sse_http(&self) -> &Client {
         &self.sse_http
+    }
+
+    pub(crate) fn ws_http(&self) -> &Client {
+        &self.ws_http
+    }
+
+    pub(crate) fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    pub(crate) fn ws_bridge(&self) -> &Arc<WsBridge> {
+        &self.ws_bridge
+    }
+
+    /// Returns true when a live full-duplex WebSocket stream is actively attached to this client.
+    pub fn is_ws_active(&self) -> bool {
+        self.ws_bridge.is_active()
+    }
+
+    /// Records the server-advertised per-chunk upload limit learned via `/me` or WS `hello`.
+    pub(crate) fn learn_chunk_limit(&self, limit: usize) {
+        if limit >= MIN_UPLOAD_CHUNK_BYTES {
+            let clamped = limit.min(MAX_UPLOAD_CHUNK_BYTES);
+            let cur = self.chunk_limit.load(Ordering::Relaxed);
+            if cur == 0 || clamped < cur {
+                self.chunk_limit.store(clamped, Ordering::Relaxed);
+            }
+        }
     }
 
     pub fn token(&self) -> Option<&str> {
@@ -374,18 +460,13 @@ impl OverlayApiClient {
             .get(self.endpoints.me())
             .header("authorization", auth)
             .header("accept-language", self.language().code())
+            .header("accept-encoding", "gzip")
             .send()
             .await
             .map_err(|err| ApiError::Transport(format!("GET /me failed: {err}")))?;
         let me: MeResponse = decode_json_detailed(resp, "GET /me").await?;
-        if let Some(limit) = me.chunked_upload_max_bytes
-            && limit >= MIN_UPLOAD_CHUNK_BYTES
-        {
-            let clamped = limit.min(MAX_UPLOAD_CHUNK_BYTES);
-            let cur = self.chunk_limit.load(Ordering::Relaxed);
-            if cur == 0 || clamped < cur {
-                self.chunk_limit.store(clamped, Ordering::Relaxed);
-            }
+        if let Some(limit) = me.chunked_upload_max_bytes {
+            self.learn_chunk_limit(limit);
         }
         Ok(me)
     }
@@ -511,12 +592,25 @@ impl OverlayApiClient {
         &self,
         payload: &HeartbeatPayload,
     ) -> Result<HeartbeatResponse, ApiError> {
+        if self.ws_bridge.is_active()
+            && let Ok(val) = serde_json::to_value(payload)
+            && let Some(ws_res) = self
+                .ws_bridge
+                .request("hb", val, Duration::from_secs(6))
+                .await
+        {
+            let body = ws_res?;
+            return serde_json::from_value(body)
+                .map_err(|err| ApiError::Transport(format!("WS hb_ack decode failed: {err}")));
+        }
         let auth = self.require_bearer().map_err(ApiError::Transport)?;
         let resp = self
             .http
             .post(self.endpoints.heartbeat())
+            .timeout(Duration::from_secs(8))
             .header("authorization", auth)
             .header("accept-language", self.language().code())
+            .header("accept-encoding", "gzip")
             .json(payload)
             .send()
             .await
@@ -534,12 +628,25 @@ impl OverlayApiClient {
         &self,
         batch: &HudMsgBatch,
     ) -> Result<HudMsgResponse, ApiError> {
+        if self.ws_bridge.is_active()
+            && let Ok(val) = serde_json::to_value(batch)
+            && let Some(ws_res) = self
+                .ws_bridge
+                .request("hud", val, Duration::from_secs(6))
+                .await
+        {
+            let body = ws_res?;
+            return serde_json::from_value(body)
+                .map_err(|err| ApiError::Transport(format!("WS hud_ack decode failed: {err}")));
+        }
         let auth = self.require_bearer().map_err(ApiError::Transport)?;
         let resp = self
             .http
             .post(self.endpoints.hudmsg())
+            .timeout(Duration::from_secs(8))
             .header("authorization", auth)
             .header("accept-language", self.language().code())
+            .header("accept-encoding", "gzip")
             .json(batch)
             .send()
             .await
@@ -675,11 +782,12 @@ impl OverlayApiClient {
         png_bytes: Vec<u8>,
     ) -> Result<T, ApiError> {
         let resp = self
-            .sse_http
+            .upload_http
             .post(url)
             .timeout(timeout)
             .header("authorization", auth)
             .header("accept-language", self.language().code())
+            .header("accept-encoding", "gzip")
             .header("content-type", "image/png")
             .header(SCOUT_META_HEADER, meta_header)
             .body(png_bytes)
@@ -756,6 +864,11 @@ impl OverlayApiClient {
         chunk_size: usize,
     ) -> Result<T, ApiError> {
         let total_bytes = png_bytes.len();
+        if total_bytes == 0 {
+            return Err(ApiError::Transport(format!(
+                "{label}: empty upload payload"
+            )));
+        }
         let effective_chunk = chunk_size
             .max(total_bytes.div_ceil(MAX_UPLOAD_CHUNKS))
             .clamp(MIN_UPLOAD_CHUNK_BYTES, MAX_UPLOAD_CHUNK_BYTES);
@@ -763,64 +876,137 @@ impl OverlayApiClient {
         let total_chunks = chunks.len();
         let seq = self.upload_seq.fetch_add(1, Ordering::Relaxed);
         let upload_id = format!("{captured_at:016x}{seq:08x}");
+        let lang_code = self.language().code();
 
-        for (index, part) in chunks.into_iter().enumerate() {
-            let is_last = index + 1 == total_chunks;
-            let chunk_header = format!("{upload_id}/{index}/{total_chunks}/{total_bytes}");
-            let timeout = if is_last {
-                final_timeout
-            } else {
-                Duration::from_secs(20)
-            };
-            let resp = self
-                .sse_http
-                .post(chunk_url)
-                .timeout(timeout)
-                .header("authorization", auth)
-                .header("accept-language", self.language().code())
-                .header("content-type", "application/octet-stream")
-                .header(SCOUT_META_HEADER, meta_header)
-                .header(SCOUT_CHUNK_HEADER, chunk_header)
-                .body(part.to_vec())
-                .send()
-                .await
-                .map_err(|err| ApiError::Transport(format!("{label}/chunk failed: {err}")))?;
-            if is_last {
-                return decode_json_detailed(resp, label).await;
+        // Pipeline leading chunks `0..total_chunks-1` concurrently (bounded concurrency = 4) with
+        // automatic per-chunk retry on transient network/5xx faults; server reassembler accepts
+        // intermediate chunks in any order and overwrites idempotently on retry.
+        if total_chunks > 1 {
+            let leading: Vec<(usize, Vec<u8>)> = chunks[..total_chunks - 1]
+                .iter()
+                .enumerate()
+                .map(|(idx, part)| (idx, (*part).to_vec()))
+                .collect();
+            let mut in_flight = stream::iter(leading)
+                .map(|(index, part)| {
+                    let upload_http = self.upload_http.clone();
+                    let chunk_header = format!("{upload_id}/{index}/{total_chunks}/{total_bytes}");
+                    async move {
+                        let mut attempt = 0_u8;
+                        loop {
+                            let send_res = upload_http
+                                .post(chunk_url)
+                                .timeout(Duration::from_secs(15))
+                                .header("authorization", auth)
+                                .header("accept-language", lang_code)
+                                .header("accept-encoding", "gzip")
+                                .header("content-type", "application/octet-stream")
+                                .header(SCOUT_META_HEADER, meta_header)
+                                .header(SCOUT_CHUNK_HEADER, &chunk_header)
+                                .body(part.clone())
+                                .send()
+                                .await;
+                            match send_res {
+                                Ok(resp) => {
+                                    let status = resp.status();
+                                    if status.is_success() {
+                                        // Drain tiny 202 body so hyper reuses the keep-alive socket.
+                                        let _ =
+                                            read_bounded_response_bytes(resp, 4096, label).await;
+                                        return Ok(());
+                                    }
+                                    let bytes = read_bounded_response_bytes(
+                                        resp,
+                                        MAX_JSON_RESPONSE_BYTES,
+                                        label,
+                                    )
+                                    .await
+                                    .map_err(ApiError::Transport)?;
+                                    let text = String::from_utf8_lossy(&bytes);
+                                    let (code, message) = parse_server_error_body(&text, label);
+                                    let err = ApiError::Http {
+                                        status: status.as_u16(),
+                                        code,
+                                        message,
+                                    };
+                                    if status.is_server_error() && attempt < 2 {
+                                        attempt += 1;
+                                        tokio::time::sleep(Duration::from_millis(
+                                            250 * u64::from(attempt),
+                                        ))
+                                        .await;
+                                        continue;
+                                    }
+                                    return Err(err);
+                                }
+                                Err(_err) if attempt < 2 => {
+                                    attempt += 1;
+                                    tokio::time::sleep(Duration::from_millis(
+                                        250 * u64::from(attempt),
+                                    ))
+                                    .await;
+                                }
+                                Err(err) => {
+                                    return Err(ApiError::Transport(format!(
+                                        "{label}/chunk failed: {err}"
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                })
+                .buffer_unordered(4);
+
+            while let Some(res) = in_flight.next().await {
+                res?;
             }
-            let status = resp.status();
-            if !status.is_success() {
-                let bytes = read_bounded_response_bytes(resp, MAX_JSON_RESPONSE_BYTES, label)
-                    .await
-                    .map_err(ApiError::Transport)?;
-                let text = String::from_utf8_lossy(&bytes);
-                let (code, message) = parse_server_error_body(&text, label);
-                return Err(ApiError::Http {
-                    status: status.as_u16(),
-                    code,
-                    message,
-                });
-            }
-            // Drain the tiny intermediate `202 Accepted` body so hyper reuses the HTTP keep-alive
-            // connection across chunks instead of closing the socket and re-handshaking TLS.
-            let _ = read_bounded_response_bytes(resp, 4096, label).await;
         }
 
-        Err(ApiError::Transport(format!(
-            "{label}: empty upload payload"
-        )))
+        // Send the final chunk only after every preceding chunk is ACKed so the server
+        // reassembles deterministically and returns the OCR/scout JSON on this exact response.
+        let last_index = total_chunks - 1;
+        let last_part = chunks[last_index];
+        let chunk_header = format!("{upload_id}/{last_index}/{total_chunks}/{total_bytes}");
+        let resp = self
+            .upload_http
+            .post(chunk_url)
+            .timeout(final_timeout)
+            .header("authorization", auth)
+            .header("accept-language", lang_code)
+            .header("accept-encoding", "gzip")
+            .header("content-type", "application/octet-stream")
+            .header(SCOUT_META_HEADER, meta_header)
+            .header(SCOUT_CHUNK_HEADER, chunk_header)
+            .body(last_part.to_vec())
+            .send()
+            .await
+            .map_err(|err| ApiError::Transport(format!("{label}/chunk failed: {err}")))?;
+        decode_json_detailed(resp, label).await
     }
 
     pub async fn send_commander_action(
         &self,
         req: &CommanderActionRequest,
     ) -> Result<CommanderActionResponse, String> {
+        if self.ws_bridge.is_active()
+            && let Ok(val) = serde_json::to_value(req)
+            && let Some(ws_res) = self
+                .ws_bridge
+                .request("cmd", val, Duration::from_secs(6))
+                .await
+        {
+            let body = ws_res.map_err(|err| err.display_message())?;
+            return serde_json::from_value(body)
+                .map_err(|err| format!("WS cmd_ack decode failed: {err}"));
+        }
         let auth = self.require_bearer()?;
         let resp = self
             .http
             .post(self.endpoints.commander_action())
+            .timeout(Duration::from_secs(8))
             .header("authorization", auth)
             .header("accept-language", self.language().code())
+            .header("accept-encoding", "gzip")
             .json(req)
             .send()
             .await
@@ -1066,14 +1252,61 @@ async fn read_bounded_response_bytes(
     Ok(buf)
 }
 
+fn decompress_bounded_body(
+    encoding: Option<&str>,
+    raw: Vec<u8>,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let Some(enc) = encoding.map(|e| e.trim().to_ascii_lowercase()) else {
+        return Ok(raw);
+    };
+    if enc.is_empty() || enc == "identity" {
+        return Ok(raw);
+    }
+    let mut out = Vec::with_capacity(raw.len().saturating_mul(3).min(max_bytes));
+    let limit = (max_bytes as u64).saturating_add(1);
+    if enc == "gzip" || enc == "x-gzip" {
+        GzDecoder::new(raw.as_slice())
+            .take(limit)
+            .read_to_end(&mut out)
+            .map_err(|err| format!("{label} gzip decode failed: {err}"))?;
+    } else if enc == "deflate" {
+        ZlibDecoder::new(raw.as_slice())
+            .take(limit)
+            .read_to_end(&mut out)
+            .map_err(|err| format!("{label} deflate decode failed: {err}"))?;
+    } else {
+        return Ok(raw);
+    }
+    if out.len() > max_bytes {
+        return Err(format!(
+            "{label} decompressed response exceeded {max_bytes}-byte safety cap"
+        ));
+    }
+    Ok(out)
+}
+
 async fn decode_json_detailed<T: for<'de> Deserialize<'de>>(
     resp: reqwest::Response,
     label: &str,
 ) -> Result<T, ApiError> {
     let status = resp.status();
-    let bytes = read_bounded_response_bytes(resp, MAX_JSON_RESPONSE_BYTES, label)
+    let content_encoding = resp
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let raw_bytes = read_bounded_response_bytes(resp, MAX_JSON_RESPONSE_BYTES, label)
         .await
         .map_err(ApiError::Transport)?;
+    let bytes = decompress_bounded_body(
+        content_encoding.as_deref(),
+        raw_bytes,
+        MAX_JSON_RESPONSE_BYTES,
+        label,
+    )
+    .map_err(ApiError::Transport)?;
     let text = String::from_utf8_lossy(&bytes);
     if !status.is_success() {
         let (code, message) = parse_server_error_body(&text, label);

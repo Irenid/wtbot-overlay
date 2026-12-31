@@ -12,9 +12,10 @@ use crate::wt8111::{CaptureZoneSide, ScoutLocalMapEvidence};
 /// Major wire protocol version negotiated with `GET /api/overlay/v1/me`.
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// Minor wire protocol version (v1.1 adds `battle_state`, `tactical_advice`, commander actions,
-/// hangar checklist, post-battle debrief, and 2-phase passive Tab flags refresh).
-pub const PROTOCOL_MINOR: u32 = 1;
+/// Minor wire protocol version (v1.2 adds `/api/overlay/v1/ws` full-duplex WebSocket
+/// transport with optional raw-DEFLATE binary framing, `Last-Event-ID` delta replay,
+/// and `X-Overlay-Instance-Id` stale-stream replacement).
+pub const PROTOCOL_MINOR: u32 = 2;
 
 /// Maximum PNG/JPEG scoreboard image size accepted by `POST /scout-image` and `/flags-refresh`.
 pub const MAX_SCOUT_IMAGE_BYTES: usize = 25 * 1024 * 1024;
@@ -24,6 +25,12 @@ pub const DEFAULT_PROXY_CHUNK_BYTES: usize = 768 * 1024;
 
 /// HTTP header carrying `<uploadId>/<chunkIndex>/<totalChunks>/<totalBytes>` for chunked uploads.
 pub const SCOUT_CHUNK_HEADER: &str = "x-overlay-upload-chunk";
+
+/// Per-process client instance header so rapid reconnects replace stale prior streams instead of hitting HTTP 429.
+pub const INSTANCE_ID_HEADER: &str = "x-overlay-instance-id";
+
+/// Negotiated WebSocket frame compression header (`deflate` | `none`).
+pub const COMPRESSION_HEADER: &str = "x-overlay-compression";
 
 /// Login mechanism used to establish the current overlay session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +213,10 @@ pub struct MeResponse {
     pub min_client_version: String,
     #[serde(default)]
     pub chunked_upload_max_bytes: Option<usize>,
+    #[serde(default)]
+    pub ws_enabled: bool,
+    #[serde(default)]
+    pub ping_interval_ms: Option<u64>,
     #[serde(default)]
     pub fonts_version: Option<String>,
     #[serde(default)]

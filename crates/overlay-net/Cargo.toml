@@ -9,6 +9,7 @@ description = "Async 127.0.0.1:8111 poller, /api/overlay/v1/* client, Discord/WT
 [dependencies]
 base64.workspace = true
 ed25519-dalek.workspace = true
+flate2.workspace = true
 futures-util.workspace = true
 open.workspace = true
 overlay-core.workspace = true

@@ -105,6 +105,39 @@ pub struct MonitorChoice {
     pub label: String,
 }
 
+/// Active live stream transport between the overlay client and `/api/overlay/v1/*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnectionTransport {
+    #[default]
+    None,
+    WebSocket,
+    Sse,
+}
+
+/// Live network telemetry for connection diagnostics in Settings / status widgets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ConnectionMetrics {
+    pub transport: ConnectionTransport,
+    /// Smoothed EWMA round-trip time in milliseconds (`None` until first ping/pong or HTTP sample).
+    pub rtt_ms: Option<u32>,
+    /// Total reconnect transitions since process start (excludes initial connect).
+    pub reconnect_count: u32,
+    /// True when the connection is open but recently experienced high latency or missed heartbeats.
+    pub degraded: bool,
+}
+
+impl ConnectionMetrics {
+    /// Updates `rtt_ms` using a smooth integer EWMA (`0.3 * sample + 0.7 * prev`).
+    pub fn record_rtt(&mut self, sample_ms: u32) {
+        let clamped = sample_ms.min(60_000);
+        self.rtt_ms = Some(match self.rtt_ms {
+            Some(prev) => (prev.saturating_mul(7) + clamped.saturating_mul(3) + 5) / 10,
+            None => clamped,
+        });
+        self.degraded = self.rtt_ms.is_some_and(|r| r >= 600);
+    }
+}
+
 /// Connection health to the configured `/api/overlay/v1/*` server.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ConnectionState {
@@ -141,6 +174,7 @@ pub struct AppSnapshot {
     pub recent_hud_lines: Vec<String>,
     pub telemetry: LocalVehicleTelemetry,
     pub connection: ConnectionState,
+    pub connection_metrics: ConnectionMetrics,
     pub member: Option<MemberSessionInfo>,
     pub match_fingerprint: Option<String>,
     pub scout_state: ScoutState,
@@ -254,6 +288,7 @@ impl Default for AppSnapshot {
             recent_hud_lines: Vec::new(),
             telemetry: LocalVehicleTelemetry::default(),
             connection: ConnectionState::Disconnected,
+            connection_metrics: ConnectionMetrics::default(),
             member: None,
             match_fingerprint: None,
             scout_state: ScoutState::Needed,

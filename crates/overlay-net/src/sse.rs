@@ -1,25 +1,37 @@
-//! Incremental Server-Sent Events (SSE) parser and auto-reconnecting stream runner (Protocol v1.1).
+//! Incremental Server-Sent Events (SSE) parser and adaptive hybrid WebSocket/SSE stream runner (Protocol v1.2).
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use overlay_core::i18n::StatusBanner;
 use overlay_core::permissions::Permissions;
 use overlay_core::protocol::{
-    AlliesUpdateEvent, HangarChecklistView, MemberSessionInfo, OverlayBattleStateView,
-    OverlayCommanderPingView, OverlayPostBattleDebriefView, OverlaySetupHintsView,
-    PermissionsUpdatedEvent, RoomSnapshotEvent, ScoutPayloadEvent, ScoutState, ScoutStateEvent,
-    SessionRevokedEvent, SseEventKind, TacticalAdviceView, TacticalSeverity, WtLinkVerifiedEvent,
+    AlliesUpdateEvent, HangarChecklistView, INSTANCE_ID_HEADER, MeResponse, MemberSessionInfo,
+    OverlayBattleStateView, OverlayCommanderPingView, OverlayPostBattleDebriefView,
+    OverlaySetupHintsView, PermissionsUpdatedEvent, RoomSnapshotEvent, ScoutPayloadEvent,
+    ScoutState, ScoutStateEvent, SessionRevokedEvent, SseEventKind, TacticalAdviceView,
+    TacticalSeverity, WtLinkVerifiedEvent,
 };
-use overlay_core::state::{ConnectionState, StateStore};
+use overlay_core::state::{ConnectionState, ConnectionTransport, StateStore};
+use tokio::sync::mpsc;
 
-use crate::client::OverlayApiClient;
+use crate::client::{ApiError, OverlayApiClient};
+use crate::ws::{
+    WS_OPCODE_CLOSE, WS_OPCODE_PONG, WsConnectError, WsIncoming, WsMessageReader, WsOutgoing,
+    connect_overlay_ws, random_bytes_16, write_client_ws_frame, write_client_ws_json,
+};
 
 /// Upper bound for a single buffered SSE line (protects memory on malformed streams).
 const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 const MAX_SEEN_ALERT_IDS: usize = 128;
+/// Idle watchdog for SSE fallback (matches server's 8 s ping cadence with 2-ping loss margin).
+const SSE_IDLE_WATCHDOG: Duration = Duration::from_secs(22);
+/// Backoff window before re-probing WebSocket after a proxy/older server rejects Upgrade.
+const WS_PROXY_FALLBACK_TTL: Duration = Duration::from_secs(300);
+/// Reuse recently validated `/me` metadata across transient SSE drops for 1-RTT reconnects.
+const ME_REVALIDATE_TTL: Duration = Duration::from_secs(60);
 
 /// Local audio cue emitted when a fresh server tactical callout or commander ping arrives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,9 +159,16 @@ impl SseParser {
         Self::default()
     }
 
-    /// Last received SSE event ID for `Last-Event-ID` reconnect headers.
+    /// Last received SSE/WS event ID for `Last-Event-ID` reconnect headers.
     pub fn last_event_id(&self) -> Option<&str> {
         self.last_event_id.as_deref()
+    }
+
+    /// Updates the tracked `Last-Event-ID` when frames arrive via WebSocket transport.
+    pub(crate) fn record_event_id(&mut self, id: &str) {
+        if !id.is_empty() && !id.contains('\0') {
+            self.last_event_id = Some(id.to_owned());
+        }
     }
 
     /// Clears partial frame/line state when opening a fresh SSE stream while preserving `last_event_id`.
@@ -557,7 +576,376 @@ pub fn apply_sse_frame(store: &StateStore, frame: &SseFrame) -> SseFrameAction {
     apply_sse_frame_with_alerts(store, frame, &mut alerts).0
 }
 
-/// Maintains the live `/api/overlay/v1/stream` connection with `GET /me` handshake and backoff.
+enum MeApplyOutcome {
+    Ready,
+    RecoverableBlocked,
+    PermanentBlocked,
+}
+
+fn apply_me_response(
+    client: &OverlayApiClient,
+    store: &StateStore,
+    me: MeResponse,
+    on_repaint: &Arc<dyn Fn() + Send + Sync>,
+) -> MeApplyOutcome {
+    if let Some(limit) = me.chunked_upload_max_bytes {
+        client.learn_chunk_limit(limit);
+    }
+    let member: MemberSessionInfo = me.member.into();
+    let can_connect = member
+        .permissions
+        .contains(overlay_core::permissions::Capability::Connect);
+    let update_required = crate::updater::parse_semver_full(crate::updater::CURRENT_VERSION)
+        .zip(crate::updater::parse_semver_full(&me.min_client_version))
+        .is_some_and(|(cur, min)| cur < min);
+    let blocked = member.access_blocked_reason.clone();
+    let permanent_block = !can_connect
+        && blocked
+            .as_deref()
+            .is_some_and(is_permanent_revocation_reason);
+    store.update(|s| {
+        s.member = if permanent_block { None } else { Some(member) };
+        s.server_min_client_version = Some(me.min_client_version.clone());
+        s.update_required = update_required;
+        if me.fonts_version.is_some() {
+            s.server_fonts_version = me.fonts_version;
+        }
+        if me.icons_version.is_some() {
+            s.server_icons_version = me.icons_version;
+        }
+        if !can_connect {
+            let reason = blocked
+                .clone()
+                .unwrap_or_else(|| "connect_denied".to_owned());
+            s.connection = ConnectionState::Revoked {
+                reason: reason.clone(),
+            };
+            s.connection_metrics.transport = ConnectionTransport::None;
+            s.connection_metrics.degraded = false;
+            s.scout_view = None;
+            s.allies.clear();
+            s.allies_updated_at = None;
+            s.battle_state = None;
+            s.battle_state_updated_at = None;
+            s.tactical_advice = None;
+            if permanent_block {
+                s.status_banner = Some(StatusBanner::AccessRevoked(reason));
+            }
+        }
+    });
+    on_repaint();
+    if permanent_block {
+        MeApplyOutcome::PermanentBlocked
+    } else if !can_connect {
+        MeApplyOutcome::RecoverableBlocked
+    } else {
+        MeApplyOutcome::Ready
+    }
+}
+
+/// Computes a decorrelated jittered reconnect delay to prevent server restart thundering herds.
+fn jittered_reconnect_delay(failure_streak: u32, in_battle: bool) -> Duration {
+    let rand = random_bytes_16();
+    let r = u64::from(u16::from_le_bytes([rand[0], rand[1]]));
+    if failure_streak == 0 {
+        // Immediate fast heal after a live stream drops: 150..350 ms.
+        return Duration::from_millis(150 + (r % 200));
+    }
+    let cap_ms: u64 = if in_battle { 10_000 } else { 15_000 };
+    let exp = failure_streak.saturating_sub(1).min(5);
+    let base_ms = (500_u64.saturating_mul(1_u64 << exp)).min(cap_ms);
+    let jitter_span = (base_ms / 4).max(50);
+    let offset = r % (jitter_span * 2);
+    let ms = base_ms
+        .saturating_sub(jitter_span)
+        .saturating_add(offset)
+        .clamp(150, cap_ms);
+    Duration::from_millis(ms)
+}
+
+enum WsSessionExit {
+    Shutdown,
+    RevokedPermanent,
+    RevokedRecoverable,
+    ReconnectImmediate,
+    Disconnected { was_established: bool },
+}
+
+/// Runs one live full-duplex WebSocket session until close, idle timeout, wakeup, or shutdown.
+#[allow(clippy::too_many_arguments)]
+async fn run_ws_session(
+    client: &OverlayApiClient,
+    store: &Arc<StateStore>,
+    conn: crate::ws::OverlayWsConnection,
+    parser: &mut SseParser,
+    alerts: &mut SseAlertTracker,
+    last_conn_error: &mut Option<StatusBanner>,
+    ever_connected: &mut bool,
+    on_repaint: &Arc<dyn Fn() + Send + Sync>,
+    on_audio: &Arc<dyn Fn(SseAudioCue) + Send + Sync>,
+    session_wakeup: Option<&Arc<tokio::sync::Notify>>,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+) -> WsSessionExit {
+    let deflate_enabled = conn.deflate_enabled;
+    let (mut ws_reader, mut ws_writer) = tokio::io::split(conn.upgraded);
+    let (out_tx, mut out_rx) = mpsc::channel::<WsOutgoing>(64);
+    let writer_handle = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            let res = match msg {
+                WsOutgoing::JsonText(json) => {
+                    write_client_ws_json(&mut ws_writer, &json, deflate_enabled).await
+                }
+                WsOutgoing::Pong(payload) => {
+                    write_client_ws_frame(&mut ws_writer, WS_OPCODE_PONG, &payload).await
+                }
+                WsOutgoing::Close => {
+                    let _ = write_client_ws_frame(&mut ws_writer, WS_OPCODE_CLOSE, &[]).await;
+                    break;
+                }
+            };
+            if res.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut connected_lang = client.language();
+    let bridge_guard = client.ws_bridge().attach(out_tx.clone(), connected_lang);
+    let prev_err = last_conn_error.take();
+    let is_reconnect = *ever_connected;
+    *ever_connected = true;
+    store.update(|s| {
+        s.connection = ConnectionState::Connected;
+        s.connection_metrics.transport = ConnectionTransport::WebSocket;
+        s.connection_metrics.degraded = false;
+        if is_reconnect {
+            s.connection_metrics.reconnect_count =
+                s.connection_metrics.reconnect_count.saturating_add(1);
+        }
+        if (prev_err.is_some() && s.status_banner == prev_err)
+            || s.status_banner
+                .as_ref()
+                .is_some_and(StatusBanner::is_connection_scoped)
+        {
+            s.status_banner = None;
+        }
+    });
+    on_repaint();
+
+    let mut reader = WsMessageReader::new();
+    let mut ping_seq: u64 = 1;
+    let mut pending_ping: Option<(u64, Instant)> = None;
+    let mut next_ping_at = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(18);
+    let mut lang_check_tick = tokio::time::interval(Duration::from_secs(1));
+    lang_check_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let exit = loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                let _ = out_tx.try_send(WsOutgoing::Close);
+                break WsSessionExit::Shutdown;
+            }
+            () = async {
+                if let Some(w) = session_wakeup {
+                    w.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let _ = out_tx.try_send(WsOutgoing::Close);
+                break WsSessionExit::ReconnectImmediate;
+            }
+            _ = lang_check_tick.tick() => {
+                // Push UI language switches inline over WS with zero reconnect.
+                let latest_lang = client.language();
+                if latest_lang != connected_lang {
+                    connected_lang = latest_lang;
+                    let _ = client.ws_bridge().notify_language(latest_lang);
+                }
+                if writer_handle.is_finished() {
+                    break WsSessionExit::Disconnected { was_established: true };
+                }
+            }
+            () = tokio::time::sleep_until(next_ping_at) => {
+                let in_battle = store.load().in_battle;
+                let cadence = if in_battle {
+                    Duration::from_secs(6)
+                } else {
+                    Duration::from_secs(12)
+                };
+                next_ping_at = tokio::time::Instant::now() + cadence;
+                let seq = ping_seq;
+                ping_seq = ping_seq.wrapping_add(1).max(1);
+                pending_ping = Some((seq, Instant::now()));
+                let ping_msg = format!(r#"{{"t":"ping","ts":{seq}}}"#);
+                if out_tx.try_send(WsOutgoing::JsonText(ping_msg)).is_err() {
+                    break WsSessionExit::Disconnected { was_established: true };
+                }
+            }
+            () = tokio::time::sleep_until(idle_deadline) => {
+                eprintln!("[overlay-ws] stream idle timeout, reconnecting");
+                let _ = out_tx.try_send(WsOutgoing::Close);
+                break WsSessionExit::Disconnected { was_established: true };
+            }
+            read_res = reader.read_next(&mut ws_reader) => {
+                let in_battle = store.load().in_battle;
+                let watchdog = if in_battle {
+                    Duration::from_secs(15)
+                } else {
+                    Duration::from_secs(22)
+                };
+                match read_res {
+                    Ok(Some(WsIncoming::Ping(payload))) => {
+                        idle_deadline = tokio::time::Instant::now() + watchdog;
+                        if out_tx.try_send(WsOutgoing::Pong(payload)).is_err() {
+                            break WsSessionExit::Disconnected { was_established: true };
+                        }
+                    }
+                    Ok(Some(WsIncoming::Pong(_))) => {
+                        idle_deadline = tokio::time::Instant::now() + watchdog;
+                    }
+                    Ok(Some(WsIncoming::Close) | None) => {
+                        break WsSessionExit::Disconnected { was_established: true };
+                    }
+                    Ok(Some(WsIncoming::Text(text))) => {
+                        idle_deadline = tokio::time::Instant::now() + watchdog;
+                        let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                            continue;
+                        };
+                        let Some(event) = val.get("e").and_then(serde_json::Value::as_str) else {
+                            continue;
+                        };
+                        if let Some(ev_id) = val.get("i").and_then(serde_json::Value::as_str) {
+                            parser.record_event_id(ev_id);
+                        }
+                        match event {
+                            "hello" => {
+                                if let Some(d) = val.get("d")
+                                    && let Ok(me) = serde_json::from_value::<MeResponse>(d.clone())
+                                {
+                                    match apply_me_response(client, store, me, on_repaint) {
+                                        MeApplyOutcome::Ready => {}
+                                        MeApplyOutcome::RecoverableBlocked => {
+                                            break WsSessionExit::RevokedRecoverable;
+                                        }
+                                        MeApplyOutcome::PermanentBlocked => {
+                                            break WsSessionExit::RevokedPermanent;
+                                        }
+                                    }
+                                }
+                            }
+                            "pong" => {
+                                if let Some(ts) = val
+                                    .get("d")
+                                    .and_then(|d| d.get("ts"))
+                                    .and_then(serde_json::Value::as_u64)
+                                    && let Some((sent_ts, sent_at)) = pending_ping
+                                    && sent_ts == ts
+                                {
+                                    pending_ping = None;
+                                    let rtt_ms = u32::try_from(sent_at.elapsed().as_millis())
+                                        .unwrap_or(u32::MAX);
+                                    let mut needs_repaint = false;
+                                    store.update(|s| {
+                                        let prev_degraded = s.connection_metrics.degraded;
+                                        s.connection_metrics.record_rtt(rtt_ms);
+                                        needs_repaint =
+                                            s.edit_mode || s.connection_metrics.degraded != prev_degraded;
+                                    });
+                                    if needs_repaint {
+                                        on_repaint();
+                                    }
+                                }
+                            }
+                            "hb_ack" | "hud_ack" | "cmd_ack" => {
+                                if let Some(req_id) =
+                                    val.get("id").and_then(serde_json::Value::as_u64)
+                                {
+                                    let data = val
+                                        .get("d")
+                                        .cloned()
+                                        .unwrap_or(serde_json::Value::Null);
+                                    client.ws_bridge().resolve_reply(req_id, Ok(data));
+                                }
+                            }
+                            "req_err" => {
+                                if let Some(req_id) =
+                                    val.get("id").and_then(serde_json::Value::as_u64)
+                                {
+                                    let d = val.get("d");
+                                    let status = d
+                                        .and_then(|x| x.get("status"))
+                                        .and_then(serde_json::Value::as_u64)
+                                        .and_then(|s| u16::try_from(s).ok())
+                                        .unwrap_or(400);
+                                    let code = d
+                                        .and_then(|x| x.get("code"))
+                                        .and_then(serde_json::Value::as_str)
+                                        .map(str::to_owned);
+                                    let message = d
+                                        .and_then(|x| x.get("error"))
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("request failed")
+                                        .to_owned();
+                                    client.ws_bridge().resolve_reply(
+                                        req_id,
+                                        Err(ApiError::Http {
+                                            status,
+                                            code,
+                                            message,
+                                        }),
+                                    );
+                                }
+                            }
+                            _ => {
+                                let data_str = val
+                                    .get("d")
+                                    .map_or_else(|| "{}".to_owned(), std::string::ToString::to_string);
+                                let frame = SseFrame {
+                                    id: val
+                                        .get("i")
+                                        .and_then(serde_json::Value::as_str)
+                                        .map(str::to_owned),
+                                    event: event.to_owned(),
+                                    kind: SseEventKind::from_event_name(event),
+                                    data: data_str,
+                                };
+                                let (action, cue) =
+                                    apply_sse_frame_with_alerts(store, &frame, alerts);
+                                if let Some(c) = cue {
+                                    on_audio(c);
+                                }
+                                if frame.kind != SseEventKind::Ping {
+                                    on_repaint();
+                                }
+                                match action {
+                                    SseFrameAction::Continue => {}
+                                    SseFrameAction::RevokedPermanent => {
+                                        break WsSessionExit::RevokedPermanent;
+                                    }
+                                    SseFrameAction::RevokedRecoverable => {
+                                        break WsSessionExit::RevokedRecoverable;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[overlay-ws] stream read error: {err}");
+                        break WsSessionExit::Disconnected { was_established: true };
+                    }
+                }
+            }
+        }
+    };
+
+    drop(bridge_guard);
+    writer_handle.abort();
+    exit
+}
+
+/// Maintains the live `/api/overlay/v1/ws` (primary) or `/api/overlay/v1/stream` (fallback) connection.
 pub async fn run_sse_loop(
     client: OverlayApiClient,
     store: Arc<StateStore>,
@@ -568,8 +956,8 @@ pub async fn run_sse_loop(
     run_sse_loop_with_wakeup(client, store, on_repaint, on_audio, None, shutdown).await;
 }
 
-/// Maintains the live `/api/overlay/v1/stream` connection, allowing sibling tasks (e.g. `sync.rs`)
-/// to wake the loop immediately when an HTTP 401 detects a half-open stale stream after server restart.
+/// Maintains the live adaptive WebSocket-first + SSE-fallback connection, allowing sibling tasks
+/// (e.g. `sync.rs`) to wake the loop immediately on HTTP 401, battle start, or manual reconnect.
 pub async fn run_sse_loop_with_wakeup(
     client: OverlayApiClient,
     store: Arc<StateStore>,
@@ -578,10 +966,14 @@ pub async fn run_sse_loop_with_wakeup(
     session_wakeup: Option<Arc<tokio::sync::Notify>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    let mut backoff_sec = 1_u64;
+    let mut failure_streak: u32 = 0;
     let mut parser = SseParser::new();
     let mut alerts = SseAlertTracker::new();
     let mut last_conn_error: Option<StatusBanner> = None;
+    let mut ws_fallback_until: Option<Instant> = None;
+    let mut ws_transport_fail_streak: u8 = 0;
+    let mut last_me_verified_at: Option<Instant> = None;
+    let mut ever_connected = false;
 
     loop {
         if *shutdown.borrow() {
@@ -589,77 +981,98 @@ pub async fn run_sse_loop_with_wakeup(
         }
         store.update(|s| {
             s.connection = ConnectionState::Connecting;
+            s.connection_metrics.transport = ConnectionTransport::None;
         });
         on_repaint();
 
-        // 1. Validate session + fetch member permissions + minClientVersion (interruptible by shutdown).
-        let me_res = tokio::select! {
-            res = client.me_detailed() => res,
-            _ = shutdown.changed() => return,
+        let Some(token) = client.token() else {
+            return;
         };
-        match me_res {
-            Ok(me) => {
-                let member: MemberSessionInfo = me.member.into();
-                let can_connect = member
-                    .permissions
-                    .contains(overlay_core::permissions::Capability::Connect);
-                let update_required =
-                    crate::updater::parse_semver_full(crate::updater::CURRENT_VERSION)
-                        .zip(crate::updater::parse_semver_full(&me.min_client_version))
-                        .is_some_and(|(cur, min)| cur < min);
-                let blocked = member.access_blocked_reason.clone();
-                let permanent_block = !can_connect
-                    && blocked
-                        .as_deref()
-                        .is_some_and(is_permanent_revocation_reason);
-                store.update(|s| {
-                    s.member = if permanent_block { None } else { Some(member) };
-                    // Do not overwrite `scout_state`/`match_fingerprint` from `GET /me`'s
-                    // guild-wide summary right before `GET /stream` delivers the authoritative
-                    // per-subscriber `room_snapshot`.
-                    s.server_min_client_version = Some(me.min_client_version.clone());
-                    s.update_required = update_required;
-                    if me.fonts_version.is_some() {
-                        s.server_fonts_version = me.fonts_version;
-                    }
-                    if me.icons_version.is_some() {
-                        s.server_icons_version = me.icons_version;
-                    }
-                    if !can_connect {
-                        let reason = blocked
-                            .clone()
-                            .unwrap_or_else(|| "connect_denied".to_owned());
-                        s.connection = ConnectionState::Revoked {
-                            reason: reason.clone(),
-                        };
-                        s.scout_view = None;
-                        s.allies.clear();
-                        s.allies_updated_at = None;
-                        s.battle_state = None;
-                        s.battle_state_updated_at = None;
-                        s.tactical_advice = None;
-                        if permanent_block {
-                            s.status_banner = Some(StatusBanner::AccessRevoked(reason));
+
+        // 1. Primary fast path: 1-RTT full-duplex WebSocket (`/api/overlay/v1/ws`), unless a
+        //    reverse proxy or older v1.1 server recently rejected Upgrade.
+        let try_ws = ws_fallback_until.is_none_or(|until| Instant::now() >= until);
+        if try_ws {
+            let ws_lang = client.language();
+            let ws_url = client.endpoints().ws();
+            let ws_res = tokio::select! {
+                res = connect_overlay_ws(
+                    client.ws_http(),
+                    &ws_url,
+                    token,
+                    ws_lang,
+                    client.instance_id(),
+                    parser.last_event_id(),
+                ) => res,
+                _ = shutdown.changed() => return,
+            };
+            match ws_res {
+                Ok(conn) => {
+                    failure_streak = 0;
+                    ws_transport_fail_streak = 0;
+                    last_me_verified_at = Some(Instant::now());
+                    match run_ws_session(
+                        &client,
+                        &store,
+                        conn,
+                        &mut parser,
+                        &mut alerts,
+                        &mut last_conn_error,
+                        &mut ever_connected,
+                        &on_repaint,
+                        &on_audio,
+                        session_wakeup.as_ref(),
+                        &mut shutdown,
+                    )
+                    .await
+                    {
+                        WsSessionExit::Shutdown | WsSessionExit::RevokedPermanent => return,
+                        WsSessionExit::RevokedRecoverable => {
+                            tokio::select! {
+                                () = tokio::time::sleep(Duration::from_secs(10)) => continue,
+                                _ = shutdown.changed() => return,
+                            }
+                        }
+                        WsSessionExit::ReconnectImmediate => continue,
+                        WsSessionExit::Disconnected { was_established } => {
+                            store.update(|s| {
+                                s.connection = ConnectionState::Disconnected;
+                                s.connection_metrics.transport = ConnectionTransport::None;
+                            });
+                            on_repaint();
+                            let delay = jittered_reconnect_delay(
+                                if was_established { 0 } else { failure_streak },
+                                store.load().in_battle,
+                            );
+                            if !was_established {
+                                failure_streak = failure_streak.saturating_add(1);
+                            }
+                            tokio::select! {
+                                () = tokio::time::sleep(delay) => {}
+                                () = async {
+                                    if let Some(w) = session_wakeup.as_ref() {
+                                        w.notified().await;
+                                    } else {
+                                        std::future::pending::<()>().await;
+                                    }
+                                } => {}
+                                _ = shutdown.changed() => return,
+                            }
+                            continue;
                         }
                     }
-                });
-                on_repaint();
-                if permanent_block {
-                    return;
                 }
-                if !can_connect {
-                    tokio::select! {
-                        () = tokio::time::sleep(Duration::from_secs(10)) => continue,
-                        _ = shutdown.changed() => return,
-                    }
+                Err(WsConnectError::UnsupportedByProxy(_status)) => {
+                    // Older v1.1 server or proxy without WS Upgrade support -> fall through immediately
+                    // to hardened SSE with zero delay and zero error banner.
+                    ws_fallback_until = Some(Instant::now() + WS_PROXY_FALLBACK_TTL);
                 }
-            }
-            Err(err) => {
-                if err.is_unauthorized() {
+                Err(WsConnectError::Unauthorized) => {
                     store.update(|s| {
                         s.connection = ConnectionState::Revoked {
                             reason: "session_expired".to_owned(),
                         };
+                        s.connection_metrics.transport = ConnectionTransport::None;
                         s.member = None;
                         s.scout_view = None;
                         s.allies.clear();
@@ -672,26 +1085,113 @@ pub async fn run_sse_loop_with_wakeup(
                     on_repaint();
                     return;
                 }
-                let banner = StatusBanner::ConnectionFailed(err.display_message());
-                last_conn_error = Some(banner.clone());
-                store.update(|s| {
-                    s.connection = ConnectionState::Disconnected;
-                    s.status_banner = Some(banner);
-                });
-                on_repaint();
-                tokio::select! {
-                    () = tokio::time::sleep(Duration::from_secs(backoff_sec)) => {}
-                    _ = shutdown.changed() => return,
+                Err(WsConnectError::TooManyStreams) => {
+                    let banner = StatusBanner::TooManyStreams;
+                    last_conn_error = Some(banner.clone());
+                    store.update(|s| {
+                        s.connection = ConnectionState::Disconnected;
+                        s.connection_metrics.transport = ConnectionTransport::None;
+                        s.status_banner = Some(banner);
+                    });
+                    on_repaint();
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_secs(10)) => continue,
+                        _ = shutdown.changed() => return,
+                    }
                 }
-                backoff_sec = (backoff_sec * 2).min(30);
-                continue;
+                Err(WsConnectError::Forbidden) => {
+                    // Fall through to `GET /me` immediately so exact `accessBlockedReason`
+                    // (permanent ban vs recoverable `wt_link_required`) is reflected accurately.
+                    last_me_verified_at = None;
+                }
+                Err(WsConnectError::Transport(err)) => {
+                    // If a transparent middlebox TCP-resets Upgrade requests while HTTPS works,
+                    // fall through to `/me` + SSE right away instead of getting stuck on WS.
+                    ws_transport_fail_streak = ws_transport_fail_streak.saturating_add(1);
+                    if ws_transport_fail_streak >= 2 {
+                        ws_fallback_until = Some(Instant::now() + WS_PROXY_FALLBACK_TTL);
+                    }
+                    eprintln!("[overlay-ws] upgrade error ({err}), checking HTTPS/SSE path");
+                }
             }
         }
 
-        // 2. Open long-lived SSE stream (bounded header timeout + 45 s idle watchdog).
-        let Some(token) = client.token() else {
-            return;
-        };
+        // 2. Fallback / verification path: validate `/me` when cold or stale (> 60 s).
+        let needs_me = last_me_verified_at.is_none_or(|at| at.elapsed() >= ME_REVALIDATE_TTL)
+            || store.load().member.is_none();
+        if needs_me {
+            let me_started = Instant::now();
+            let me_res = tokio::select! {
+                res = client.me_detailed() => res,
+                _ = shutdown.changed() => return,
+            };
+            match me_res {
+                Ok(me) => {
+                    let rtt_ms =
+                        u32::try_from(me_started.elapsed().as_millis()).unwrap_or(u32::MAX);
+                    store.update(|s| s.connection_metrics.record_rtt(rtt_ms));
+                    if !me.ws_enabled {
+                        ws_fallback_until = Some(Instant::now() + WS_PROXY_FALLBACK_TTL);
+                    }
+                    last_me_verified_at = Some(Instant::now());
+                    match apply_me_response(&client, &store, me, &on_repaint) {
+                        MeApplyOutcome::Ready => {}
+                        MeApplyOutcome::PermanentBlocked => return,
+                        MeApplyOutcome::RecoverableBlocked => {
+                            last_me_verified_at = None;
+                            tokio::select! {
+                                () = tokio::time::sleep(Duration::from_secs(10)) => continue,
+                                _ = shutdown.changed() => return,
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    if err.is_unauthorized() {
+                        store.update(|s| {
+                            s.connection = ConnectionState::Revoked {
+                                reason: "session_expired".to_owned(),
+                            };
+                            s.connection_metrics.transport = ConnectionTransport::None;
+                            s.member = None;
+                            s.scout_view = None;
+                            s.allies.clear();
+                            s.allies_updated_at = None;
+                            s.battle_state = None;
+                            s.battle_state_updated_at = None;
+                            s.tactical_advice = None;
+                            s.status_banner = Some(StatusBanner::SessionExpired);
+                        });
+                        on_repaint();
+                        return;
+                    }
+                    let banner = StatusBanner::ConnectionFailed(err.display_message());
+                    last_conn_error = Some(banner.clone());
+                    store.update(|s| {
+                        s.connection = ConnectionState::Disconnected;
+                        s.connection_metrics.transport = ConnectionTransport::None;
+                        s.status_banner = Some(banner);
+                    });
+                    on_repaint();
+                    failure_streak = failure_streak.saturating_add(1);
+                    let delay = jittered_reconnect_delay(failure_streak, store.load().in_battle);
+                    tokio::select! {
+                        () = tokio::time::sleep(delay) => {}
+                        () = async {
+                            if let Some(w) = session_wakeup.as_ref() {
+                                w.notified().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {}
+                        _ = shutdown.changed() => return,
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // 3. Open long-lived hardened SSE stream (bounded header timeout + 22 s idle watchdog).
         parser.reset_stream();
         let connected_lang = client.language();
         let mut req = client
@@ -699,22 +1199,33 @@ pub async fn run_sse_loop_with_wakeup(
             .get(client.endpoints().stream())
             .header("authorization", format!("Bearer {token}"))
             .header("accept", "text/event-stream")
-            .header("accept-language", connected_lang.code());
+            .header("accept-language", connected_lang.code())
+            .header(INSTANCE_ID_HEADER, client.instance_id());
         if let Some(last_id) = parser.last_event_id() {
             req = req.header("last-event-id", last_id);
         }
 
         let send_res = tokio::select! {
-            res = tokio::time::timeout(Duration::from_secs(15), req.send()) => res,
+            res = tokio::time::timeout(Duration::from_secs(10), req.send()) => res,
             _ = shutdown.changed() => return,
         };
         let mut reconnect_immediately = false;
+        let mut was_established = false;
         match send_res {
             Ok(Ok(resp)) if resp.status().is_success() => {
-                backoff_sec = 1;
+                failure_streak = 0;
+                was_established = true;
                 let prev_err = last_conn_error.take();
+                let is_reconnect = ever_connected;
+                ever_connected = true;
                 store.update(|s| {
                     s.connection = ConnectionState::Connected;
+                    s.connection_metrics.transport = ConnectionTransport::Sse;
+                    s.connection_metrics.degraded = false;
+                    if is_reconnect {
+                        s.connection_metrics.reconnect_count =
+                            s.connection_metrics.reconnect_count.saturating_add(1);
+                    }
                     if (prev_err.is_some() && s.status_banner == prev_err)
                         || s.status_banner
                             .as_ref()
@@ -729,11 +1240,10 @@ pub async fn run_sse_loop_with_wakeup(
                 let mut recoverable_revoke = false;
                 let mut lang_check_tick = tokio::time::interval(Duration::from_secs(1));
                 lang_check_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+                let mut idle_deadline = tokio::time::Instant::now() + SSE_IDLE_WATCHDOG;
                 loop {
                     tokio::select! {
                         _ = lang_check_tick.tick() => {
-                            // Reconnect immediately if UI language changed (even for read-only subscribers without heartbeats).
                             if client.language() != connected_lang {
                                 reconnect_immediately = true;
                                 break;
@@ -746,21 +1256,21 @@ pub async fn run_sse_loop_with_wakeup(
                                 std::future::pending::<()>().await;
                             }
                         } => {
-                            // Sibling sync loop observed HTTP 401 on a live request -> drop half-open
-                            // stream immediately and re-validate `/me`.
+                            // Sibling sync loop observed HTTP 401 or requested immediate reconnect.
+                            last_me_verified_at = None;
                             reconnect_immediately = true;
                             break;
                         }
                         () = tokio::time::sleep_until(idle_deadline) => {
-                            // Half-open TCP watchdog: no bytes received for 45 s -> reconnect.
-                            eprintln!("[overlay-sse] stream idle timeout (45 s), reconnecting");
+                            // Half-open TCP watchdog: no bytes received for 22 s -> reconnect.
+                            eprintln!("[overlay-sse] stream idle timeout (22 s), reconnecting");
                             break;
                         }
                         item = stream.next() => {
                             let Some(chunk_res) = item else { break };
                             match chunk_res {
                                 Ok(bytes) => {
-                                    idle_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+                                    idle_deadline = tokio::time::Instant::now() + SSE_IDLE_WATCHDOG;
                                     for frame in parser.push_bytes(&bytes) {
                                         let (action, cue) = apply_sse_frame_with_alerts(&store, &frame, &mut alerts);
                                         if let Some(c) = cue {
@@ -773,6 +1283,7 @@ pub async fn run_sse_loop_with_wakeup(
                                             SseFrameAction::Continue => {}
                                             SseFrameAction::RevokedPermanent => return,
                                             SseFrameAction::RevokedRecoverable => {
+                                                last_me_verified_at = None;
                                                 recoverable_revoke = true;
                                                 break;
                                             }
@@ -806,6 +1317,7 @@ pub async fn run_sse_loop_with_wakeup(
                     s.connection = ConnectionState::Revoked {
                         reason: "session_expired".to_owned(),
                     };
+                    s.connection_metrics.transport = ConnectionTransport::None;
                     s.member = None;
                     s.scout_view = None;
                     s.allies.clear();
@@ -819,10 +1331,12 @@ pub async fn run_sse_loop_with_wakeup(
                 return;
             }
             Ok(Ok(resp)) if resp.status().as_u16() == 403 => {
+                last_me_verified_at = None;
                 store.update(|s| {
                     s.connection = ConnectionState::Revoked {
                         reason: "HTTP 403".to_owned(),
                     };
+                    s.connection_metrics.transport = ConnectionTransport::None;
                     s.scout_view = None;
                     s.allies.clear();
                     s.allies_updated_at = None;
@@ -841,20 +1355,23 @@ pub async fn run_sse_loop_with_wakeup(
                 last_conn_error = Some(banner.clone());
                 store.update(|s| {
                     s.connection = ConnectionState::Disconnected;
+                    s.connection_metrics.transport = ConnectionTransport::None;
                     s.status_banner = Some(banner);
                 });
                 on_repaint();
                 tokio::select! {
-                    () = tokio::time::sleep(Duration::from_secs(15)) => continue,
+                    () = tokio::time::sleep(Duration::from_secs(10)) => continue,
                     _ = shutdown.changed() => return,
                 }
             }
             Ok(Ok(resp)) => {
                 let status = resp.status();
+                last_me_verified_at = None;
                 eprintln!("[overlay-sse] GET /stream returned HTTP {status}");
                 store.update(|s| {
                     s.connection = ConnectionState::Disconnected;
-                    if backoff_sec >= 2 {
+                    s.connection_metrics.transport = ConnectionTransport::None;
+                    if failure_streak >= 1 {
                         let banner = StatusBanner::ConnectionFailed(format!(
                             "GET /stream returned HTTP {status}"
                         ));
@@ -865,10 +1382,12 @@ pub async fn run_sse_loop_with_wakeup(
                 on_repaint();
             }
             Ok(Err(err)) => {
+                last_me_verified_at = None;
                 eprintln!("[overlay-sse] GET /stream transport error: {err}");
                 store.update(|s| {
                     s.connection = ConnectionState::Disconnected;
-                    if backoff_sec >= 2 {
+                    s.connection_metrics.transport = ConnectionTransport::None;
+                    if failure_streak >= 1 {
                         let banner =
                             StatusBanner::ConnectionFailed(format!("GET /stream failed: {err}"));
                         last_conn_error = Some(banner.clone());
@@ -878,19 +1397,34 @@ pub async fn run_sse_loop_with_wakeup(
                 on_repaint();
             }
             Err(_) => {
-                eprintln!("[overlay-sse] GET /stream header handshake timed out (15 s)");
+                last_me_verified_at = None;
+                eprintln!("[overlay-sse] GET /stream header handshake timed out (10 s)");
                 store.update(|s| {
                     s.connection = ConnectionState::Disconnected;
+                    s.connection_metrics.transport = ConnectionTransport::None;
                 });
                 on_repaint();
             }
         }
 
+        let delay = jittered_reconnect_delay(
+            if was_established { 0 } else { failure_streak },
+            store.load().in_battle,
+        );
+        if !was_established {
+            failure_streak = failure_streak.saturating_add(1);
+        }
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(backoff_sec)) => {}
+            () = tokio::time::sleep(delay) => {}
+            () = async {
+                if let Some(w) = session_wakeup.as_ref() {
+                    w.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
             _ = shutdown.changed() => return,
         }
-        backoff_sec = (backoff_sec * 2).min(30);
     }
 }
 
