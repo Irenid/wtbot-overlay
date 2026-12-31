@@ -128,6 +128,7 @@ fn write_linux_clipboard(text: String) {
                     if let Some(mut stdin) = child.stdin.take() {
                         let _ = stdin.write_all(text.as_bytes());
                     }
+                    let _ = child.wait();
                     return;
                 }
             }

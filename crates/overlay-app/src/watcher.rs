@@ -19,8 +19,8 @@ use overlay_core::storage::{
 };
 use overlay_net::updater::{
     CURRENT_VERSION, DEFAULT_RELEASE_PUBKEY_HEX, UpdateDecision, download_and_replace_binary,
-    evaluate_update, fetch_signed_manifest, is_install_dir_writable, parse_ed25519_pubkey_hex,
-    resolve_replaceable_binary_path,
+    evaluate_update, fetch_signed_manifest, is_flatpak_sandbox, is_install_dir_writable,
+    is_updater_disabled_by_env, parse_ed25519_pubkey_hex, resolve_replaceable_binary_path,
 };
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -208,7 +208,12 @@ async fn check_and_apply_watcher_update(
     cfg: ClientConfig,
     wt_active: Arc<AtomicBool>,
 ) -> WatcherUpdateOutcome {
-    if !cfg.updater.auto_apply_in_hangar {
+    if !cfg!(feature = "self-updater")
+        || is_updater_disabled_by_env()
+        || is_flatpak_sandbox()
+        || !cfg.privacy_notice_accepted()
+        || !cfg.effective_update_policy().allows_auto_install()
+    {
         return WatcherUpdateOutcome::CheckedNoUpdate;
     }
     let repo = cfg.updater.github_repo.trim();
@@ -419,17 +424,8 @@ pub(crate) async fn run_game_watcher(
         // Check incoming watcher IPC commands non-blockingly first.
         if let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
-                WatcherCommand::Stop => {
-                    let _ = shutdown_tx.send(true);
-                    drop(instance_guard);
-                    return Ok(None);
-                }
-                WatcherCommand::RelaunchUpdated => {
-                    let path = resolve_replaceable_binary_path().ok();
-                    let _ = shutdown_tx.send(true);
-                    drop(instance_guard);
-                    return Ok(path);
-                }
+                WatcherCommand::Stop => break None,
+                WatcherCommand::RelaunchUpdated => break resolve_replaceable_binary_path().ok(),
             }
         }
 
@@ -498,7 +494,11 @@ pub(crate) async fn run_game_watcher(
         if update_rx.is_none()
             && !wt.running
             && !external_gui_running
-            && cfg.updater.check_on_startup
+            && cfg!(feature = "self-updater")
+            && !is_updater_disabled_by_env()
+            && !is_flatpak_sandbox()
+            && cfg.privacy_notice_accepted()
+            && cfg.effective_update_policy().allows_auto_install()
         {
             let interval =
                 Duration::from_secs(cfg.updater.check_interval_minutes.clamp(5, 1_440) * 60);
@@ -573,6 +573,15 @@ pub(crate) async fn run_game_watcher(
 
     let _ = shutdown_tx.send(true);
     drop(instance_guard);
+    // Reap any managed GUI child BEFORE Unix `exec()` replaces this process image (which preserves
+    // the watcher PID and parent-child kernel link while losing the userspace `Child` handle).
+    if let Some(mut c) = child.take() {
+        if relaunch_path.is_some() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), c.wait()).await;
+        } else {
+            let _ = c.try_wait();
+        }
+    }
     Ok(relaunch_path)
 }
 

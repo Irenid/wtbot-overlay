@@ -428,14 +428,49 @@ impl OutlineMode {
     }
 }
 
+fn is_default_val<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_one_f32(v: &f32) -> bool {
+    (*v - 1.0).abs() <= f32::EPSILON
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_f32(v: &f32) -> bool {
+    v.abs() <= f32::EPSILON
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_shadow_offset(v: &[f32; 2]) -> bool {
+    (v[0] - 1.0).abs() <= f32::EPSILON && (v[1] - 1.2).abs() <= f32::EPSILON
+}
+
+fn is_default_border_color(v: &ColorSource) -> bool {
+    *v == ColorSource::static_rgba(RgbaColor::BORDER)
+}
+
+fn is_default_padding(v: &[f32; 4]) -> bool {
+    (v[0] - 2.0).abs() <= f32::EPSILON
+        && (v[1] - 4.0).abs() <= f32::EPSILON
+        && (v[2] - 2.0).abs() <= f32::EPSILON
+        && (v[3] - 4.0).abs() <= f32::EPSILON
+}
+
 /// Text stroke / outline and drop-shadow configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TextOutlineStyle {
+    #[serde(skip_serializing_if = "is_default_val")]
     pub mode: OutlineMode,
+    #[serde(skip_serializing_if = "is_default_val")]
     pub color: ColorSource,
+    #[serde(skip_serializing_if = "is_one_f32")]
     pub width: f32,
+    #[serde(skip_serializing_if = "is_default_val")]
     pub shadow_color: ColorSource,
+    #[serde(skip_serializing_if = "is_default_shadow_offset")]
     pub shadow_offset: [f32; 2],
 }
 
@@ -498,13 +533,19 @@ impl BorderSides {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BorderStyle {
+    #[serde(skip_serializing_if = "is_zero_f32")]
     pub width: f32,
+    #[serde(skip_serializing_if = "is_default_border_color")]
     pub color: ColorSource,
+    #[serde(skip_serializing_if = "is_default_val")]
     pub sides: BorderSides,
+    #[serde(skip_serializing_if = "is_zero_f32")]
     pub corner_radius: f32,
     /// Padding `[top, right, bottom, left]` in logical pixels.
+    #[serde(skip_serializing_if = "is_default_padding")]
     pub padding: [f32; 4],
     /// Soft outer drop-shadow strength (`0.0..=1.0`).
+    #[serde(skip_serializing_if = "is_zero_f32")]
     pub drop_shadow: f32,
 }
 
@@ -570,22 +611,35 @@ pub enum TextAlign {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StyleSpec {
+    #[serde(skip_serializing_if = "is_default_val")]
     pub opacity: OpacitySource,
     /// Separate background opacity multiplier (`0.0..=1.0`) so text stays crisp at 100% while
     /// glass scrims sit anywhere from `0%` (frameless) to `100%`.
+    #[serde(skip_serializing_if = "is_one_f32")]
     pub bg_opacity: f32,
+    #[serde(skip_serializing_if = "is_default_val")]
     pub background: FillStyle,
+    #[serde(skip_serializing_if = "is_default_val")]
     pub border: BorderStyle,
+    #[serde(skip_serializing_if = "is_default_val")]
     pub text_color: ColorSource,
+    #[serde(skip_serializing_if = "is_default_val")]
     pub label_color: ColorSource,
+    #[serde(skip_serializing_if = "is_default_val")]
     pub unit_color: ColorSource,
+    #[serde(skip_serializing_if = "is_default_val")]
     pub accent_color: ColorSource,
+    #[serde(skip_serializing_if = "is_default_val")]
     pub outline: TextOutlineStyle,
+    #[serde(skip_serializing_if = "is_default_val")]
     pub font_family: FontChoice,
     /// `None` inherits from parent group (or widget default size).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub font_size: Option<f32>,
     /// Optional separate font size for metric labels (`IAS`, `ALT`, `FUEL`).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub label_font_size: Option<f32>,
+    #[serde(skip_serializing_if = "is_default_val")]
     pub text_align: TextAlign,
 }
 

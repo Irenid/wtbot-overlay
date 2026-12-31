@@ -668,7 +668,7 @@ pub fn preset_default_tactical() -> HudProfile {
         enabled: true,
         locked: false,
         anchor: Anchor9::TopCenter,
-        offset: [0.0, 62.0],
+        offset: [0.0, 96.0],
         size: [None, None],
         z_index: 15,
         style: StyleSpec {

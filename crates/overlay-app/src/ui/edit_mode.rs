@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
 use overlay_core::config::{ClientConfig, DEFAULT_SERVER_URL, DisplayMode, GameLocale};
+use overlay_core::crash::{CURRENT_PRIVACY_NOTICE_VERSION, CrashReportMode, UpdatePolicy};
 use overlay_core::hud_presets::builtin_templates;
 use overlay_core::hud_schema::HudWorkspace;
 use overlay_core::i18n::{UiLanguage, UiLanguageSetting};
@@ -55,6 +56,11 @@ pub(crate) struct EditModeState {
     pub(crate) settings_redo: Vec<PortableSettings>,
     pub(crate) last_committed_settings: Option<PortableSettings>,
     pub(crate) last_settings_undo_at: Option<Instant>,
+    pub(crate) confirm_delete_server_data: bool,
+    pub(crate) show_last_sent_crash_json: bool,
+    pub(crate) first_run_initialized: bool,
+    pub(crate) first_run_update_policy: UpdatePolicy,
+    pub(crate) first_run_crash_mode: CrashReportMode,
 }
 
 impl EditModeState {
@@ -228,6 +234,17 @@ pub(crate) enum UiAction {
     ClearAutoBackups,
     PruneAutoBackups,
     ClearPendingImportPayload,
+    AcceptPrivacyNotice {
+        update_policy: UpdatePolicy,
+        crash_mode: CrashReportMode,
+    },
+    SendPendingCrash {
+        enable_auto: bool,
+    },
+    CopyPendingCrash,
+    DismissPendingCrash,
+    ClearLocalDiagnostics,
+    DeleteServerData,
     ExitOverlay,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     ExitOverlayAndWatcher,
@@ -824,6 +841,21 @@ pub(crate) fn render_edit_mode(
                                                 ui.set_min_width(inner_w);
                                                 ui.set_max_width(inner_w);
                                                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                                                if !config.privacy_notice_accepted() {
+                                                    render_first_run_privacy_card(
+                                                        ui, config, lang, state, actions,
+                                                    );
+                                                    ui.add_space(10.0);
+                                                }
+                                                if let Some(pending) = snap.pending_crash.as_ref()
+                                                    && config.privacy.crash_reporting
+                                                        == CrashReportMode::Ask
+                                                {
+                                                    render_pending_crash_review_card(
+                                                        ui, snap, config, pending, lang, actions,
+                                                    );
+                                                    ui.add_space(10.0);
+                                                }
                                                 match *active_tab {
                                                     SettingsTab::Overview => {
                                                         render_general_tab(
@@ -887,7 +919,7 @@ pub(crate) fn render_edit_mode(
                                                     }
                                                     SettingsTab::Updates => {
                                                         render_updates_tab(
-                                                            ui, snap, config, lang, actions,
+                                                            ui, snap, config, lang, state, actions,
                                                         );
                                                     }
                                                 }
@@ -1950,6 +1982,16 @@ fn render_battle_audio_tab(
 
     wt_flat_row(
         ui,
+        st.share_local_wt_identity,
+        Some(st.share_local_wt_identity_tip),
+        50.0,
+        |ui| {
+            wt_toggle_switch(ui, &mut config.squadron.share_local_wt_identity);
+        },
+    );
+
+    wt_flat_row(
+        ui,
         st.auto_capture_tab,
         Some(st.auto_capture_tab_tip),
         50.0,
@@ -2233,11 +2275,167 @@ fn render_display_startup_tab(
     );
 }
 
+fn render_first_run_privacy_card(
+    ui: &mut egui::Ui,
+    config: &mut ClientConfig,
+    lang: UiLanguage,
+    state: &mut EditModeState,
+    actions: &mut Vec<UiAction>,
+) {
+    if !state.first_run_initialized {
+        state.first_run_update_policy = config.effective_update_policy();
+        state.first_run_crash_mode = config.privacy.crash_reporting;
+        state.first_run_initialized = true;
+    }
+    let st = &lang.text().settings;
+    egui::Frame::new()
+        .fill(BG_WELL)
+        .stroke(Stroke::new(1.0_f32, with_alpha(COLOR_UI_ACCENT, 0.55)))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(rt_accent(st.privacy_notice_title, 12.0, COLOR_UI_ACCENT));
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(rt_ui(st.privacy_notice_body, 11.0, COLOR_TEXT)).wrap());
+            ui.add_space(6.0);
+
+            wt_flat_row(
+                ui,
+                st.update_policy_label,
+                Some(st.privacy_notice_github_note),
+                270.0,
+                |ui| {
+                    let opts = [
+                        (UpdatePolicy::AutoInstall, st.update_policy_auto, false),
+                        (UpdatePolicy::NotifyOnly, st.update_policy_notify, false),
+                        (UpdatePolicy::ManualOnly, st.update_policy_manual, false),
+                    ];
+                    wt_segmented_control(ui, &mut state.first_run_update_policy, &opts);
+                },
+            );
+
+            wt_flat_row(
+                ui,
+                st.crash_reporting_label,
+                Some(st.crash_reporting_tip),
+                270.0,
+                |ui| {
+                    let opts = [
+                        (CrashReportMode::Off, st.crash_mode_off, false),
+                        (CrashReportMode::Ask, st.crash_mode_ask, false),
+                        (CrashReportMode::Auto, st.crash_mode_auto, false),
+                    ];
+                    wt_segmented_control(ui, &mut state.first_run_crash_mode, &opts);
+                },
+            );
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if wt_small_button(ui, st.privacy_notice_accept_btn, WtButtonTone::PrimaryBlue)
+                    .clicked()
+                {
+                    config.privacy.notice_version = CURRENT_PRIVACY_NOTICE_VERSION;
+                    config.privacy.crash_reporting = state.first_run_crash_mode;
+                    config.set_update_policy(state.first_run_update_policy);
+                    actions.push(UiAction::AcceptPrivacyNotice {
+                        update_policy: state.first_run_update_policy,
+                        crash_mode: state.first_run_crash_mode,
+                    });
+                }
+            });
+        });
+}
+
+fn render_pending_crash_review_card(
+    ui: &mut egui::Ui,
+    snap: &AppSnapshot,
+    config: &ClientConfig,
+    pending: &overlay_core::crash::PendingCrashItem,
+    lang: UiLanguage,
+    actions: &mut Vec<UiAction>,
+) {
+    let st = &lang.text().settings;
+    let has_server = config.server_url().is_some();
+    let busy = snap.crash_upload_in_progress;
+    let json_preview =
+        serde_json::to_string_pretty(&pending.report).unwrap_or_else(|_| "{}".to_owned());
+
+    egui::Frame::new()
+        .fill(BG_WELL)
+        .stroke(Stroke::new(1.0_f32, with_alpha(COLOR_WARN, 0.55)))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(rt_ui(st.pending_crash_title, 12.0, COLOR_WARN));
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(rt_ui(st.pending_crash_body, 11.0, COLOR_TEXT)).wrap());
+            if !has_server {
+                ui.add_space(3.0);
+                ui.add(
+                    egui::Label::new(rt_ui(st.pending_crash_no_server, 10.5, COLOR_MUTED)).wrap(),
+                );
+            }
+            ui.add_space(5.0);
+            egui::ScrollArea::vertical()
+                .id_salt("pending_crash_json_preview")
+                .max_height(110.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(rt_mono(&json_preview, 10.0, COLOR_TEXT_BRIGHT)).wrap(),
+                    );
+                });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if has_server {
+                    if wt_small_button_enabled(
+                        ui,
+                        !busy,
+                        st.pending_crash_send_once,
+                        WtButtonTone::PrimaryBlue,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::SendPendingCrash { enable_auto: false });
+                    }
+                    if wt_small_button_enabled(
+                        ui,
+                        !busy,
+                        st.pending_crash_always_auto,
+                        WtButtonTone::Standard,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::SendPendingCrash { enable_auto: true });
+                    }
+                }
+                if wt_small_button(ui, st.pending_crash_copy_github, WtButtonTone::Standard)
+                    .clicked()
+                {
+                    actions.push(UiAction::CopyPendingCrash);
+                }
+                if wt_small_button_enabled(
+                    ui,
+                    !busy,
+                    st.pending_crash_delete,
+                    WtButtonTone::GhostDanger,
+                )
+                .clicked()
+                {
+                    actions.push(UiAction::DismissPendingCrash);
+                }
+            });
+        });
+}
+
 fn render_updates_tab(
     ui: &mut egui::Ui,
     snap: &AppSnapshot,
     config: &mut ClientConfig,
     lang: UiLanguage,
+    state: &mut EditModeState,
     actions: &mut Vec<UiAction>,
 ) {
     let st = &lang.text().settings;
@@ -2347,19 +2545,32 @@ fn render_updates_tab(
 
     wt_group_header(ui, st.grp_auto_update_policy, 14.0);
 
+    if snap.updater_disabled_by_env {
+        ui.add(egui::Label::new(rt_ui(st.updater_disabled_env_note, 11.0, COLOR_WARN)).wrap());
+        ui.add_space(4.0);
+    }
+
+    let mut policy = config.effective_update_policy();
     wt_flat_row(
         ui,
-        st.automatic_checks,
-        Some(st.automatic_checks_tip),
-        50.0,
+        st.update_policy_label,
+        Some(st.update_policy_tip),
+        270.0,
         |ui| {
-            wt_toggle_switch(ui, &mut config.updater.check_on_startup);
+            let opts = [
+                (UpdatePolicy::AutoInstall, st.update_policy_auto, false),
+                (UpdatePolicy::NotifyOnly, st.update_policy_notify, false),
+                (UpdatePolicy::ManualOnly, st.update_policy_manual, false),
+            ];
+            if wt_segmented_control(ui, &mut policy, &opts) {
+                config.set_update_policy(policy);
+            }
         },
     );
 
     wt_flat_row_enabled(
         ui,
-        config.updater.check_on_startup,
+        policy.allows_background_checks() && !snap.updater_disabled_by_env,
         st.check_interval,
         None,
         210.0,
@@ -2374,20 +2585,120 @@ fn render_updates_tab(
         },
     );
 
-    wt_flat_row(
-        ui,
-        st.auto_install_hangar,
-        Some(st.auto_install_hangar_tip),
-        50.0,
-        |ui| {
-            wt_toggle_switch(ui, &mut config.updater.auto_apply_in_hangar);
-        },
-    );
-
-    ui.add_space(8.0);
+    ui.add_space(6.0);
     ui.label(rt_mono(
         format!("{} · Ed25519 + SHA-256", config.updater.github_repo),
         10.5,
         COLOR_DIM,
     ));
+
+    wt_group_header(ui, st.grp_privacy_diagnostics, 16.0);
+
+    wt_flat_row(
+        ui,
+        st.crash_reporting_label,
+        Some(st.crash_reporting_tip),
+        270.0,
+        |ui| {
+            let opts = [
+                (CrashReportMode::Off, st.crash_mode_off, false),
+                (CrashReportMode::Ask, st.crash_mode_ask, false),
+                (CrashReportMode::Auto, st.crash_mode_auto, false),
+            ];
+            wt_segmented_control(ui, &mut config.privacy.crash_reporting, &opts);
+        },
+    );
+
+    wt_flat_row(
+        ui,
+        st.device_label,
+        Some(st.device_label_tip),
+        240.0,
+        |ui| {
+            let w = ui.available_width();
+            let _ = wt_text_input(
+                ui,
+                &mut config.privacy.device_label,
+                st.device_label_placeholder,
+                w,
+            );
+        },
+    );
+
+    wt_flat_row_wrapped(
+        ui,
+        true,
+        st.clear_local_diag_btn,
+        Some(st.clear_local_diag_tip),
+        320.0,
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if wt_small_button(ui, st.clear_local_diag_btn, WtButtonTone::Standard).clicked() {
+                actions.push(UiAction::ClearLocalDiagnostics);
+            }
+            if snap.last_sent_crash.is_some() {
+                let lbl = if state.show_last_sent_crash_json {
+                    st.hide_crash_json
+                } else {
+                    st.view_last_sent_crash
+                };
+                if wt_small_button(ui, lbl, WtButtonTone::Standard).clicked() {
+                    state.show_last_sent_crash_json = !state.show_last_sent_crash_json;
+                }
+            }
+        },
+    );
+
+    if state.show_last_sent_crash_json
+        && let Some(sent) = snap.last_sent_crash.as_ref()
+    {
+        let pretty = serde_json::to_string_pretty(sent).unwrap_or_else(|_| "{}".to_owned());
+        egui::Frame::new()
+            .fill(BG_WELL)
+            .stroke(Stroke::new(1.0_f32, BORDER_WELL_SUBTLE))
+            .corner_radius(CornerRadius::same(2))
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                egui::ScrollArea::vertical()
+                    .id_salt("last_sent_crash_json_view")
+                    .max_height(110.0)
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(rt_mono(&pretty, 10.0, COLOR_TEXT)).wrap());
+                    });
+            });
+    }
+
+    if config.server_url().is_some() && config.session_token().is_some() {
+        wt_flat_row(
+            ui,
+            st.delete_server_data_btn,
+            Some(st.delete_server_data_tip),
+            240.0,
+            |ui| {
+                let lbl = if state.confirm_delete_server_data {
+                    st.delete_server_data_confirm
+                } else {
+                    st.delete_server_data_btn
+                };
+                if wt_small_button_enabled(
+                    ui,
+                    !snap.auth_in_progress,
+                    lbl,
+                    WtButtonTone::GhostDanger,
+                )
+                .clicked()
+                {
+                    if state.confirm_delete_server_data {
+                        state.confirm_delete_server_data = false;
+                        actions.push(UiAction::DeleteServerData);
+                    } else {
+                        state.confirm_delete_server_data = true;
+                    }
+                }
+            },
+        );
+    } else {
+        state.confirm_delete_server_data = false;
+    }
 }

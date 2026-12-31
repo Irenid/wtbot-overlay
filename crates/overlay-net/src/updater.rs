@@ -226,6 +226,18 @@ pub fn is_appimage_runtime() -> bool {
     }
 }
 
+/// Returns `true` when running inside a Flatpak sandbox where updates are managed externally.
+pub fn is_flatpak_sandbox() -> bool {
+    std::env::var_os("FLATPAK_ID").is_some_and(|v| !v.is_empty())
+}
+
+/// Returns `true` when background update checks are explicitly disabled via
+/// `WTBOT_OVERLAY_NO_UPDATER=1|true|yes`.
+pub fn is_updater_disabled_by_env() -> bool {
+    std::env::var("WTBOT_OVERLAY_NO_UPDATER")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
 /// Resolves the release target asset from `manifest`, matching `current_target_key()`.
 /// Returns `None` when the current packaging format (e.g. `AppImage` on a release without an
 /// `AppImage` asset) cannot be replaced in-place and should prompt for manual download.

@@ -80,6 +80,7 @@ impl WorkspaceTab {
     }
 }
 
+use crate::crash::{CrashReportV1, PendingCrashItem};
 use crate::hotkeys::HotkeyChord;
 use crate::i18n::{AutostartDetail, StatusBanner, UiLanguage};
 use crate::permissions::Permissions;
@@ -151,6 +152,8 @@ pub struct AppSnapshot {
     /// Monotonic timestamp when `allies` was last refreshed from SSE (drives smooth local countdowns).
     pub allies_updated_at: Option<Instant>,
     pub battle_state: Option<OverlayBattleStateView>,
+    /// Monotonic timestamp when `battle_state` was last refreshed from SSE (ticks clocks locally).
+    pub battle_state_updated_at: Option<Instant>,
     pub tactical_advice: Option<TacticalAdviceView>,
     pub last_commander_ping: Option<OverlayCommanderPingView>,
     pub hangar_checklist: Option<HangarChecklistView>,
@@ -216,6 +219,14 @@ pub struct AppSnapshot {
     /// Brief in-overlay OSD feedback triggered by global hotkeys (e.g. preset switch, mute, opacity):
     /// `(message, expires_unix_ms)`. Zero repaint overhead when `None`.
     pub hotkey_osd: Option<(String, u64)>,
+    /// Sanitized local crash report awaiting user confirmation or opt-in anonymous submission.
+    pub pending_crash: Option<PendingCrashItem>,
+    /// Most recently sent sanitized crash report (retained locally for user transparency).
+    pub last_sent_crash: Option<CrashReportV1>,
+    /// True while an anonymous crash report upload is currently in flight.
+    pub crash_upload_in_progress: bool,
+    /// True when the self-updater was disabled via CLI flag, environment variable, or build feature.
+    pub updater_disabled_by_env: bool,
 }
 
 impl Default for AppSnapshot {
@@ -250,6 +261,7 @@ impl Default for AppSnapshot {
             allies: Vec::new(),
             allies_updated_at: None,
             battle_state: None,
+            battle_state_updated_at: None,
             tactical_advice: None,
             last_commander_ping: None,
             hangar_checklist: None,
@@ -299,11 +311,27 @@ impl Default for AppSnapshot {
             pending_import_payload: None,
             recorded_hotkey_cancelled: false,
             hotkey_osd: None,
+            pending_crash: None,
+            last_sent_crash: None,
+            crash_upload_in_progress: false,
+            updater_disabled_by_env: false,
         }
     }
 }
 
 impl AppSnapshot {
+    /// Whole seconds elapsed since the latest `battle_state` SSE update while still in battle.
+    pub fn live_battle_state_delta_sec(&self) -> u32 {
+        if !self.in_battle {
+            return 0;
+        }
+        self.battle_state_updated_at.map_or(0, |t| {
+            u32::try_from(t.elapsed().as_secs())
+                .unwrap_or(u32::MAX)
+                .min(3_600)
+        })
+    }
+
     /// Active server-granted RBAC capabilities (empty when logged out).
     pub fn permissions(&self) -> Permissions {
         self.member
@@ -403,7 +431,9 @@ impl StateStore {
             s.wants_flags_refresh_reason = None;
             s.scout_view = None;
             s.allies.clear();
+            s.allies_updated_at = None;
             s.battle_state = None;
+            s.battle_state_updated_at = None;
             s.tactical_advice = None;
             s.last_commander_ping = None;
             s.hangar_checklist = None;

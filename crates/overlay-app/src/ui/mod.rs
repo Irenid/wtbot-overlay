@@ -724,6 +724,10 @@ impl OverlayRenderer {
                     live.updater.check_interval_minutes = cfg.updater.check_interval_minutes;
                     live.updater.auto_apply_in_hangar = cfg.updater.auto_apply_in_hangar;
                     live.backup = cfg.backup.clone();
+                    live.privacy = cfg.privacy.clone();
+                    if let Some(policy) = live.privacy.update_policy {
+                        live.updater.set_policy(policy);
+                    }
                 });
                 if non_url_changed {
                     self.pending_autosave_at = Some(Instant::now() + Duration::from_millis(350));
@@ -776,6 +780,8 @@ impl OverlayRenderer {
         }
         if squad_panel::any_ally_has_active_countdown(snap) {
             result.repaint_after = result.repaint_after.min(Duration::from_millis(100));
+        } else if snap.in_battle && snap.battle_state.is_some() {
+            result.repaint_after = result.repaint_after.min(Duration::from_secs(1));
         }
         if let Some(due) = self.pending_autosave_at {
             let rem = due.saturating_duration_since(Instant::now());
@@ -1687,6 +1693,7 @@ fn ui_non_url_config_changed(a: &ClientConfig, b: &ClientConfig) -> bool {
         || a.squadron.show_tactical_toasts != b.squadron.show_tactical_toasts
         || a.squadron.show_hangar_panel != b.squadron.show_hangar_panel
         || a.squadron.share_self_telemetry != b.squadron.share_self_telemetry
+        || a.squadron.share_local_wt_identity != b.squadron.share_local_wt_identity
         || a.audio.enabled != b.audio.enabled
         || (a.audio.volume - b.audio.volume).abs() > f32::EPSILON
         || a.audio.alert_critical != b.audio.alert_critical
@@ -1703,6 +1710,7 @@ fn ui_non_url_config_changed(a: &ClientConfig, b: &ClientConfig) -> bool {
         || a.updater.check_interval_minutes != b.updater.check_interval_minutes
         || a.updater.auto_apply_in_hangar != b.updater.auto_apply_in_hangar
         || a.backup != b.backup
+        || a.privacy != b.privacy
 }
 
 fn to_logical_rect(r: egui::Rect, ui_scale: f32) -> InteractiveRect {

@@ -99,8 +99,21 @@ cargo run -p wtbot-overlay -- --help
 ## Releases & Auto-Update
 
 Prebuilt single binaries for Windows (`.exe`) and Linux are published on GitHub
-Releases with an Ed25519-signed `manifest.json` so the app verifies, updates,
-and restarts itself automatically between battles.
+Releases with an Ed25519-signed `manifest.json`. Background GitHub checks stay
+paused until you confirm your update preference (`Auto-install`, `Notify only`,
+or `Manual only`) on first launch, and can be disabled entirely via
+`--disable-updater`, `WTBOT_OVERLAY_NO_UPDATER=1`, or
+`cargo build --no-default-features`.
+
+## Privacy & Diagnostics
+
+- **Local-first by default:** `127.0.0.1:8111` flight/ground telemetry never
+  leaves your PC; OS `HOSTNAME`/`COMPUTERNAME` is never sent.
+- **Anonymous opt-in crash reports:** defaults to **Ask first** with an exact
+  JSON preview before anything is sent (zero auth headers, zero tokens, zero
+  usernames/paths/IPs, zero memory dumps).
+- See [PRIVACY.md](PRIVACY.md) for the complete network destination table and
+  data deletion controls.
 
 ## License
 

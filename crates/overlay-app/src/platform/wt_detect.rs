@@ -376,29 +376,42 @@ pub(crate) fn war_thunder_window_score(
 /// Checks whether a Linux PID belongs to War Thunder's real game binary (`Some(true)`),
 /// a known non-game process (`Some(false)`), or is inconclusive/unreadable (`None`).
 #[cfg(target_os = "linux")]
-pub(crate) fn check_linux_pid_is_war_thunder(pid: u32) -> Option<bool> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinuxPidMatch {
+    /// Direct `aces` / `aces.exe` executable (`/proc/<pid>/exe` or `/proc/<pid>/comm`).
+    DirectBinary,
+    /// Runner/wrapper process (`reaper`, `bwrap`, `pv-adverb`, `wine`, etc.) carrying `aces` in cmdline.
+    WrapperCmdline,
+    /// Positively identified non-game executable.
+    NonGame,
+    /// Inconclusive or unreadable.
+    Unknown,
+}
+
+#[cfg(target_os = "linux")]
+fn classify_linux_pid(pid: u32) -> LinuxPidMatch {
     if pid == 0 {
-        return None;
+        return LinuxPidMatch::Unknown;
     }
     let proc_dir = format!("/proc/{pid}");
 
     if let Ok(exe) = std::fs::read_link(format!("{proc_dir}/exe")) {
         let exe_str = exe.to_string_lossy();
         if is_war_thunder_exe_name(&exe_str) {
-            return Some(true);
+            return LinuxPidMatch::DirectBinary;
         }
         if is_known_non_game_exe(&exe_str) {
-            return Some(false);
+            return LinuxPidMatch::NonGame;
         }
     }
 
     if let Ok(comm) = std::fs::read_to_string(format!("{proc_dir}/comm")) {
         let trimmed = comm.trim();
         if is_war_thunder_exe_name(trimmed) {
-            return Some(true);
+            return LinuxPidMatch::DirectBinary;
         }
         if is_known_non_game_exe(trimmed) {
-            return Some(false);
+            return LinuxPidMatch::NonGame;
         }
     }
 
@@ -411,19 +424,28 @@ pub(crate) fn check_linux_pid_is_war_thunder(pid: u32) -> Option<bool> {
             .map(|s| String::from_utf8_lossy(s).into_owned())
             .collect();
         if is_war_thunder_cmdline(&args) {
-            return Some(true);
+            return LinuxPidMatch::WrapperCmdline;
         }
         if args.first().is_some_and(|argv0| {
             is_known_non_game_exe(argv0)
                 || extract_windows_exe_token(argv0).is_some_and(is_known_non_game_exe)
         }) {
-            return Some(false);
+            return LinuxPidMatch::NonGame;
         }
     }
 
     // Do not hard-reject unknown wrappers (e.g. `wine64-preloader` / `bwrap` / custom runners)
-    // as `Some(false)` so window-class/title scoring (`steam_app_236390`, `aces.exe`) can still decide.
-    None
+    // as `NonGame` so window-class/title scoring (`steam_app_236390`, `aces.exe`) can still decide.
+    LinuxPidMatch::Unknown
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn check_linux_pid_is_war_thunder(pid: u32) -> Option<bool> {
+    match classify_linux_pid(pid) {
+        LinuxPidMatch::DirectBinary | LinuxPidMatch::WrapperCmdline => Some(true),
+        LinuxPidMatch::NonGame => Some(false),
+        LinuxPidMatch::Unknown => None,
+    }
 }
 
 /// Scores a Linux compositor/X11 window using both window properties and `/proc/<pid>` verification.
@@ -440,8 +462,9 @@ pub(crate) fn score_linux_window(
 
 /// Fast read-only process scan locating a running War Thunder game client PID.
 ///
-/// - Linux: scans `/proc/<pid>` (`comm`, `exe`, `cmdline`) — works for native Steam/Gaijin
-///   (`aces`), Proton/Wine/Lutris/Heroic (`aces.exe`), Gamescope, and Flatpak.
+/// - Linux: scans `/proc/<pid>` (`comm`, `exe`, `cmdline`) — strongly prefers direct `aces` /
+///   `aces.exe` binaries over Steam `reaper` / `pressure-vessel` / `bwrap` wrappers, falling back
+///   to a wrapper PID only when no direct binary is visible (e.g. Wine/Proton/Flatpak).
 /// - Windows: uses `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` — works without elevation and
 ///   never calls `OpenProcess` on BattlEye-protected processes.
 pub(crate) fn find_running_war_thunder_pid() -> Option<u32> {
@@ -451,6 +474,7 @@ pub(crate) fn find_running_war_thunder_pid() -> Option<u32> {
             return None;
         };
         let self_pid = std::process::id();
+        let mut fallback_wrapper_pid: Option<u32> = None;
         for entry in entries.flatten() {
             let Some(pid) = entry
                 .file_name()
@@ -462,11 +486,16 @@ pub(crate) fn find_running_war_thunder_pid() -> Option<u32> {
             if pid == self_pid || pid == 0 {
                 continue;
             }
-            if check_linux_pid_is_war_thunder(pid) == Some(true) {
-                return Some(pid);
+            match classify_linux_pid(pid) {
+                LinuxPidMatch::DirectBinary => return Some(pid),
+                LinuxPidMatch::WrapperCmdline if fallback_wrapper_pid.is_none() => {
+                    fallback_wrapper_pid = Some(pid);
+                }
+                LinuxPidMatch::WrapperCmdline | LinuxPidMatch::NonGame | LinuxPidMatch::Unknown => {
+                }
             }
         }
-        None
+        fallback_wrapper_pid
     }
 
     #[cfg(target_os = "windows")]

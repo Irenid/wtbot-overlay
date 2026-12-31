@@ -144,7 +144,10 @@ pub(crate) fn render_force_bar_contents(ui: &mut egui::Ui, snap: &AppSnapshot, l
                 }
                 wt_hud_label(
                     ui,
-                    &format_duration_mmss(bs.battle_elapsed_sec),
+                    &format_duration_mmss(
+                        bs.battle_elapsed_sec
+                            .saturating_add(snap.live_battle_state_delta_sec()),
+                    ),
                     font_accent(13.5),
                     COLOR_TEXT_BRIGHT,
                 );
@@ -268,12 +271,17 @@ pub(crate) fn render_force_bar_contents(ui: &mut egui::Ui, snap: &AppSnapshot, l
         {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
+                let delta = snap.live_battle_state_delta_sec();
                 for z in &bs.zones {
                     let label = z.label.as_deref().unwrap_or(&z.zone_key);
                     let timer = if z.contested {
-                        z.contested_elapsed_sec.map(format_duration_mmss)
+                        z.contested_elapsed_sec
+                            .map(|s| format_duration_mmss(s.saturating_add(delta)))
+                    } else if z.owner != ZoneOwner::Neutral {
+                        z.owned_elapsed_sec
+                            .map(|s| format_duration_mmss(s.saturating_add(delta)))
                     } else {
-                        z.owned_elapsed_sec.map(format_duration_mmss)
+                        None
                     };
                     paint_capture_diamond(
                         ui,

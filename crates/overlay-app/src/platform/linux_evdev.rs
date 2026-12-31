@@ -317,6 +317,7 @@ pub(crate) fn spawn_evdev_watcher(
         let mut mice_opened = false;
         let mut devices = enumerate_devices(false);
         let mut last_rescan = Instant::now();
+        let mut last_periodic_eval = Instant::now();
         let mut force_rescan = false;
         let mut pressed_at: Option<Instant> = None;
         let mut fired_for_hold = false;
@@ -430,6 +431,7 @@ pub(crate) fn spawn_evdev_watcher(
             poll_evdev_fds(&devices, 25);
 
             let mut dropped_device = false;
+            let mut saw_any_key_edge = false;
             let mut idx = 0;
             while idx < devices.len() {
                 let mut alive = true;
@@ -476,6 +478,7 @@ pub(crate) fn spawn_evdev_watcher(
                     if raw_key_transitions.is_empty() {
                         continue;
                     }
+                    saw_any_key_edge = true;
                     for (code, val) in raw_key_transitions {
                         let is_down = val == 1;
                         let is_up = val == 0;
@@ -495,8 +498,20 @@ pub(crate) fn spawn_evdev_watcher(
                                     fired_for_hold = false;
                                 }
                             }
-                            KeyCode::KEY_LEFTSHIFT => td.l_shift = is_down,
-                            KeyCode::KEY_RIGHTSHIFT => td.r_shift = is_down,
+                            KeyCode::KEY_LEFTSHIFT => {
+                                td.l_shift = is_down;
+                                if is_down {
+                                    pressed_at = None;
+                                    fired_for_hold = false;
+                                }
+                            }
+                            KeyCode::KEY_RIGHTSHIFT => {
+                                td.r_shift = is_down;
+                                if is_down {
+                                    pressed_at = None;
+                                    fired_for_hold = false;
+                                }
+                            }
                             KeyCode::KEY_LEFTCTRL => {
                                 td.l_ctrl = is_down;
                                 if is_down {
@@ -541,6 +556,7 @@ pub(crate) fn spawn_evdev_watcher(
                                     if is_down
                                         && !mods_now.alt
                                         && !mods_now.ctrl
+                                        && !mods_now.shift
                                         && !mods_now.super_key
                                     {
                                         if pressed_at.is_none() {
@@ -582,7 +598,15 @@ pub(crate) fn spawn_evdev_watcher(
                 force_rescan = true;
             }
 
-            // Periodic timer tick for Hold / DoubleTap / Tab-hold transitions.
+            // Throttle periodic timer evaluation to ~50 Hz so 1000 Hz `EV_REL` mouse motion
+            // packets do not re-parse all hotkey bindings 1000 times/sec when no keys changed.
+            let periodic_due = saw_any_key_edge
+                || dropped_device
+                || last_periodic_eval.elapsed() >= Duration::from_millis(20);
+            if !periodic_due {
+                continue;
+            }
+            last_periodic_eval = Instant::now();
             let mods = evaluate_hotkeys(&devices, &mut engine, &mut recorder, &mut hold_memory);
             let snap_now = store.load();
             let hold = Duration::from_millis(cfg.capture.tab_hold_ms.clamp(100, 1_500));
@@ -593,6 +617,7 @@ pub(crate) fn spawn_evdev_watcher(
                 && !snap_now.hotkey_recording
                 && !mods.alt
                 && !mods.ctrl
+                && !mods.shift
                 && !mods.super_key
                 && let Some(since) = pressed_at
                 && !fired_for_hold

@@ -134,6 +134,7 @@ output/
 # CHANGELOG.md, CONTRIBUTING.md, SECURITY.md, plans, audits, PR templates, etc.)
 *.md
 !/README.md
+!/PRIVACY.md
 
 # Internal documentation and AI/agent workspace directories
 /docs/

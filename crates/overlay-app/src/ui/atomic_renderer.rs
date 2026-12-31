@@ -58,7 +58,7 @@ use super::wt_widgets::{
     WtButtonTone, WtStatusIcon, bounded_item_max_width, clipped_painter, paint_class_icon,
     paint_color_swatch, paint_damaged_module_chip, paint_hud_micro_pill, paint_icon_timer_chip,
     paint_reload_chip, paint_right_chevron, paint_status_icon, soft_shadow_shape_rounded,
-    wt_clip_ui_rect, wt_clip_ui_x, wt_small_button, wt_small_button_icon,
+    with_auto_size_hud_width, wt_clip_ui_rect, wt_clip_ui_x, wt_small_button, wt_small_button_icon,
 };
 use crate::wt_icons::{
     WtAtlasIcon, WtFontGlyph, has_icon_asset, paint_wt_flag, paint_wt_glyph, paint_wt_icon,
@@ -241,21 +241,23 @@ pub(crate) fn render_atomic_profile(
             .constrain(false)
             .order(egui::Order::Background)
             .show(ctx, |ui| {
-                render_node_in_ui(
-                    ui,
-                    profile,
-                    node,
-                    &root_style,
-                    snap,
-                    config,
-                    minimap,
-                    &mut eval_ctx,
-                    runtime,
-                    lang,
-                    opts,
-                    actions,
-                    &mut hit_map,
-                )
+                with_auto_size_hud_width(node.size[0].is_none(), || {
+                    render_node_in_ui(
+                        ui,
+                        profile,
+                        node,
+                        &root_style,
+                        snap,
+                        config,
+                        minimap,
+                        &mut eval_ctx,
+                        runtime,
+                        lang,
+                        opts,
+                        actions,
+                        &mut hit_map,
+                    )
+                })
             });
 
         rendered_root_ids.push(node.id.clone());
@@ -361,12 +363,57 @@ fn node_has_visible_content(
             if opts.studio_mode {
                 return true;
             }
-            let _ = config;
+            if !widget_enabled_by_config(kind, config) {
+                return false;
+            }
             if !node.visibility.hide_when_unavailable {
                 return true;
             }
             widget_has_live_data(kind, snap, eval_ctx, &mut runtime.formula_cache, lang)
         }
+    }
+}
+
+fn widget_enabled_by_config(kind: &WidgetKind, config: &ClientConfig) -> bool {
+    match kind {
+        WidgetKind::MetricReadout { .. }
+        | WidgetKind::ProgressBar { .. }
+        | WidgetKind::RadialGauge { .. }
+        | WidgetKind::Sparkline { .. }
+        | WidgetKind::CompassTape { .. }
+        | WidgetKind::AttitudeIndicator { .. }
+        | WidgetKind::StatusBadge { .. }
+        | WidgetKind::DamagedModules { .. }
+        | WidgetKind::CrewPips { .. }
+        | WidgetKind::VehicleIdentity { .. }
+        | WidgetKind::GridSectorBadge { .. } => config.hud.enabled,
+        WidgetKind::BattleClock { .. }
+        | WidgetKind::OpposingTicketBar { .. }
+        | WidgetKind::TacticalGateBadge { .. }
+        | WidgetKind::ForceCounter { .. }
+        | WidgetKind::CaptureZoneDiamond { .. } => config.squadron.show_force_bar,
+        WidgetKind::EnemySquadronHeader { .. }
+        | WidgetKind::EnemyRoster(_)
+        | WidgetKind::EnemyClassRatioBar { .. }
+        | WidgetKind::EnemyFlagsBar
+        | WidgetKind::ScoutStatusHint => config.squadron.show_scout_panel,
+        WidgetKind::OpeningSectorsSummary { .. } => {
+            config.squadron.show_scout_panel && config.squadron.show_positions
+        }
+        WidgetKind::SquadHeader { .. } | WidgetKind::AllyRoster(_) => config.squadron.show_ally_bar,
+        WidgetKind::TacticalMap(_) => config.squadron.show_minimap,
+        WidgetKind::CommanderPingCard { .. }
+        | WidgetKind::TacticalCalloutsFeed { .. }
+        | WidgetKind::PreBattleSetupTable { .. }
+        | WidgetKind::PostBattleDebrief { .. } => config.squadron.show_tactical_toasts,
+        WidgetKind::HangarChecklist { .. } | WidgetKind::HangarQueueRadar { .. } => {
+            config.squadron.show_hangar_panel
+        }
+        WidgetKind::KillFeedLog { .. }
+        | WidgetKind::ConnectionStatusBadge { .. }
+        | WidgetKind::CustomText { .. }
+        | WidgetKind::DividerLine { .. }
+        | WidgetKind::ShapeBox { .. } => true,
     }
 }
 
@@ -466,6 +513,11 @@ fn widget_has_live_data(
                 && snap.member.is_some()
                 && perms.contains(Capability::ViewScout)
                 && snap.scout_view.is_none()
+                && match snap.scout_state {
+                    ScoutState::Needed => perms.contains(Capability::SubmitScoutImage),
+                    ScoutState::Processing => true,
+                    ScoutState::Ready => false,
+                }
         }
         WidgetKind::SquadHeader { .. } | WidgetKind::AllyRoster(_) => {
             perms.contains(Capability::ViewAllies) && !snap.allies.is_empty()
@@ -588,7 +640,7 @@ fn render_node_in_ui(
                 );
             }
 
-            match &node.content {
+            let mut render_inner = |ui: &mut egui::Ui| match &node.content {
                 NodeContent::Group(gcfg) => {
                     render_group_children(
                         ui, profile, node, gcfg, &style, snap, config, minimap, eval_ctx, runtime,
@@ -619,6 +671,11 @@ fn render_node_in_ui(
                         );
                     });
                 }
+            };
+            if node.size[0].is_some() {
+                with_auto_size_hud_width(false, || render_inner(ui));
+            } else {
+                render_inner(ui);
             }
         });
 
@@ -2903,10 +2960,11 @@ fn render_atomic_widget(
         }
 
         WidgetKind::BattleClock { show_prefix } => {
+            let delta = snap.live_battle_state_delta_sec();
             let sec = snap
                 .battle_state
                 .as_ref()
-                .map(|b| b.battle_elapsed_sec)
+                .map(|b| b.battle_elapsed_sec.saturating_add(delta))
                 .or_else(|| opts.studio_mode.then_some(258));
             let Some(s) = sec else { return };
             let txt = if *show_prefix {
@@ -4215,7 +4273,12 @@ fn force_counter_text(
     let e_dead = bs
         .enemies
         .iter()
-        .filter(|e| matches!(e.status, EnemyLiveStatus::Dead))
+        .filter(|e| {
+            matches!(
+                e.status,
+                EnemyLiveStatus::Dead | EnemyLiveStatus::Disconnected
+            )
+        })
         .count();
     let e_crit = bs
         .enemies
@@ -4283,15 +4346,16 @@ fn render_force_counter(
 
     match counter {
         ForceCounterKind::AlliesCluster => {
-            let (alive, res, air, spaa) = snap.battle_state.as_ref().map_or(
+            let (connected, alive, res, air, spaa) = snap.battle_state.as_ref().map_or(
                 if studio_mode {
-                    (6, 1, 2, 1)
+                    (7, 6, 1, 2, 1)
                 } else {
-                    (0, 0, 0, 0)
+                    (0, 0, 0, 0, 0)
                 },
                 |bs| {
                     let a = &bs.ally_summary;
                     (
+                        a.connected_count,
                         a.alive_count,
                         a.unspawned_count,
                         a.alive_air_count,
@@ -4299,7 +4363,7 @@ fn render_force_counter(
                     )
                 },
             );
-            if alive == 0 && res == 0 && !studio_mode {
+            if connected == 0 && alive == 0 && res == 0 && !studio_mode {
                 return;
             }
             ui.horizontal(|ui| {
@@ -4374,7 +4438,12 @@ fn render_force_counter(
                     let d = bs
                         .enemies
                         .iter()
-                        .filter(|e| matches!(e.status, EnemyLiveStatus::Dead))
+                        .filter(|e| {
+                            matches!(
+                                e.status,
+                                EnemyLiveStatus::Dead | EnemyLiveStatus::Disconnected
+                            )
+                        })
                         .count();
                     let c = bs
                         .enemies
@@ -4537,15 +4606,20 @@ fn collect_capture_zones(
     if let Some(bs) = &snap.battle_state
         && !bs.zones.is_empty()
     {
+        let delta = snap.live_battle_state_delta_sec();
         return bs
             .zones
             .iter()
             .map(|z| {
                 let lbl = z.label.clone().unwrap_or_else(|| z.zone_key.clone());
                 let timer = if z.contested {
-                    z.contested_elapsed_sec.map(format_duration_mmss)
+                    z.contested_elapsed_sec
+                        .map(|s| format_duration_mmss(s.saturating_add(delta)))
+                } else if z.owner != ZoneOwner::Neutral {
+                    z.owned_elapsed_sec
+                        .map(|s| format_duration_mmss(s.saturating_add(delta)))
                 } else {
-                    z.owned_elapsed_sec.map(format_duration_mmss)
+                    None
                 };
                 (lbl, z.owner, z.capture_progress, z.contested, timer)
             })

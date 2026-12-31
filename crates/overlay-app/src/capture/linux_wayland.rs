@@ -39,6 +39,68 @@ struct HyprMonitorRef {
     width: u32,
     #[serde(default, deserialize_with = "de_null_default")]
     height: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    scale: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    transform: i32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    x: i32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    y: i32,
+}
+
+impl HyprMonitorRef {
+    fn effective_scale(&self) -> f64 {
+        if self.scale.is_finite() && self.scale > 0.1 && self.scale <= 8.0 {
+            self.scale
+        } else {
+            1.0
+        }
+    }
+
+    fn physical_oriented_size(&self) -> (u32, u32) {
+        if matches!(self.transform.rem_euclid(4), 1 | 3) {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        }
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn logical_oriented_size(&self) -> (u32, u32) {
+        let (pw, ph) = self.physical_oriented_size();
+        let sc = self.effective_scale();
+        (
+            (f64::from(pw) / sc).round().max(1.0) as u32,
+            (f64::from(ph) / sc).round().max(1.0) as u32,
+        )
+    }
+}
+
+struct WaylandCaptureRegion {
+    geometry: String,
+    scale: Option<f64>,
+}
+
+fn find_monitor_scale_for_client(monitors: &[HyprMonitorRef], client: &HyprClient) -> Option<f64> {
+    if let Some(ws_id) = client.workspace.as_ref().map(|w| w.id)
+        && let Some(m) = monitors
+            .iter()
+            .find(|m| m.active_workspace.as_ref().is_some_and(|w| w.id == ws_id))
+    {
+        return Some(m.effective_scale());
+    }
+    let cx = client.at[0].saturating_add(client.size[0] / 2);
+    let cy = client.at[1].saturating_add(client.size[1] / 2);
+    monitors
+        .iter()
+        .find(|m| {
+            let (lw, lh) = m.logical_oriented_size();
+            let rw = i32::try_from(lw).unwrap_or(i32::MAX);
+            let rh = i32::try_from(lh).unwrap_or(i32::MAX);
+            cx >= m.x && cx < m.x.saturating_add(rw) && cy >= m.y && cy < m.y.saturating_add(rh)
+        })
+        .map(HyprMonitorRef::effective_scale)
 }
 
 #[derive(Debug, Deserialize)]
@@ -114,7 +176,23 @@ async fn visible_hyprland_workspaces(sig: &str) -> Option<HashSet<i32>> {
     Some(HashSet::from([active_ws.id]))
 }
 
-async fn find_hyprland_wt_geometry(require_active: bool) -> Result<Option<String>, String> {
+async fn fetch_hyprland_monitors(sig: &str) -> Vec<HyprMonitorRef> {
+    if let Ok(out) = Command::new("hyprctl")
+        .env("HYPRLAND_INSTANCE_SIGNATURE", sig)
+        .args(["monitors", "-j"])
+        .output()
+        .await
+        && out.status.success()
+        && let Some(monitors) = parse_hypr_array_resilient::<HyprMonitorRef>(&out.stdout)
+    {
+        return monitors;
+    }
+    Vec::new()
+}
+
+async fn find_hyprland_wt_geometry(
+    require_active: bool,
+) -> Result<Option<WaylandCaptureRegion>, String> {
     let Some(sig) = discover_hyprland_signature() else {
         return Ok(None);
     };
@@ -140,13 +218,32 @@ async fn find_hyprland_wt_geometry(require_active: bool) -> Result<Option<String
                 client.class, client.title
             ));
         }
-        return Ok(Some(format!(
-            "{},{} {}x{}",
-            client.at[0], client.at[1], client.size[0], client.size[1]
-        )));
+        let monitors = fetch_hyprland_monitors(&sig).await;
+        let scale = find_monitor_scale_for_client(&monitors, &client);
+        return Ok(Some(WaylandCaptureRegion {
+            geometry: format!(
+                "{},{} {}x{}",
+                client.at[0], client.at[1], client.size[0], client.size[1]
+            ),
+            scale,
+        }));
     }
 
-    let Some(visible_ws) = visible_hyprland_workspaces(&sig).await else {
+    let monitors = fetch_hyprland_monitors(&sig).await;
+    let visible_ws: Option<HashSet<i32>> = if monitors.is_empty() {
+        visible_hyprland_workspaces(&sig).await
+    } else {
+        let ids: HashSet<i32> = monitors
+            .iter()
+            .filter_map(|m| m.active_workspace.as_ref().map(|ws| ws.id))
+            .collect();
+        if ids.is_empty() {
+            visible_hyprland_workspaces(&sig).await
+        } else {
+            Some(ids)
+        }
+    };
+    let Some(visible_ws) = visible_ws else {
         return Ok(None);
     };
 
@@ -185,10 +282,11 @@ async fn find_hyprland_wt_geometry(require_active: bool) -> Result<Option<String
                 .to_owned()
         })?;
 
-    Ok(Some(format!(
-        "{},{} {}x{}",
-        wt.at[0], wt.at[1], wt.size[0], wt.size[1]
-    )))
+    let scale = find_monitor_scale_for_client(&monitors, &wt);
+    Ok(Some(WaylandCaptureRegion {
+        geometry: format!("{},{} {}x{}", wt.at[0], wt.at[1], wt.size[0], wt.size[1]),
+        scale,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -301,13 +399,26 @@ pub(crate) async fn capture_wayland_png(
     _config: &ClientConfig,
     require_wt_focus: bool,
 ) -> Result<Vec<u8>, String> {
-    let geometry = match find_hyprland_wt_geometry(require_wt_focus).await? {
-        Some(geom) => Some(geom),
-        None => find_sway_wt_geometry(require_wt_focus).await?,
+    let region = match find_hyprland_wt_geometry(require_wt_focus).await? {
+        Some(r) => Some(r),
+        None => find_sway_wt_geometry(require_wt_focus)
+            .await?
+            .map(|geometry| WaylandCaptureRegion {
+                geometry,
+                scale: None,
+            }),
     };
-    if let Some(geometry) = geometry {
-        match Command::new("grim")
-            .args(["-g", &geometry, "-t", "png", "-"])
+    if let Some(region) = region {
+        let mut cmd = Command::new("grim");
+        if let Some(scale) = region.scale
+            && scale.is_finite()
+            && scale > 0.1
+            && scale <= 8.0
+        {
+            cmd.args(["-s", &format!("{scale:.4}")]);
+        }
+        match cmd
+            .args(["-g", &region.geometry, "-t", "png", "-"])
             .output()
             .await
         {
@@ -368,10 +479,13 @@ pub(crate) async fn capture_wayland_png(
                 && monitors.len() > 1
             {
                 let matches_single_monitor = monitors.iter().any(|m| {
-                    m.width > 0
-                        && m.height > 0
-                        && w.abs_diff(m.width) <= 64
-                        && h.abs_diff(m.height) <= 64
+                    if m.width == 0 || m.height == 0 {
+                        return false;
+                    }
+                    let (pw, ph) = m.physical_oriented_size();
+                    let (lw, lh) = m.logical_oriented_size();
+                    (w.abs_diff(pw) <= 64 && h.abs_diff(ph) <= 64)
+                        || (w.abs_diff(lw) <= 64 && h.abs_diff(lh) <= 64)
                 });
                 if !matches_single_monitor {
                     rejected_multi_monitor = true;

@@ -662,6 +662,38 @@ pub struct DetectedWtAccountWire {
     pub in_roster: bool,
 }
 
+/// Response from `POST /api/overlay/v1/diagnostics/crash` (strictly anonymous endpoint).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrashUploadResponse {
+    #[serde(default)]
+    pub accepted: bool,
+    #[serde(default)]
+    pub fingerprint: String,
+    #[serde(default)]
+    pub hit_count: u64,
+}
+
+/// Response from `DELETE /api/overlay/v1/me/data` (GDPR Art. 17 self-service erasure).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteMyDataResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub deleted_sessions: u64,
+    #[serde(default)]
+    pub deleted_pending_links: u64,
+    #[serde(default)]
+    pub deleted_verify_challenges: u64,
+    #[serde(default)]
+    pub deleted_wt_links: u64,
+    #[serde(default)]
+    pub deleted_overrides: u64,
+    #[serde(default)]
+    pub open_session_cleared: bool,
+}
+
 /// Payload sent at 1 Hz during battle (15 s in hangar) to `POST /heartbeat`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

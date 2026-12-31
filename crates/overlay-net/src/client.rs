@@ -7,12 +7,14 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use overlay_core::config::normalize_server_url;
+use overlay_core::crash::{CrashReportV1, MAX_CRASH_REPORT_BYTES};
 use overlay_core::i18n::UiLanguage;
 use overlay_core::protocol::{
-    CommanderActionRequest, ConfirmSetupLoadoutsRequest, DEFAULT_PROXY_CHUNK_BYTES,
-    DetectedWtAccountWire, HeartbeatPayload, HudMsgBatch, MAX_SCOUT_IMAGE_BYTES, MeResponse,
-    OverlayCommanderPingView, OverlayFontsManifest, OverlayIconsManifest, OverlayScoutView,
-    RecordSetupHoldRequest, SCOUT_CHUNK_HEADER, ScoutState, ScoutUploadMeta,
+    CommanderActionRequest, ConfirmSetupLoadoutsRequest, CrashUploadResponse,
+    DEFAULT_PROXY_CHUNK_BYTES, DeleteMyDataResponse, DetectedWtAccountWire, HeartbeatPayload,
+    HudMsgBatch, MAX_SCOUT_IMAGE_BYTES, MeResponse, OverlayCommanderPingView, OverlayFontsManifest,
+    OverlayIconsManifest, OverlayScoutView, RecordSetupHoldRequest, SCOUT_CHUNK_HEADER, ScoutState,
+    ScoutUploadMeta,
 };
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -160,6 +162,14 @@ impl ApiEndpoints {
 
     pub fn icons_atlas(&self) -> String {
         format!("{}/api/overlay/v1/icons/atlas", self.base)
+    }
+
+    pub fn diagnostics_crash(&self) -> String {
+        format!("{}/api/overlay/v1/diagnostics/crash", self.base)
+    }
+
+    pub fn me_data(&self) -> String {
+        format!("{}/api/overlay/v1/me/data", self.base)
     }
 }
 
@@ -927,6 +937,52 @@ impl OverlayApiClient {
         }
         Ok(bytes)
     }
+
+    /// Requests immediate server-side deletion of the caller's overlay sessions, pending links,
+    /// verification challenges, War Thunder account link, and non-ban overrides
+    /// (`DELETE /api/overlay/v1/me/data`).
+    pub async fn delete_my_server_data(&self) -> Result<DeleteMyDataResponse, String> {
+        let auth = self.require_bearer()?;
+        let resp = self
+            .http
+            .delete(self.endpoints.me_data())
+            .header("authorization", auth)
+            .header("accept-language", self.language().code())
+            .send()
+            .await
+            .map_err(|err| format!("DELETE /me/data failed: {err}"))?;
+        decode_json(resp, "DELETE /me/data").await
+    }
+}
+
+/// Uploads a sanitized, strictly anonymous `CrashReportV1` to
+/// `POST /api/overlay/v1/diagnostics/crash` using an isolated HTTP client with **zero**
+/// `Authorization` headers, **zero** cookies, and **zero** persistent device identifiers.
+pub async fn submit_anonymous_crash_report(
+    server_base: &str,
+    report: &CrashReportV1,
+) -> Result<CrashUploadResponse, String> {
+    let normalized = normalize_server_url(server_base)?;
+    let body = serde_json::to_vec(report)
+        .map_err(|err| format!("failed to serialize crash report: {err}"))?;
+    if body.len() > MAX_CRASH_REPORT_BYTES {
+        return Err("crash report exceeds maximum allowed size (16 KiB)".to_owned());
+    }
+    let http = Client::builder()
+        .user_agent(concat!("wtbot-overlay/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|err| format!("failed to build anonymous HTTP client: {err}"))?;
+    let endpoint = ApiEndpoints::new(&normalized).diagnostics_crash();
+    let resp = http
+        .post(endpoint)
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|err| format!("POST /diagnostics/crash failed: {err}"))?;
+    decode_json(resp, "POST /diagnostics/crash").await
 }
 
 async fn decode_json<T: for<'de> Deserialize<'de>>(
@@ -1231,5 +1287,73 @@ mod tests {
         assert_eq!(*chunk_count.lock().expect("lock"), 3);
         assert_eq!(*reassembled.lock().expect("lock"), payload);
         srv.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn submit_anonymous_crash_report_sends_zero_auth_or_cookie_headers() {
+        use overlay_core::crash::{CrashKind, PiiRedactionContext, build_sanitized_crash_report};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let captured_headers = Arc::new(std::sync::Mutex::new(String::new()));
+        let hdr_srv = captured_headers.clone();
+
+        let srv = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut tmp).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                    *hdr_srv.lock().expect("lock") = head;
+                    break;
+                }
+            }
+            let json = r#"{"ok":true,"accepted":true,"fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","hitCount":1}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                json.len(),
+                json
+            );
+            stream.write_all(resp.as_bytes()).await.expect("write");
+        });
+
+        let report = build_sanitized_crash_report(
+            "0.19.1",
+            "linux-x86_64",
+            "linux",
+            "linux_wayland",
+            "vulkan",
+            CrashKind::Panic,
+            "crates/overlay-app/src/main.rs:10",
+            "synthetic panic",
+            &[],
+            &PiiRedactionContext::default(),
+            Some(1_798_675_200),
+        );
+        let res = submit_anonymous_crash_report(&format!("http://{addr}"), &report)
+            .await
+            .expect("anonymous crash upload must succeed");
+        assert!(res.accepted);
+        assert_eq!(res.hit_count, 1);
+        srv.await.expect("join");
+
+        let headers = captured_headers.lock().expect("lock");
+        assert!(headers.starts_with("post /api/overlay/v1/diagnostics/crash "));
+        assert!(
+            !headers.contains("authorization:"),
+            "leaked Authorization header: {headers}"
+        );
+        assert!(
+            !headers.contains("cookie:"),
+            "leaked Cookie header: {headers}"
+        );
     }
 }

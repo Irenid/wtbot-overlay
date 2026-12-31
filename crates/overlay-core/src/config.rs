@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 
+use crate::crash::{PrivacySection, UpdatePolicy};
 use crate::hotkeys::{
     CORE_ID_CAPTURE_SCOREBOARD, CORE_ID_EDIT_MODE, CORE_ID_QUIT_OVERLAY, CORE_ID_TOGGLE_VISIBILITY,
     DEFAULT_CHORD_CAPTURE_SCOREBOARD, DEFAULT_CHORD_EDIT_MODE, DEFAULT_CHORD_QUIT_OVERLAY,
@@ -372,6 +373,9 @@ pub struct SquadronSection {
     /// Render metric SPAA / radar range rings around own position on Tactical Map.
     pub show_spaa_rings: bool,
     pub share_self_telemetry: bool,
+    /// Share locally detected War Thunder account UID, squad chat senders, and recent premade squad
+    /// with the connected squadron server for teammate squad linking (default `true`).
+    pub share_local_wt_identity: bool,
 }
 
 impl Default for SquadronSection {
@@ -388,6 +392,7 @@ impl Default for SquadronSection {
             show_detection_zones: true,
             show_spaa_rings: true,
             share_self_telemetry: true,
+            share_local_wt_identity: true,
         }
     }
 }
@@ -659,6 +664,25 @@ impl Default for UpdaterSection {
     }
 }
 
+impl UpdaterSection {
+    /// Resolves the effective 3-state update policy, honoring any machine-local privacy override.
+    pub const fn effective_policy(&self, local_override: Option<UpdatePolicy>) -> UpdatePolicy {
+        match local_override {
+            Some(policy) => policy,
+            None => {
+                UpdatePolicy::from_legacy_flags(self.check_on_startup, self.auto_apply_in_hangar)
+            }
+        }
+    }
+
+    /// Updates legacy boolean fields to match a 3-state `UpdatePolicy`.
+    pub const fn set_policy(&mut self, policy: UpdatePolicy) {
+        let (check, auto_apply) = policy.to_legacy_flags();
+        self.check_on_startup = check;
+        self.auto_apply_in_hangar = auto_apply;
+    }
+}
+
 /// Local backup retention preferences (`local.json`, never overwritten by imported bundles).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -706,6 +730,7 @@ pub struct ClientConfig {
     pub startup: StartupSection,
     pub updater: UpdaterSection,
     pub backup: BackupSection,
+    pub privacy: PrivacySection,
 }
 
 fn sanitize_pos(pos: &mut [f32; 2], fallback: [f32; 2]) {
@@ -853,6 +878,31 @@ impl ClientConfig {
         self.hotkeys.normalize();
         self.updater.check_interval_minutes = self.updater.check_interval_minutes.clamp(5, 1_440);
         self.backup.clamp();
+        self.privacy.sanitize();
+        if let Some(local_policy) = self.privacy.update_policy {
+            self.updater.set_policy(local_policy);
+        }
+    }
+
+    /// Effective 3-state update policy (machine-local override wins over portable settings).
+    pub const fn effective_update_policy(&self) -> UpdatePolicy {
+        self.updater.effective_policy(self.privacy.update_policy)
+    }
+
+    /// Updates both runtime updater flags and the machine-local privacy override together.
+    pub const fn set_update_policy(&mut self, policy: UpdatePolicy) {
+        self.updater.set_policy(policy);
+        self.privacy.update_policy = Some(policy);
+    }
+
+    /// Returns `true` once the user has acknowledged the first-run Privacy & Updates notice.
+    pub const fn privacy_notice_accepted(&self) -> bool {
+        self.privacy.notice_accepted()
+    }
+
+    /// Returns the anonymized or user-chosen device label (never OS `HOSTNAME`/`COMPUTERNAME`).
+    pub fn effective_device_label(&self) -> String {
+        self.privacy.effective_device_label()
     }
 
     pub fn server_url(&self) -> Option<&str> {

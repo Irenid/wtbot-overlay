@@ -838,6 +838,28 @@ pub enum NodeContent {
     Widget(WidgetKind),
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false_bool(v: &bool) -> bool {
+    !*v
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
+fn is_none_size(v: &[Option<f32>; 2]) -> bool {
+    v[0].is_none() && v[1].is_none()
+}
+
+fn is_default_style_spec(v: &StyleSpec) -> bool {
+    *v == StyleSpec::default()
+}
+
+fn is_default_visibility(v: &VisibilityRule) -> bool {
+    *v == VisibilityRule::default()
+}
+
 /// Single node in the HUD Scene Graph (either a `Group` container or an atomic `Widget`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -846,16 +868,22 @@ pub struct HudNode {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
+    #[serde(skip_serializing_if = "is_zero_i32")]
     pub order: i32,
     pub enabled: bool,
+    #[serde(skip_serializing_if = "is_false_bool")]
     pub locked: bool,
     pub anchor: Anchor9,
     /// Offset `[x, y]` in logical pixels (anchor-relative for root nodes; parent-relative in `Free` groups).
     pub offset: [f32; 2],
     /// Optional explicit `[width, height]` override (`None` = auto-fit to content).
+    #[serde(skip_serializing_if = "is_none_size")]
     pub size: [Option<f32>; 2],
+    #[serde(skip_serializing_if = "is_zero_i32")]
     pub z_index: i32,
+    #[serde(skip_serializing_if = "is_default_style_spec")]
     pub style: StyleSpec,
+    #[serde(skip_serializing_if = "is_default_visibility")]
     pub visibility: VisibilityRule,
     pub content: NodeContent,
 }
@@ -2312,6 +2340,10 @@ impl HudWorkspace {
         } else {
             base_name.clone_into(&mut prof.name);
         }
+        if self.profiles.len() >= MAX_PROFILES {
+            let fallback_id = self.active_profile().id.clone();
+            return fallback_id;
+        }
         prof.id = self.next_unique_profile_id(&prof.name);
         prof.sanitize();
         let id = prof.id.clone();
@@ -2320,10 +2352,11 @@ impl HudWorkspace {
         id
     }
 
-    /// Switches to an existing profile originating from `tmpl` (matching `id` or
-    /// `source_template_id`), or instantiates a new profile if none exists yet.
+    /// Switches to an existing profile originating from `tmpl` (matching `id`,
+    /// `source_template_id`, or legacy slug/name match), or instantiates a new profile.
     pub fn switch_or_instantiate_template(&mut self, tmpl: &HudProfile) -> String {
         let target_origin = tmpl.source_template_id.as_deref().unwrap_or(&tmpl.id);
+        let name_slug = slugify_hud_id(&tmpl.name, "profile");
         if let Some(existing_id) = self
             .profiles
             .iter()
@@ -2331,6 +2364,8 @@ impl HudWorkspace {
                 p.id == tmpl.id
                     || p.id == target_origin
                     || p.source_template_id.as_deref() == Some(target_origin)
+                    || (p.source_template_id.is_none()
+                        && (p.id == name_slug || p.name.eq_ignore_ascii_case(&tmpl.name)))
             })
             .map(|p| p.id.clone())
         {
@@ -3080,5 +3115,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn template_switch_deduplicates_legacy_slug_and_enforces_max_profiles() {
+        let mut ws = HudWorkspace::default();
+        let tmpl = HudProfile {
+            id: "tmpl_pro_hud".to_owned(),
+            name: "Pro Tactical".to_owned(),
+            source_template_id: Some("tmpl_pro_hud".to_owned()),
+            nodes: vec![],
+            ..HudProfile::default()
+        };
+        // Simulate legacy profile instantiated before `source_template_id` existed.
+        ws.profiles.push(HudProfile {
+            id: "pro_tactical".to_owned(),
+            name: "Pro Tactical".to_owned(),
+            source_template_id: None,
+            nodes: vec![],
+            ..HudProfile::default()
+        });
+        let before = ws.profiles.len();
+        let matched = ws.switch_or_instantiate_template(&tmpl);
+        assert_eq!(matched, "pro_tactical");
+        assert_eq!(ws.profiles.len(), before);
+
+        // Enforces MAX_PROFILES hard cap on repeated instantiation.
+        for i in 0..(MAX_PROFILES + 8) {
+            let p = HudProfile {
+                id: format!("custom_{i}"),
+                name: format!("Custom {i}"),
+                source_template_id: None,
+                nodes: vec![],
+                ..HudProfile::default()
+            };
+            ws.apply_template_as_new_profile(&p);
+        }
+        assert!(ws.profiles.len() <= MAX_PROFILES);
+
+        // Default node fields are omitted from serialized JSON so workspace stays compact.
+        let default_node_json = serde_json::to_string(&HudNode::default()).expect("serialize node");
+        assert!(
+            !default_node_json.contains("\"style\""),
+            "default style should be skipped: {default_node_json}"
+        );
+        assert!(
+            !default_node_json.contains("\"visibility\""),
+            "default visibility should be skipped: {default_node_json}"
+        );
+        let compact = serde_json::to_string(&HudWorkspace::default()).expect("serialize compact");
+        let pretty = serde_json::to_string_pretty(&HudWorkspace::default()).expect("serialize");
+        assert!(
+            pretty.len() < 350_000 && compact.len() < 180_000,
+            "unexpectedly bloated JSON: pretty={} compact={}",
+            pretty.len(),
+            compact.len()
+        );
     }
 }

@@ -118,7 +118,7 @@ jobs:
         env:
           CARGO_INCREMENTAL: "0"
           CARGO_PROFILE_RELEASE_STRIP: ${{ runner.os == 'Linux' && 'symbols' || 'none' }}
-          RUSTFLAGS: ${{ runner.os == 'Linux' && '-C link-arg=-fuse-ld=lld' || '' }}
+          RUSTFLAGS: ${{ runner.os == 'Linux' && format('-C link-arg=-fuse-ld=lld --remap-path-prefix={0}=.', github.workspace) || format('--remap-path-prefix={0}=.', github.workspace) }}
         run: |
           cargo build --release -p wtbot-overlay
       - name: Stage release binary

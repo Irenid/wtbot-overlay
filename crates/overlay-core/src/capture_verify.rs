@@ -220,13 +220,14 @@ pub fn looks_like_scoreboard(rgba: &[u8], width: usize, height: usize) -> bool {
     slice.sort_unstable();
     let p25 = slice[slice.len() / 4];
     let p80 = slice[(slice.len() * 4) / 5];
+    let p95 = slice[(slice.len() * 19) / 20];
     let max_val = *slice.last().unwrap_or(&0);
     if max_val < base_floor {
         return false;
     }
-    // If even the 25th percentile row is heavily cluttered with edges relative to the 80th percentile,
-    // the frame is noisy outdoor scenery rather than a dark semi-transparent table with blank row gaps.
-    if p80 > 0 && u64::from(p25) * 100 > u64::from(p80) * 65 && p25 > base_floor {
+    // Compare against `p95` rather than `p80` because 8v8 scoreboards span only ~10-15% of the
+    // vertical band (so `p80` itself lands in background rows on textured forest/urban maps).
+    if p95 > 0 && u64::from(p25) * 100 > u64::from(p95) * 65 && p25 > base_floor {
         return false;
     }
 
@@ -234,6 +235,8 @@ pub fn looks_like_scoreboard(rgba: &[u8], width: usize, height: usize) -> bool {
         base_floor,
         base_floor.max(p25.saturating_add((p80.saturating_sub(p25)) / 3)),
         base_floor.max(p25.saturating_add((p80.saturating_sub(p25)) / 2)),
+        base_floor.max(p25.saturating_add((p95.saturating_sub(p25)) / 3)),
+        base_floor.max(p25.saturating_add((p95.saturating_sub(p25)) / 2)),
         base_floor.max((max_val * 25) / 100),
     ];
     for thr in candidates {
@@ -283,6 +286,51 @@ mod tests {
                     frame[i] = 235;
                     frame[i + 1] = 235;
                     frame[i + 2] = 235;
+                    frame[i + 3] = 255;
+                }
+            }
+        }
+        assert!(looks_like_scoreboard(&frame, width, height));
+    }
+
+    #[test]
+    fn detects_compact_eight_row_scoreboard_over_textured_outdoor_background() {
+        let width = 1280;
+        let height = 720;
+        // Simulate textured forest/urban outdoor background with moderate high-frequency contrast.
+        let mut frame = vec![0_u8; width * height * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let v = if ((x * 5 + y * 11) % 7) < 2 {
+                    120_u8
+                } else {
+                    45_u8
+                };
+                let i = (y * width + x) * 4;
+                frame[i] = v;
+                frame[i + 1] = v;
+                frame[i + 2] = v;
+                frame[i + 3] = 255;
+            }
+        }
+        // Compact 8v8 scoreboard panel (~16% of vertical span) with dark backdrop and 8 crisp rows.
+        for y in 210..420 {
+            for x in 200..1080 {
+                let i = (y * width + x) * 4;
+                frame[i] = 22;
+                frame[i + 1] = 24;
+                frame[i + 2] = 28;
+                frame[i + 3] = 255;
+            }
+        }
+        for row in 0..8 {
+            let y0 = 225 + row * 22;
+            for y in y0..(y0 + 9) {
+                for x in (220..1050).step_by(3) {
+                    let i = (y * width + x) * 4;
+                    frame[i] = 240;
+                    frame[i + 1] = 240;
+                    frame[i + 2] = 240;
                     frame[i + 3] = 255;
                 }
             }

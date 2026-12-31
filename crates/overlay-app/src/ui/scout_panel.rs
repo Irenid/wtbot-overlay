@@ -1071,12 +1071,14 @@ pub(crate) fn render_scout_panel(
                 _ => "",
             };
             if !hint.is_empty() {
-                egui::Frame::new()
-                    .fill(Color32::TRANSPARENT)
-                    .inner_margin(egui::Margin::same(2))
-                    .show(ui, |ui| {
-                        wt_hud_label(ui, hint, font_body(12.0), COLOR_GOLD);
-                    });
+                crate::ui::wt_widgets::with_auto_size_hud_width(true, || {
+                    egui::Frame::new()
+                        .fill(Color32::TRANSPARENT)
+                        .inner_margin(egui::Margin::same(2))
+                        .show(ui, |ui| {
+                            wt_hud_label(ui, hint, font_body(12.0), COLOR_GOLD);
+                        });
+                });
             }
         }
     });

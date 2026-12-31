@@ -329,29 +329,33 @@ async fn dispatch_heartbeat(
     } else {
         None
     };
-    let (detected_wt_user_id, detected_wt_verified_live, recent_squad) = snap
-        .local_wt_identity
-        .as_ref()
-        .filter(|id| !id.not_logged_in)
-        .map_or((None, None, None), |id| {
-            let recent = id.recent_premade_squad.as_ref().and_then(|sq| {
-                let members: Vec<HeartbeatRecentSquadMember> = sq
-                    .members
-                    .iter()
-                    .take(12)
-                    .map(|m| HeartbeatRecentSquadMember {
-                        wt_user_id: m.wt_user_id.clone(),
-                        nick: m.nick.as_deref().map(|n| truncate_chars(n, 64)),
-                    })
-                    .collect();
-                (members.len() >= 2).then(|| HeartbeatRecentSquad {
-                    squad_key: truncate_chars(&sq.squad_key, 128),
-                    battle_ended_at_ms: sq.battle_ended_at_ms,
-                    members,
+    let (detected_wt_user_id, detected_wt_verified_live, recent_squad) =
+        if cfg.squadron.share_local_wt_identity {
+            snap.local_wt_identity
+                .as_ref()
+                .filter(|id| !id.not_logged_in)
+                .map_or((None, None, None), |id| {
+                    let recent = id.recent_premade_squad.as_ref().and_then(|sq| {
+                        let members: Vec<HeartbeatRecentSquadMember> = sq
+                            .members
+                            .iter()
+                            .take(12)
+                            .map(|m| HeartbeatRecentSquadMember {
+                                wt_user_id: m.wt_user_id.clone(),
+                                nick: m.nick.as_deref().map(|n| truncate_chars(n, 64)),
+                            })
+                            .collect();
+                        (members.len() >= 2).then(|| HeartbeatRecentSquad {
+                            squad_key: truncate_chars(&sq.squad_key, 128),
+                            battle_ended_at_ms: sq.battle_ended_at_ms,
+                            members,
+                        })
+                    });
+                    (Some(id.wt_user_id.clone()), Some(id.verified_live), recent)
                 })
-            });
-            (Some(id.wt_user_id.clone()), Some(id.verified_live), recent)
-        });
+        } else {
+            (None, None, None)
+        };
     let squadmate_dots = if effective_in_battle && !snap.squadmate_dots.is_empty() {
         let dots: Vec<HeartbeatSquadmateDot> = snap
             .squadmate_dots
@@ -373,7 +377,10 @@ async fn dispatch_heartbeat(
     } else {
         None
     };
-    let squad_chat_senders = if effective_in_battle && !snap.squad_chat_senders.is_empty() {
+    let squad_chat_senders = if effective_in_battle
+        && cfg.squadron.share_local_wt_identity
+        && !snap.squad_chat_senders.is_empty()
+    {
         Some(
             snap.squad_chat_senders
                 .iter()
@@ -425,10 +432,10 @@ async fn dispatch_heartbeat(
         {
             *pending_local_map = None;
         }
-        let next_fp = if resp.match_fingerprint.is_some() {
-            resp.match_fingerprint
-        } else if !effective_in_battle {
+        let next_fp = if !effective_in_battle {
             None
+        } else if resp.match_fingerprint.is_some() {
+            resp.match_fingerprint
         } else {
             snap.match_fingerprint.clone()
         };
@@ -441,15 +448,26 @@ async fn dispatch_heartbeat(
             })
         });
         let latest = store.load();
-        // Never downgrade local `Ready`/`Processing` scout state back to `Needed` or wipe `scout_view`
-        // from a stale heartbeat reply that raced with an upload or SSE `scout_report`.
-        let next_scout_state = match (latest.scout_state, resp.scout_state) {
-            (ScoutState::Ready | ScoutState::Processing, ScoutState::Needed)
-                if effective_in_battle =>
-            {
-                latest.scout_state
+        // Never downgrade a valid local `Ready`/`Processing` scout state for the SAME battle back
+        // to `Needed` from an out-of-order heartbeat reply — but DO allow resetting to `Needed`
+        // when entering a new battle (fingerprint changed or no `scout_view` exists) or in Hangar.
+        let entered_new_room = next_fp.is_some() && latest.match_fingerprint != next_fp;
+        let next_scout_state = if effective_in_battle {
+            match (latest.scout_state, resp.scout_state) {
+                (ScoutState::Ready, ScoutState::Needed)
+                    if !entered_new_room && latest.scout_view.is_some() =>
+                {
+                    ScoutState::Ready
+                }
+                (ScoutState::Processing, ScoutState::Needed) if !entered_new_room => {
+                    ScoutState::Processing
+                }
+                (_, server_state) => server_state,
             }
-            (_, server_state) => server_state,
+        } else if latest.scout_view.is_some() {
+            latest.scout_state
+        } else {
+            ScoutState::Needed
         };
         let changed = latest.match_fingerprint != next_fp
             || latest.wants_flags_refresh != resp.wants_flags_refresh

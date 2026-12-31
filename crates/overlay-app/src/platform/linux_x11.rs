@@ -854,7 +854,8 @@ impl X11OverlayApp {
         // `Escape` is intentionally NOT intercepted globally so HUD Studio's layered Escape
         // handler and other desktop apps continue receiving Escape normally.
 
-        let tab_down = !alt && !ctrl && !sup && any_keycode_down(&keymap, &x11.keycodes.tab);
+        let tab_down =
+            !alt && !ctrl && !mods.shift && !sup && any_keycode_down(&keymap, &x11.keycodes.tab);
         let snap = self.store.load();
         if tab_down
             && snap.wt_focused

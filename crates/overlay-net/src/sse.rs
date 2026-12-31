@@ -276,6 +276,10 @@ pub fn apply_sse_frame_with_alerts(
                         s.scout_view = snap.scout;
                         s.allies = snap.allies;
                         s.allies_updated_at = Some(std::time::Instant::now());
+                        s.battle_state_updated_at = snap
+                            .battle_state
+                            .as_ref()
+                            .map(|_| std::time::Instant::now());
                         s.battle_state = snap.battle_state;
                         s.tactical_advice = snap.tactical_advice;
                         s.last_commander_ping = snap.last_commander_ping;
@@ -346,6 +350,7 @@ pub fn apply_sse_frame_with_alerts(
                         s.wants_flags_refresh_reason
                             .clone_from(&bs.wants_flags_refresh_reason);
                         s.battle_state = Some(bs);
+                        s.battle_state_updated_at = Some(std::time::Instant::now());
                     });
                 }
                 Err(err) => eprintln!("[overlay-sse] failed parsing battle_state: {err}"),
@@ -420,6 +425,8 @@ pub fn apply_sse_frame_with_alerts(
                         s.scout_view = ev.scout;
                         s.allies = ev.allies;
                         s.allies_updated_at = Some(std::time::Instant::now());
+                        s.battle_state_updated_at =
+                            ev.battle_state.as_ref().map(|_| std::time::Instant::now());
                         s.battle_state = ev.battle_state;
                         s.tactical_advice = ev.tactical_advice;
                         s.setup_hints = ev.setup_hints;
@@ -462,7 +469,9 @@ pub fn apply_sse_frame_with_alerts(
                 s.wants_flags_refresh_reason = None;
                 s.scout_view = None;
                 s.allies.clear();
+                s.allies_updated_at = None;
                 s.battle_state = None;
+                s.battle_state_updated_at = None;
                 s.tactical_advice = None;
                 s.last_commander_ping = None;
                 s.setup_hints = None;
@@ -489,6 +498,7 @@ pub fn apply_sse_frame_with_alerts(
                 // Keep hangar squadmates (`!a.in_battle`) and pre-battle `setup_hints` intact across matches.
                 s.allies.retain(|a| !a.in_battle);
                 s.battle_state = None;
+                s.battle_state_updated_at = None;
                 s.tactical_advice = None;
                 s.last_commander_ping = None;
             });
@@ -538,11 +548,17 @@ pub async fn run_sse_loop(
                         .zip(crate::updater::parse_semver_full(&me.min_client_version))
                         .is_some_and(|(cur, min)| cur < min);
                 let blocked = member.access_blocked_reason.clone();
+                let permanent_block = !can_connect
+                    && blocked
+                        .as_deref()
+                        .is_some_and(is_permanent_revocation_reason);
                 store.update(|s| {
-                    s.member = Some(member);
-                    s.scout_state = me.room.scout_state;
-                    if me.room.match_fingerprint.is_some() {
-                        s.match_fingerprint = me.room.match_fingerprint;
+                    s.member = if permanent_block { None } else { Some(member) };
+                    if s.in_battle {
+                        s.scout_state = me.room.scout_state;
+                        if me.room.match_fingerprint.is_some() {
+                            s.match_fingerprint = me.room.match_fingerprint;
+                        }
                     }
                     s.server_min_client_version = Some(me.min_client_version.clone());
                     s.update_required = update_required;
@@ -553,18 +569,27 @@ pub async fn run_sse_loop(
                         s.server_icons_version = me.icons_version;
                     }
                     if !can_connect {
+                        let reason = blocked
+                            .clone()
+                            .unwrap_or_else(|| "connect_denied".to_owned());
                         s.connection = ConnectionState::Revoked {
-                            reason: blocked
-                                .clone()
-                                .unwrap_or_else(|| "connect_denied".to_owned()),
+                            reason: reason.clone(),
                         };
                         s.scout_view = None;
                         s.allies.clear();
+                        s.allies_updated_at = None;
                         s.battle_state = None;
+                        s.battle_state_updated_at = None;
                         s.tactical_advice = None;
+                        if permanent_block {
+                            s.status_banner = Some(StatusBanner::AccessRevoked(reason));
+                        }
                     }
                 });
                 on_repaint();
+                if permanent_block {
+                    return;
+                }
                 if !can_connect {
                     tokio::select! {
                         () = tokio::time::sleep(Duration::from_secs(10)) => continue,

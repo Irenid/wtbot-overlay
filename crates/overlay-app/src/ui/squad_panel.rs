@@ -62,7 +62,7 @@ pub(crate) fn is_ally_self(snap: &AppSnapshot, ally: &AllyStatus) -> bool {
 /// drift on brief network hiccups while driving smooth local 10 Hz countdown animations.
 pub(crate) fn ally_snapshot_elapsed_sec(snap: &AppSnapshot) -> f32 {
     snap.allies_updated_at
-        .map_or(0.0, |t| t.elapsed().as_secs_f32().clamp(0.0, 2.5))
+        .map_or(0.0, |t| t.elapsed().as_secs_f32().clamp(0.0, 120.0))
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

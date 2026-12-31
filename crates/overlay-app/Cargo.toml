@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "Cross-platform external Rust overlay binary for War Thunder squadron battles"
 
+[features]
+default = ["self-updater"]
+self-updater = []
+
 [[bin]]
 name = "wtbot-overlay"
 path = "src/main.rs"

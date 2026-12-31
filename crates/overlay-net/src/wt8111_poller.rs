@@ -586,6 +586,27 @@ impl KinematicsTracker {
     }
 }
 
+fn looks_like_map_image_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 16
+        && (bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(&[0xFF, 0xD8, 0xFF]))
+}
+
+/// Compares live telemetry snapshots while quantizing `last_shot_age_ms` to 1-second buckets so
+/// firing a shot does not force a 20 Hz full-snapshot clone and GPU repaint storm for 30 seconds.
+fn telemetry_materially_changed(
+    prev: &LocalVehicleTelemetry,
+    curr: &LocalVehicleTelemetry,
+) -> bool {
+    if prev == curr {
+        return false;
+    }
+    let mut p = prev.clone();
+    let mut c = curr.clone();
+    p.last_shot_age_ms = p.last_shot_age_ms.map(|ms| ms / 1_000);
+    c.last_shot_age_ms = c.last_shot_age_ms.map(|ms| ms / 1_000);
+    p != c
+}
+
 /// Runs the continuous adaptive `127.0.0.1:{8111,9222,10333}` poller until the shutdown channel fires.
 pub async fn run_wt8111_poller(
     config_store: Arc<ConfigStore>,
@@ -615,6 +636,11 @@ pub async fn run_wt8111_poller(
             return;
         }
     };
+    let map_img_http = Client::builder()
+        .timeout(Duration::from_secs(4))
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|_| http.clone());
 
     let mut active_base = candidate_bases[0].clone();
     let mut detector = MatchDetector::default();
@@ -692,9 +718,9 @@ pub async fn run_wt8111_poller(
                 );
                 match transition {
                     MatchTransition::BattleStarted { map_generation } => {
-                        last_evt = None;
-                        last_dmg = None;
-                        last_chat_id = None;
+                        // Keep `last_evt`/`last_dmg`/`last_chat_id` high-water cursors across
+                        // battles in the same War Thunder process so retained prior-battle entries
+                        // are never re-emitted (ID wraps on client restart are handled by parsers).
                         sent_map_gen = None;
                         fetched_map_img_gen = None;
                         last_map_img_attempt = None;
@@ -719,9 +745,6 @@ pub async fn run_wt8111_poller(
                         });
                     }
                     MatchTransition::BattleSwitched { current, .. } => {
-                        last_evt = None;
-                        last_dmg = None;
-                        last_chat_id = None;
                         sent_map_gen = None;
                         fetched_map_img_gen = None;
                         last_map_img_attempt = None;
@@ -750,6 +773,7 @@ pub async fn run_wt8111_poller(
                             s.wants_flags_refresh_reason = None;
                             s.scout_view = None;
                             s.battle_state = None;
+                            s.battle_state_updated_at = None;
                             s.tactical_advice = None;
                             s.last_commander_ping = None;
                         });
@@ -759,9 +783,6 @@ pub async fn run_wt8111_poller(
                         });
                     }
                     MatchTransition::BattleEnded { .. } => {
-                        last_evt = None;
-                        last_dmg = None;
-                        last_chat_id = None;
                         sent_map_gen = None;
                         fetched_map_img_gen = None;
                         cached_map_pos = None;
@@ -862,8 +883,8 @@ pub async fn run_wt8111_poller(
                         last_map_img_attempt = Some(Instant::now());
                         let img_url = format!("{active_base}/map.img?gen={}", info.map_generation);
                         if let Some(bytes) =
-                            fetch_bytes_capped(&http, &img_url, MAX_MAP_IMAGE_BYTES).await
-                            && !bytes.is_empty()
+                            fetch_bytes_capped(&map_img_http, &img_url, MAX_MAP_IMAGE_BYTES).await
+                            && looks_like_map_image_bytes(&bytes)
                         {
                             fetched_map_img_gen = Some(info.map_generation);
                             store.update(|s| {
@@ -1026,7 +1047,7 @@ pub async fn run_wt8111_poller(
                 || prev.squadmate_dots != cached_squadmate_dots
                 || prev.squad_chat_senders != cached_squad_chat_senders
                 || prev.recent_hud_lines != recent_hud_lines
-                || prev.telemetry != telemetry
+                || telemetry_materially_changed(&prev.telemetry, &telemetry)
                 || prev.mission_objective != cached_objective;
             if changed {
                 store.update(|s| {
@@ -1066,9 +1087,6 @@ pub async fn run_wt8111_poller(
                 || prev.local_map.is_some()
                 || prev.map_image_bytes.is_some()
                 || prev.telemetry.valid
-                || prev.scout_view.is_some()
-                || prev.battle_state.is_some()
-                || prev.tactical_advice.is_some()
             {
                 let leaving_battle = prev.in_battle;
                 store.update(|s| {

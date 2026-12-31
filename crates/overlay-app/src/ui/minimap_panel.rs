@@ -882,6 +882,7 @@ impl MiniMapState {
         }
 
         // 8. Capture Zones (`A`, `B`, `C`) with optional exact capture-circle footprint + timers
+        let battle_delta = snap.live_battle_state_delta_sec();
         let server_zones: HashMap<String, (ZoneOwner, bool, Option<u32>)> = snap
             .battle_state
             .as_ref()
@@ -892,8 +893,11 @@ impl MiniMapState {
                         let lbl = z.label.as_deref()?.trim().to_ascii_uppercase();
                         let sec = if z.contested {
                             z.contested_elapsed_sec
+                                .map(|s| s.saturating_add(battle_delta))
+                        } else if z.owner != ZoneOwner::Neutral {
+                            z.owned_elapsed_sec.map(|s| s.saturating_add(battle_delta))
                         } else {
-                            z.owned_elapsed_sec
+                            None
                         };
                         Some((lbl, (z.owner, z.contested, sec)))
                     })

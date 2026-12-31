@@ -39,6 +39,7 @@ use crate::config::{
     HudSection, MAX_HOTKEY_BINDINGS, OverlayBackend, SquadronSection, StartupSection,
     normalize_local_api_url, normalize_server_url,
 };
+use crate::crash::PrivacySection;
 use crate::hotkeys::HotkeyBinding;
 use crate::hud_schema::HudWorkspace;
 use crate::i18n::UiLanguageSetting;
@@ -546,6 +547,7 @@ pub struct GeneralSettings {
     pub battle_poll_ms: u64,
     pub hangar_poll_ms: u64,
     pub share_self_telemetry: bool,
+    pub share_local_wt_identity: bool,
 }
 
 impl Default for GeneralSettings {
@@ -558,6 +560,7 @@ impl Default for GeneralSettings {
             battle_poll_ms: crate::config::DEFAULT_BATTLE_POLL_MS,
             hangar_poll_ms: crate::config::DEFAULT_HANGAR_POLL_MS,
             share_self_telemetry: true,
+            share_local_wt_identity: true,
         }
     }
 }
@@ -800,6 +803,7 @@ impl PortableSettings {
                 battle_poll_ms: cfg.war_thunder.battle_poll_ms,
                 hangar_poll_ms: cfg.war_thunder.hangar_poll_ms,
                 share_self_telemetry: cfg.squadron.share_self_telemetry,
+                share_local_wt_identity: cfg.squadron.share_local_wt_identity,
             },
             audio: cfg.audio.clone(),
             capture: PortableCaptureSettings {
@@ -875,6 +879,7 @@ impl PortableSettings {
         cfg.war_thunder.battle_poll_ms = self.general.battle_poll_ms;
         cfg.war_thunder.hangar_poll_ms = self.general.hangar_poll_ms;
         cfg.squadron.share_self_telemetry = self.general.share_self_telemetry;
+        cfg.squadron.share_local_wt_identity = self.general.share_local_wt_identity;
 
         cfg.audio = self.audio.clone();
 
@@ -947,6 +952,8 @@ pub struct LocalConfig {
     pub updater_github_repo: String,
     #[serde(default)]
     pub backup: BackupSection,
+    #[serde(default)]
+    pub privacy: PrivacySection,
 }
 
 impl Default for LocalConfig {
@@ -963,6 +970,7 @@ impl Default for LocalConfig {
             startup: StartupSection::default(),
             updater_github_repo: DEFAULT_UPDATE_GITHUB_REPO.to_owned(),
             backup: BackupSection::default(),
+            privacy: PrivacySection::default(),
         }
     }
 }
@@ -981,6 +989,7 @@ impl LocalConfig {
             startup: cfg.startup.clone(),
             updater_github_repo: cfg.updater.github_repo.clone(),
             backup: cfg.backup.clone(),
+            privacy: cfg.privacy.clone(),
         };
         out.sanitize();
         out
@@ -1005,6 +1014,7 @@ impl LocalConfig {
             DEFAULT_UPDATE_GITHUB_REPO.clone_into(&mut self.updater_github_repo);
         }
         self.backup.clamp();
+        self.privacy.sanitize();
     }
 
     pub fn apply_to_runtime(&self, cfg: &mut ClientConfig) {
@@ -1021,6 +1031,10 @@ impl LocalConfig {
             .github_repo
             .clone_from(&self.updater_github_repo);
         cfg.backup = self.backup.clone();
+        cfg.privacy = self.privacy.clone();
+        if let Some(policy) = self.privacy.update_policy {
+            cfg.updater.set_policy(policy);
+        }
         cfg.clamp();
     }
 
@@ -1124,18 +1138,32 @@ pub struct LoadedStorage {
     pub warnings: Vec<String>,
 }
 
-/// Saves `settings.json` atomically as readable pretty JSON (refusing to clobber symlinks).
+/// Saves `settings.json` atomically as readable pretty JSON (falling back to compact JSON if
+/// needed so the written file never exceeds `MAX_CONFIG_FILE_BYTES`, refusing to clobber symlinks).
 pub fn save_portable_settings(
     paths: &ConfigPaths,
     portable: &PortableSettings,
 ) -> Result<(), ConfigWriteError> {
     let mut clean = portable.clone();
     clean.sanitize();
-    let encoded = serde_json::to_string_pretty(&clean).map_err(|err| {
-        ConfigWriteError::Serialize(format!("failed to serialize settings: {err}"))
-    })?;
-    let mut bytes = encoded.into_bytes();
+    let mut bytes = serde_json::to_string_pretty(&clean)
+        .map_err(|err| ConfigWriteError::Serialize(format!("failed to serialize settings: {err}")))?
+        .into_bytes();
     bytes.push(b'\n');
+    if bytes.len() > MAX_CONFIG_FILE_BYTES {
+        bytes = serde_json::to_string(&clean)
+            .map_err(|err| {
+                ConfigWriteError::Serialize(format!("failed to serialize settings: {err}"))
+            })?
+            .into_bytes();
+        bytes.push(b'\n');
+    }
+    if bytes.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(ConfigWriteError::Serialize(format!(
+            "settings.json ({} bytes) exceeds maximum supported size ({MAX_CONFIG_FILE_BYTES} bytes); remove unused HUD profiles/templates",
+            bytes.len()
+        )));
+    }
     atomic_write_private(&paths.settings_json, &bytes)
 }
 

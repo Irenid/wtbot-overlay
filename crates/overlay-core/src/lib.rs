@@ -10,6 +10,7 @@ pub mod bundle;
 pub mod capture_verify;
 pub mod color_engine;
 pub mod config;
+pub mod crash;
 pub mod formula;
 pub mod hotkeys;
 pub mod hud_presets;

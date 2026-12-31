@@ -45,6 +45,12 @@ use overlay_core::bundle::{
 use overlay_core::config::{
     ClientConfig, ConfigStore, DisplayMode, OverlayBackend, normalize_server_url,
 };
+use overlay_core::crash::{
+    CURRENT_PRIVACY_NOTICE_VERSION, CrashKind, CrashReportMode, PiiRedactionContext,
+    SentCrashLedger, archive_sent_crash, build_sanitized_crash_report, clear_local_diagnostics,
+    delete_pending_crash, format_github_issue_markdown, load_latest_pending_crash,
+    load_latest_sent_crash, write_pending_crash,
+};
 use overlay_core::hud_presets::{builtin_templates, preset_default_tactical};
 use overlay_core::hud_schema::HudWorkspace;
 use overlay_core::i18n::{StatusBanner, UiLanguageSetting};
@@ -65,7 +71,7 @@ use overlay_core::storage::{
     read_bounded_file, save_local_config, save_portable_settings, save_secrets_config,
 };
 use overlay_net::auth::{login_via_discord_oauth, poll_discord_link_code, start_discord_link_code};
-use overlay_net::client::{OpenAuthRequest, OverlayApiClient};
+use overlay_net::client::{OpenAuthRequest, OverlayApiClient, submit_anonymous_crash_report};
 use overlay_net::sse::{SseAudioCue, run_sse_loop};
 use overlay_net::sync::{
     InitialBattleContext, TabUploadJob, TabUploadKind, run_sync_loop, should_attempt_flags_refresh,
@@ -74,8 +80,8 @@ use overlay_net::sync::{
 use overlay_net::updater::{
     CURRENT_VERSION, DEFAULT_RELEASE_PUBKEY_HEX, UpdateDecision, cleanup_old_binary,
     current_target_key, download_and_replace_binary, evaluate_update, exec_or_spawn_relaunch,
-    fetch_signed_manifest, github_releases_page_url, is_install_dir_writable,
-    parse_ed25519_pubkey_hex, resolve_replaceable_binary_path,
+    fetch_signed_manifest, github_releases_page_url, is_flatpak_sandbox, is_install_dir_writable,
+    is_updater_disabled_by_env, parse_ed25519_pubkey_hex, resolve_replaceable_binary_path,
 };
 use overlay_net::wt_identity::{probe_local_wt_identity_once, run_wt_identity_watcher};
 use overlay_net::wt8111_poller::{
@@ -114,6 +120,7 @@ struct CliOptions {
     import_mode: Option<ImportMergeMode>,
     allow_quarantined_hotkeys: bool,
     validate_config_path: Option<PathBuf>,
+    disable_updater: bool,
     show_help: bool,
     show_version: bool,
 }
@@ -144,6 +151,7 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliOptions, Strin
             "--toggle" => opts.toggle_visibility = true,
             "--settings" => opts.open_settings = true,
             "--safe-mode" => opts.safe_mode = true,
+            "--disable-updater" => opts.disable_updater = true,
             "--allow-quarantined-hotkeys" => opts.allow_quarantined_hotkeys = true,
             "--export" => {
                 let value = iter
@@ -257,6 +265,7 @@ USAGE:
 OPTIONS:
     --config <PATH>      Path to settings.json / config dir (or legacy config.toml)
     --safe-mode          Launch with default HUD in memory without overwriting settings.json
+    --disable-updater    Disable all automatic background update checks and installs for this run
     --export <PATH>      Export portable settings (or --parts) to a .wtov.json file and exit
     --parts <LIST>       Comma-separated sections for --export (all,general,audio,capture,updater,hotkeys,hud,profiles,templates,styles)
     --import <PATH>      Import a .wtov.json / settings.json / wtov1: file (creates backup first) and exit
@@ -319,24 +328,34 @@ fn windows_log_path(config_path: &Path) -> PathBuf {
 }
 
 #[cfg(target_os = "windows")]
+const MAX_WINDOWS_LOG_BYTES: u64 = 256 * 1024;
+
+#[cfg(target_os = "windows")]
 fn init_windows_log(config_path: &Path, line: &str) {
     let path = windows_log_path(config_path);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(&path, format!("{line}\n"));
+    let ctx = PiiRedactionContext::from_env();
+    let clean = overlay_core::crash::sanitize_crash_text(line, &ctx, 512);
+    let _ = std::fs::write(&path, format!("{clean}\n"));
 }
 
 #[cfg(target_os = "windows")]
 fn append_windows_log(config_path: &Path, line: &str) {
     use std::io::Write as _;
     let path = windows_log_path(config_path);
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() >= MAX_WINDOWS_LOG_BYTES) {
+        let _ = std::fs::write(&path, "");
+    }
+    let ctx = PiiRedactionContext::from_env();
+    let clean = overlay_core::crash::sanitize_crash_text(line, &ctx, 512);
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
     {
-        let _ = writeln!(file, "{line}");
+        let _ = writeln!(file, "{clean}");
     }
 }
 
@@ -682,16 +701,178 @@ fn run_cli_import(
     ExitCode::SUCCESS
 }
 
-fn device_hostname() -> String {
-    let raw = std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_else(|_| format!("wtbot-overlay-{}", std::env::consts::OS));
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        format!("wtbot-overlay-{}", std::env::consts::OS)
-    } else {
-        trimmed.chars().take(64).collect()
+fn resolved_device_label(cfg: &ClientConfig) -> String {
+    cfg.effective_device_label()
+}
+
+fn backend_diag_label(backend: OverlayBackend) -> &'static str {
+    match backend {
+        OverlayBackend::Auto => "auto",
+        OverlayBackend::Win32 => "win32",
+        OverlayBackend::LinuxX11 => "linux_x11",
+        OverlayBackend::LinuxWayland => "linux_wayland",
+        OverlayBackend::Windowed => "windowed",
+        OverlayBackend::NoOverlay => "no_overlay",
     }
+}
+
+fn default_gpu_api_label() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "dx12"
+    } else if cfg!(target_os = "macos") {
+        "metal"
+    } else {
+        "vulkan"
+    }
+}
+
+fn extract_sanitized_backtrace_lines(bt: &std::backtrace::Backtrace) -> Vec<String> {
+    let raw = bt.to_string();
+    let mut frames = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed == "disabled backtrace"
+            || trimmed.starts_with("at ")
+            || trimmed.contains("install_crash_panic_hook")
+            || trimmed.contains("std::panicking::")
+            || trimmed.contains("core::panicking::")
+        {
+            continue;
+        }
+        frames.push(trimmed.to_owned());
+        if frames.len() >= 32 {
+            break;
+        }
+    }
+    frames
+}
+
+fn record_local_crash_if_enabled(
+    config_path: &Path,
+    cfg: &ClientConfig,
+    backend: OverlayBackend,
+    kind: CrashKind,
+    location: &str,
+    message: &str,
+    backtrace: &[String],
+) {
+    if cfg.privacy.crash_reporting == CrashReportMode::Off {
+        return;
+    }
+    let mut ctx = PiiRedactionContext::from_env();
+    if let Some(tok) = cfg.session_token() {
+        ctx = ctx.with_extra_secret(tok);
+    }
+    if let Some(srv) = cfg.server_url() {
+        ctx = ctx.with_extra_secret(srv);
+    }
+    let report = build_sanitized_crash_report(
+        CURRENT_VERSION,
+        current_target_key(),
+        std::env::consts::OS,
+        backend_diag_label(backend),
+        default_gpu_api_label(),
+        kind,
+        location,
+        message,
+        backtrace,
+        &ctx,
+        None,
+    );
+    let _ = write_pending_crash(config_path, &report);
+}
+
+fn install_crash_panic_hook(
+    config_path: PathBuf,
+    config_store: Arc<ConfigStore>,
+    backend: OverlayBackend,
+) {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let cfg = config_store.load();
+        if cfg.privacy.crash_reporting != CrashReportMode::Off {
+            let loc = info.location().map_or_else(
+                || "unknown".to_owned(),
+                |l| format!("{}:{}", l.file(), l.line()),
+            );
+            let payload_msg = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "panic".to_owned());
+            let bt = std::backtrace::Backtrace::force_capture();
+            let frames = extract_sanitized_backtrace_lines(&bt);
+            record_local_crash_if_enabled(
+                &config_path,
+                &cfg,
+                backend,
+                CrashKind::Panic,
+                &loc,
+                &payload_msg,
+                &frames,
+            );
+        }
+        prev_hook(info);
+    }));
+}
+
+fn spawn_upload_pending_crash(
+    config_path: PathBuf,
+    server_url: String,
+    pending: overlay_core::crash::PendingCrashItem,
+    store: Arc<StateStore>,
+    on_repaint: Arc<dyn Fn() + Send + Sync>,
+    is_auto: bool,
+) {
+    store.update(|s| s.crash_upload_in_progress = true);
+    on_repaint();
+    tokio::spawn(async move {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if is_auto {
+            let mut ledger = SentCrashLedger::load(&config_path);
+            if !ledger.can_auto_send(&pending.report.fingerprint, now_secs) {
+                delete_pending_crash(&config_path, &pending.file_name);
+                store.update(|s| {
+                    s.crash_upload_in_progress = false;
+                    s.pending_crash = None;
+                });
+                on_repaint();
+                return;
+            }
+        }
+        match submit_anonymous_crash_report(&server_url, &pending.report).await {
+            Ok(_) => {
+                archive_sent_crash(&config_path, &pending.report);
+                delete_pending_crash(&config_path, &pending.file_name);
+                let mut ledger = SentCrashLedger::load(&config_path);
+                ledger.record_sent(&pending.report.fingerprint, now_secs);
+                ledger.save(&config_path);
+                store.update(|s| {
+                    s.crash_upload_in_progress = false;
+                    s.pending_crash = None;
+                    s.last_sent_crash = Some(pending.report.clone());
+                    if !is_auto {
+                        s.status_banner = Some(StatusBanner::CustomInfo(
+                            "Anonymous crash report sent".to_owned(),
+                        ));
+                    }
+                });
+            }
+            Err(err) => {
+                store.update(|s| {
+                    s.crash_upload_in_progress = false;
+                    if !is_auto {
+                        s.status_banner = Some(StatusBanner::CustomError(err));
+                    }
+                });
+            }
+        }
+        on_repaint();
+    });
 }
 
 fn now_unix_ms() -> u64 {
@@ -926,7 +1107,7 @@ async fn establish_open_session(
             .and_then(|id| id.nick.as_deref())
             .map(|n| n.trim().chars().take(64).collect()),
         verified_live: local_id.map(|id| id.verified_live),
-        device_name: device_hostname(),
+        device_name: resolved_device_label(&cfg),
     };
     let bound_uid = req.wt_user_id.clone();
     let anon_client = OverlayApiClient::new(&server_url, None)?
@@ -1225,7 +1406,7 @@ fn spawn_apply_verified_update(
                             );
 
                             let snap_now = store.load();
-                            let resume = relaunch::PostUpdateResumeState::capture(
+                            let mut resume = relaunch::PostUpdateResumeState::capture(
                                 active_backend,
                                 snap_now.edit_mode,
                                 snap_now.ui_hud_studio,
@@ -1233,6 +1414,7 @@ fn spawn_apply_verified_update(
                                 snap_now.ui_workspace_tab,
                                 true,
                             );
+                            resume.overlay_visible = snap_now.overlay_visible;
                             let version = manifest.version.clone();
                             {
                                 let mut slot = pending_relaunch
@@ -1368,7 +1550,12 @@ async fn check_for_updates_once(
                         }
                     });
                     on_repaint();
-                    if allow_auto_apply && cfg.updater.auto_apply_in_hangar {
+                    let can_auto_install = allow_auto_apply
+                        && cfg!(feature = "self-updater")
+                        && !snap.updater_disabled_by_env
+                        && !is_flatpak_sandbox()
+                        && cfg.effective_update_policy().allows_auto_install();
+                    if can_auto_install {
                         spawn_apply_verified_update(
                             config_store,
                             config_path.to_path_buf(),
@@ -1593,7 +1780,7 @@ async fn run_coordinator(
 
                 let is_revoked_open = revoked_reason.is_some() && is_open_session;
                 let needs_connect =
-                    (!has_session && !open_auth_blocked) || is_revoked_open || needs_uid_upgrade;
+                    !open_auth_blocked && (!has_session || is_revoked_open || needs_uid_upgrade);
                 if !needs_connect && !manual_trigger {
                     fail_streak = 0;
                     continue;
@@ -1641,6 +1828,9 @@ async fn run_coordinator(
                         let lower_err = err.to_ascii_lowercase();
                         if lower_err.contains("banned") {
                             open_auth_blocked = true;
+                            if let Some(prev) = ac_slot.lock().await.take() {
+                                let _ = prev.shutdown_tx.send(true);
+                            }
                             ac_store.update(|s| {
                                 s.connection = ConnectionState::Revoked {
                                     reason: "banned".to_owned(),
@@ -1653,6 +1843,9 @@ async fn run_coordinator(
                         {
                             // Server requires Discord login — stop hammering `/auth/open`.
                             open_auth_blocked = true;
+                            if let Some(prev) = ac_slot.lock().await.take() {
+                                let _ = prev.shutdown_tx.send(true);
+                            }
                             ac_store.update(|s| {
                                 s.connection = ConnectionState::Revoked {
                                     reason: "discord_login_required".to_owned(),
@@ -1883,20 +2076,37 @@ async fn run_coordinator(
                         let cfg = upd_cfg.load();
                         let snap = upd_store.load();
 
-                        let server_forces_check = snap
+                        let server_requires_newer = snap
                             .server_min_client_version
                             .as_ref()
                             .is_some_and(|min_v| {
-                                let newer_than_cur =
-                                    overlay_net::updater::parse_semver_full(CURRENT_VERSION)
-                                        .zip(overlay_net::updater::parse_semver_full(min_v))
-                                        .is_some_and(|(cur, min)| cur < min);
-                                newer_than_cur && triggered_min_ver.as_deref() != Some(min_v.as_str())
+                                overlay_net::updater::parse_semver_full(CURRENT_VERSION)
+                                    .zip(overlay_net::updater::parse_semver_full(min_v))
+                                    .is_some_and(|(cur, min)| cur < min)
                             });
 
-                        if !cfg.updater.check_on_startup && !server_forces_check {
+                        let policy = cfg.effective_update_policy();
+                        let background_allowed = cfg!(feature = "self-updater")
+                            && !snap.updater_disabled_by_env
+                            && cfg.privacy_notice_accepted()
+                            && policy.allows_background_checks();
+
+                        if !background_allowed {
+                            // Never bypass ManualOnly or an unaccepted Privacy Notice with hidden
+                            // GitHub requests: surface a manual update notice banner instead.
+                            if server_requires_newer && !snap.update_required {
+                                upd_store.update(|s| s.update_required = true);
+                                upd_repaint();
+                            }
                             continue;
                         }
+
+                        let server_forces_check = server_requires_newer
+                            && snap
+                                .server_min_client_version
+                                .as_deref()
+                                .is_some_and(|min_v| triggered_min_ver.as_deref() != Some(min_v));
+
                         if snap.in_battle && !server_forces_check && last_attempt.is_some() {
                             continue;
                         }
@@ -2118,7 +2328,13 @@ async fn run_coordinator(
                             last_flags_refresh_ms.store(0, Ordering::Release);
                             let cfg_now = config_store.load();
                             let snap_now = store.load();
-                            if cfg_now.updater.auto_apply_in_hangar
+                            let updater_allowed = cfg!(feature = "self-updater")
+                                && !snap_now.updater_disabled_by_env
+                                && !overlay_net::updater::is_flatpak_sandbox()
+                                && cfg_now.privacy_notice_accepted();
+                            let policy = cfg_now.effective_update_policy();
+                            if updater_allowed
+                                && policy.allows_auto_install()
                                 && snap_now.available_update_version.is_some()
                                 && !snap_now.manual_update_required
                             {
@@ -2134,7 +2350,7 @@ async fn run_coordinator(
                                     false,
                                     false,
                                 );
-                            } else if cfg_now.updater.check_on_startup {
+                            } else if updater_allowed && policy.allows_background_checks() {
                                 let interval_ms =
                                     cfg_now.updater.check_interval_minutes.clamp(5, 1_440) * 60_000;
                                 let stale = snap_now.last_update_check_ms.is_none_or(|ts| {
@@ -2273,10 +2489,11 @@ async fn run_coordinator(
                         let t_battle = battle_ctx.clone();
                         let t_repaint = on_repaint.clone();
                         let t_audio = on_audio.clone();
+                        let device_lbl = resolved_device_label(&config_store.load());
                         active_auth_task = Some(tokio::spawn(async move {
                             let res = login_via_discord_oauth(
                                 &server_url,
-                                &device_hostname(),
+                                &device_lbl,
                                 Duration::from_secs(180),
                             )
                             .await;
@@ -2354,8 +2571,9 @@ async fn run_coordinator(
                         let t_battle = battle_ctx.clone();
                         let t_repaint = on_repaint.clone();
                         let t_audio = on_audio.clone();
+                        let device_lbl = resolved_device_label(&config_store.load());
                         active_auth_task = Some(tokio::spawn(async move {
-                            match start_discord_link_code(&server_url, &device_hostname()).await {
+                            match start_discord_link_code(&server_url, &device_lbl).await {
                                 Ok(link) => {
                                     t_store.update(|s| {
                                         s.active_link_code = Some(link.code.clone());
@@ -3008,6 +3226,184 @@ async fn run_coordinator(
                         let repo = config_store.load().updater.github_repo.clone();
                         let url = github_releases_page_url(&repo);
                         let _ = open::that_detached(&url);
+                    }
+                    UiAction::AcceptPrivacyNotice {
+                        update_policy,
+                        crash_mode,
+                    } => {
+                        let _ = config_store.update(|c| {
+                            c.privacy.notice_version = CURRENT_PRIVACY_NOTICE_VERSION;
+                            c.privacy.crash_reporting = crash_mode;
+                            c.set_update_policy(update_policy);
+                        });
+                        let safe_mode_now = store.load().safe_mode;
+                        let _ = persist_v2_storage(
+                            &config_path,
+                            &config_store,
+                            secret_codec.as_ref(),
+                            safe_mode_now,
+                            PersistScope {
+                                settings: true,
+                                local: true,
+                                secrets: false,
+                            },
+                        );
+                        if crash_mode == CrashReportMode::Off {
+                            if let Some(pending) = store.load().pending_crash.clone() {
+                                delete_pending_crash(&config_path, &pending.file_name);
+                                store.update(|s| s.pending_crash = None);
+                            }
+                        } else if crash_mode == CrashReportMode::Auto
+                            && !store.load().in_battle
+                            && let Some(pending) = store.load().pending_crash.clone()
+                            && let Some(srv) = config_store
+                                .load()
+                                .server_url()
+                                .and_then(|u| normalize_server_url(u).ok())
+                        {
+                            spawn_upload_pending_crash(
+                                config_path.clone(),
+                                srv,
+                                pending,
+                                store.clone(),
+                                on_repaint.clone(),
+                                true,
+                            );
+                        }
+                        on_repaint();
+                    }
+                    UiAction::SendPendingCrash { enable_auto } => {
+                        if enable_auto {
+                            let _ = config_store.update(|c| {
+                                c.privacy.crash_reporting = CrashReportMode::Auto;
+                                c.privacy.notice_version =
+                                    c.privacy.notice_version.max(CURRENT_PRIVACY_NOTICE_VERSION);
+                            });
+                            let safe_mode_now = store.load().safe_mode;
+                            let _ = persist_v2_storage(
+                                &config_path,
+                                &config_store,
+                                secret_codec.as_ref(),
+                                safe_mode_now,
+                                PersistScope {
+                                    settings: false,
+                                    local: true,
+                                    secrets: false,
+                                },
+                            );
+                        }
+                        let snap_now = store.load();
+                        if let Some(pending) = snap_now.pending_crash.clone()
+                            && let Some(srv) = config_store
+                                .load()
+                                .server_url()
+                                .and_then(|u| normalize_server_url(u).ok())
+                        {
+                            spawn_upload_pending_crash(
+                                config_path.clone(),
+                                srv,
+                                pending,
+                                store.clone(),
+                                on_repaint.clone(),
+                                false,
+                            );
+                        }
+                    }
+                    UiAction::CopyPendingCrash => {
+                        if let Some(pending) = store.load().pending_crash.as_ref() {
+                            let md = format_github_issue_markdown(&pending.report);
+                            platform::clipboard::write_text(md);
+                            store.update(|s| {
+                                s.status_banner = Some(StatusBanner::CustomInfo(
+                                    "Anonymous crash report copied to clipboard".to_owned(),
+                                ));
+                            });
+                            on_repaint();
+                        }
+                    }
+                    UiAction::DismissPendingCrash => {
+                        if let Some(pending) = store.load().pending_crash.clone() {
+                            delete_pending_crash(&config_path, &pending.file_name);
+                            store.update(|s| s.pending_crash = None);
+                            on_repaint();
+                        }
+                    }
+                    UiAction::ClearLocalDiagnostics => {
+                        clear_local_diagnostics(&config_path);
+                        store.update(|s| {
+                            s.pending_crash = None;
+                            s.last_sent_crash = None;
+                            s.status_banner = Some(StatusBanner::CustomInfo(
+                                "Local diagnostic logs & crash files cleared".to_owned(),
+                            ));
+                        });
+                        on_repaint();
+                    }
+                    UiAction::DeleteServerData => {
+                        if let Some(handle) = active_auth_task.take() {
+                            handle.abort();
+                        }
+                        let api_client = {
+                            let guard = session_slot.lock().await;
+                            if let Some(active) = guard.as_ref() {
+                                Some(active.client.clone())
+                            } else {
+                                let cfg_now = config_store.load();
+                                cfg_now
+                                    .server_url()
+                                    .zip(cfg_now.session_token())
+                                    .and_then(|(u, tok)| {
+                                        OverlayApiClient::new(u, Some(tok.to_owned())).ok()
+                                    })
+                            }
+                        };
+                        let t_slot = session_slot.clone();
+                        let t_cfg = config_store.clone();
+                        let t_path = config_path.clone();
+                        let t_store = store.clone();
+                        let t_repaint = on_repaint.clone();
+                        store.update(|s| s.auth_in_progress = true);
+                        on_repaint();
+                        tokio::spawn(async move {
+                            let outcome = if let Some(client) = api_client {
+                                client.delete_my_server_data().await
+                            } else {
+                                Err("not connected to a companion server".to_owned())
+                            };
+                            match outcome {
+                                Ok(_) => {
+                                    if let Some(active) = t_slot.lock().await.take() {
+                                        let _ = active.shutdown_tx.send(true);
+                                    }
+                                    let _ = t_cfg.update(|c| c.server.session_token.clear());
+                                    let codec = platform::secrets::platform_secret_codec();
+                                    let _ = persist_v2_storage(
+                                        &t_path,
+                                        &t_cfg,
+                                        codec.as_ref(),
+                                        false,
+                                        PersistScope::LOCAL_AND_SECRETS,
+                                    );
+                                    t_store.clear_server_session_state();
+                                    t_store.update(|s| {
+                                        s.connection = ConnectionState::Revoked {
+                                            reason: "logout".to_owned(),
+                                        };
+                                        s.auth_in_progress = false;
+                                        s.status_banner = Some(StatusBanner::CustomInfo(
+                                            "Server overlay data erased & signed out".to_owned(),
+                                        ));
+                                    });
+                                }
+                                Err(err) => {
+                                    t_store.update(|s| {
+                                        s.auth_in_progress = false;
+                                        s.status_banner = Some(StatusBanner::CustomError(err));
+                                    });
+                                }
+                            }
+                            t_repaint();
+                        });
                     }
                     UiAction::ResetLayout => {
                         let pre_cfg = config_store.load();
@@ -3973,6 +4369,21 @@ fn main() -> ExitCode {
         None
     };
 
+    let updater_disabled_by_env =
+        opts.disable_updater || !cfg!(feature = "self-updater") || is_updater_disabled_by_env();
+    let initial_crash_mode = config_store.load().privacy.crash_reporting;
+    if initial_crash_mode == CrashReportMode::Off
+        && let Some(stale) = load_latest_pending_crash(&config_path)
+    {
+        delete_pending_crash(&config_path, &stale.file_name);
+    }
+    let pending_crash = if initial_crash_mode == CrashReportMode::Off {
+        None
+    } else {
+        load_latest_pending_crash(&config_path)
+    };
+    let last_sent_crash = load_latest_sent_crash(&config_path);
+
     let store = Arc::new(StateStore::new(AppSnapshot {
         edit_mode: auto_open_edit,
         ui_hud_studio: initial_hud_studio,
@@ -3989,8 +4400,12 @@ fn main() -> ExitCode {
         safe_mode: opts.safe_mode,
         available_backups,
         status_banner: initial_banner,
+        pending_crash: pending_crash.clone(),
+        last_sent_crash,
+        updater_disabled_by_env,
         ..AppSnapshot::default()
     }));
+    install_crash_panic_hook(config_path.clone(), config_store.clone(), resolved_backend);
     let repaint_flag = Arc::new(AtomicBool::new(true));
     let exit_flag = Arc::new(AtomicBool::new(false));
     let pending_idle_close = Arc::new(AtomicBool::new(false));
@@ -3999,6 +4414,24 @@ fn main() -> ExitCode {
         let flag = repaint_flag.clone();
         Arc::new(move || flag.store(true, Ordering::Release))
     };
+    if initial_crash_mode == CrashReportMode::Auto
+        && config_store.load().privacy_notice_accepted()
+        && let Some(pending_item) = pending_crash
+        && let Some(srv) = config_store
+            .load()
+            .server_url()
+            .and_then(|u| normalize_server_url(u).ok())
+    {
+        let _rt_guard = rt.enter();
+        spawn_upload_pending_crash(
+            config_path.clone(),
+            srv,
+            pending_item,
+            store.clone(),
+            on_repaint.clone(),
+            true,
+        );
+    }
     let audio_player = Arc::new(AudioAlertPlayer::new(config_store.clone(), store.clone()));
     let on_audio: Arc<dyn Fn(SseAudioCue) + Send + Sync> = {
         let player = audio_player.clone();
@@ -4357,7 +4790,11 @@ fn main() -> ExitCode {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    if let Some(relaunch_job) = scheduled_relaunch {
+    if let Some(mut relaunch_job) = scheduled_relaunch {
+        // Only ask the background `--watch-game` supervisor to reopen the updated GUI when this
+        // GUI is managed by it; manual GUIs relaunch themselves directly so both never spawn two
+        // overlapping overlays after an update.
+        relaunch_job.resume.force_reopen_gui = opts.managed_by_watcher;
         if let Err(err) = relaunch::write_resume_state(&config_path, &relaunch_job.resume) {
             eprintln!(
                 "[overlay] warning: failed to save post-update resume state ({err}); using CLI fallback flags"
@@ -4396,6 +4833,15 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
+            record_local_crash_if_enabled(
+                &config_path,
+                &config_store.load(),
+                resolved_backend,
+                CrashKind::StartupError,
+                "crates/overlay-app/src/main.rs:run_overlay_host",
+                &err,
+                &[],
+            );
             eprintln!("overlay runtime error: {err}");
             #[cfg(target_os = "windows")]
             {

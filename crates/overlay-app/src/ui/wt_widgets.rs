@@ -654,18 +654,51 @@ pub(crate) fn clipped_painter(painter: &egui::Painter, rect: Rect) -> egui::Pain
     painter.with_clip_rect(rect.intersect(painter.clip_rect()))
 }
 
+std::thread_local! {
+    static AUTO_SIZE_HUD_WIDTH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with auto-sizing HUD width mode set.
+///
+/// Inside auto-sized `egui::Area` HUD containers (`size[0] == None`), `ui.available_width()` is
+/// initialized from the previous frame's cached `AreaState.size`. Clamping text to it creates a
+/// permanent shrink-trap whenever a widget transitions from short/empty to longer text. When
+/// `auto_size == true`, `bounded_item_max_width` bounds strictly against the viewport/clip rect so
+/// auto-sized Areas can expand naturally while fixed-width containers remain strictly bounded.
+pub(crate) fn with_auto_size_hud_width<R>(auto_size: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            AUTO_SIZE_HUD_WIDTH.with(|c| c.set(self.0));
+        }
+    }
+    let prev = AUTO_SIZE_HUD_WIDTH.with(|c| c.replace(auto_size));
+    let _guard = Guard(prev);
+    f()
+}
+
 /// Returns the safe maximum width available for a single inline item inside `ui`.
 ///
 /// Inside wrapping layouts (`horizontal_wrapped`), uses the container's full line width
 /// (`ui.max_rect().width()`) so items wrap onto a new row naturally before truncating; inside
 /// single-line horizontal or vertical layouts, uses `ui.available_width()` so items never spill
-/// past the right border of their enclosing frame.
+/// past the right border of their enclosing frame (except inside auto-sized HUD `Area`s, where
+/// `clip_rect` provides the true viewport bound so the `Area` can expand cleanly).
 pub(crate) fn bounded_item_max_width(ui: &egui::Ui) -> f32 {
     let clip = ui.clip_rect();
-    let (layout_w, clip_w) = if ui.layout().main_wrap() {
-        (ui.max_rect().width(), clip.width())
+    let auto_size_hud = AUTO_SIZE_HUD_WIDTH.with(std::cell::Cell::get);
+    let clip_w = if ui.layout().main_wrap() {
+        clip.width()
     } else {
-        (ui.available_width(), clip.max.x - ui.cursor().min.x)
+        clip.max.x - ui.cursor().min.x
+    };
+    if auto_size_hud && clip_w.is_finite() {
+        return clip_w.max(12.0);
+    }
+    let layout_w = if ui.layout().main_wrap() {
+        ui.max_rect().width()
+    } else {
+        ui.available_width()
     };
     let raw = match (layout_w.is_finite(), clip_w.is_finite()) {
         (true, true) => layout_w.min(clip_w),
@@ -4550,4 +4583,54 @@ pub(crate) fn wt_hint_label(ui: &mut egui::Ui, text: &str) {
         )
         .wrap(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_size_hud_area_expands_from_short_to_long_label_without_shrink_trap() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+
+        let mut frame1_w = 0.0_f32;
+        let _ = ctx.run(raw.clone(), |ctx| {
+            let resp = egui::Area::new(egui::Id::new("test_auto_expand_area"))
+                .fixed_pos(Pos2::new(18.0, 56.0))
+                .show(ctx, |ui| {
+                    with_auto_size_hud_width(true, || {
+                        wt_hud_label(ui, "OK", FontId::proportional(13.0), Color32::WHITE);
+                    });
+                });
+            frame1_w = resp.response.rect.width();
+        });
+
+        let mut frame2_w = 0.0_f32;
+        let _ = ctx.run(raw, |ctx| {
+            let resp = egui::Area::new(egui::Id::new("test_auto_expand_area"))
+                .fixed_pos(Pos2::new(18.0, 56.0))
+                .show(ctx, |ui| {
+                    with_auto_size_hud_width(true, || {
+                        wt_hud_label(
+                            ui,
+                            "HOLD TAB TO CAPTURE SCOREBOARD (ENGINE · BREECH · TRACK)",
+                            FontId::proportional(13.0),
+                            Color32::WHITE,
+                        );
+                    });
+                });
+            frame2_w = resp.response.rect.width();
+        });
+
+        assert!(frame1_w > 5.0 && frame1_w < 80.0, "frame1_w={frame1_w}");
+        assert!(
+            frame2_w > 220.0,
+            "auto-sized Area stayed shrink-trapped at {frame2_w}px (frame1={frame1_w}px)"
+        );
+    }
 }

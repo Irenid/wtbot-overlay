@@ -629,8 +629,21 @@ pub fn parse_gamechat_json(raw: &str, last_id: &mut Option<u64>) -> Vec<LocalGam
     let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) else {
         return Vec::new();
     };
-    let prev_cursor = *last_id;
+    // Detect War Thunder restart ID wrap (all IDs reset below high-water cursor).
+    let max_seen_id = items
+        .iter()
+        .filter_map(|v| v.as_object()?.get("id")?.as_u64())
+        .max();
+    let prev_cursor = match (*last_id, max_seen_id) {
+        (Some(prev), Some(max_id)) if max_id < prev => {
+            *last_id = None;
+            None
+        }
+        (cur, _) => cur,
+    };
     let mut out = Vec::new();
+    let mut max_time_seen: Option<u32> = None;
+    let mut rollback_start_idx: usize = 0;
     for item in items.into_iter().take(128) {
         let Some(entry) = item.as_object() else {
             continue;
@@ -643,6 +656,19 @@ pub fn parse_gamechat_json(raw: &str, last_id: &mut Option<u64>) -> Vec<LocalGam
         }
         if last_id.is_none_or(|cur| id > cur) {
             *last_id = Some(id);
+        }
+        let time_sec = as_f64(entry.get("time")).map(|t| t.max(0.0) as u32);
+        if prev_cursor.is_none()
+            && let Some(t) = time_sec
+        {
+            if let Some(prev_t) = max_time_seen
+                && t.saturating_add(15) < prev_t
+            {
+                rollback_start_idx = out.len();
+                max_time_seen = Some(t);
+            } else {
+                max_time_seen = Some(max_time_seen.map_or(t, |m| m.max(t)));
+            }
         }
         let Some(raw_sender) = clean_string(entry.get("sender"), 80) else {
             continue;
@@ -658,8 +684,11 @@ pub fn parse_gamechat_json(raw: &str, last_id: &mut Option<u64>) -> Vec<LocalGam
             sender: pure_sender,
             mode,
             enemy,
-            time_sec: as_f64(entry.get("time")).map(|t| t.max(0.0) as u32),
+            time_sec,
         });
+    }
+    if rollback_start_idx > 0 && rollback_start_idx < out.len() {
+        out.drain(..rollback_start_idx);
     }
     out
 }
@@ -1135,6 +1164,20 @@ pub fn parse_vehicle_telemetry_json(
             out.roll_indicator_angle = as_f32(obj.get("roll_indicators_angle"));
             out.roll_indicator_critical =
                 as_f64(obj.get("roll_indicators_is_critical")).is_some_and(|v| v > 0.5);
+            // In Ground RB, War Thunder keeps `/indicators` `valid: true` with `crew_current: 0`
+            // after vehicle destruction while the player is on the respawn screen (instead of
+            // switching to `dummy_plane`). Clear dead-tank alerts so they never overlap the spawn UI.
+            let is_dead_ground_spawn_screen = !is_air
+                && map_pos.is_none()
+                && out.crew_current == Some(0)
+                && out.crew_total.is_some_and(|t| t > 0);
+            if is_dead_ground_spawn_screen {
+                out = LocalVehicleTelemetry {
+                    valid: false,
+                    in_spawn_screen: true,
+                    ..LocalVehicleTelemetry::default()
+                };
+            }
         }
     } else if !out.valid && map_pos.is_none() {
         out.in_spawn_screen = true;
@@ -1166,7 +1209,21 @@ pub fn parse_hudmsg_json(
         let Some(Value::Array(items)) = obj.get(field) else {
             continue;
         };
-        let prev_cursor = *cursor;
+        // Detect War Thunder restart ID wrap (all IDs reset below high-water cursor).
+        let max_seen_id = items
+            .iter()
+            .filter_map(|v| v.as_object()?.get("id")?.as_u64())
+            .max();
+        let prev_cursor = match (*cursor, max_seen_id) {
+            (Some(prev), Some(max_id)) if max_id < prev => {
+                *cursor = None;
+                None
+            }
+            (cur, _) => cur,
+        };
+        let mut stream_out = Vec::new();
+        let mut max_time_seen: Option<u32> = None;
+        let mut rollback_start_idx: usize = 0;
         for item in items {
             let Some(entry) = item.as_object() else {
                 continue;
@@ -1177,21 +1234,40 @@ pub fn parse_hudmsg_json(
             if prev_cursor.is_some_and(|prev| id <= prev) {
                 continue;
             }
-            let Some(msg) = clean_string(entry.get("msg"), 300) else {
-                continue;
-            };
             if cursor.is_none_or(|cur| id > cur) {
                 *cursor = Some(id);
             }
-            out.push(LocalHudMessage {
+            let time_sec = as_f64(entry.get("time")).map(|t| t.max(0.0) as u32);
+            if prev_cursor.is_none()
+                && let Some(t) = time_sec
+            {
+                // War Thunder retains prior-battle entries in `/hudmsg` with monotonic `id`
+                // while `time` resets back near 0 on battle start; discard prior-battle prefix.
+                if let Some(prev_t) = max_time_seen
+                    && t.saturating_add(15) < prev_t
+                {
+                    rollback_start_idx = stream_out.len();
+                    max_time_seen = Some(t);
+                } else {
+                    max_time_seen = Some(max_time_seen.map_or(t, |m| m.max(t)));
+                }
+            }
+            let Some(msg) = clean_string(entry.get("msg"), 300) else {
+                continue;
+            };
+            stream_out.push(LocalHudMessage {
                 stream,
                 id,
                 msg,
                 sender: clean_string(entry.get("sender"), 80),
                 enemy: entry.get("enemy").and_then(Value::as_bool).unwrap_or(false),
-                time_sec: as_f64(entry.get("time")).map(|t| t.max(0.0) as u32),
+                time_sec,
             });
         }
+        if rollback_start_idx > 0 && rollback_start_idx < stream_out.len() {
+            stream_out.drain(..rollback_start_idx);
+        }
+        out.extend(stream_out);
     }
     out
 }
@@ -1464,5 +1540,84 @@ mod tests {
             .collect();
         assert_eq!(squad_senders, vec!["player1", "player2"]);
         assert_eq!(parse_gamechat_json(chat_raw, &mut cursor), Vec::new());
+    }
+
+    #[test]
+    fn dead_ground_vehicle_without_map_pos_switches_to_spawn_screen() {
+        let ind = r#"{
+            "valid": true,
+            "army": "tank",
+            "type": "ussr_t_80bvm",
+            "crew_current": 0,
+            "crew_total": 3,
+            "burns": 1,
+            "is_repairing": 1,
+            "repair_time": 12.0,
+            "engine_broken": 1
+        }"#;
+        let t = parse_vehicle_telemetry_json(None, Some(ind), None);
+        assert!(!t.valid);
+        assert!(t.in_spawn_screen);
+        assert!(!t.burns);
+        assert_eq!(t.damaged_modules, Vec::<String>::new());
+
+        // Still alive on map keeps valid telemetry.
+        let alive_ind = r#"{
+            "valid": true,
+            "army": "tank",
+            "type": "ussr_t_80bvm",
+            "crew_current": 2,
+            "crew_total": 3,
+            "burns": 1
+        }"#;
+        let alive = parse_vehicle_telemetry_json(
+            None,
+            Some(alive_ind),
+            Some(NormalizedMapPos { x: 0.4, y: 0.5 }),
+        );
+        assert!(alive.valid);
+        assert!(!alive.in_spawn_screen);
+        assert!(alive.burns);
+    }
+
+    #[test]
+    fn hudmsg_and_gamechat_strip_prior_battle_prefix_and_detect_id_wrap() {
+        let raw_hud = r#"{
+            "events": [
+                {"id": 100, "msg": "old battle event", "enemy": false, "time": 420},
+                {"id": 101, "msg": "old battle end", "enemy": false, "time": 430},
+                {"id": 102, "msg": "new battle cap", "enemy": false, "time": 12},
+                {"id": 103, "msg": "new battle kill", "enemy": false, "time": 19}
+            ],
+            "damage": []
+        }"#;
+        let mut evt = None;
+        let mut dmg = None;
+        let msgs = parse_hudmsg_json(raw_hud, &mut evt, &mut dmg);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].id, 102);
+        assert_eq!(msgs[1].id, 103);
+        assert_eq!(evt, Some(103));
+
+        // Simulating War Thunder process restart where IDs wrap back to 0.
+        let wrapped_hud = r#"{
+            "events": [{"id": 0, "msg": "fresh session", "enemy": false, "time": 5}],
+            "damage": []
+        }"#;
+        let wrapped = parse_hudmsg_json(wrapped_hud, &mut evt, &mut dmg);
+        assert_eq!(wrapped.len(), 1);
+        assert_eq!(wrapped[0].id, 0);
+        assert_eq!(evt, Some(0));
+
+        // /gamechat strips prior-battle prefix on time rollback.
+        let raw_chat = r#"[
+            {"id": 50, "msg": "gg", "sender": "old_ally", "enemy": false, "mode": "Squad", "time": 500},
+            {"id": 51, "msg": "go A", "sender": "new_ally", "enemy": false, "mode": "Squad", "time": 8}
+        ]"#;
+        let mut chat_cur = None;
+        let chats = parse_gamechat_json(raw_chat, &mut chat_cur);
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].sender, "new_ally");
+        assert_eq!(chat_cur, Some(51));
     }
 }
