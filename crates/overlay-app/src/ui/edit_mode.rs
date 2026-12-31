@@ -121,6 +121,11 @@ impl EditModeState {
         let cur = PortableSettings::from_runtime(config, workspace);
         self.settings_redo.push(cur);
         prev.apply_to_runtime(config, workspace);
+        // Keep `privacy.update_policy` synchronized with the undone `updater` flags so
+        // `ui/mod.rs` does not overwrite the restored updater policy back on the next frame.
+        if config.privacy.update_policy.is_some() {
+            config.privacy.update_policy = Some(config.updater.effective_policy(None));
+        }
         self.last_committed_settings = Some(PortableSettings::from_runtime(config, workspace));
         self.last_settings_undo_at = None;
         self.draft_ui_scale = None;
@@ -138,6 +143,9 @@ impl EditModeState {
         let cur = PortableSettings::from_runtime(config, workspace);
         self.settings_undo.push(cur);
         next.apply_to_runtime(config, workspace);
+        if config.privacy.update_policy.is_some() {
+            config.privacy.update_policy = Some(config.updater.effective_policy(None));
+        }
         self.last_committed_settings = Some(PortableSettings::from_runtime(config, workspace));
         self.last_settings_undo_at = None;
         self.draft_ui_scale = None;
@@ -1067,7 +1075,6 @@ pub(crate) fn render_edit_mode(
                                         {
                                             undo_redo_acted = true;
                                             actions.push(UiAction::SaveConfigQuiet);
-                                            actions.push(UiAction::SaveHudWorkspaceQuiet);
                                         }
                                         if wt_small_button_fixed(
                                             ui,
@@ -1082,7 +1089,6 @@ pub(crate) fn render_edit_mode(
                                         {
                                             undo_redo_acted = true;
                                             actions.push(UiAction::SaveConfigQuiet);
-                                            actions.push(UiAction::SaveHudWorkspaceQuiet);
                                         }
                                         // Schedule a single expiration repaint instead of periodic 500ms polling.
                                         if let Some(saved_at) = state.last_saved_at {
@@ -1186,7 +1192,6 @@ pub(crate) fn render_edit_mode(
         {
             undo_redo_acted = true;
             actions.push(UiAction::SaveConfigQuiet);
-            actions.push(UiAction::SaveHudWorkspaceQuiet);
         } else if save_k {
             actions.push(UiAction::SaveConfig);
         } else if backup_k {
@@ -1217,7 +1222,10 @@ pub(crate) fn render_edit_mode(
         }
     }
 
-    if !undo_redo_acted {
+    // Skip deep-cloning `PortableSettings` + `sanitize()` on pure idle/hover frames with no input.
+    let had_user_input = state.last_committed_settings.is_none()
+        || ctx.input(|i| !i.events.is_empty() || i.pointer.any_down() || i.pointer.any_released());
+    if !undo_redo_acted && had_user_input {
         state.commit_settings_history(config, workspace);
     }
 
@@ -1438,32 +1446,69 @@ fn render_general_tab(
     } else {
         DEFAULT_SERVER_URL
     };
-    wt_flat_row(ui, st.server_url, Some(st.server_url_tip), 350.0, |ui| {
+    wt_flat_row(ui, st.server_url, Some(st.server_url_tip), 400.0, |ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         let ctrl_avail = ui.available_width();
         let def_w = wt_measure_small_button_width(ui, &[cmn.default], 56.0);
         let apply_w = wt_measure_small_button_width(ui, &[cmn.apply], 54.0);
-        if wt_small_button_fixed(
-            ui,
-            def_w,
-            can_reset_default,
-            cmn.default,
-            WtButtonTone::Standard,
-        )
-        .clicked()
-        {
-            DEFAULT_SERVER_URL.clone_into(&mut config.server.url);
-            actions.push(UiAction::SaveConfig);
-        }
-        if wt_small_button_fixed(ui, apply_w, true, cmn.apply, WtButtonTone::Standard)
-            .on_hover_text(st.server_url_apply_tip)
+        let single_line_input_w = ctrl_avail - def_w - apply_w - 10.0;
+        let min_comfortable_input_w =
+            (wt_measure_text_width(ui, placeholder_url, font_ui(12.0)) + 28.0).max(160.0);
+        if single_line_input_w >= min_comfortable_input_w {
+            if wt_small_button_fixed(
+                ui,
+                def_w,
+                can_reset_default,
+                cmn.default,
+                WtButtonTone::Standard,
+            )
             .clicked()
-        {
-            actions.push(UiAction::SaveConfig);
+            {
+                DEFAULT_SERVER_URL.clone_into(&mut config.server.url);
+                actions.push(UiAction::SaveConfig);
+            }
+            if wt_small_button_fixed(ui, apply_w, true, cmn.apply, WtButtonTone::Standard)
+                .on_hover_text(st.server_url_apply_tip)
+                .clicked()
+            {
+                actions.push(UiAction::SaveConfig);
+            }
+            // Keep input width strictly invariant within available row space.
+            wt_text_input(
+                ui,
+                &mut config.server.url,
+                placeholder_url,
+                single_line_input_w,
+            );
+        } else {
+            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                ui.set_min_width(ctrl_avail);
+                ui.set_max_width(ctrl_avail);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                wt_text_input(ui, &mut config.server.url, placeholder_url, ctrl_avail);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if wt_small_button_fixed(
+                        ui,
+                        def_w,
+                        can_reset_default,
+                        cmn.default,
+                        WtButtonTone::Standard,
+                    )
+                    .clicked()
+                    {
+                        DEFAULT_SERVER_URL.clone_into(&mut config.server.url);
+                        actions.push(UiAction::SaveConfig);
+                    }
+                    if wt_small_button_fixed(ui, apply_w, true, cmn.apply, WtButtonTone::Standard)
+                        .on_hover_text(st.server_url_apply_tip)
+                        .clicked()
+                    {
+                        actions.push(UiAction::SaveConfig);
+                    }
+                });
+            });
         }
-        // Keep input width strictly invariant within available row space.
-        let input_w = (ctrl_avail - def_w - apply_w - 10.0).max(110.0);
-        wt_text_input(ui, &mut config.server.url, placeholder_url, input_w);
     });
 
     wt_group_header(ui, st.grp_quick_actions, 14.0);
@@ -2032,10 +2077,18 @@ fn render_battle_audio_tab(
         } else {
             st.wayland_evdev_inactive_tip
         };
-        wt_flat_row(ui, st.wayland_evdev, Some(evdev_tip), 150.0, |ui| {
+        wt_flat_row(ui, st.wayland_evdev, Some(evdev_tip), 175.0, |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             wt_toggle_switch(ui, &mut config.capture.wayland_evdev_tab);
-            let (txt, col) = if snap.evdev_active {
+            let restart_needed = config.capture.wayland_evdev_tab != snap.evdev_active;
+            let (txt, col) = if restart_needed {
+                let lbl = if lang == UiLanguage::Ru {
+                    "перезапуск"
+                } else {
+                    "restart"
+                };
+                (lbl, COLOR_WARN)
+            } else if snap.evdev_active {
                 (st.active_lower, COLOR_OK)
             } else {
                 (st.inactive_lower, COLOR_WARN)

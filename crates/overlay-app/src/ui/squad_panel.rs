@@ -505,30 +505,32 @@ pub(crate) fn render_squad_panel_contents(
             |m| format!("{} · [{}]", sq.squadron, m.clan_tag),
         )
     };
+    let ordered = ordered_teammate_indices(snap);
     wt_panel_header(ui, &clan_hdr, opacity, |ui| {
-        if !snap.allies.is_empty() {
-            let in_battle = snap.allies.iter().filter(|a| a.in_battle).count();
-            let alive = snap
-                .allies
+        if !ordered.is_empty() {
+            let in_battle = ordered
                 .iter()
-                .filter(|a| a.in_battle && a.alive)
+                .filter(|&&i| snap.allies[i].in_battle)
+                .count();
+            let alive = ordered
+                .iter()
+                .filter(|&&i| snap.allies[i].in_battle && snap.allies[i].alive)
                 .count();
             let badge = if in_battle == 0 {
-                format!("{} {}", snap.allies.len(), sq.in_hangar_suffix)
-            } else if in_battle < snap.allies.len() {
+                format!("{} {}", ordered.len(), sq.in_hangar_suffix)
+            } else if in_battle < ordered.len() {
                 format!(
                     "{alive}/{in_battle} {} · {}",
                     sq.battle_label,
-                    snap.allies.len()
+                    ordered.len()
                 )
             } else {
-                format!("{alive}/{}", snap.allies.len())
+                format!("{alive}/{}", ordered.len())
             };
             ui.label(rt_accent(badge, 12.0, COLOR_SQUAD));
         }
     });
 
-    let ordered = ordered_teammate_indices(snap);
     if ordered.is_empty() {
         egui::Frame::new()
             .fill(Color32::TRANSPARENT)

@@ -1867,6 +1867,7 @@ impl HudProfile {
             {
                 clone.parent_id = Some(mapped.clone());
             }
+            clone.rewrite_widget_refs(&id_map);
         }
         self.nodes.extend(clones);
         self.sanitize();

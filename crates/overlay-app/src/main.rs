@@ -72,10 +72,10 @@ use overlay_core::storage::{
 };
 use overlay_net::auth::{login_via_discord_oauth, poll_discord_link_code, start_discord_link_code};
 use overlay_net::client::{OpenAuthRequest, OverlayApiClient, submit_anonymous_crash_report};
-use overlay_net::sse::{SseAudioCue, run_sse_loop};
+use overlay_net::sse::{SseAudioCue, run_sse_loop_with_wakeup};
 use overlay_net::sync::{
-    InitialBattleContext, TabUploadJob, TabUploadKind, run_sync_loop, should_attempt_flags_refresh,
-    should_attempt_tab_capture,
+    InitialBattleContext, TabUploadJob, TabUploadKind, run_sync_loop_with_wakeup,
+    should_attempt_flags_refresh, should_attempt_tab_capture,
 };
 use overlay_net::updater::{
     CURRENT_VERSION, DEFAULT_RELEASE_PUBKEY_HEX, UpdateDecision, cleanup_old_binary,
@@ -1045,15 +1045,17 @@ fn spawn_session_tasks(
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (wt_forward_tx, wt_forward_rx) = mpsc::channel(128);
     let (upload_tx, upload_rx) = mpsc::channel(8);
+    let session_wakeup = Arc::new(Notify::new());
 
-    tokio::spawn(run_sse_loop(
+    tokio::spawn(run_sse_loop_with_wakeup(
         client.clone(),
         store.clone(),
         on_repaint.clone(),
         on_audio,
+        Some(session_wakeup.clone()),
         shutdown_rx.clone(),
     ));
-    tokio::spawn(run_sync_loop(
+    tokio::spawn(run_sync_loop_with_wakeup(
         config_store,
         client.clone(),
         store,
@@ -1061,6 +1063,7 @@ fn spawn_session_tasks(
         initial_battle,
         wt_forward_rx,
         upload_rx,
+        Some(session_wakeup),
         shutdown_rx,
     ));
 
@@ -1127,18 +1130,39 @@ async fn establish_open_session(
     );
 
     let seed = battle_ctx.lock().await.clone();
-    let mut guard = session_slot.lock().await;
-    if let Some(prev) = guard.take() {
-        let _ = prev.shutdown_tx.send(true);
+    let prev_session = {
+        let mut guard = session_slot.lock().await;
+        let prev = guard.take();
+        if let Some(p) = prev.as_ref() {
+            let _ = p.shutdown_tx.send(true);
+        }
+        *guard = spawn_session_tasks(
+            config_store.clone(),
+            store.clone(),
+            on_repaint.clone(),
+            on_audio.clone(),
+            seed,
+            bound_uid,
+        );
+        prev
+    };
+    if let Some(prev) = prev_session
+        && prev.is_open_session
+    {
+        // Cleanly retire the replaced open-access session on the server so stale
+        // `guest:...` / prior-UID entries do not linger in server memory.
+        tokio::spawn(async move {
+            let _ = prev.client.logout().await;
+        });
     }
-    *guard = spawn_session_tasks(
-        config_store.clone(),
-        store.clone(),
-        on_repaint.clone(),
-        on_audio.clone(),
-        seed,
-        bound_uid,
-    );
+    store.update(|s| {
+        if s.status_banner
+            .as_ref()
+            .is_some_and(StatusBanner::is_connection_scoped)
+        {
+            s.status_banner = None;
+        }
+    });
     Ok(())
 }
 
@@ -1209,16 +1233,29 @@ async fn attempt_capture_and_queue(
         TabUploadKind::FlagsRefresh
     } else if !require_wt_focus {
         // Manual F9 capture must still respect battle state & RBAC when connected so it never
-        // hides the overlay or captures the desktop in hangar / without `submit_scout_image`.
+        // hides the overlay or captures the desktop in hangar / without `submit_scout_image`,
+        // while still reporting a clear status banner to the user.
         if snap.member.is_some() {
-            if !effective_in_battle
-                || !perms.contains(overlay_core::permissions::Capability::SubmitScoutImage)
-            {
+            if !effective_in_battle {
+                store.update(|s| s.status_banner = Some(StatusBanner::ScoreboardNotInBattle));
+                on_repaint();
+                return;
+            }
+            if !perms.contains(overlay_core::permissions::Capability::SubmitScoutImage) {
+                store.update(|s| s.status_banner = Some(StatusBanner::MissingUploadPermission));
+                on_repaint();
                 return;
             }
             if snap.scout_state != overlay_core::protocol::ScoutState::Needed
                 && !perms.contains(overlay_core::permissions::Capability::ForceRescout)
             {
+                let banner = if force_refresh {
+                    StatusBanner::MissingForceRescoutPermission
+                } else {
+                    StatusBanner::AlreadyScoutedByTeammate
+                };
+                store.update(|s| s.status_banner = Some(banner));
+                on_repaint();
                 return;
             }
         }
@@ -1750,7 +1787,7 @@ async fn run_coordinator(
                             }
                             let upgrade = active.is_open_session
                                 && !snap.in_battle
-                                && !matches!(snap.connection, ConnectionState::Connecting)
+                                && matches!(snap.connection, ConnectionState::Connected)
                                 && current_uid.is_some()
                                 && active.bound_wt_user_id != current_uid;
                             (true, active.is_open_session, upgrade)
@@ -1917,6 +1954,9 @@ async fn run_coordinator(
                                 .server_fonts_version
                                 .as_ref()
                                 .is_some_and(|v| last_synced_version.as_deref() != Some(v.as_str()));
+                        if version_changed {
+                            fail_streak = 0;
+                        }
                         let periodic_due = !snap.in_battle
                             && last_attempt_at.is_none_or(|t| t.elapsed() >= PERIODIC_SYNC_INTERVAL);
                         let initial_retry = last_synced_version.is_none()
@@ -1926,6 +1966,7 @@ async fn run_coordinator(
                             continue;
                         }
                         if fail_streak > 0
+                            && !version_changed
                             && last_attempt_at.is_some_and(|t| t.elapsed() < backoff)
                         {
                             continue;
@@ -2007,6 +2048,9 @@ async fn run_coordinator(
                                 .server_icons_version
                                 .as_ref()
                                 .is_some_and(|v| last_synced_version.as_deref() != Some(v.as_str()));
+                        if version_changed {
+                            fail_streak = 0;
+                        }
                         let periodic_due = !snap.in_battle
                             && last_attempt_at.is_none_or(|t| t.elapsed() >= PERIODIC_SYNC_INTERVAL);
                         let initial_retry = last_synced_version.is_none()
@@ -2016,6 +2060,7 @@ async fn run_coordinator(
                             continue;
                         }
                         if fail_streak > 0
+                            && !version_changed
                             && last_attempt_at.is_some_and(|t| t.elapsed() < backoff)
                         {
                             continue;
@@ -2237,6 +2282,9 @@ async fn run_coordinator(
                 tokio::select! {
                     _ = hs_shutdown.changed() => return,
                     () = hs_notify.notified() => {
+                        // Coalesce back-to-back config + HUD workspace save notifications from the
+                        // same frame/hotkey action into a single atomic `settings.json` write.
+                        tokio::time::sleep(Duration::from_millis(25)).await;
                         let announce = hs_announce.swap(false, Ordering::AcqRel);
                         let include_local = hs_local.swap(false, Ordering::AcqRel);
                         let safe_mode_now = hs_store.load().safe_mode;
@@ -2394,16 +2442,18 @@ async fn run_coordinator(
                     guard.as_ref().map(|s| s.wt_forward_tx.clone())
                 };
                 if let Some(tx) = fwd {
-                    if matches!(
+                    // Use bounded async send for all events (including `/hudmsg` and
+                    // `UrgentTelemetry`) so burst load does not silently drop already-advanced
+                    // killfeed cursors or urgent combat telemetry.
+                    let wait = if matches!(
                         ev,
                         Wt8111Event::HudMessages { .. } | Wt8111Event::UrgentTelemetry
                     ) {
-                        let _ = tx.try_send(ev);
+                        Duration::from_millis(100)
                     } else {
-                        // Lifecycle events (`BattleStarted`/`BattleSwitched`/`BattleEnded`/
-                        // `LocalMapReady`) must not be silently lost under `/hudmsg` bursts.
-                        let _ = tokio::time::timeout(Duration::from_millis(250), tx.send(ev)).await;
-                    }
+                        Duration::from_millis(250)
+                    };
+                    let _ = tokio::time::timeout(wait, tx.send(ev)).await;
                 }
             }
             Some(()) = tab_rx.recv() => {
@@ -4233,14 +4283,24 @@ fn main() -> ExitCode {
         let max_duration = opts.duration_secs.map(Duration::from_secs);
         let watch_res = rt.block_on(watcher::run_game_watcher(
             config_path,
-            custom_config_path,
+            custom_config_path.clone(),
             opts.after_update,
+            opts.disable_updater,
             max_duration,
         ));
         rt.shutdown_timeout(Duration::from_secs(2));
         return match watch_res {
             Ok(Some(relaunch_exe)) => {
-                if let Err(err) = exec_or_spawn_relaunch(&relaunch_exe, &["--watch-game"]) {
+                let mut relaunch_args: Vec<String> = vec!["--watch-game".to_owned()];
+                if opts.disable_updater {
+                    relaunch_args.push("--disable-updater".to_owned());
+                }
+                if let Some(cfg) = custom_config_path {
+                    relaunch_args.push("--config".to_owned());
+                    relaunch_args.push(cfg.to_string_lossy().into_owned());
+                }
+                let arg_refs: Vec<&str> = relaunch_args.iter().map(String::as_str).collect();
+                if let Err(err) = exec_or_spawn_relaunch(&relaunch_exe, &arg_refs) {
                     eprintln!("[watcher] post-update relaunch failed: {err}");
                     return ExitCode::FAILURE;
                 }

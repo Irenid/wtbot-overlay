@@ -1463,6 +1463,7 @@ pub fn apply_import(
                 cfg.war_thunder.battle_poll_ms = g.battle_poll_ms;
                 cfg.war_thunder.hangar_poll_ms = g.hangar_poll_ms;
                 cfg.squadron.share_self_telemetry = g.share_self_telemetry;
+                cfg.squadron.share_local_wt_identity = g.share_local_wt_identity;
                 report.config_changed = true;
                 report.summary_items.push("general".to_owned());
             }

@@ -268,11 +268,19 @@ pub fn apply_sse_frame_with_alerts(
                     });
                     store.update(|s| {
                         s.connection = ConnectionState::Connected;
-                        s.match_fingerprint = snap.match_fingerprint;
+                        if s.status_banner
+                            .as_ref()
+                            .is_some_and(StatusBanner::is_connection_scoped)
+                        {
+                            s.status_banner = None;
+                        }
+                        s.match_fingerprint =
+                            snap.match_fingerprint.filter(|fp| !fp.trim().is_empty());
                         s.scout_state = snap.scout_state;
                         s.scout_submitted_by = snap.submitted_by;
                         s.wants_flags_refresh = wants_refresh;
-                        s.wants_flags_refresh_reason = refresh_reason;
+                        s.wants_flags_refresh_reason =
+                            if wants_refresh { refresh_reason } else { None };
                         s.scout_view = snap.scout;
                         s.allies = snap.allies;
                         s.allies_updated_at = Some(std::time::Instant::now());
@@ -299,15 +307,35 @@ pub fn apply_sse_frame_with_alerts(
         SseEventKind::ScoutState => match serde_json::from_str::<ScoutStateEvent>(&frame.data) {
             Ok(ev) => {
                 store.update(|s| {
-                    if ev.match_fingerprint.is_some() {
-                        s.match_fingerprint = ev.match_fingerprint;
+                    if let Some(fp) = ev.match_fingerprint.filter(|f| !f.trim().is_empty()) {
+                        let downgrade_primary = fp == "primary"
+                            && s.match_fingerprint
+                                .as_deref()
+                                .is_some_and(|cur| !cur.is_empty() && cur != "primary");
+                        if !downgrade_primary || matches!(ev.scout_state, ScoutState::Needed) {
+                            s.match_fingerprint = Some(fp);
+                        }
                     }
                     s.scout_state = ev.scout_state;
                     s.scout_submitted_by = ev.submitted_by;
                     s.wants_flags_refresh = ev.wants_flags_refresh;
-                    s.wants_flags_refresh_reason = ev.wants_flags_refresh_reason;
+                    s.wants_flags_refresh_reason = if ev.wants_flags_refresh {
+                        ev.wants_flags_refresh_reason
+                    } else {
+                        None
+                    };
                     if matches!(ev.scout_state, ScoutState::Needed) {
                         s.scout_view = None;
+                        s.scout_submitted_by = None;
+                        let battle_key_mismatch =
+                            s.battle_state.as_ref().and_then(|b| b.match_key.as_deref())
+                                != ev.match_key.as_deref();
+                        if battle_key_mismatch {
+                            s.battle_state = None;
+                            s.battle_state_updated_at = None;
+                            s.tactical_advice = None;
+                            s.last_commander_ping = None;
+                        }
                     }
                 });
             }
@@ -317,11 +345,14 @@ pub fn apply_sse_frame_with_alerts(
             match serde_json::from_str::<ScoutPayloadEvent>(&frame.data) {
                 Ok(ev) => {
                     store.update(|s| {
-                        if ev.match_fingerprint.is_some() {
-                            s.match_fingerprint = ev.match_fingerprint;
+                        if let Some(fp) = ev.match_fingerprint.filter(|f| !f.trim().is_empty()) {
+                            s.match_fingerprint = Some(fp);
                         }
                         s.scout_state = ScoutState::Ready;
                         s.wants_flags_refresh = ev.scout.wants_flags_refresh;
+                        if !ev.scout.wants_flags_refresh {
+                            s.wants_flags_refresh_reason = None;
+                        }
                         s.scout_view = Some(ev.scout);
                     });
                 }
@@ -332,8 +363,17 @@ pub fn apply_sse_frame_with_alerts(
             match serde_json::from_str::<AlliesUpdateEvent>(&frame.data) {
                 Ok(ev) => {
                     store.update(|s| {
-                        if ev.match_fingerprint.is_some() {
-                            s.match_fingerprint = ev.match_fingerprint;
+                        if s.in_battle
+                            && !s.is_replay_or_test_drive
+                            && let Some(fp) = ev.match_fingerprint.filter(|f| !f.trim().is_empty())
+                        {
+                            let downgrade_primary = fp == "primary"
+                                && s.match_fingerprint
+                                    .as_deref()
+                                    .is_some_and(|cur| !cur.is_empty() && cur != "primary");
+                            if !downgrade_primary {
+                                s.match_fingerprint = Some(fp);
+                            }
                         }
                         s.allies = ev.allies;
                         s.allies_updated_at = Some(std::time::Instant::now());
@@ -347,8 +387,11 @@ pub fn apply_sse_frame_with_alerts(
                 Ok(bs) => {
                     store.update(|s| {
                         s.wants_flags_refresh = bs.wants_flags_refresh;
-                        s.wants_flags_refresh_reason
-                            .clone_from(&bs.wants_flags_refresh_reason);
+                        s.wants_flags_refresh_reason = if bs.wants_flags_refresh {
+                            bs.wants_flags_refresh_reason.clone()
+                        } else {
+                            None
+                        };
                         s.battle_state = Some(bs);
                         s.battle_state_updated_at = Some(std::time::Instant::now());
                     });
@@ -520,6 +563,19 @@ pub async fn run_sse_loop(
     store: Arc<StateStore>,
     on_repaint: Arc<dyn Fn() + Send + Sync>,
     on_audio: Arc<dyn Fn(SseAudioCue) + Send + Sync>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    run_sse_loop_with_wakeup(client, store, on_repaint, on_audio, None, shutdown).await;
+}
+
+/// Maintains the live `/api/overlay/v1/stream` connection, allowing sibling tasks (e.g. `sync.rs`)
+/// to wake the loop immediately when an HTTP 401 detects a half-open stale stream after server restart.
+pub async fn run_sse_loop_with_wakeup(
+    client: OverlayApiClient,
+    store: Arc<StateStore>,
+    on_repaint: Arc<dyn Fn() + Send + Sync>,
+    on_audio: Arc<dyn Fn(SseAudioCue) + Send + Sync>,
+    session_wakeup: Option<Arc<tokio::sync::Notify>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut backoff_sec = 1_u64;
@@ -536,8 +592,12 @@ pub async fn run_sse_loop(
         });
         on_repaint();
 
-        // 1. Validate session + fetch member permissions + minClientVersion.
-        match client.me_detailed().await {
+        // 1. Validate session + fetch member permissions + minClientVersion (interruptible by shutdown).
+        let me_res = tokio::select! {
+            res = client.me_detailed() => res,
+            _ = shutdown.changed() => return,
+        };
+        match me_res {
             Ok(me) => {
                 let member: MemberSessionInfo = me.member.into();
                 let can_connect = member
@@ -554,12 +614,9 @@ pub async fn run_sse_loop(
                         .is_some_and(is_permanent_revocation_reason);
                 store.update(|s| {
                     s.member = if permanent_block { None } else { Some(member) };
-                    if s.in_battle {
-                        s.scout_state = me.room.scout_state;
-                        if me.room.match_fingerprint.is_some() {
-                            s.match_fingerprint = me.room.match_fingerprint;
-                        }
-                    }
+                    // Do not overwrite `scout_state`/`match_fingerprint` from `GET /me`'s
+                    // guild-wide summary right before `GET /stream` delivers the authoritative
+                    // per-subscriber `room_snapshot`.
                     s.server_min_client_version = Some(me.min_client_version.clone());
                     s.update_required = update_required;
                     if me.fonts_version.is_some() {
@@ -606,7 +663,9 @@ pub async fn run_sse_loop(
                         s.member = None;
                         s.scout_view = None;
                         s.allies.clear();
+                        s.allies_updated_at = None;
                         s.battle_state = None;
+                        s.battle_state_updated_at = None;
                         s.tactical_advice = None;
                         s.status_banner = Some(StatusBanner::SessionExpired);
                     });
@@ -629,7 +688,7 @@ pub async fn run_sse_loop(
             }
         }
 
-        // 2. Open long-lived SSE stream (dedicated client without total timeout + 45 s idle watchdog).
+        // 2. Open long-lived SSE stream (bounded header timeout + 45 s idle watchdog).
         let Some(token) = client.token() else {
             return;
         };
@@ -645,13 +704,22 @@ pub async fn run_sse_loop(
             req = req.header("last-event-id", last_id);
         }
 
-        match req.send().await {
-            Ok(resp) if resp.status().is_success() => {
+        let send_res = tokio::select! {
+            res = tokio::time::timeout(Duration::from_secs(15), req.send()) => res,
+            _ = shutdown.changed() => return,
+        };
+        let mut reconnect_immediately = false;
+        match send_res {
+            Ok(Ok(resp)) if resp.status().is_success() => {
                 backoff_sec = 1;
                 let prev_err = last_conn_error.take();
                 store.update(|s| {
                     s.connection = ConnectionState::Connected;
-                    if prev_err.is_some() && s.status_banner == prev_err {
+                    if (prev_err.is_some() && s.status_banner == prev_err)
+                        || s.status_banner
+                            .as_ref()
+                            .is_some_and(StatusBanner::is_connection_scoped)
+                    {
                         s.status_banner = None;
                     }
                 });
@@ -667,11 +735,25 @@ pub async fn run_sse_loop(
                         _ = lang_check_tick.tick() => {
                             // Reconnect immediately if UI language changed (even for read-only subscribers without heartbeats).
                             if client.language() != connected_lang {
+                                reconnect_immediately = true;
                                 break;
                             }
                         }
+                        () = async {
+                            if let Some(w) = session_wakeup.as_ref() {
+                                w.notified().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {
+                            // Sibling sync loop observed HTTP 401 on a live request -> drop half-open
+                            // stream immediately and re-validate `/me`.
+                            reconnect_immediately = true;
+                            break;
+                        }
                         () = tokio::time::sleep_until(idle_deadline) => {
                             // Half-open TCP watchdog: no bytes received for 45 s -> reconnect.
+                            eprintln!("[overlay-sse] stream idle timeout (45 s), reconnecting");
                             break;
                         }
                         item = stream.next() => {
@@ -700,7 +782,10 @@ pub async fn run_sse_loop(
                                         break;
                                     }
                                 }
-                                Err(_) => break,
+                                Err(err) => {
+                                    eprintln!("[overlay-sse] stream read error: {err}");
+                                    break;
+                                }
                             }
                         }
                         _ = shutdown.changed() => return,
@@ -712,8 +797,11 @@ pub async fn run_sse_loop(
                         _ = shutdown.changed() => return,
                     }
                 }
+                if reconnect_immediately {
+                    continue;
+                }
             }
-            Ok(resp) if resp.status().as_u16() == 401 => {
+            Ok(Ok(resp)) if resp.status().as_u16() == 401 => {
                 store.update(|s| {
                     s.connection = ConnectionState::Revoked {
                         reason: "session_expired".to_owned(),
@@ -721,21 +809,25 @@ pub async fn run_sse_loop(
                     s.member = None;
                     s.scout_view = None;
                     s.allies.clear();
+                    s.allies_updated_at = None;
                     s.battle_state = None;
+                    s.battle_state_updated_at = None;
                     s.tactical_advice = None;
                     s.status_banner = Some(StatusBanner::SessionExpired);
                 });
                 on_repaint();
                 return;
             }
-            Ok(resp) if resp.status().as_u16() == 403 => {
+            Ok(Ok(resp)) if resp.status().as_u16() == 403 => {
                 store.update(|s| {
                     s.connection = ConnectionState::Revoked {
                         reason: "HTTP 403".to_owned(),
                     };
                     s.scout_view = None;
                     s.allies.clear();
+                    s.allies_updated_at = None;
                     s.battle_state = None;
+                    s.battle_state_updated_at = None;
                     s.tactical_advice = None;
                 });
                 on_repaint();
@@ -744,7 +836,7 @@ pub async fn run_sse_loop(
                     _ = shutdown.changed() => return,
                 }
             }
-            Ok(resp) if resp.status().as_u16() == 429 => {
+            Ok(Ok(resp)) if resp.status().as_u16() == 429 => {
                 let banner = StatusBanner::TooManyStreams;
                 last_conn_error = Some(banner.clone());
                 store.update(|s| {
@@ -757,7 +849,36 @@ pub async fn run_sse_loop(
                     _ = shutdown.changed() => return,
                 }
             }
-            _ => {
+            Ok(Ok(resp)) => {
+                let status = resp.status();
+                eprintln!("[overlay-sse] GET /stream returned HTTP {status}");
+                store.update(|s| {
+                    s.connection = ConnectionState::Disconnected;
+                    if backoff_sec >= 2 {
+                        let banner = StatusBanner::ConnectionFailed(format!(
+                            "GET /stream returned HTTP {status}"
+                        ));
+                        last_conn_error = Some(banner.clone());
+                        s.status_banner = Some(banner);
+                    }
+                });
+                on_repaint();
+            }
+            Ok(Err(err)) => {
+                eprintln!("[overlay-sse] GET /stream transport error: {err}");
+                store.update(|s| {
+                    s.connection = ConnectionState::Disconnected;
+                    if backoff_sec >= 2 {
+                        let banner =
+                            StatusBanner::ConnectionFailed(format!("GET /stream failed: {err}"));
+                        last_conn_error = Some(banner.clone());
+                        s.status_banner = Some(banner);
+                    }
+                });
+                on_repaint();
+            }
+            Err(_) => {
+                eprintln!("[overlay-sse] GET /stream header handshake timed out (15 s)");
                 store.update(|s| {
                     s.connection = ConnectionState::Disconnected;
                 });
@@ -925,6 +1046,66 @@ mod tests {
         assert_eq!(
             apply_sse_frame(&store, &perm),
             SseFrameAction::RevokedPermanent
+        );
+    }
+
+    #[test]
+    fn room_snapshot_clears_stale_session_banner_and_allies_never_downgrade_fingerprint() {
+        let store = StateStore::default();
+        store.update(|s| {
+            s.in_battle = true;
+            s.match_fingerprint = Some("map:abc123".to_owned());
+            s.status_banner = Some(StatusBanner::SessionExpired);
+            s.battle_state = Some(OverlayBattleStateView {
+                match_key: Some("gen:1".to_owned()),
+                ..OverlayBattleStateView::default()
+            });
+        });
+
+        let allies_frame = SseFrame {
+            id: Some("30".to_owned()),
+            event: "allies_update".to_owned(),
+            kind: SseEventKind::AlliesUpdate,
+            data: r#"{"matchKey":"gen:1","matchFingerprint":"primary","allies":[]}"#.to_owned(),
+        };
+        assert_eq!(
+            apply_sse_frame(&store, &allies_frame),
+            SseFrameAction::Continue
+        );
+        assert_eq!(
+            store.load().match_fingerprint.as_deref(),
+            Some("map:abc123"),
+            "allies_update must not downgrade a resolved map fingerprint to primary"
+        );
+
+        let reset_state = SseFrame {
+            id: Some("31".to_owned()),
+            event: "scout_state".to_owned(),
+            kind: SseEventKind::ScoutState,
+            data: r#"{"matchKey":"gen:2","matchFingerprint":"primary","scoutState":"needed","submittedBy":null,"wantsFlagsRefresh":false}"#.to_owned(),
+        };
+        assert_eq!(
+            apply_sse_frame(&store, &reset_state),
+            SseFrameAction::Continue
+        );
+        assert!(
+            store.load().battle_state.is_none(),
+            "scout_state needed for a new matchKey must clear prior match battle_state"
+        );
+
+        let snap_frame = SseFrame {
+            id: Some("32".to_owned()),
+            event: "room_snapshot".to_owned(),
+            kind: SseEventKind::RoomSnapshot,
+            data: r#"{"clanTag":"SQDN","matchKey":null,"matchFingerprint":null,"mapGeneration":null,"scoutState":"needed","submittedBy":null,"scout":null,"allies":[],"permissions":["connect"]}"#.to_owned(),
+        };
+        assert_eq!(
+            apply_sse_frame(&store, &snap_frame),
+            SseFrameAction::Continue
+        );
+        assert!(
+            store.load().status_banner.is_none(),
+            "room_snapshot must clear stale connection-scoped SessionExpired banner"
         );
     }
 }

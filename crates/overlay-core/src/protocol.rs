@@ -726,8 +726,10 @@ pub struct HeartbeatPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub squad_chat_senders: Option<Vec<String>>,
     /// Most recent premade squad (`autoSquad == false`) from local client `.wrpl` for hangar continuity.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub recent_squad: Option<HeartbeatRecentSquad>,
+    /// `None` omits the field (no identity shared / unknown); `Some(None)` serializes as `null`
+    /// to explicitly clear a stale server-side replay link after a solo battle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_squad: Option<Option<HeartbeatRecentSquad>>,
 }
 
 /// Batched `/hudmsg` lines sent to `POST /hudmsg`.

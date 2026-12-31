@@ -4,6 +4,7 @@
 //! in hangar, 2.5 Hz pre-warmer while waiting for War Thunder startup. Updates
 //! `StateStore` BEFORE emitting lifecycle events so `sync.rs` never sees stale state.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,9 +19,9 @@ use overlay_core::wt8111::{
     LocalVehicleTelemetry, MatchDetector, MatchTransition, ScoutLocalMapEvidence,
     build_local_map_evidence, build_local_map_evidence_with_hues, compute_specific_excess_power_ms,
     extract_airfields_with_hues, extract_capture_zones, extract_capture_zones_with_hues,
-    extract_player_map_pos, extract_squadmate_dots, is_squad_chat_mode, parse_gamechat_json,
-    parse_hudmsg_json, parse_map_info_json, parse_map_objects_json, parse_mission_json,
-    parse_vehicle_telemetry_json,
+    extract_player_map_pos, extract_squadmate_dots, is_noise_hudmsg, is_squad_chat_mode,
+    parse_gamechat_json, parse_hudmsg_json, parse_map_info_json, parse_map_objects_json,
+    parse_mission_json, parse_vehicle_telemetry_json, refine_capture_zones_with_history,
 };
 use reqwest::{Client, Url};
 use tokio::sync::mpsc;
@@ -337,16 +338,42 @@ async fn fetch_replay_active(client: &Client, base: &str) -> bool {
 }
 
 fn is_test_drive_objective(objective: Option<&str>) -> bool {
+    const PATTERNS: &[&str] = &[
+        "test flight",
+        "test drive",
+        "test sail",
+        "пробный вылет",
+        "пробный выезд",
+        "пробный выход",
+        "testfahrt",
+        "testflug",
+        "probefahrt",
+        "essai de",
+        "vol d'essai",
+        "prueba de",
+        "vuelo de prueba",
+        "jazda testowa",
+        "lot testowy",
+        "rejs testowy",
+        "试驾",
+        "试飞",
+        "试航",
+        "テストドライブ",
+        "テストフライト",
+        "prova su strada",
+        "volo di prova",
+        "teste de direção",
+        "voo de teste",
+        "zkušební jízda",
+        "zkušební let",
+        "시험 주행",
+        "시험 비행",
+    ];
     let Some(obj) = objective else {
         return false;
     };
     let low = obj.to_lowercase();
-    low.contains("test flight")
-        || low.contains("test drive")
-        || low.contains("test sail")
-        || low.contains("пробный вылет")
-        || low.contains("пробный выезд")
-        || low.contains("пробный выход")
+    PATTERNS.iter().any(|pat| low.contains(pat))
 }
 
 async fn fetch_text(client: &Client, url: &str) -> Option<String> {
@@ -415,17 +442,28 @@ struct KinematicsTracker {
 }
 
 impl KinematicsTracker {
-    fn reset(&mut self) {
+    /// Resets everything including battle-scoped `shot_seq` on battle start/switch/end.
+    fn reset_battle(&mut self) {
         *self = Self::default();
     }
 
-    fn enrich(&mut self, t: &mut LocalVehicleTelemetry, now: Instant) {
+    /// Resets per-vehicle kinematics & shot timing on death/respawn/vehicle switch while
+    /// preserving monotonic `shot_seq` so respawned vehicles never collide with earlier shots.
+    fn reset_vehicle(&mut self) {
+        let keep_shot_seq = self.shot_seq;
+        *self = Self {
+            shot_seq: keep_shot_seq,
+            ..Self::default()
+        };
+    }
+
+    fn enrich(&mut self, t: &mut LocalVehicleTelemetry, now: Instant, indicators_received: bool) {
         if !t.is_alive() || t.in_spawn_screen {
-            self.reset();
+            self.reset_vehicle();
             return;
         }
         if t.vehicle_name.is_some() && self.vehicle_name != t.vehicle_name {
-            self.reset();
+            self.reset_vehicle();
             self.vehicle_name.clone_from(&t.vehicle_name);
         }
 
@@ -521,6 +559,16 @@ impl KinematicsTracker {
                         self.prev_fuel_kg = Some(fuel);
                         self.prev_fuel_at = Some(now);
                         self.ema_burn_kg_per_sec = None;
+                    } else if burned >= -0.05 {
+                        // Gliding / zero-throttle idle: advance the timestamp and decay EMA
+                        // toward 0 so stale afterburner rates don't freeze across the glide
+                        // and resuming thrust doesn't divide by the whole glide duration.
+                        self.prev_fuel_kg = Some(fuel);
+                        self.prev_fuel_at = Some(now);
+                        self.ema_burn_kg_per_sec = self
+                            .ema_burn_kg_per_sec
+                            .map(|ema| ema * 0.8)
+                            .filter(|ema| *ema > 0.0005);
                     }
                 }
             } else {
@@ -538,32 +586,41 @@ impl KinematicsTracker {
             t.fuel_burn_kg_per_sec = None;
         }
 
-        // Main-gun shot detection via `first_stage_ammo` 1-round decrements at 10-30 Hz.
-        // Suppresses rapid-fire belt-fed autocannon bursts (< 500 ms between drops) and clears
-        // stale timers on broken breech/barrel or after 30 s.
-        if t.dmg_breech || t.dmg_barrel {
-            self.last_shot_at = None;
-        } else if let Some(curr_ammo) = t.first_stage_ammo {
-            if let Some(prev_ammo) = self.prev_first_stage_ammo {
-                if prev_ammo == curr_ammo.saturating_add(1) {
-                    let is_rapid_burst = self
-                        .prev_ammo_drop_at
-                        .is_some_and(|at| now.duration_since(at) < Duration::from_millis(500));
-                    self.prev_ammo_drop_at = Some(now);
-                    if is_rapid_burst {
+        // Main-gun shot detection via `first_stage_ammo` decrements at 10-30 Hz.
+        // Only evaluate ammo/breech transitions when fresh `/indicators` arrived this tick so a
+        // transient `/indicators` timeout never feeds stale copied values into shot tracking.
+        if indicators_received {
+            if t.dmg_breech || t.dmg_barrel {
+                self.last_shot_at = None;
+            } else if let Some(curr_ammo) = t.first_stage_ammo {
+                if let Some(prev_ammo) = self.prev_first_stage_ammo {
+                    let drop = prev_ammo.saturating_sub(curr_ammo);
+                    if (1..=2).contains(&drop) {
+                        let is_rapid_burst = self
+                            .prev_ammo_drop_at
+                            .is_some_and(|at| now.duration_since(at) < Duration::from_millis(500));
+                        self.prev_ammo_drop_at = Some(now);
+                        if is_rapid_burst {
+                            self.last_shot_at = None;
+                        } else {
+                            self.last_shot_at = Some(now);
+                            self.shot_seq = self.shot_seq.wrapping_add(1).max(1);
+                        }
+                    } else if drop > 2 {
+                        // Belt-fed autocannon burst in a single poll tick.
+                        self.prev_ammo_drop_at = Some(now);
                         self.last_shot_at = None;
-                    } else {
-                        self.last_shot_at = Some(now);
-                        self.shot_seq = self.shot_seq.wrapping_add(1).max(1);
+                    } else if curr_ammo > prev_ammo.saturating_add(1) {
+                        // Sudden multi-round refill (e.g. respawned in backup of the same vehicle).
+                        self.last_shot_at = None;
+                        self.prev_ammo_drop_at = None;
                     }
-                } else if curr_ammo > prev_ammo {
-                    // Ready-rack replenishment from secondary stowage — not a shot.
                 }
+                self.prev_first_stage_ammo = Some(curr_ammo);
+            } else {
+                self.prev_first_stage_ammo = None;
+                self.last_shot_at = None;
             }
-            self.prev_first_stage_ammo = Some(curr_ammo);
-        } else {
-            self.prev_first_stage_ammo = None;
-            self.last_shot_at = None;
         }
 
         if let Some(shot_at) = self.last_shot_at {
@@ -641,6 +698,11 @@ pub async fn run_wt8111_poller(
         .no_proxy()
         .build()
         .unwrap_or_else(|_| http.clone());
+    let probe_http = Client::builder()
+        .timeout(Duration::from_millis(300))
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|_| http.clone());
 
     let mut active_base = candidate_bases[0].clone();
     let mut detector = MatchDetector::default();
@@ -648,9 +710,15 @@ pub async fn run_wt8111_poller(
     let mut last_dmg: Option<u64> = None;
     let mut last_chat_id: Option<u64> = None;
     let mut sent_map_gen: Option<u64> = None;
+    let mut sent_map_richness: (usize, usize) = (0, 0);
     let mut fetched_map_img_gen: Option<u64> = None;
     let mut last_map_img_attempt: Option<Instant> = None;
     let mut slow_tick: u64 = 0;
+    let mut active_base_miss_streak: u8 = 0;
+    let mut deferred_battle_start: Option<(Wt8111Event, u8)> = None;
+    let mut deferred_local_map: Option<ScoutLocalMapEvidence> = None;
+    let mut pending_hud_backlog: VecDeque<Wt8111Event> = VecDeque::new();
+    let mut pending_urgent_retry = false;
     let mut cached_map_pos = None;
     let mut cached_objective: Option<String> = None;
     let mut cached_map_info: Option<LocalMapInfo> = None;
@@ -684,8 +752,11 @@ pub async fn run_wt8111_poller(
         }
 
         let in_battle_before = detector.in_battle();
-        let should_poll_map = !in_battle_before || slow_tick.is_multiple_of(5);
-        let mut wt_connected = store.load().wt_connected;
+        let should_poll_map = !in_battle_before
+            || slow_tick.is_multiple_of(5)
+            || (deferred_battle_start.is_some() && cached_objective.is_none());
+        let prev_wt_connected = store.load().wt_connected;
+        let mut wt_connected = prev_wt_connected;
         let mut pending_transition_ev: Option<Wt8111Event> = None;
         let mut pending_local_map_ev: Option<ScoutLocalMapEvidence> = None;
 
@@ -693,18 +764,38 @@ pub async fn run_wt8111_poller(
             let mut map_info_raw = fetch_text(&http, &format!("{active_base}/map_info.json"))
                 .await
                 .filter(|raw| is_valid_wt_map_info_json(raw));
-            if map_info_raw.is_none() {
-                for candidate in &candidate_bases {
-                    if candidate == &active_base {
-                        continue;
+            if map_info_raw.is_some() {
+                active_base_miss_streak = 0;
+            } else {
+                active_base_miss_streak = active_base_miss_streak.saturating_add(1);
+                // Avoid blocking the 20 Hz in-battle loop with sequential fallback port probes
+                // on a single transient stutter; only probe fallback ports when disconnected or
+                // after 3 consecutive misses, and probe them concurrently with a 300 ms timeout.
+                let should_probe_fallbacks = !wt_connected || active_base_miss_streak >= 3;
+                if should_probe_fallbacks {
+                    let alt_bases: Vec<String> = candidate_bases
+                        .iter()
+                        .filter(|c| *c != &active_base)
+                        .cloned()
+                        .collect();
+                    let mut probe_tasks = Vec::with_capacity(alt_bases.len());
+                    for candidate in alt_bases {
+                        let client = probe_http.clone();
+                        probe_tasks.push(tokio::spawn(async move {
+                            let raw = fetch_text(&client, &format!("{candidate}/map_info.json"))
+                                .await
+                                .filter(|r| is_valid_wt_map_info_json(r));
+                            raw.map(|r| (candidate, r))
+                        }));
                     }
-                    if let Some(raw) =
-                        fetch_text(&http, &format!("{candidate}/map_info.json")).await
-                        && is_valid_wt_map_info_json(&raw)
-                    {
-                        active_base.clone_from(candidate);
-                        map_info_raw = Some(raw);
-                        break;
+                    for task in probe_tasks {
+                        if let Ok(Some((candidate, raw))) = task.await
+                            && map_info_raw.is_none()
+                        {
+                            active_base = candidate;
+                            active_base_miss_streak = 0;
+                            map_info_raw = Some(raw);
+                        }
                     }
                 }
             }
@@ -722,6 +813,11 @@ pub async fn run_wt8111_poller(
                         // battles in the same War Thunder process so retained prior-battle entries
                         // are never re-emitted (ID wraps on client restart are handled by parsers).
                         sent_map_gen = None;
+                        sent_map_richness = (0, 0);
+                        deferred_battle_start = None;
+                        deferred_local_map = None;
+                        pending_hud_backlog.clear();
+                        pending_urgent_retry = false;
                         fetched_map_img_gen = None;
                         last_map_img_attempt = None;
                         cached_map_pos = None;
@@ -738,7 +834,7 @@ pub async fn run_wt8111_poller(
                         degraded_hud_streak = 0;
                         last_map_obj_empty = false;
                         cached_replay_active = fetch_replay_active(&http, &active_base).await;
-                        kinematics.reset();
+                        kinematics.reset_battle();
                         pending_transition_ev = Some(Wt8111Event::BattleStarted {
                             map_generation,
                             started_at_ms: now_unix_ms(),
@@ -746,6 +842,11 @@ pub async fn run_wt8111_poller(
                     }
                     MatchTransition::BattleSwitched { current, .. } => {
                         sent_map_gen = None;
+                        sent_map_richness = (0, 0);
+                        deferred_battle_start = None;
+                        deferred_local_map = None;
+                        pending_hud_backlog.clear();
+                        pending_urgent_retry = false;
                         fetched_map_img_gen = None;
                         last_map_img_attempt = None;
                         cached_map_pos = None;
@@ -762,7 +863,7 @@ pub async fn run_wt8111_poller(
                         degraded_hud_streak = 0;
                         last_map_obj_empty = false;
                         cached_replay_active = fetch_replay_active(&http, &active_base).await;
-                        kinematics.reset();
+                        kinematics.reset_battle();
                         store.update(|s| {
                             s.map_image_bytes = None;
                             s.map_image_generation = None;
@@ -784,6 +885,11 @@ pub async fn run_wt8111_poller(
                     }
                     MatchTransition::BattleEnded { .. } => {
                         sent_map_gen = None;
+                        sent_map_richness = (0, 0);
+                        deferred_battle_start = None;
+                        deferred_local_map = None;
+                        pending_hud_backlog.clear();
+                        pending_urgent_retry = false;
                         fetched_map_img_gen = None;
                         cached_map_pos = None;
                         cached_objective = None;
@@ -799,7 +905,7 @@ pub async fn run_wt8111_poller(
                         degraded_hud_streak = 0;
                         last_map_obj_empty = false;
                         cached_replay_active = false;
-                        kinematics.reset();
+                        kinematics.reset_battle();
                         pending_transition_ev = Some(Wt8111Event::BattleEnded);
                     }
                     MatchTransition::None => {
@@ -824,13 +930,13 @@ pub async fn run_wt8111_poller(
                             .local_wt_identity
                             .as_ref()
                             .map_or_else(SquadPaletteHues::default, |id| id.squad_hues);
-                        cached_capture_zones =
-                            extract_capture_zones_with_hues(&objects, squad_hues);
+                        let mut next_zones = extract_capture_zones_with_hues(&objects, squad_hues);
+                        refine_capture_zones_with_history(&mut next_zones, &cached_capture_zones);
+                        cached_capture_zones = next_zones;
                         cached_squadmate_dots = extract_squadmate_dots(&objects, squad_hues);
                         cached_airfields = extract_airfields_with_hues(&objects, squad_hues);
                         cached_map_pos = extract_player_map_pos(&objects);
-                        if sent_map_gen != Some(info.map_generation)
-                            && !objects.is_empty()
+                        if !objects.is_empty()
                             && let Some(ev) = build_local_map_evidence_with_hues(
                                 &info,
                                 &objects,
@@ -839,9 +945,19 @@ pub async fn run_wt8111_poller(
                             )
                             && (!ev.zones.is_empty() || !ev.spawns.is_empty())
                         {
-                            sent_map_gen = Some(info.map_generation);
-                            cached_local_map = Some(ev.clone());
-                            pending_local_map_ev = Some(ev);
+                            let new_richness = (ev.zones.len(), ev.spawns.len());
+                            let is_new_gen = sent_map_gen != Some(info.map_generation);
+                            let is_richer_same_gen = sent_map_gen == Some(info.map_generation)
+                                && ((sent_map_richness.0 == 0 && new_richness.0 > 0)
+                                    || (sent_map_richness.1 == 0 && new_richness.1 > 0)
+                                    || (new_richness.0 + new_richness.1
+                                        > sent_map_richness.0 + sent_map_richness.1));
+                            if is_new_gen || is_richer_same_gen {
+                                sent_map_gen = Some(info.map_generation);
+                                sent_map_richness = new_richness;
+                                cached_local_map = Some(ev.clone());
+                                pending_local_map_ev = Some(ev);
+                            }
                         }
                     }
                     if cached_objective.is_none()
@@ -899,11 +1015,24 @@ pub async fn run_wt8111_poller(
                 wt_connected = false;
                 degraded_hud_streak = 0;
                 last_map_obj_empty = false;
+                // When War Thunder disconnects (even while in Hangar), reset monotonic
+                // `/hudmsg` & `/gamechat` cursors so a restarted game client's 0-based IDs
+                // are never filtered out by the previous process's high-water cursors.
+                if prev_wt_connected && !detector.in_battle() {
+                    last_evt = None;
+                    last_dmg = None;
+                    last_chat_id = None;
+                }
                 if let MatchTransition::BattleEnded { .. } = detector.observe(false, None) {
                     last_evt = None;
                     last_dmg = None;
                     last_chat_id = None;
                     sent_map_gen = None;
+                    sent_map_richness = (0, 0);
+                    deferred_battle_start = None;
+                    deferred_local_map = None;
+                    pending_hud_backlog.clear();
+                    pending_urgent_retry = false;
                     fetched_map_img_gen = None;
                     cached_map_pos = None;
                     cached_objective = None;
@@ -916,7 +1045,7 @@ pub async fn run_wt8111_poller(
                     recent_hud_lines.clear();
                     invalid_telemetry_streak = 0;
                     partial_telemetry_streak = 0;
-                    kinematics.reset();
+                    kinematics.reset_battle();
                     pending_transition_ev = Some(Wt8111Event::BattleEnded);
                 }
             }
@@ -974,7 +1103,11 @@ pub async fn run_wt8111_poller(
             }
 
             if let Some(raw) = hud_raw {
-                let messages = parse_hudmsg_json(&raw, &mut last_evt, &mut last_dmg);
+                let messages: Vec<LocalHudMessage> =
+                    parse_hudmsg_json(&raw, &mut last_evt, &mut last_dmg)
+                        .into_iter()
+                        .filter(|m| !is_noise_hudmsg(&m.msg))
+                        .collect();
                 if !messages.is_empty() {
                     for msg in &messages {
                         recent_hud_lines.push(msg.msg.clone());
@@ -1013,7 +1146,7 @@ pub async fn run_wt8111_poller(
                 &mut partial_telemetry_streak,
             );
             if should_enrich_kinematics {
-                kinematics.enrich(&mut telemetry, Instant::now());
+                kinematics.enrich(&mut telemetry, Instant::now(), ind_raw.is_some());
             }
 
             if prev.in_battle
@@ -1129,6 +1262,10 @@ pub async fn run_wt8111_poller(
         let is_replay_or_test =
             cached_replay_active || is_test_drive_objective(cached_objective.as_deref());
         if is_replay_or_test {
+            deferred_battle_start = None;
+            deferred_local_map = None;
+            pending_hud_backlog.clear();
+            pending_urgent_retry = false;
             if live_battle_announced {
                 live_battle_announced = false;
                 if !send_reliable_event(&event_tx, Wt8111Event::BattleEnded, &mut shutdown).await {
@@ -1136,23 +1273,79 @@ pub async fn run_wt8111_poller(
                 }
             }
         } else {
-            if let Some(ev) = pending_transition_ev {
-                live_battle_announced = !matches!(ev, Wt8111Event::BattleEnded);
-                if !send_reliable_event(&event_tx, ev, &mut shutdown).await {
-                    return;
+            // Defer `BattleStarted`/`BattleSwitched` up to 3 polls while `/mission.json` is still
+            // empty so Test Drive objectives resolve before announcing a live battle to the squad.
+            if let Some(ev) = pending_transition_ev.take() {
+                if matches!(
+                    ev,
+                    Wt8111Event::BattleStarted { .. } | Wt8111Event::BattleSwitched { .. }
+                ) && cached_objective.is_none()
+                {
+                    deferred_battle_start = Some((ev, 0));
+                } else {
+                    deferred_battle_start = None;
+                    live_battle_announced = !matches!(ev, Wt8111Event::BattleEnded);
+                    if !send_reliable_event(&event_tx, ev, &mut shutdown).await {
+                        return;
+                    }
+                }
+            } else if let Some((ev, waited)) = deferred_battle_start.take() {
+                if cached_objective.is_some() || waited >= 3 {
+                    live_battle_announced = true;
+                    if !send_reliable_event(&event_tx, ev, &mut shutdown).await {
+                        return;
+                    }
+                } else {
+                    deferred_battle_start = Some((ev, waited + 1));
                 }
             }
-            if let Some(ev) = pending_local_map_ev
-                && !send_reliable_event(&event_tx, Wt8111Event::LocalMapReady(ev), &mut shutdown)
+
+            if deferred_battle_start.is_none() {
+                let map_to_emit = pending_local_map_ev.or_else(|| deferred_local_map.take());
+                if let Some(ev) = map_to_emit {
+                    deferred_local_map = None;
+                    if !send_reliable_event(
+                        &event_tx,
+                        Wt8111Event::LocalMapReady(ev),
+                        &mut shutdown,
+                    )
                     .await
-            {
-                return;
-            }
-            if let Some(ev) = pending_hud_ev {
-                let _ = event_tx.try_send(ev);
-            }
-            if pending_urgent_ev {
-                let _ = event_tx.try_send(Wt8111Event::UrgentTelemetry);
+                    {
+                        return;
+                    }
+                }
+                if let Some(ev) = pending_hud_ev {
+                    if pending_hud_backlog.len() >= 32 {
+                        pending_hud_backlog.pop_front();
+                    }
+                    pending_hud_backlog.push_back(ev);
+                }
+                while let Some(ev) = pending_hud_backlog.pop_front() {
+                    if let Err(tokio::sync::mpsc::error::TrySendError::Full(ev)) =
+                        event_tx.try_send(ev)
+                    {
+                        pending_hud_backlog.push_front(ev);
+                        break;
+                    }
+                }
+                if pending_urgent_ev || pending_urgent_retry {
+                    pending_urgent_retry = matches!(
+                        event_tx.try_send(Wt8111Event::UrgentTelemetry),
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+                    );
+                }
+            } else {
+                // Preserve any `LocalMapReady` captured during the deferred battle-start window
+                // so it is emitted immediately once the battle announcement fires.
+                if let Some(ev) = pending_local_map_ev {
+                    deferred_local_map = Some(ev);
+                }
+                if let Some(ev) = pending_hud_ev {
+                    if pending_hud_backlog.len() >= 32 {
+                        pending_hud_backlog.pop_front();
+                    }
+                    pending_hud_backlog.push_back(ev);
+                }
             }
         }
 
@@ -1291,6 +1484,22 @@ fn stabilize_telemetry(
                 }
                 if parsed.fuel_remaining_sec.is_none() {
                     parsed.fuel_remaining_sec = prev.fuel_remaining_sec;
+                }
+                if parsed.turn_rate_deg_s.is_none() {
+                    parsed.turn_rate_deg_s = prev.turn_rate_deg_s;
+                }
+                if parsed.aileron_pct.is_none() {
+                    parsed.aileron_pct = prev.aileron_pct;
+                }
+                if parsed.elevator_pct.is_none() {
+                    parsed.elevator_pct = prev.elevator_pct;
+                }
+                if parsed.rudder_pct.is_none() {
+                    parsed.rudder_pct = prev.rudder_pct;
+                }
+                if parsed.last_shot_age_ms.is_none() {
+                    parsed.last_shot_age_ms = prev.last_shot_age_ms;
+                    parsed.shot_seq = prev.shot_seq;
                 }
                 return (parsed, false);
             }
@@ -1508,17 +1717,17 @@ mod tests {
         };
 
         let mut s0 = make_air(500.0, 5.0);
-        tracker.enrich(&mut s0, t0);
+        tracker.enrich(&mut s0, t0, true);
         assert_eq!(s0.specific_excess_power_ms, Some(5.0));
 
         // 50 ms 1 km/h quantization tick must NOT spike Es before the 250 ms sample window.
         let mut s1 = make_air(501.0, 5.0);
-        tracker.enrich(&mut s1, t0 + Duration::from_millis(50));
+        tracker.enrich(&mut s1, t0 + Duration::from_millis(50), true);
         assert_eq!(s1.specific_excess_power_ms, Some(5.0));
 
         // After 250 ms with steady climb and tiny speed gain, Es stays smooth and bounded.
         let mut s2 = make_air(502.0, 5.0);
-        tracker.enrich(&mut s2, t0 + Duration::from_millis(260));
+        tracker.enrich(&mut s2, t0 + Duration::from_millis(260), true);
         let es = s2.specific_excess_power_ms.expect("smoothed Es");
         assert!(es > 5.0 && es < 50.0, "unexpected Es spike: {es}");
     }
@@ -1696,42 +1905,42 @@ mod tests {
 
         // Initial frame observes ready-rack baseline (no shot yet).
         let mut s0 = make_tank(22, false);
-        tracker.enrich(&mut s0, t0);
+        tracker.enrich(&mut s0, t0, true);
         assert_eq!(s0.shot_seq, None);
         assert_eq!(s0.last_shot_age_ms, None);
 
         // Single main-gun shot decrements first_stage_ammo by 1.
         let mut s1 = make_tank(21, false);
-        tracker.enrich(&mut s1, t0 + Duration::from_secs(2));
+        tracker.enrich(&mut s1, t0 + Duration::from_secs(2), true);
         assert_eq!(s1.shot_seq, Some(1));
         assert_eq!(s1.last_shot_age_ms, Some(0));
 
         // 1.5 s later, shot age advances smoothly with same shot_seq.
         let mut s2 = make_tank(21, false);
-        tracker.enrich(&mut s2, t0 + Duration::from_millis(3_500));
+        tracker.enrich(&mut s2, t0 + Duration::from_millis(3_500), true);
         assert_eq!(s2.shot_seq, Some(1));
         assert_eq!(s2.last_shot_age_ms, Some(1_500));
 
         // Replenishment (+1 shell into ready rack) must NOT trigger a new shot.
         let mut s3 = make_tank(22, false);
-        tracker.enrich(&mut s3, t0 + Duration::from_millis(4_000));
+        tracker.enrich(&mut s3, t0 + Duration::from_millis(4_000), true);
         assert_eq!(s3.shot_seq, Some(1));
 
         // Rapid autocannon burst (< 500 ms between drops) clears main-gun reload timer.
         let mut b1 = make_tank(21, false);
-        tracker.enrich(&mut b1, t0 + Duration::from_millis(5_000));
+        tracker.enrich(&mut b1, t0 + Duration::from_millis(5_000), true);
         assert_eq!(b1.shot_seq, Some(2));
         let mut b2 = make_tank(20, false);
-        tracker.enrich(&mut b2, t0 + Duration::from_millis(5_200));
+        tracker.enrich(&mut b2, t0 + Duration::from_millis(5_200), true);
         assert_eq!(b2.shot_seq, None);
         assert_eq!(b2.last_shot_age_ms, None);
 
         // Broken breech clears any active shot timer cleanly.
         let mut s4 = make_tank(19, false);
-        tracker.enrich(&mut s4, t0 + Duration::from_millis(7_000));
+        tracker.enrich(&mut s4, t0 + Duration::from_millis(7_000), true);
         assert_eq!(s4.shot_seq, Some(3));
         let mut s5 = make_tank(19, true);
-        tracker.enrich(&mut s5, t0 + Duration::from_millis(7_500));
+        tracker.enrich(&mut s5, t0 + Duration::from_millis(7_500), true);
         assert_eq!(s5.shot_seq, None);
     }
 }

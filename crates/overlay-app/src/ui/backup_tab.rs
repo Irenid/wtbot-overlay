@@ -37,6 +37,9 @@ pub(crate) struct BackupTabState {
     pub(crate) full_include_server_url: bool,
     pub(crate) full_include_display_mode: bool,
     pub(crate) partial: ExportSelection,
+    /// Tracks whether the per-profile picker is in "all profiles selected" mode vs explicit subset
+    /// (so unchecking the last profile leaves 0 profiles selected instead of snapping back to all).
+    pub(crate) partial_all_profiles: bool,
     pub(crate) manual_backup_label: String,
     pub(crate) import_input: String,
     pub(crate) last_consumed_import_seq: u64,
@@ -55,6 +58,7 @@ impl Default for BackupTabState {
             full_include_server_url: false,
             full_include_display_mode: false,
             partial,
+            partial_all_profiles: true,
             manual_backup_label: String::new(),
             import_input: String::new(),
             last_consumed_import_seq: 0,
@@ -621,13 +625,14 @@ pub(crate) fn render_backup_share_tab(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
             for prof in &workspace.profiles {
-                let mut selected = state.partial.selected_profile_ids.is_empty()
+                let mut selected = state.partial_all_profiles
                     || state.partial.selected_profile_ids.contains(&prof.id);
                 let disp = lang
                     .template_meta(&prof.id)
                     .map_or(prof.name.as_str(), |(n, _)| n);
                 if wt_toggle_chip(ui, &mut selected, disp) {
-                    if state.partial.selected_profile_ids.is_empty() {
+                    if state.partial_all_profiles {
+                        state.partial_all_profiles = false;
                         state.partial.selected_profile_ids = workspace
                             .profiles
                             .iter()
@@ -639,6 +644,7 @@ pub(crate) fn render_backup_share_tab(
                             state.partial.selected_profile_ids.push(prof.id.clone());
                         }
                         if state.partial.selected_profile_ids.len() >= workspace.profiles.len() {
+                            state.partial_all_profiles = true;
                             state.partial.selected_profile_ids.clear();
                         }
                     } else {
@@ -669,8 +675,12 @@ pub(crate) fn render_backup_share_tab(
     if state.partial.hotkeys {
         selected_labels.push(hk_chip);
     }
-    if state.partial.hud_profiles {
-        let count = if state.partial.selected_profile_ids.is_empty() {
+    let effective_hud_profiles = state.partial.hud_profiles
+        && (state.partial_all_profiles
+            || workspace.profiles.len() <= 1
+            || !state.partial.selected_profile_ids.is_empty());
+    if effective_hud_profiles {
+        let count = if state.partial_all_profiles || workspace.profiles.len() <= 1 {
             workspace.profiles.len()
         } else {
             state.partial.selected_profile_ids.len()
@@ -704,7 +714,12 @@ pub(crate) fn render_backup_share_tab(
         );
     }
 
-    let can_export_parts = state.partial.any_selected();
+    let mut export_sel = state.partial.clone();
+    if !effective_hud_profiles {
+        export_sel.hud_profiles = false;
+        export_sel.selected_profile_ids.clear();
+    }
+    let can_export_parts = export_sel.any_selected();
     ui.add_space(5.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -719,7 +734,7 @@ pub(crate) fn render_backup_share_tab(
             match OverlayPackage::from_selection(
                 config,
                 workspace,
-                &state.partial,
+                &export_sel,
                 PackageMeta::default(),
             )
             .and_then(|p| p.to_pretty_json())
@@ -742,7 +757,7 @@ pub(crate) fn render_backup_share_tab(
             match OverlayPackage::from_selection(
                 config,
                 workspace,
-                &state.partial,
+                &export_sel,
                 PackageMeta::default(),
             )
             .and_then(|p| p.to_share_code())
@@ -804,10 +819,12 @@ pub(crate) fn render_backup_share_tab(
     }
 
     // ── Security Import Preview Card ──
-    if let (Some(decoded), Some(preview)) = (state.decoded.clone(), state.preview.clone()) {
+    if state.decoded.is_some() && state.preview.is_some() {
         ui.add_space(6.0);
         let mut do_apply = false;
         let mut do_cancel = false;
+        let decoded = state.decoded.as_ref().expect("checked is_some");
+        let preview = state.preview.as_ref().expect("checked is_some");
         egui::Frame::new()
             .fill(BG_WELL)
             .stroke(Stroke::new(1.0_f32, BORDER_WELL_SUBTLE))
@@ -1022,18 +1039,21 @@ pub(crate) fn render_backup_share_tab(
         if do_cancel {
             state.decoded = None;
             state.preview = None;
-        } else if do_apply {
+        } else if do_apply && let (Some(decoded), Some(preview)) = (&state.decoded, &state.preview)
+        {
             // Capture an exact pre-import rollback snapshot BEFORE mutating live config/workspace.
             let pre_snapshot = PortableSettings::from_runtime(config, workspace);
             actions.push(UiAction::SavePreImportBackup(Box::new(pre_snapshot)));
-            match apply_import(&decoded, &state.import_opts, config, workspace, &[]) {
+            match apply_import(decoded, &state.import_opts, config, workspace, &[]) {
                 Ok(report) => {
+                    // `SaveConfig` / `SaveConfigQuiet` already persists `settings.json` (including
+                    // `hud_workspace`) + `local.json`, so only emit `SaveHudWorkspace` when config
+                    // itself did not trigger a save.
                     if report.server_url_changed || report.local_changed {
                         actions.push(UiAction::SaveConfig);
                     } else if report.config_changed {
                         actions.push(UiAction::SaveConfigQuiet);
-                    }
-                    if report.workspace_changed {
+                    } else if report.workspace_changed {
                         actions.push(UiAction::SaveHudWorkspace);
                     }
                     let detail = if report.summary_items.is_empty() {

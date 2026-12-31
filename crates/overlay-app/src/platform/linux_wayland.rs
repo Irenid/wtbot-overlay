@@ -412,6 +412,7 @@ struct WaylandOverlayState {
     super_key: bool,
     pressed_keys: HashSet<HotkeyKey>,
     applied_edit_mode: Option<bool>,
+    applied_input_rects: Option<Vec<(i32, i32, i32, i32)>>,
     focus_phase: EditFocusPhase,
     frame_pacer: WaylandFramePacer,
     pointer_entered: bool,
@@ -606,6 +607,7 @@ impl WaylandOverlayState {
         if !interactive {
             self.held_key = None;
             self.applied_cursor_icon = None;
+            self.applied_input_rects = None;
         }
 
         let transition = self.focus_phase.sync_edit_mode(interactive, Instant::now());
@@ -876,6 +878,7 @@ impl KeyboardHandler for WaylandOverlayState {
             }
         } else if interactive && self.hotkey_recording {
             self.held_key = None;
+            self.needs_redraw = true;
             return;
         }
 
@@ -953,6 +956,7 @@ impl KeyboardHandler for WaylandOverlayState {
         }
         if self.applied_edit_mode == Some(true) && self.hotkey_recording {
             self.held_key = None;
+            self.needs_redraw = true;
             return;
         }
         if self
@@ -991,6 +995,9 @@ impl KeyboardHandler for WaylandOverlayState {
             mac_cmd: false,
             command: modifiers.ctrl,
         };
+        if self.applied_edit_mode == Some(true) && self.hotkey_recording {
+            self.needs_redraw = true;
+        }
     }
 }
 
@@ -1616,9 +1623,13 @@ fn poll_fd_readable(fd: std::os::fd::RawFd, timeout_ms: i32) -> bool {
 
 /// Snapshot of War Thunder's focus and monitor placement reported by the Wayland compositor.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_field_names)]
 struct CompositorWtState {
     wt_focused: Option<bool>,
     wt_monitor_name: Option<String>,
+    /// True only when monitor/window enumeration succeeded; prevents transient IPC errors from
+    /// clearing a previously known dual-monitor `wt_monitor_name`.
+    wt_monitor_known: bool,
 }
 
 fn de_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -1805,6 +1816,7 @@ fn parse_hyprland_wt_state(
     CompositorWtState {
         wt_focused,
         wt_monitor_name,
+        wt_monitor_known: !clients_json.is_empty() && !monitors_json.is_empty(),
     }
 }
 
@@ -1900,6 +1912,7 @@ fn parse_sway_wt_state(
     CompositorWtState {
         wt_focused: focused_wt,
         wt_monitor_name: best_mon.map(|(_, _, _, out)| out),
+        wt_monitor_known: true,
     }
 }
 
@@ -1964,34 +1977,61 @@ fn parse_niri_wt_state(
     CompositorWtState {
         wt_focused: focused_wt,
         wt_monitor_name: best.map(|(_, _, _, out)| out),
+        wt_monitor_known: true,
     }
+}
+
+/// Sends a single Hyprland IPC request directly over `$XDG_RUNTIME_DIR/hypr/<sig>/.socket.sock`
+/// without spawning an external `hyprctl` process.
+fn query_hyprland_socket_sync(sig: &str, cmd: &str) -> Option<Vec<u8>> {
+    use std::io::{Read, Write};
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_owned());
+    let sock_path = format!("{runtime_dir}/hypr/{sig}/.socket.sock");
+    let mut stream = std::os::unix::net::UnixStream::connect(&sock_path).ok()?;
+    let timeout = Some(Duration::from_millis(500));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    stream.write_all(cmd.as_bytes()).ok()?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut buf = Vec::with_capacity(4096);
+    stream.read_to_end(&mut buf).ok()?;
+    (!buf.is_empty()).then_some(buf)
 }
 
 fn query_compositor_wt_state_sync() -> CompositorWtState {
     if let Some(sig) = discover_hyprland_signature() {
-        let active = Command::new("hyprctl")
-            .env("HYPRLAND_INSTANCE_SIGNATURE", &sig)
-            .args(["activewindow", "-j"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success());
-        let clients = Command::new("hyprctl")
-            .env("HYPRLAND_INSTANCE_SIGNATURE", &sig)
-            .args(["clients", "-j"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success());
-        let monitors = Command::new("hyprctl")
-            .env("HYPRLAND_INSTANCE_SIGNATURE", &sig)
-            .args(["monitors", "-j"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success());
+        let active = query_hyprland_socket_sync(&sig, "j/activewindow").or_else(|| {
+            Command::new("hyprctl")
+                .env("HYPRLAND_INSTANCE_SIGNATURE", &sig)
+                .args(["activewindow", "-j"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| o.stdout)
+        });
+        let clients = query_hyprland_socket_sync(&sig, "j/clients").or_else(|| {
+            Command::new("hyprctl")
+                .env("HYPRLAND_INSTANCE_SIGNATURE", &sig)
+                .args(["clients", "-j"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| o.stdout)
+        });
+        let monitors = query_hyprland_socket_sync(&sig, "j/monitors").or_else(|| {
+            Command::new("hyprctl")
+                .env("HYPRLAND_INSTANCE_SIGNATURE", &sig)
+                .args(["monitors", "-j"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| o.stdout)
+        });
         if active.is_some() || (clients.is_some() && monitors.is_some()) {
             return parse_hyprland_wt_state(
-                clients.as_ref().map_or(&[][..], |o| o.stdout.as_slice()),
-                monitors.as_ref().map_or(&[][..], |o| o.stdout.as_slice()),
-                active.as_ref().map(|o| o.stdout.as_slice()),
+                clients.as_deref().unwrap_or(&[]),
+                monitors.as_deref().unwrap_or(&[]),
+                active.as_deref(),
                 wt_detect::check_linux_pid_is_war_thunder,
             );
         }
@@ -2027,6 +2067,7 @@ fn query_compositor_wt_state_sync() -> CompositorWtState {
         return CompositorWtState {
             wt_focused: Some(focused),
             wt_monitor_name: None,
+            wt_monitor_known: false,
         };
     }
 
@@ -2083,13 +2124,15 @@ fn apply_compositor_state(
 ) {
     let cur = store.load();
     let focus_changed = st.wt_focused.is_some_and(|f| f != cur.wt_focused);
-    let mon_changed = st.wt_monitor_name != cur.wt_monitor_name;
+    let mon_changed = st.wt_monitor_known && st.wt_monitor_name != cur.wt_monitor_name;
     if focus_changed || mon_changed {
         store.update(|s| {
             if let Some(f) = st.wt_focused {
                 s.wt_focused = f;
             }
-            s.wt_monitor_name = st.wt_monitor_name;
+            if st.wt_monitor_known {
+                s.wt_monitor_name = st.wt_monitor_name;
+            }
         });
         on_repaint();
     }
@@ -2154,10 +2197,6 @@ pub(crate) async fn run_wayland_compositor_watcher(
                         let needs_refresh = if let Some(rest) = line.strip_prefix("activewindow>>") {
                             let (class, title) = rest.split_once(',').unwrap_or((rest, ""));
                             let focused = wt_detect::war_thunder_window_score(class, "", title, None) > 0;
-                            if store.load().wt_focused != focused {
-                                store.update(|s| s.wt_focused = focused);
-                                on_repaint();
-                            }
                             let lower_cls = class.trim().to_ascii_lowercase();
                             let is_generic_wrapper = lower_cls.is_empty()
                                 || lower_cls.starts_with("steam_app_")
@@ -2167,6 +2206,14 @@ pub(crate) async fn run_wayland_compositor_watcher(
                                 || std::path::Path::new(&lower_cls)
                                     .extension()
                                     .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+                            // Do not optimistically publish `wt_focused = false` for Proton/Wine/
+                            // Gamescope wrappers before the PID-verified IPC query completes (avoids
+                            // a 1-frame overlay flicker on Alt+Tab with `hide_when_unfocused`).
+                            if (focused || !is_generic_wrapper) && store.load().wt_focused != focused
+                            {
+                                store.update(|s| s.wt_focused = focused);
+                                on_repaint();
+                            }
                             focused || is_generic_wrapper
                         } else {
                             line.starts_with("openwindow>>")
@@ -2258,33 +2305,37 @@ pub(crate) async fn run_xdg_global_shortcuts(
         "toggle_visibility",
         "quit_overlay",
     ];
+    let portal_triggers = |cfg: &overlay_core::config::ClientConfig| -> [String; 4] {
+        [
+            xdg_trigger_or_default(cfg.hotkeys.display_edit_mode(), DEFAULT_CHORD_EDIT_MODE),
+            xdg_trigger_or_default(
+                cfg.hotkeys.display_capture_scoreboard(),
+                DEFAULT_CHORD_CAPTURE_SCOREBOARD,
+            ),
+            xdg_trigger_or_default(
+                cfg.hotkeys.display_toggle_visibility(),
+                DEFAULT_CHORD_TOGGLE_VISIBILITY,
+            ),
+            xdg_trigger_or_default(
+                cfg.hotkeys.display_quit_overlay(),
+                DEFAULT_CHORD_QUIT_OVERLAY,
+            ),
+        ]
+    };
+    let initial_cfg = config_store.load();
+    let mut last_bound_triggers = portal_triggers(&initial_cfg);
     if !required_ids.iter().all(|id| existing_ids.contains(*id)) {
-        let cfg = config_store.load();
-        let lang = cfg.effective_language(store.load().system_language);
+        let lang = initial_cfg.effective_language(store.load().system_language);
         let sc = &lang.text().tray;
-        let trig_edit =
-            xdg_trigger_or_default(cfg.hotkeys.display_edit_mode(), DEFAULT_CHORD_EDIT_MODE);
-        let trig_cap = xdg_trigger_or_default(
-            cfg.hotkeys.display_capture_scoreboard(),
-            DEFAULT_CHORD_CAPTURE_SCOREBOARD,
-        );
-        let trig_vis = xdg_trigger_or_default(
-            cfg.hotkeys.display_toggle_visibility(),
-            DEFAULT_CHORD_TOGGLE_VISIBILITY,
-        );
-        let trig_quit = xdg_trigger_or_default(
-            cfg.hotkeys.display_quit_overlay(),
-            DEFAULT_CHORD_QUIT_OVERLAY,
-        );
         let shortcuts = [
             NewShortcut::new("toggle_edit", sc.xdg_toggle_edit)
-                .preferred_trigger(trig_edit.as_str()),
+                .preferred_trigger(last_bound_triggers[0].as_str()),
             NewShortcut::new("capture_tab", sc.xdg_capture_tab)
-                .preferred_trigger(trig_cap.as_str()),
+                .preferred_trigger(last_bound_triggers[1].as_str()),
             NewShortcut::new("toggle_visibility", sc.xdg_toggle_visibility)
-                .preferred_trigger(trig_vis.as_str()),
+                .preferred_trigger(last_bound_triggers[2].as_str()),
             NewShortcut::new("quit_overlay", sc.xdg_quit_overlay)
-                .preferred_trigger(trig_quit.as_str()),
+                .preferred_trigger(last_bound_triggers[3].as_str()),
         ];
         if let Ok(req) = portal.bind_shortcuts(&session, &shortcuts, None).await {
             let _ = req.response();
@@ -2294,9 +2345,34 @@ pub(crate) async fn run_xdg_global_shortcuts(
     let Ok(mut stream) = portal.receive_activated().await else {
         return;
     };
+    let mut rebind_tick = tokio::time::interval(Duration::from_secs(2));
+    rebind_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    rebind_tick.tick().await;
     loop {
         tokio::select! {
             _ = shutdown.changed() => return,
+            _ = rebind_tick.tick() => {
+                let cfg_now = config_store.load();
+                let next_triggers = portal_triggers(&cfg_now);
+                if next_triggers != last_bound_triggers {
+                    last_bound_triggers = next_triggers;
+                    let lang = cfg_now.effective_language(store.load().system_language);
+                    let sc = &lang.text().tray;
+                    let shortcuts = [
+                        NewShortcut::new("toggle_edit", sc.xdg_toggle_edit)
+                            .preferred_trigger(last_bound_triggers[0].as_str()),
+                        NewShortcut::new("capture_tab", sc.xdg_capture_tab)
+                            .preferred_trigger(last_bound_triggers[1].as_str()),
+                        NewShortcut::new("toggle_visibility", sc.xdg_toggle_visibility)
+                            .preferred_trigger(last_bound_triggers[2].as_str()),
+                        NewShortcut::new("quit_overlay", sc.xdg_quit_overlay)
+                            .preferred_trigger(last_bound_triggers[3].as_str()),
+                    ];
+                    if let Ok(req) = portal.bind_shortcuts(&session, &shortcuts, None).await {
+                        let _ = req.response();
+                    }
+                }
+            }
             item = stream.next() => {
                 let Some(activated) = item else { return };
                 // Pause portal shortcuts while the user is recording a new keybind so re-binding
@@ -2574,6 +2650,7 @@ pub(crate) fn run_wayland_overlay(
         super_key: false,
         pressed_keys: HashSet::new(),
         applied_edit_mode: None,
+        applied_input_rects: None,
         focus_phase: EditFocusPhase::ClickThrough,
         frame_pacer: WaylandFramePacer::default(),
         pointer_entered: false,
@@ -2809,31 +2886,33 @@ pub(crate) fn run_wayland_overlay(
 
         if !state.evdev_active && state.applied_edit_mode == Some(true) {
             let snap_hk = store.load();
-            let mods = HotkeyModifiers {
-                ctrl: state.modifiers.ctrl,
-                alt: state.modifiers.alt,
-                shift: state.modifiers.shift,
-                super_key: state.super_key,
-            };
-            let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let dispatches = hotkey_engine.poll(
-                &cfg_now.hotkeys.bindings,
-                hotkey_context_from_snap(&snap_hk),
-                mods,
-                |k| state.pressed_keys.contains(&k),
-                now_ms,
-            );
-            if !dispatches.is_empty() {
-                let repaint_cb = || repaint_flag.store(true, Ordering::Release);
-                dispatch_hotkey_events(
-                    dispatches,
-                    config_store,
-                    store,
-                    action_tx,
-                    &repaint_cb,
-                    &mut hold_memory,
+            if !snap_hk.ui_wants_keyboard_input || snap_hk.hotkey_recording {
+                let mods = HotkeyModifiers {
+                    ctrl: state.modifiers.ctrl,
+                    alt: state.modifiers.alt,
+                    shift: state.modifiers.shift,
+                    super_key: state.super_key,
+                };
+                let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let dispatches = hotkey_engine.poll(
+                    &cfg_now.hotkeys.bindings,
+                    hotkey_context_from_snap(&snap_hk),
+                    mods,
+                    |k| state.pressed_keys.contains(&k),
+                    now_ms,
                 );
-                state.needs_redraw = true;
+                if !dispatches.is_empty() {
+                    let repaint_cb = || repaint_flag.store(true, Ordering::Release);
+                    dispatch_hotkey_events(
+                        dispatches,
+                        config_store,
+                        store,
+                        action_tx,
+                        &repaint_cb,
+                        &mut hold_memory,
+                    );
+                    state.needs_redraw = true;
+                }
             }
         }
 
@@ -2842,6 +2921,9 @@ pub(crate) fn run_wayland_overlay(
         let snap = store.load();
         state.ui_scale = config_store.load().overlay.ui_scale.clamp(0.75, 2.0);
         let effective_edit_mode = snap.edit_mode && snap.overlay_visible && !snap.capture_hidden;
+        if !effective_edit_mode && snap.ui_wants_keyboard_input {
+            store.update(|s| s.ui_wants_keyboard_input = false);
+        }
         if state.applied_edit_mode != Some(effective_edit_mode) {
             state.sync_input_mode(&conn, effective_edit_mode);
             state.needs_redraw = true;
@@ -2890,6 +2972,53 @@ pub(crate) fn run_wayland_overlay(
                     if !frame.presented {
                         state.frame_pacer.note_present_skipped();
                     }
+                    let wants_kb = effective_edit_mode && frame.wants_keyboard_input;
+                    if snap.ui_wants_keyboard_input != wants_kb {
+                        store.update(|s| s.ui_wants_keyboard_input = wants_kb);
+                    }
+                    // Restrict Wayland input region in Settings Edit Mode to the actual interactive
+                    // modal/popup rects so clicks outside the Settings dialog pass through to War Thunder.
+                    // In HUD Studio, keep full-surface input so widgets can be dragged anywhere.
+                    if effective_edit_mode {
+                        let desired_rects: Option<Vec<(i32, i32, i32, i32)>> = if snap.ui_hud_studio
+                            || frame.interactive_rects.is_empty()
+                        {
+                            None
+                        } else {
+                            #[allow(clippy::cast_possible_truncation)]
+                            let rects: Vec<(i32, i32, i32, i32)> = frame
+                                .interactive_rects
+                                .iter()
+                                .filter_map(|r| {
+                                    let x = r.x.floor() as i32;
+                                    let y = r.y.floor() as i32;
+                                    let w = r.width.ceil() as i32;
+                                    let h = r.height.ceil() as i32;
+                                    (w > 0 && h > 0).then_some((x, y, w, h))
+                                })
+                                .collect();
+                            (!rects.is_empty()).then_some(rects)
+                        };
+                        if state.applied_input_rects != desired_rects
+                            && let Some(ls) = &state.layer_surface
+                        {
+                            if let Some(rects) = &desired_rects {
+                                if let Ok(region) = Region::new(&state.compositor_state) {
+                                    for &(x, y, w, h) in rects {
+                                        region.add(x, y, w, h);
+                                    }
+                                    ls.wl_surface().set_input_region(Some(region.wl_region()));
+                                    ls.commit();
+                                    let _ = conn.flush();
+                                }
+                            } else {
+                                ls.wl_surface().set_input_region(None);
+                                ls.commit();
+                                let _ = conn.flush();
+                            }
+                            state.applied_input_rects = desired_rects;
+                        }
+                    }
                     let cursor_icon = map_egui_cursor(frame.platform_output.cursor_icon);
                     state.desired_cursor_icon = cursor_icon;
                     if effective_edit_mode && state.pointer_entered {
@@ -2905,7 +3034,10 @@ pub(crate) fn run_wayland_overlay(
 
                     for action in frame.actions {
                         if matches!(action, UiAction::CloseEditMode) {
-                            store.update(|s| s.edit_mode = false);
+                            store.update(|s| {
+                                s.edit_mode = false;
+                                s.ui_wants_keyboard_input = false;
+                            });
                             let _ = action_tx.try_send(UiAction::CloseEditMode);
                             state.needs_redraw = true;
                         } else {

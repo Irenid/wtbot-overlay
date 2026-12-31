@@ -115,21 +115,21 @@ fn hud_metric_label(ui: &mut egui::Ui, key: &str, key_color: Color32) {
         .layout_no_wrap(key.to_owned(), font.clone(), key_color)
         .size()
         .x;
-    let width = (measured_w + 4.0)
+    let width = (measured_w + 6.0)
         .ceil()
-        .max(36.0)
+        .max(38.0)
         .min(bounded_item_max_width(ui).max(20.0));
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 15.0), Sense::hover());
     if ui.is_rect_visible(rect) {
         let cp = clipped_painter(ui.painter(), rect.expand2(Vec2::new(0.0, 2.0)));
         let _ = paint_hud_text_elided(
             &cp,
-            Pos2::new(rect.min.x, rect.center().y),
+            Pos2::new(rect.min.x + 2.0, rect.center().y),
             Align2::LEFT_CENTER,
             key,
             font,
             key_color,
-            (rect.width() - 2.0).max(8.0),
+            (rect.width() - 4.0).max(8.0),
         );
     }
 }
@@ -140,18 +140,18 @@ fn hud_metric_value(ui: &mut egui::Ui, value: &str, color: Color32) {
     let galley = ui
         .painter()
         .layout_no_wrap(value.to_owned(), font.clone(), color);
-    let width = (galley.size().x + 3.0).min(bounded_item_max_width(ui).max(16.0));
+    let width = (galley.size().x + 5.0).min(bounded_item_max_width(ui).max(16.0));
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 15.0), Sense::hover());
     if ui.is_rect_visible(rect) {
         let cp = clipped_painter(ui.painter(), rect.expand2(Vec2::new(0.0, 2.0)));
         let _ = paint_hud_text_elided(
             &cp,
-            Pos2::new(rect.min.x + 1.0, rect.center().y),
+            Pos2::new(rect.min.x + 2.0, rect.center().y),
             Align2::LEFT_CENTER,
             value,
             font,
             color,
-            (rect.width() - 2.0).max(8.0),
+            (rect.width() - 4.0).max(8.0),
         );
     }
 }
@@ -372,7 +372,12 @@ fn render_telemetry_metrics_grid(
                     );
                     if let Some(g) = t.gear {
                         let gcol = if g < 0 { COLOR_WARN } else { COLOR_TEXT };
-                        hud_metric_value(ui, &format!("G{}", format_gear(g)), gcol);
+                        let gtxt = if g > 0 {
+                            format!("G{}", format_gear(g))
+                        } else {
+                            format_gear(g)
+                        };
+                        hud_metric_value(ui, &gtxt, gcol);
                     }
                     if let Some(cc) = t.cruise_control.filter(|&c| c != 0) {
                         hud_metric_value(ui, &format!("{}{cc:+}", h.cc_label), COLOR_GOLD);
@@ -764,7 +769,11 @@ pub(crate) fn render_hud_contents(
                 return;
             }
 
-            render_telemetry_metrics_grid(ui, snap, config, lang, false);
+            if matches!(t.hud_preset(), HudVehiclePreset::Ground) && config.hud.ground_alerts_only {
+                render_frameless_ground_alerts(ui, snap, t, lang);
+            } else {
+                render_telemetry_metrics_grid(ui, snap, config, lang, false);
+            }
 
             if let Some(last_line) = snap.recent_hud_lines.last() {
                 wt_divider(ui);

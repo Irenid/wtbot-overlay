@@ -340,22 +340,29 @@ pub(crate) fn spawn_evdev_watcher(
                     let step = recorder.update(snap_now.hotkey_recording, &live_keys, esc_down);
                     publish_recorder_step(&store, on_repaint.as_ref(), step);
                 }
-                let dispatches = engine.poll(
-                    &cfg.hotkeys.bindings,
-                    hotkey_context_from_snap(&snap_now),
-                    mods,
-                    |k| pressed_keys.contains(&k),
-                    now_ms,
-                );
-                if !dispatches.is_empty() {
-                    dispatch_hotkey_events(
-                        dispatches,
-                        &config_store,
-                        &store,
-                        &action_tx,
-                        on_repaint.as_ref(),
-                        hold_memory,
+                // Pause global hotkey dispatch while the user is typing in a Settings / HUD Studio
+                // text field so normal typing never triggers single-key or Shift+Key bindings.
+                if !(snap_now.edit_mode
+                    && snap_now.ui_wants_keyboard_input
+                    && !snap_now.hotkey_recording)
+                {
+                    let dispatches = engine.poll(
+                        &cfg.hotkeys.bindings,
+                        hotkey_context_from_snap(&snap_now),
+                        mods,
+                        |k| pressed_keys.contains(&k),
+                        now_ms,
                     );
+                    if !dispatches.is_empty() {
+                        dispatch_hotkey_events(
+                            dispatches,
+                            &config_store,
+                            &store,
+                            &action_tx,
+                            on_repaint.as_ref(),
+                            hold_memory,
+                        );
+                    }
                 }
             } else if snap_now.in_battle && snap_now.wt_focused && !snap_now.is_replay_or_test_drive
             {

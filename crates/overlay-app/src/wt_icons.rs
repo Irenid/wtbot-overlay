@@ -740,6 +740,15 @@ async fn sync_icon_atlas_into(
         .filter(|bytes| !bytes.is_empty() && bytes.len() <= MAX_ATLAS_BYTES)
         .filter(|bytes| sha256_hex(bytes).eq_ignore_ascii_case(expected_sha));
 
+    let current = current_snapshot();
+    if cached_png.is_some()
+        && current.atlas.is_some()
+        && manifest.version.is_some()
+        && current.version == manifest.version
+    {
+        return Ok(None);
+    }
+
     let png_bytes = if let Some(bytes) = cached_png {
         bytes
     } else {

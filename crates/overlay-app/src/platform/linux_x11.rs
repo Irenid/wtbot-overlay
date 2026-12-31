@@ -573,16 +573,32 @@ impl X11Helper {
         self.conn.query_keymap().ok()?.reply().ok().map(|r| r.keys)
     }
 
-    fn set_input_shape(&self, interactive: bool, width: u32, height: u32) {
-        let xrects: Vec<Rectangle> = if interactive {
+    fn set_input_shape(
+        &self,
+        interactive: bool,
+        width: u32,
+        height: u32,
+        rects: &[(i16, i16, u16, u16)],
+    ) {
+        let xrects: Vec<Rectangle> = if !interactive {
+            Vec::new()
+        } else if !rects.is_empty() {
+            rects
+                .iter()
+                .map(|&(x, y, w, h)| Rectangle {
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                })
+                .collect()
+        } else {
             vec![Rectangle {
                 x: 0,
                 y: 0,
                 width: u16::try_from(width.min(u32::from(u16::MAX))).unwrap_or(u16::MAX),
                 height: u16::try_from(height.min(u32::from(u16::MAX))).unwrap_or(u16::MAX),
             }]
-        } else {
-            Vec::new()
         };
         let _ = shape::rectangles(
             &self.conn,
@@ -663,7 +679,8 @@ struct X11OverlayApp {
     x11: Option<X11Helper>,
     monitors: Vec<X11MonitorInfo>,
     last_applied_rect: Option<(i32, i32, u32, u32)>,
-    last_shape_state: Option<(bool, u32, u32)>,
+    #[allow(clippy::type_complexity)]
+    last_shape_state: Option<(bool, u32, u32, Vec<(i16, i16, u16, u16)>)>,
     next_egui_repaint: Option<Instant>,
     winit_mouse_pressed: HashSet<HotkeyKey>,
     hotkey_engine: HotkeyEngine,
@@ -675,21 +692,28 @@ struct X11OverlayApp {
 }
 
 impl X11OverlayApp {
-    fn sync_click_through(&mut self, interactive: bool, width: u32, height: u32) {
-        let target = (interactive, width, height);
-        if self.last_shape_state == Some(target) {
+    fn sync_click_through(
+        &mut self,
+        interactive: bool,
+        width: u32,
+        height: u32,
+        rects: Vec<(i16, i16, u16, u16)>,
+    ) {
+        let target = (interactive, width, height, rects);
+        if self.last_shape_state.as_ref() == Some(&target) {
             return;
         }
-        self.last_shape_state = Some(target);
+        let was_interactive = self.last_shape_state.as_ref().is_some_and(|s| s.0);
         if let Some(win) = self.window.as_ref() {
             let _ = win.set_cursor_hittest(interactive);
-            if interactive {
+            if interactive && !was_interactive {
                 win.focus_window();
             }
         }
         if let Some(x11) = self.x11.as_ref() {
-            x11.set_input_shape(interactive, width, height);
+            x11.set_input_shape(target.0, target.1, target.2, &target.3);
         }
+        self.last_shape_state = Some(target);
     }
 
     fn sync_monitor_and_geometry(&mut self, event_loop: &ActiveEventLoop) {
@@ -824,32 +848,35 @@ impl X11OverlayApp {
         }
 
         let now_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let dispatches = self.hotkey_engine.poll(
-            &cfg.hotkeys.bindings,
-            hotkey_context_from_snap(&snap),
-            mods,
-            |k| match k {
-                HotkeyKey::MouseLeft => left_down,
-                HotkeyKey::MouseRight => right_down,
-                HotkeyKey::MouseMiddle => middle_down || self.winit_mouse_pressed.contains(&k),
-                HotkeyKey::MouseBack | HotkeyKey::MouseForward => {
-                    self.winit_mouse_pressed.contains(&k)
-                }
-                other => x11.keycodes.is_hotkey_down(&keymap, other),
-            },
-            now_ms,
-        );
-        if !dispatches.is_empty() {
-            let rf = self.repaint_flag.clone();
-            let repaint_cb = move || rf.store(true, Ordering::Release);
-            dispatch_hotkey_events(
-                dispatches,
-                &self.config_store,
-                &self.store,
-                &self.action_tx,
-                &repaint_cb,
-                &mut self.hold_memory,
+        // Pause global hotkey dispatch while typing in Settings / HUD Studio text fields.
+        if !(snap.edit_mode && snap.ui_wants_keyboard_input && !snap.hotkey_recording) {
+            let dispatches = self.hotkey_engine.poll(
+                &cfg.hotkeys.bindings,
+                hotkey_context_from_snap(&snap),
+                mods,
+                |k| match k {
+                    HotkeyKey::MouseLeft => left_down,
+                    HotkeyKey::MouseRight => right_down,
+                    HotkeyKey::MouseMiddle => middle_down || self.winit_mouse_pressed.contains(&k),
+                    HotkeyKey::MouseBack | HotkeyKey::MouseForward => {
+                        self.winit_mouse_pressed.contains(&k)
+                    }
+                    other => x11.keycodes.is_hotkey_down(&keymap, other),
+                },
+                now_ms,
             );
+            if !dispatches.is_empty() {
+                let rf = self.repaint_flag.clone();
+                let repaint_cb = move || rf.store(true, Ordering::Release);
+                dispatch_hotkey_events(
+                    dispatches,
+                    &self.config_store,
+                    &self.store,
+                    &self.action_tx,
+                    &repaint_cb,
+                    &mut self.hold_memory,
+                );
+            }
         }
         // `Escape` is intentionally NOT intercepted globally so HUD Studio's layered Escape
         // handler and other desktop apps continue receiving Escape normally.
@@ -976,7 +1003,7 @@ impl ApplicationHandler for X11OverlayApp {
         self.sync_monitor_and_geometry(event_loop);
         let snap = self.store.load();
         let interactive = snap.edit_mode && snap.overlay_visible && !snap.capture_hidden;
-        self.sync_click_through(interactive, size.width, size.height);
+        self.sync_click_through(interactive, size.width, size.height, Vec::new());
         if let Some(win) = self.window.as_ref() {
             win.set_visible(true);
         }
@@ -1026,7 +1053,7 @@ impl ApplicationHandler for X11OverlayApp {
                 }
                 let snap = self.store.load();
                 let interactive = snap.edit_mode && snap.overlay_visible && !snap.capture_hidden;
-                self.sync_click_through(interactive, new_size.width, new_size.height);
+                self.sync_click_through(interactive, new_size.width, new_size.height, Vec::new());
             }
             WindowEvent::RedrawRequested => {
                 let snap = self.store.load();
@@ -1034,7 +1061,12 @@ impl ApplicationHandler for X11OverlayApp {
                     return;
                 };
                 let interactive = snap.edit_mode && snap.overlay_visible && !snap.capture_hidden;
-                self.sync_click_through(interactive, size.width, size.height);
+                if !interactive {
+                    self.sync_click_through(false, size.width, size.height, Vec::new());
+                    if snap.ui_wants_keyboard_input {
+                        self.store.update(|s| s.ui_wants_keyboard_input = false);
+                    }
+                }
 
                 let (Some(win), Some(renderer), Some(egui_state)) = (
                     self.window.as_ref(),
@@ -1049,6 +1081,29 @@ impl ApplicationHandler for X11OverlayApp {
                 match renderer.render(raw_input, ppp, &snap, &self.config_store) {
                     Ok(frame) => {
                         egui_state.handle_platform_output(win, frame.platform_output);
+                        let wants_kb = interactive && frame.wants_keyboard_input;
+                        if snap.ui_wants_keyboard_input != wants_kb {
+                            self.store.update(|s| s.ui_wants_keyboard_input = wants_kb);
+                        }
+                        if interactive {
+                            let xrects: Vec<(i16, i16, u16, u16)> = if snap.ui_hud_studio {
+                                Vec::new()
+                            } else {
+                                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                                frame
+                                    .interactive_rects
+                                    .iter()
+                                    .filter_map(|r| {
+                                        let x = (r.x * ppp).floor().clamp(0.0, 32760.0) as i16;
+                                        let y = (r.y * ppp).floor().clamp(0.0, 32760.0) as i16;
+                                        let w = (r.width * ppp).ceil().clamp(0.0, 65535.0) as u16;
+                                        let h = (r.height * ppp).ceil().clamp(0.0, 65535.0) as u16;
+                                        (w > 0 && h > 0).then_some((x, y, w, h))
+                                    })
+                                    .collect()
+                            };
+                            self.sync_click_through(true, size.width, size.height, xrects);
+                        }
                         self.next_egui_repaint = if frame.repaint_after == Duration::MAX {
                             None
                         } else {
@@ -1060,7 +1115,10 @@ impl ApplicationHandler for X11OverlayApp {
                         let mut closed_edit = false;
                         for action in frame.actions {
                             if matches!(action, UiAction::CloseEditMode) {
-                                self.store.update(|s| s.edit_mode = false);
+                                self.store.update(|s| {
+                                    s.edit_mode = false;
+                                    s.ui_wants_keyboard_input = false;
+                                });
                                 let _ = self.action_tx.try_send(UiAction::CloseEditMode);
                                 closed_edit = true;
                             } else {
@@ -1068,7 +1126,7 @@ impl ApplicationHandler for X11OverlayApp {
                             }
                         }
                         if closed_edit {
-                            self.sync_click_through(false, size.width, size.height);
+                            self.sync_click_through(false, size.width, size.height, Vec::new());
                             self.repaint_flag.store(true, Ordering::Release);
                             if let Some(w) = self.window.as_ref() {
                                 w.request_redraw();

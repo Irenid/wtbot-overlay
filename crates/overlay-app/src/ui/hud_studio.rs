@@ -3496,6 +3496,7 @@ fn render_templates_tab(
             let name = std::mem::take(&mut studio.new_template_name);
             let desc = std::mem::take(&mut studio.new_template_desc);
             workspace.save_active_as_template(&name, &desc);
+            studio.discrete_edit_pending = true;
             studio.dirty_workspace = true;
         }
         if wt_small_button(ui, st.blank_tmpl_btn, WtButtonTone::Standard)
@@ -3505,6 +3506,7 @@ fn render_templates_tab(
             let name = std::mem::take(&mut studio.new_template_name);
             let desc = std::mem::take(&mut studio.new_template_desc);
             workspace.create_blank_template(&name, &desc);
+            studio.discrete_edit_pending = true;
             studio.dirty_workspace = true;
         }
         if wt_small_button(ui, "JSON", WtButtonTone::Standard)
@@ -5128,7 +5130,7 @@ fn render_inspector_data(
                     .into_iter()
                     .map(|k| (k, lang.status_badge_label(k).to_owned()))
                     .collect();
-                    let (b_changed, _) = super::wt_widgets::wt_dropdown(
+                    let (b_changed, b_popup) = super::wt_widgets::wt_dropdown(
                         ui,
                         ("studio_badge_kind", node_id),
                         lang.status_badge_label(*badge),
@@ -5136,6 +5138,9 @@ fn render_inspector_data(
                         badge,
                         &badge_opts,
                     );
+                    if let Some(r) = b_popup {
+                        studio.last_chrome_rects.push(r);
+                    }
                     if b_changed {
                         changed = true;
                     }
@@ -5431,7 +5436,7 @@ fn render_inspector_data(
                     .into_iter()
                     .map(|k| (k, lang.force_counter_label(k).to_owned()))
                     .collect();
-                    let (fc_changed, _) = super::wt_widgets::wt_dropdown(
+                    let (fc_changed, fc_popup) = super::wt_widgets::wt_dropdown(
                         ui,
                         ("studio_force_counter", node_id),
                         lang.force_counter_label(*counter),
@@ -5439,6 +5444,9 @@ fn render_inspector_data(
                         counter,
                         &fc_opts,
                     );
+                    if let Some(r) = fc_popup {
+                        studio.last_chrome_rects.push(r);
+                    }
                     if fc_changed {
                         changed = true;
                     }
@@ -8147,6 +8155,7 @@ fn render_json_modal(
                                             [16.0, 16.0],
                                         );
                                         studio.selected_ids = new_ids;
+                                        studio.discrete_edit_pending = true;
                                         studio.dirty_workspace = true;
                                         studio.json_status =
                                             Some(st.pasted_nodes_status.to_owned());
@@ -8166,6 +8175,7 @@ fn render_json_modal(
                                                 }
                                             }
                                         }
+                                        studio.discrete_edit_pending = true;
                                         studio.dirty_workspace = true;
                                         studio.json_modal_open = false;
                                     }
@@ -8177,6 +8187,7 @@ fn render_json_modal(
                                             [16.0, 16.0],
                                         );
                                         studio.selected_ids = new_ids;
+                                        studio.discrete_edit_pending = true;
                                         studio.dirty_workspace = true;
                                         studio.json_modal_open = false;
                                     }
@@ -8198,6 +8209,7 @@ fn render_json_modal(
                                 Ok(dec) => match dec.package.fragment {
                                     OverlayFragment::HudProfile { profile, .. } => {
                                         workspace.save_profile_as_template(&profile, None, None);
+                                        studio.discrete_edit_pending = true;
                                         studio.dirty_workspace = true;
                                         studio.left_tab = StudioLeftTab::Templates;
                                         studio.show_left_drawer = true;
@@ -8207,6 +8219,7 @@ fn render_json_modal(
                                         for t in templates {
                                             workspace.save_profile_as_template(&t, None, None);
                                         }
+                                        studio.discrete_edit_pending = true;
                                         studio.dirty_workspace = true;
                                         studio.left_tab = StudioLeftTab::Templates;
                                         studio.show_left_drawer = true;
@@ -8233,6 +8246,7 @@ fn render_json_modal(
                                         studio.selected_ids.clear();
                                         studio.hex_drafts.clear();
                                         studio.expanded_color_key = None;
+                                        studio.discrete_edit_pending = true;
                                         studio.dirty_workspace = true;
                                         studio.json_modal_open = false;
                                     }
@@ -8256,6 +8270,7 @@ fn render_json_modal(
                                         studio.selected_ids.clear();
                                         studio.hex_drafts.clear();
                                         studio.expanded_color_key = None;
+                                        studio.discrete_edit_pending = true;
                                         studio.dirty_workspace = true;
                                         studio.json_modal_open = false;
                                     }

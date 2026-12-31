@@ -636,6 +636,18 @@ pub fn preset_default_tactical() -> HudProfile {
     );
     nodes.push(attach_to(ammo_node, "grp_telemetry", 20));
 
+    let tank_spd_node = hud_metric(
+        "tank_spd",
+        "Ground Speed",
+        "SPD",
+        "spd_kmh",
+        "km/h",
+        ".0",
+        ColorSource::static_rgba(RgbaColor::WHITE),
+        VisibilityRule::ground_only(),
+    );
+    nodes.push(attach_to(tank_spd_node, "grp_telemetry", 21));
+
     nodes.push(attach_to(
         HudNode {
             id: "own_grid".to_owned(),
@@ -648,7 +660,7 @@ pub fn preset_default_tactical() -> HudProfile {
                 background: FillStyle::None,
                 ..StyleSpec::default()
             },
-            visibility: VisibilityRule::air_and_heli(),
+            visibility: VisibilityRule::battle_all(),
             content: NodeContent::Widget(WidgetKind::GridSectorBadge {
                 show_label: true,
                 show_heading: false,
@@ -656,7 +668,7 @@ pub fn preset_default_tactical() -> HudProfile {
             ..HudNode::default()
         },
         "grp_telemetry",
-        21,
+        22,
     ));
 
     // ── Group 2: Top Force & Capture Cluster (Top-Center) ───────────────────
@@ -1014,7 +1026,8 @@ pub fn preset_default_tactical() -> HudProfile {
         enabled: true,
         locked: false,
         anchor: Anchor9::BottomRight,
-        offset: [-24.0, -24.0],
+        // Placed above War Thunder's native bottom-right minimap so markers/artillery never overlap.
+        offset: [-24.0, -340.0],
         size: [Some(300.0), Some(300.0)],
         z_index: 12,
         style: StyleSpec {

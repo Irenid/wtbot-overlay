@@ -81,13 +81,49 @@ pub(crate) fn active_projection(
     None
 }
 
+/// Lightweight Copy view of the minimap layer toggles & opacity (avoids cloning full `ClientConfig`
+/// on every battle frame inside `paint_atomic_widget`).
+#[derive(Debug, Clone, Copy)]
+struct MiniMapLayerFlags {
+    show_ally_trails: bool,
+    show_detection_zones: bool,
+    show_spaa_rings: bool,
+    show_positions: bool,
+    opacity: f32,
+}
+
+impl MiniMapLayerFlags {
+    fn from_config(config: &ClientConfig) -> Self {
+        Self {
+            show_ally_trails: config.squadron.show_ally_trails,
+            show_detection_zones: config.squadron.show_detection_zones,
+            show_spaa_rings: config.squadron.show_spaa_rings,
+            show_positions: config.squadron.show_positions,
+            opacity: config.overlay.opacity,
+        }
+    }
+
+    fn from_widget(widget_cfg: &overlay_core::hud_schema::TacticalMapWidgetConfig) -> Self {
+        Self {
+            show_ally_trails: widget_cfg.show_ally_trails,
+            show_detection_zones: widget_cfg.show_detection_zones,
+            show_spaa_rings: widget_cfg.show_spaa_rings,
+            show_positions: widget_cfg.show_positions,
+            opacity: widget_cfg.texture_opacity.clamp(0.0, 1.0),
+        }
+    }
+}
+
 /// Persistent GPU texture & live squadron trail tracker shared between overlay & windowed maps.
 pub(crate) struct MiniMapState {
     cached_generation: Option<u64>,
+    failed_generation: Option<(u64, usize)>,
     texture: Option<TextureHandle>,
     zoom: MapViewZoom,
     selected_horizon_sec: u32,
     trails: AllyTrailTracker,
+    local_battle_started_at: Option<std::time::Instant>,
+    local_battle_generation: Option<u64>,
 }
 
 impl Default for MiniMapState {
@@ -100,10 +136,13 @@ impl MiniMapState {
     pub(crate) fn new() -> Self {
         Self {
             cached_generation: None,
+            failed_generation: None,
             texture: None,
             zoom: MapViewZoom::BattleArea,
             selected_horizon_sec: 90,
             trails: AllyTrailTracker::new(),
+            local_battle_started_at: None,
+            local_battle_generation: None,
         }
     }
 
@@ -113,14 +152,35 @@ impl MiniMapState {
     pub(crate) fn invalidate_texture(&mut self) {
         self.texture = None;
         self.cached_generation = None;
+        self.failed_generation = None;
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn effective_battle_elapsed_sec(&mut self, snap: &AppSnapshot) -> u32 {
+        if !snap.in_battle {
+            self.local_battle_started_at = None;
+            self.local_battle_generation = None;
+            return 0;
+        }
+        if self.local_battle_started_at.is_none()
+            || (snap.map_generation.is_some()
+                && self.local_battle_generation != snap.map_generation)
+        {
+            self.local_battle_started_at = Some(std::time::Instant::now());
+            self.local_battle_generation = snap.map_generation;
+        }
+        if let Some(bs) = &snap.battle_state {
+            bs.battle_elapsed_sec
+                .saturating_add(snap.live_battle_state_delta_sec())
+        } else {
+            self.local_battle_started_at
+                .map_or(0, |t| t.elapsed().as_secs() as u32)
+        }
     }
 
     /// Synchronizes local `map.img` texture and live ally trail / KIA history once per frame.
     pub(crate) fn sync_battle_state(&mut self, ctx: &egui::Context, snap: &AppSnapshot) {
-        let elapsed = snap
-            .battle_state
-            .as_ref()
-            .map_or(0, |bs| bs.battle_elapsed_sec);
+        let elapsed = self.effective_battle_elapsed_sec(snap);
         let self_name = resolve_self_trail_key(snap);
         self.trails.update(
             snap.in_battle,
@@ -147,29 +207,17 @@ impl MiniMapState {
         ui: &mut egui::Ui,
         rect: Rect,
         snap: &AppSnapshot,
-        base_config: &ClientConfig,
+        _base_config: &ClientConfig,
         widget_cfg: &overlay_core::hud_schema::TacticalMapWidgetConfig,
         lang: UiLanguage,
         preview_mode: bool,
         master_alpha: f32,
     ) {
-        let mut effective_cfg = base_config.clone();
-        effective_cfg.squadron.show_ally_trails = widget_cfg.show_ally_trails;
-        effective_cfg.squadron.show_detection_zones = widget_cfg.show_detection_zones;
-        effective_cfg.squadron.show_spaa_rings = widget_cfg.show_spaa_rings;
-        effective_cfg.squadron.show_positions = widget_cfg.show_positions;
-        effective_cfg.overlay.opacity = widget_cfg.texture_opacity.clamp(0.0, 1.0);
+        let layers = MiniMapLayerFlags::from_widget(widget_cfg);
         let alpha_mul = master_alpha.clamp(0.0, 1.0);
 
         if preview_mode && !snap.in_battle {
-            paint_edit_mode_preview_map(
-                ui,
-                rect,
-                &effective_cfg,
-                lang,
-                widget_cfg.show_grid,
-                alpha_mul,
-            );
+            paint_edit_mode_preview_map(ui, rect, layers, lang, widget_cfg.show_grid, alpha_mul);
             return;
         }
         let prev_zoom = self.zoom;
@@ -185,7 +233,7 @@ impl MiniMapState {
             ui,
             rect,
             snap,
-            &effective_cfg,
+            layers,
             proj.as_ref(),
             lang,
             true,
@@ -200,6 +248,7 @@ impl MiniMapState {
     fn sync_texture(&mut self, ctx: &egui::Context, snap: &AppSnapshot) {
         if !snap.in_battle {
             self.cached_generation = None;
+            self.failed_generation = None;
             self.texture = None;
             return;
         }
@@ -212,6 +261,10 @@ impl MiniMapState {
         let Some(bytes) = snap.map_image_bytes.as_ref() else {
             return;
         };
+        // Avoid spinning CPU decoding the same corrupt `/map.img` bytes every frame.
+        if self.failed_generation == Some((map_gen, bytes.len())) {
+            return;
+        }
         if let Ok(img) = image::load_from_memory(bytes) {
             let rgba = img.to_rgba8();
             let size = [rgba.width() as usize, rgba.height() as usize];
@@ -222,9 +275,11 @@ impl MiniMapState {
                 TextureOptions::LINEAR,
             ));
             self.cached_generation = Some(map_gen);
+            self.failed_generation = None;
         } else {
             self.texture = None;
             self.cached_generation = None;
+            self.failed_generation = Some((map_gen, bytes.len()));
         }
     }
 
@@ -331,7 +386,7 @@ impl MiniMapState {
                     ui,
                     rect,
                     snap,
-                    config,
+                    MiniMapLayerFlags::from_config(config),
                     proj.as_ref(),
                     lang,
                     false,
@@ -398,14 +453,21 @@ impl MiniMapState {
                             let (rect, _) =
                                 ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
                             if show_preview {
-                                paint_edit_mode_preview_map(ui, rect, config, lang, true, 1.0);
+                                paint_edit_mode_preview_map(
+                                    ui,
+                                    rect,
+                                    MiniMapLayerFlags::from_config(config),
+                                    lang,
+                                    true,
+                                    1.0,
+                                );
                             } else {
                                 let proj = active_projection(snap, self.zoom);
                                 self.paint_map_canvas(
                                     ui,
                                     rect,
                                     snap,
-                                    config,
+                                    MiniMapLayerFlags::from_config(config),
                                     proj.as_ref(),
                                     lang,
                                     true,
@@ -434,7 +496,7 @@ impl MiniMapState {
                             ui,
                             rect,
                             snap,
-                            config,
+                            MiniMapLayerFlags::from_config(config),
                             proj.as_ref(),
                             lang,
                             true,
@@ -455,7 +517,7 @@ impl MiniMapState {
         ui: &egui::Ui,
         rect: Rect,
         snap: &AppSnapshot,
-        config: &ClientConfig,
+        layers: MiniMapLayerFlags,
         proj: Option<&TacticalMapProjection>,
         lang: UiLanguage,
         compact_overlay: bool,
@@ -478,7 +540,7 @@ impl MiniMapState {
                 TacticalMapProjection::texture_uv_rect,
             );
             let tint = if compact_overlay {
-                let a = (config.overlay.opacity.clamp(0.05, 1.0) * alpha_mul).clamp(0.0, 1.0);
+                let a = (layers.opacity.clamp(0.05, 1.0) * alpha_mul).clamp(0.0, 1.0);
                 with_alpha(Color32::from_gray(236), a)
             } else {
                 with_alpha(Color32::from_gray(238), alpha_mul)
@@ -496,7 +558,7 @@ impl MiniMapState {
             let bg = if compact_overlay {
                 with_alpha(
                     BG_OBSIDIAN,
-                    (config.overlay.opacity.clamp(0.05, 1.0) * 0.92 * alpha_mul).clamp(0.0, 1.0),
+                    (layers.opacity.clamp(0.05, 1.0) * 0.92 * alpha_mul).clamp(0.0, 1.0),
                 )
             } else {
                 with_alpha(BG_OBSIDIAN, alpha_mul)
@@ -541,7 +603,7 @@ impl MiniMapState {
         }
 
         // 4. Static spawn detection zone rings (`t1_killarea` / `t2_killarea`, dashed blue/red)
-        if config.squadron.show_detection_zones
+        if layers.show_detection_zones
             && let Some(tm) = server_tm
         {
             for det in &tm.detection_zones {
@@ -656,7 +718,7 @@ impl MiniMapState {
 
         // 6. Historical enemy opening-position circles & numbered markers (`ViewPositions`, NEVER live enemy ESP)
         let mut air_approaches: Vec<String> = Vec::new();
-        if config.squadron.show_positions
+        if layers.show_positions
             && perms.contains(Capability::ViewPositions)
             && let Some(scout) = &snap.scout_view
         {
@@ -769,20 +831,26 @@ impl MiniMapState {
         }
 
         // 7. SPAA / radar metric range rings around self
+        // When `proj == None`, coordinates span the full `/map.img` texture, NOT the smaller ground
+        // battle area (`positions_summary.map_size_meters`), so derive span only from full-map bounds.
         let span_m = proj
             .map(TacticalMapProjection::active_span_meters)
             .or_else(|| {
-                snap.scout_view
-                    .as_ref()
-                    .and_then(|v| v.positions_summary.first())
-                    .and_then(|p| p.map_size_meters)
-                    .map(|m| {
-                        #[allow(clippy::cast_precision_loss)]
-                        let f = m as f32;
-                        f
-                    })
+                snap.map_info.as_ref().map(|info| {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let w = (info.map_max.0 - info.map_min.0).abs() as f32;
+                    w
+                })
+            })
+            .or_else(|| {
+                snap.local_map.as_ref().map(|ev| {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let w = (ev.bounds.x1 - ev.bounds.x0).abs() as f32;
+                    w
+                })
             });
-        if config.squadron.show_spaa_rings
+        let scale_alpha = |c: Color32| with_alpha(c, (f32::from(c.a()) / 255.0) * alpha_mul);
+        if layers.show_spaa_rings
             && let (Some(me), Some(world_span_m)) = (snap.telemetry.map_pos, span_m)
             && world_span_m > 200.0
         {
@@ -796,9 +864,21 @@ impl MiniMapState {
                 rect.min.y + 34.0 + air_approaches.len() as f32 * 16.0
             };
             for (range_m, km_val, col) in [
-                (2_000.0_f32, 2_u32, rgba_const(196, 168, 235, 115)),
-                (4_000.0_f32, 4_u32, rgba_const(196, 168, 235, 145)),
-                (10_000.0_f32, 10_u32, rgba_const(138, 180, 198, 105)),
+                (
+                    2_000.0_f32,
+                    2_u32,
+                    scale_alpha(rgba_const(196, 168, 235, 115)),
+                ),
+                (
+                    4_000.0_f32,
+                    4_u32,
+                    scale_alpha(rgba_const(196, 168, 235, 145)),
+                ),
+                (
+                    10_000.0_f32,
+                    10_u32,
+                    scale_alpha(rgba_const(138, 180, 198, 105)),
+                ),
             ] {
                 let tag = format!("{km_val} {km_u}");
                 let r_px = (range_m / world_span_m) * rect.width();
@@ -905,6 +985,10 @@ impl MiniMapState {
             })
             .unwrap_or_default();
 
+        // Build unified capture zone list: prefer local `/map_obj.json` zones, falling back to
+        // server `tactical_map.zones` (paired with `battle_state.zones` ownership/timers) when
+        // local `/map_obj.json` is empty or degraded.
+        let mut rendered_zone_keys = std::collections::HashSet::new();
         for (idx, z) in snap.capture_zones.iter().enumerate() {
             #[allow(clippy::cast_possible_truncation)]
             let (vx, vy) = map_img_to_view(z.x as f32, z.y as f32);
@@ -917,6 +1001,7 @@ impl MiniMapState {
                 .clone()
                 .unwrap_or_else(|| format!("{}", (b'A' + u8::try_from(idx).unwrap_or(0)) as char));
             let key = label.trim().to_ascii_uppercase();
+            rendered_zone_keys.insert(key.clone());
             let server_info = server_zones.get(&key).copied();
             let (owner, contested, timer_sec) = if let Some((owner, contested, sec)) = server_info {
                 (owner, contested, sec)
@@ -942,8 +1027,12 @@ impl MiniMapState {
                     .find(|tz| tz.letter.eq_ignore_ascii_case(&label))
             {
                 let cap_r = server_rad_to_px(Some(tm.view), tz.radius_norm).clamp(8.0, 48.0);
-                painter.circle_filled(center, cap_r, with_alpha(col, 0.14));
-                painter.circle_stroke(center, cap_r, Stroke::new(1.0_f32, with_alpha(col, 0.52)));
+                painter.circle_filled(center, cap_r, with_alpha(col, 0.14 * alpha_mul));
+                painter.circle_stroke(
+                    center,
+                    cap_r,
+                    Stroke::new(1.0_f32, with_alpha(col, 0.52 * alpha_mul)),
+                );
             }
 
             let r = if compact_overlay { 9.5 } else { 11.0 };
@@ -958,19 +1047,23 @@ impl MiniMapState {
             if contested {
                 painter.add(egui::Shape::closed_line(
                     diamond(r + 2.5),
-                    Stroke::new(1.5_f32, COLOR_WARN),
+                    Stroke::new(1.5_f32, with_alpha(COLOR_WARN, alpha_mul)),
                 ));
             }
-            let fill_alpha = (0.32 + z.capture_progress.clamp(0.0, 1.0) * 0.58).clamp(0.32, 0.90);
+            let fill_alpha =
+                (0.32 + z.capture_progress.clamp(0.0, 1.0) * 0.58).clamp(0.32, 0.90) * alpha_mul;
             painter.add(egui::Shape::convex_polygon(
                 diamond(r),
-                rgba_const(15, 20, 26, 215),
+                scale_alpha(rgba_const(15, 20, 26, 215)),
                 Stroke::NONE,
             ));
             painter.add(egui::Shape::convex_polygon(
                 diamond(r - 0.8),
                 with_alpha(col, fill_alpha),
-                Stroke::new(1.2_f32, if contested { COLOR_WARN } else { col }),
+                Stroke::new(
+                    1.2_f32,
+                    with_alpha(if contested { COLOR_WARN } else { col }, alpha_mul),
+                ),
             ));
             paint_shadow_text(
                 &painter,
@@ -978,7 +1071,7 @@ impl MiniMapState {
                 Align2::CENTER_CENTER,
                 &label,
                 font_accent(if compact_overlay { 10.0 } else { 11.0 }),
-                COLOR_TEXT_BRIGHT,
+                with_alpha(COLOR_TEXT_BRIGHT, alpha_mul),
             );
             if let Some(sec) = timer_sec {
                 paint_hud_text(
@@ -987,19 +1080,103 @@ impl MiniMapState {
                     Align2::CENTER_CENTER,
                     format_duration_mmss(sec),
                     font_mono(9.0),
-                    if contested { COLOR_WARN } else { COLOR_TEXT },
+                    with_alpha(if contested { COLOR_WARN } else { COLOR_TEXT }, alpha_mul),
                 );
+            }
+        }
+        // Fallback: render any server `tactical_map.zones` missing from local `/map_obj.json`.
+        if let Some(tm) = server_tm {
+            for tz in &tm.zones {
+                let key = tz.letter.trim().to_ascii_uppercase();
+                if key.is_empty() || rendered_zone_keys.contains(&key) {
+                    continue;
+                }
+                let (vx, vy) = server_to_view(Some(tm.view), tz.x, tz.y);
+                if !(-0.05..=1.05).contains(&vx) || !(-0.05..=1.05).contains(&vy) {
+                    continue;
+                }
+                let center = to_screen(vx, vy);
+                let (owner, contested, timer_sec) =
+                    server_zones
+                        .get(&key)
+                        .copied()
+                        .unwrap_or((ZoneOwner::Neutral, false, None));
+                let col = match owner {
+                    ZoneOwner::Friendly => COLOR_FRIENDLY,
+                    ZoneOwner::Enemy => COLOR_ENEMY,
+                    ZoneOwner::Neutral => COLOR_NEUTRAL,
+                };
+                let cap_r = server_rad_to_px(Some(tm.view), tz.radius_norm).clamp(8.0, 48.0);
+                painter.circle_filled(center, cap_r, with_alpha(col, 0.14 * alpha_mul));
+                painter.circle_stroke(
+                    center,
+                    cap_r,
+                    Stroke::new(1.0_f32, with_alpha(col, 0.52 * alpha_mul)),
+                );
+                let r = if compact_overlay { 9.5 } else { 11.0 };
+                let diamond = |rad: f32| {
+                    vec![
+                        Pos2::new(center.x, center.y - rad),
+                        Pos2::new(center.x + rad, center.y),
+                        Pos2::new(center.x, center.y + rad),
+                        Pos2::new(center.x - rad, center.y),
+                    ]
+                };
+                if contested {
+                    painter.add(egui::Shape::closed_line(
+                        diamond(r + 2.5),
+                        Stroke::new(1.5_f32, with_alpha(COLOR_WARN, alpha_mul)),
+                    ));
+                }
+                painter.add(egui::Shape::convex_polygon(
+                    diamond(r),
+                    scale_alpha(rgba_const(15, 20, 26, 215)),
+                    Stroke::NONE,
+                ));
+                painter.add(egui::Shape::convex_polygon(
+                    diamond(r - 0.8),
+                    with_alpha(col, 0.72 * alpha_mul),
+                    Stroke::new(
+                        1.2_f32,
+                        with_alpha(if contested { COLOR_WARN } else { col }, alpha_mul),
+                    ),
+                ));
+                paint_shadow_text(
+                    &painter,
+                    center + Vec2::new(0.0, 0.5),
+                    Align2::CENTER_CENTER,
+                    &key,
+                    font_accent(if compact_overlay { 10.0 } else { 11.0 }),
+                    with_alpha(COLOR_TEXT_BRIGHT, alpha_mul),
+                );
+                if let Some(sec) = timer_sec {
+                    paint_hud_text(
+                        &painter,
+                        Pos2::new(center.x, center.y + r + 7.0),
+                        Align2::CENTER_CENTER,
+                        format_duration_mmss(sec),
+                        font_mono(9.0),
+                        with_alpha(if contested { COLOR_WARN } else { COLOR_TEXT }, alpha_mul),
+                    );
+                }
             }
         }
 
         // 9. Live squadron ally breadcrumb trails, dwell stops, minute marks & KIA skulls
-        let battle_elapsed = snap
-            .battle_state
-            .as_ref()
-            .map_or(0, |bs| bs.battle_elapsed_sec);
+        let battle_elapsed = if let Some(bs) = &snap.battle_state {
+            bs.battle_elapsed_sec
+                .saturating_add(snap.live_battle_state_delta_sec())
+        } else {
+            #[allow(clippy::cast_possible_truncation)]
+            let sec = self
+                .local_battle_started_at
+                .map_or(0, |t| t.elapsed().as_secs() as u32);
+            sec
+        };
+        let self_trail_key = resolve_self_trail_key(snap);
         let ally_total = snap.allies.len().max(1);
         if perms.contains(Capability::ViewAllies) {
-            if config.squadron.show_ally_trails {
+            if layers.show_ally_trails {
                 #[allow(clippy::cast_possible_truncation)]
                 let stop_radius_norm = proj.map_or(0.018_f32, |p| {
                     (35.0 / p.texture_bounds.width().max(200.0)) as f32
@@ -1008,7 +1185,7 @@ impl MiniMapState {
                     let Some(trail) = self.trails.trail_for(&ally.display_name) else {
                         continue;
                     };
-                    let col = ally_palette_color(idx, ally_total);
+                    let col = with_alpha(ally_palette_color(idx, ally_total), alpha_mul);
                     if trail.points.len() >= 2 {
                         let screen_pts: Vec<Pos2> = trail
                             .points
@@ -1021,7 +1198,7 @@ impl MiniMapState {
                         // Dark casing underneath route line (Image 1 crispness)
                         painter.add(egui::Shape::line(
                             screen_pts.clone(),
-                            Stroke::new(3.4_f32, rgba_const(14, 17, 13, 195)),
+                            Stroke::new(3.4_f32, scale_alpha(rgba_const(14, 17, 13, 195))),
                         ));
                         painter.add(egui::Shape::line(
                             screen_pts.clone(),
@@ -1043,11 +1220,11 @@ impl MiniMapState {
                             }
                             let c = to_screen(vx, vy);
                             let r = stop_ring_radius_px(stop.duration_sec, rect.width());
-                            painter.circle_filled(c, r, with_alpha(col, 0.24));
+                            painter.circle_filled(c, r, with_alpha(col, 0.24 * alpha_mul));
                             painter.circle_stroke(
                                 c,
                                 r,
-                                Stroke::new(1.4_f32, with_alpha(col, 0.88)),
+                                Stroke::new(1.4_f32, with_alpha(col, 0.88 * alpha_mul)),
                             );
                             paint_hud_text(
                                 &painter,
@@ -1055,7 +1232,7 @@ impl MiniMapState {
                                 Align2::CENTER_CENTER,
                                 format_duration_mmss(stop.duration_sec),
                                 font_micro(9.0),
-                                COLOR_TEXT_BRIGHT,
+                                with_alpha(COLOR_TEXT_BRIGHT, alpha_mul),
                             );
                         }
                     }
@@ -1067,14 +1244,14 @@ impl MiniMapState {
                             continue;
                         }
                         let c = to_screen(vx, vy);
-                        painter.circle_filled(c, 6.5, rgba_const(16, 19, 13, 210));
+                        painter.circle_filled(c, 6.5, scale_alpha(rgba_const(16, 19, 13, 210)));
                         painter.circle_stroke(c, 6.5, Stroke::new(1.4_f32, col));
                         painter.text(
                             c + Vec2::new(0.0, 0.5),
                             Align2::CENTER_CENTER,
                             mark.minute.to_string(),
                             font_accent(8.5),
-                            COLOR_TEXT_BRIGHT,
+                            with_alpha(COLOR_TEXT_BRIGHT, alpha_mul),
                         );
                     }
 
@@ -1095,30 +1272,44 @@ impl MiniMapState {
                 if !ally.in_battle || !ally.alive || ally.in_spawn_screen {
                     continue;
                 }
+                // Avoid double-drawing the local player (drawn as golden chevron in section 12).
+                if snap.telemetry.map_pos.is_some()
+                    && ally.display_name.eq_ignore_ascii_case(self_trail_key)
+                {
+                    continue;
+                }
                 let Some(pos) = ally.map_pos else { continue };
-                let col = ally_palette_color(idx, ally_total);
+                let col = with_alpha(ally_palette_color(idx, ally_total), alpha_mul);
                 let (vx, vy) = map_img_to_view(pos.x, pos.y);
                 let inside = (0.0..=1.0).contains(&vx) && (0.0..=1.0).contains(&vy);
                 if inside {
                     let pt = to_screen(vx, vy);
                     if ally.lws {
-                        painter.circle_stroke(pt, 11.0, Stroke::new(1.8_f32, COLOR_DANGER));
+                        painter.circle_stroke(
+                            pt,
+                            11.0,
+                            Stroke::new(1.8_f32, with_alpha(COLOR_DANGER, alpha_mul)),
+                        );
                     }
                     if ally.burns || ally.is_repairing {
                         let ring_col = if ally.burns { COLOR_DANGER } else { COLOR_WARN };
-                        painter.circle_stroke(pt, 8.5, Stroke::new(1.6_f32, ring_col));
+                        painter.circle_stroke(
+                            pt,
+                            8.5,
+                            Stroke::new(1.6_f32, with_alpha(ring_col, alpha_mul)),
+                        );
                     } else if ally.is_squadmate && snap.allies.len() > 4 {
                         painter.circle_stroke(
                             pt,
                             7.2,
-                            Stroke::new(1.2_f32, super::theme::COLOR_SQUAD),
+                            Stroke::new(1.2_f32, with_alpha(super::theme::COLOR_SQUAD, alpha_mul)),
                         );
                     }
                     painter.circle_filled(pt, 4.8, col);
                     painter.circle_stroke(
                         pt,
                         4.8,
-                        Stroke::new(1.4_f32, rgba_const(12, 14, 18, 225)),
+                        Stroke::new(1.4_f32, scale_alpha(rgba_const(12, 14, 18, 225))),
                     );
                     if !compact_overlay || snap.allies.len() <= 5 || ally.is_squadmate {
                         let right_space = (rect.max.x - 4.0 - (pt.x + 6.5)).max(0.0);
@@ -1155,14 +1346,43 @@ impl MiniMapState {
             }
         }
 
+        // 10b. Local WT `/map_obj.json` green squadmate dots not already covered by synced `snap.allies`
+        if !snap.squadmate_dots.is_empty() {
+            let squad_col = with_alpha(super::theme::COLOR_SQUAD, alpha_mul);
+            let outline_col = scale_alpha(rgba_const(12, 14, 18, 225));
+            for dot in &snap.squadmate_dots {
+                let already_covered = perms.contains(Capability::ViewAllies)
+                    && snap.allies.iter().any(|a| {
+                        a.in_battle
+                            && a.alive
+                            && a.map_pos
+                                .is_some_and(|p| (p.x - dot.x).hypot(p.y - dot.y) < 0.025)
+                    });
+                if already_covered {
+                    continue;
+                }
+                let (vx, vy) = map_img_to_view(dot.x, dot.y);
+                if (0.0..=1.0).contains(&vx) && (0.0..=1.0).contains(&vy) {
+                    let pt = to_screen(vx, vy);
+                    painter.circle_filled(pt, 4.4, squad_col);
+                    painter.circle_stroke(pt, 4.4, Stroke::new(1.3_f32, outline_col));
+                } else {
+                    paint_edge_arrow(&painter, rect, vx, vy, squad_col);
+                }
+            }
+        }
+
         // 11. Solo self breadcrumb trail (when offline / not listed in `snap.allies`)
-        let self_trail_key = resolve_self_trail_key(snap);
         let self_already_rendered = perms.contains(Capability::ViewAllies)
-            && snap.allies.iter().any(|a| a.display_name == self_trail_key);
-        if config.squadron.show_ally_trails
+            && snap
+                .allies
+                .iter()
+                .any(|a| a.display_name.eq_ignore_ascii_case(self_trail_key));
+        if layers.show_ally_trails
             && !self_already_rendered
             && let Some(trail) = self.trails.trail_for(self_trail_key)
         {
+            let self_col = with_alpha(COLOR_GOLD, alpha_mul);
             if trail.points.len() >= 2 {
                 let screen_pts: Vec<Pos2> = trail
                     .points
@@ -1174,24 +1394,25 @@ impl MiniMapState {
                     .collect();
                 painter.add(egui::Shape::line(
                     screen_pts.clone(),
-                    Stroke::new(3.4_f32, rgba_const(14, 17, 13, 195)),
+                    Stroke::new(3.4_f32, scale_alpha(rgba_const(14, 17, 13, 195))),
                 ));
                 painter.add(egui::Shape::line(
                     screen_pts.clone(),
-                    Stroke::new(2.0_f32, COLOR_GOLD),
+                    Stroke::new(2.0_f32, self_col),
                 ));
-                paint_trail_arrows(&painter, &screen_pts, COLOR_GOLD);
+                paint_trail_arrows(&painter, &screen_pts, self_col);
             }
             if let Some(death) = trail.death {
                 let (vx, vy) = map_img_to_view(death.x, death.y);
                 if (0.0..=1.0).contains(&vx) && (0.0..=1.0).contains(&vy) {
-                    paint_skull_icon_at(&painter, to_screen(vx, vy), COLOR_GOLD, 6.2);
+                    paint_skull_icon_at(&painter, to_screen(vx, vy), self_col, 6.2);
                 }
             }
         }
 
         // 12. Local player directional golden heading arrow
         if let Some(me) = snap.telemetry.map_pos {
+            let self_col = with_alpha(COLOR_GOLD, alpha_mul);
             let (vx, vy) = map_img_to_view(me.x, me.y);
             if (0.0..=1.0).contains(&vx) && (0.0..=1.0).contains(&vy) {
                 let pt = to_screen(vx, vy);
@@ -1203,11 +1424,11 @@ impl MiniMapState {
                 let arrow = vec![rot(0.0, -7.5), rot(5.2, 5.8), rot(0.0, 2.6), rot(-5.2, 5.8)];
                 painter.add(egui::Shape::convex_polygon(
                     arrow,
-                    COLOR_GOLD,
-                    Stroke::new(1.2_f32, rgba_const(0, 0, 0, 225)),
+                    self_col,
+                    Stroke::new(1.2_f32, scale_alpha(rgba_const(0, 0, 0, 225))),
                 ));
             } else {
-                paint_edge_arrow(&painter, rect, vx, vy, COLOR_GOLD);
+                paint_edge_arrow(&painter, rect, vx, vy, self_col);
             }
         }
 
@@ -1616,7 +1837,7 @@ fn paint_edge_arrow(painter: &egui::Painter, rect: Rect, vx: f32, vy: f32, color
 fn paint_edit_mode_preview_map(
     ui: &egui::Ui,
     rect: Rect,
-    config: &ClientConfig,
+    layers: MiniMapLayerFlags,
     lang: UiLanguage,
     show_grid: bool,
     alpha_mul: f32,
@@ -1628,7 +1849,7 @@ fn paint_edit_mode_preview_map(
         CornerRadius::ZERO,
         with_alpha(
             rgba_const(24, 29, 25, 225),
-            config.overlay.opacity.clamp(0.05, 1.0) * alpha_mul,
+            layers.opacity.clamp(0.05, 1.0) * alpha_mul,
         ),
     );
 
@@ -1655,7 +1876,7 @@ fn paint_edit_mode_preview_map(
     };
 
     // Dashed spawn detection rings (friendly right, enemy left — matching Image 1)
-    if config.squadron.show_detection_zones {
+    if layers.show_detection_zones {
         paint_dashed_circle(
             &painter,
             pt(0.84, 0.38),
@@ -1689,7 +1910,7 @@ fn paint_edit_mode_preview_map(
     );
 
     // Opening position forecast circles (offset cleanly from capture diamonds A & B)
-    if config.squadron.show_positions {
+    if layers.show_positions {
         for (nx, ny, lbl, p_txt) in [(0.33, 0.34, "72%", "2+ 38%"), (0.60, 0.44, "54%", "")] {
             let c = pt(nx, ny);
             let r = rect.width() * 0.085;
@@ -1750,7 +1971,7 @@ fn paint_edit_mode_preview_map(
     }
 
     // Sample 3-ally trails synced with Squadron preview (`player1`, `player2`, `player3`)
-    if config.squadron.show_ally_trails {
+    if layers.show_ally_trails {
         let paths: [&[(f32, f32)]; 3] = [
             &[(0.84, 0.38), (0.70, 0.24), (0.52, 0.22), (0.44, 0.36)],
             &[(0.84, 0.38), (0.68, 0.42), (0.56, 0.58), (0.48, 0.68)],

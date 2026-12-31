@@ -84,6 +84,8 @@ pub(crate) struct FrameResult {
     pub(crate) repaint_after: Duration,
     #[allow(dead_code)]
     pub(crate) presented: bool,
+    #[allow(dead_code)]
+    pub(crate) wants_keyboard_input: bool,
 }
 
 impl Default for FrameResult {
@@ -94,6 +96,7 @@ impl Default for FrameResult {
             platform_output: egui::PlatformOutput::default(),
             repaint_after: Duration::MAX,
             presented: false,
+            wants_keyboard_input: false,
         }
     }
 }
@@ -791,6 +794,7 @@ impl OverlayRenderer {
             let rem = due.saturating_duration_since(Instant::now());
             result.repaint_after = result.repaint_after.min(rem);
         }
+        result.wants_keyboard_input = self.egui_ctx.wants_keyboard_input();
 
         let clipped = self
             .egui_ctx
@@ -3982,159 +3986,367 @@ mod tests {
             }
         }
 
-        let ctx = egui::Context::default();
-        theme::apply_hud_visuals(&ctx);
-        ctx.set_fonts(crate::wt_fonts::default_egui_font_definitions());
-
         let mut issues = Vec::new();
         let screen_1080 = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
         let screen_720 = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
         let screen_compact = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         let screen_1024 = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 700.0));
 
-        // Use a SINGLE context and live-switch En -> Ru -> En -> Ru to verify zero stale cached sizes.
-        let mut cfg = ClientConfig::default();
-        cfg.server.url = "https://wtbot.example.com".to_owned();
-        cfg.server.session_token = "wto_test_token".to_owned();
-        let mut hud_ws = HudWorkspace::default();
-        let mut minimap = MiniMapState::new();
-        let mut cmd = CommanderBarState::default();
-        let mut atomic_rt = AtomicHudRuntime::default();
-        let mut studio = HudStudioState::default();
-        let mut edit_state = EditModeState {
-            last_saved_at: Some(std::time::Instant::now()),
-            ..Default::default()
-        };
+        for (font_name, font_defs) in crate::wt_fonts::test_font_variants() {
+            let ctx = egui::Context::default();
+            theme::apply_hud_visuals(&ctx);
+            ctx.set_fonts(font_defs);
 
-        let switch_cycle = [
-            UiLanguage::En,
-            UiLanguage::Ru,
-            UiLanguage::En,
-            UiLanguage::Ru,
-        ];
-        for &lang in &switch_cycle {
-            cfg.overlay.language = overlay_core::i18n::UiLanguageSetting::Fixed(lang);
-            studio.on_language_changed();
+            // Use a SINGLE context and live-switch En -> Ru -> En -> Ru to verify zero stale cached sizes.
+            let mut cfg = ClientConfig::default();
+            cfg.server.url = "https://wtbot.example.com".to_owned();
+            cfg.server.session_token = "wto_test_token".to_owned();
+            let mut hud_ws = HudWorkspace::default();
+            let mut minimap = MiniMapState::new();
+            let mut cmd = CommanderBarState::default();
+            let mut atomic_rt = AtomicHudRuntime::default();
+            let mut studio = HudStudioState::default();
+            let mut edit_state = EditModeState {
+                last_saved_at: Some(std::time::Instant::now()),
+                ..Default::default()
+            };
 
-            let mut snap_edit = rich_battle_snapshot(true, true);
-            snap_edit.available_update_version = Some("0.17.0".to_owned());
-            if let Some(m) = snap_edit.member.as_mut() {
-                m.wt_account = None;
-            }
-            snap_edit.available_backups = vec![overlay_core::storage::BackupEntry {
-                kind: overlay_core::storage::BackupKind::Manual,
-                reason: overlay_core::storage::BackupReason::Manual,
-                label: Some("Tournament".to_owned()),
-                file_name: "manual-1735512345678-001.json".to_owned(),
-                path: std::path::PathBuf::from("backups/manual/manual-1735512345678-001.json"),
-                size_bytes: 24_576,
-                created_unix_ms: 1_735_512_345_678,
-                summary: overlay_core::storage::BackupContentsSummary::from_runtime(&cfg, &hud_ws),
-                content_sha256: None,
-                legacy_root: false,
-            }];
+            let switch_cycle = if font_name == "system_default" {
+                &[
+                    UiLanguage::En,
+                    UiLanguage::Ru,
+                    UiLanguage::En,
+                    UiLanguage::Ru,
+                ][..]
+            } else {
+                &[UiLanguage::En, UiLanguage::Ru][..]
+            };
+            for &lang in switch_cycle {
+                cfg.overlay.language = overlay_core::i18n::UiLanguageSetting::Fixed(lang);
+                studio.on_language_changed();
 
-            // 1. Settings modal across all 7 tabs at BOTH 1080p and compact 800x600
-            for (sname, scr) in [("1080p", screen_1080), ("800x600", screen_compact)] {
-                edit_state.modal_pos = None;
-                for tab in [
-                    SettingsTab::Overview,
-                    SettingsTab::HudLayout,
-                    SettingsTab::Hotkeys,
-                    SettingsTab::BattleAudio,
-                    SettingsTab::DisplayStartup,
-                    SettingsTab::BackupShare,
-                    SettingsTab::Updates,
-                ] {
-                    if tab == SettingsTab::Hotkeys {
-                        edit_state.hotkeys.expanded_binding_id =
-                            Some(overlay_core::hotkeys::CORE_ID_EDIT_MODE.to_owned());
-                    } else {
-                        edit_state.hotkeys.expanded_binding_id = None;
-                    }
-                    let mut tabs = UiTabState {
-                        settings_tab: tab,
-                        workspace_tab: WorkspaceTab::Battle,
-                        layout_editor: false,
-                    };
-                    let mut out = None;
-                    for _ in 0..2 {
-                        let mut res = FrameResult::default();
-                        let raw = egui::RawInput {
-                            screen_rect: Some(scr),
-                            ..Default::default()
+                let mut snap_edit = rich_battle_snapshot(true, true);
+                snap_edit.available_update_version = Some("0.17.0".to_owned());
+                if let Some(m) = snap_edit.member.as_mut() {
+                    m.wt_account = None;
+                }
+                snap_edit.available_backups = vec![overlay_core::storage::BackupEntry {
+                    kind: overlay_core::storage::BackupKind::Manual,
+                    reason: overlay_core::storage::BackupReason::Manual,
+                    label: Some("Tournament".to_owned()),
+                    file_name: "manual-1735512345678-001.json".to_owned(),
+                    path: std::path::PathBuf::from("backups/manual/manual-1735512345678-001.json"),
+                    size_bytes: 24_576,
+                    created_unix_ms: 1_735_512_345_678,
+                    summary: overlay_core::storage::BackupContentsSummary::from_runtime(
+                        &cfg, &hud_ws,
+                    ),
+                    content_sha256: None,
+                    legacy_root: false,
+                }];
+
+                // 1. Settings modal across all 7 tabs at BOTH 1080p and compact 800x600
+                for (sname, scr) in [("1080p", screen_1080), ("800x600", screen_compact)] {
+                    edit_state.modal_pos = None;
+                    for tab in [
+                        SettingsTab::Overview,
+                        SettingsTab::HudLayout,
+                        SettingsTab::Hotkeys,
+                        SettingsTab::BattleAudio,
+                        SettingsTab::DisplayStartup,
+                        SettingsTab::BackupShare,
+                        SettingsTab::Updates,
+                    ] {
+                        if tab == SettingsTab::Hotkeys {
+                            edit_state.hotkeys.expanded_binding_id =
+                                Some(overlay_core::hotkeys::CORE_ID_EDIT_MODE.to_owned());
+                        } else {
+                            edit_state.hotkeys.expanded_binding_id = None;
+                        }
+                        let mut tabs = UiTabState {
+                            settings_tab: tab,
+                            workspace_tab: WorkspaceTab::Battle,
+                            layout_editor: false,
                         };
-                        out = Some(ctx.run(raw, |ctx| {
-                            let _ = edit_mode::render_edit_mode(
-                                ctx,
-                                &snap_edit,
-                                &mut cfg,
-                                &mut hud_ws,
-                                lang,
-                                &mut tabs.settings_tab,
-                                &mut tabs.layout_editor,
-                                true,
-                                &mut edit_state,
-                                &mut res.actions,
-                            );
-                        }));
+                        let mut out = None;
+                        for _ in 0..2 {
+                            let mut res = FrameResult::default();
+                            let raw = egui::RawInput {
+                                screen_rect: Some(scr),
+                                ..Default::default()
+                            };
+                            out = Some(ctx.run(raw, |ctx| {
+                                let _ = edit_mode::render_edit_mode(
+                                    ctx,
+                                    &snap_edit,
+                                    &mut cfg,
+                                    &mut hud_ws,
+                                    lang,
+                                    &mut tabs.settings_tab,
+                                    &mut tabs.layout_editor,
+                                    true,
+                                    &mut edit_state,
+                                    &mut res.actions,
+                                );
+                            }));
+                        }
+                        inspect_frame(
+                            &format!("Settings::{sname}::{tab:?}"),
+                            lang,
+                            scr,
+                            &out.unwrap().shapes,
+                            true,
+                            &mut issues,
+                        );
                     }
+                }
+
+                // 2. HUD Studio chrome across selection modes, inspector tabs, left tabs, and 1080p/720p
+                studio.shortcuts_modal_open = false;
+                studio.json_modal_open = false;
+                studio.show_simulator = false;
+                let sample_selections: Vec<(&str, Vec<String>)> = vec![
+                    ("None", vec![]),
+                    ("Multi", vec!["m_ias".into(), "m_alt".into()]),
+                    ("Metric", vec!["m_ias".into()]),
+                ];
+                for (sel_name, sel_ids) in &sample_selections {
+                    studio.selected_ids = sel_ids.clone();
+                    studio.left_tab = hud_studio::StudioLeftTab::Widgets;
+                    for itab in [
+                        hud_studio::StudioInspectorTab::Data,
+                        hud_studio::StudioInspectorTab::Style,
+                        hud_studio::StudioInspectorTab::Layout,
+                        hud_studio::StudioInspectorTab::Rules,
+                    ] {
+                        studio.inspector_tab = itab;
+                        let mut layout_ed = true;
+                        let mut actions = Vec::new();
+                        let hit_map = atomic_renderer::FrameHitMap::default();
+                        let mut out = None;
+                        for _ in 0..2 {
+                            let raw = egui::RawInput {
+                                screen_rect: Some(screen_1080),
+                                ..Default::default()
+                            };
+                            out = Some(ctx.run(raw, |ctx| {
+                                let _ = hud_studio::render_hud_studio(
+                                    ctx,
+                                    &snap_edit,
+                                    &mut hud_ws,
+                                    lang,
+                                    &hit_map,
+                                    &mut atomic_rt.formula_cache,
+                                    1.0,
+                                    &mut layout_ed,
+                                    &mut studio,
+                                    &mut actions,
+                                );
+                            }));
+                        }
+                        inspect_frame(
+                            &format!("StudioChrome::{sel_name}::{itab:?}"),
+                            lang,
+                            screen_1080,
+                            &out.unwrap().shapes,
+                            true,
+                            &mut issues,
+                        );
+                    }
+                }
+
+                // Studio left tabs at 1080p & 720p (toolbar must stay strictly inside 1280px screen)
+                studio.selected_ids = vec!["m_ias".into()];
+                studio.inspector_tab = hud_studio::StudioInspectorTab::Data;
+                for ltab in [
+                    hud_studio::StudioLeftTab::Widgets,
+                    hud_studio::StudioLeftTab::Templates,
+                    hud_studio::StudioLeftTab::Layers,
+                ] {
+                    studio.left_tab = ltab;
+                    for (sname, scr) in [("1080p", screen_1080), ("720p", screen_720)] {
+                        let mut layout_ed = true;
+                        let mut actions = Vec::new();
+                        let hit_map = atomic_renderer::FrameHitMap::default();
+                        let mut out = None;
+                        for _ in 0..2 {
+                            let raw = egui::RawInput {
+                                screen_rect: Some(scr),
+                                ..Default::default()
+                            };
+                            out = Some(ctx.run(raw, |ctx| {
+                                let _ = hud_studio::render_hud_studio(
+                                    ctx,
+                                    &snap_edit,
+                                    &mut hud_ws,
+                                    lang,
+                                    &hit_map,
+                                    &mut atomic_rt.formula_cache,
+                                    1.0,
+                                    &mut layout_ed,
+                                    &mut studio,
+                                    &mut actions,
+                                );
+                            }));
+                        }
+                        inspect_frame(
+                            &format!("StudioChrome::{sname}::{ltab:?}"),
+                            lang,
+                            scr,
+                            &out.unwrap().shapes,
+                            true,
+                            &mut issues,
+                        );
+                    }
+                }
+
+                // Studio Live Simulator + Shortcuts modal + JSON modal (checked for CLIP_X / SCREEN_X)
+                studio.show_simulator = true;
+                studio.shortcuts_modal_open = true;
+                {
+                    let mut layout_ed = true;
+                    let mut actions = Vec::new();
+                    let hit_map = atomic_renderer::FrameHitMap::default();
+                    let raw = egui::RawInput {
+                        screen_rect: Some(screen_720),
+                        ..Default::default()
+                    };
+                    let out = ctx.run(raw, |ctx| {
+                        let _ = hud_studio::render_hud_studio(
+                            ctx,
+                            &snap_edit,
+                            &mut hud_ws,
+                            lang,
+                            &hit_map,
+                            &mut atomic_rt.formula_cache,
+                            1.0,
+                            &mut layout_ed,
+                            &mut studio,
+                            &mut actions,
+                        );
+                    });
                     inspect_frame(
-                        &format!("Settings::{sname}::{tab:?}"),
+                        "StudioChrome::720p::SimAndShortcuts",
                         lang,
-                        scr,
-                        &out.unwrap().shapes,
+                        screen_720,
+                        &out.shapes,
+                        false,
+                        &mut issues,
+                    );
+                }
+                studio.show_simulator = false;
+                studio.shortcuts_modal_open = false;
+
+                // Studio Zen floating pill at 720p
+                studio.zen_mode = true;
+                {
+                    let mut layout_ed = true;
+                    let mut actions = Vec::new();
+                    let hit_map = atomic_renderer::FrameHitMap::default();
+                    let raw = egui::RawInput {
+                        screen_rect: Some(screen_720),
+                        ..Default::default()
+                    };
+                    let out = ctx.run(raw, |ctx| {
+                        let _ = hud_studio::render_hud_studio(
+                            ctx,
+                            &snap_edit,
+                            &mut hud_ws,
+                            lang,
+                            &hit_map,
+                            &mut atomic_rt.formula_cache,
+                            1.0,
+                            &mut layout_ed,
+                            &mut studio,
+                            &mut actions,
+                        );
+                    });
+                    inspect_frame(
+                        "StudioChrome::720p::ZenPill",
+                        lang,
+                        screen_720,
+                        &out.shapes,
                         true,
                         &mut issues,
                     );
                 }
-            }
+                studio.zen_mode = false;
 
-            // 2. HUD Studio chrome across selection modes, inspector tabs, left tabs, and 1080p/720p
-            studio.shortcuts_modal_open = false;
-            studio.json_modal_open = false;
-            studio.show_simulator = false;
-            let sample_selections: Vec<(&str, Vec<String>)> = vec![
-                ("None", vec![]),
-                ("Multi", vec!["m_ias".into(), "m_alt".into()]),
-                ("Metric", vec!["m_ias".into()]),
-            ];
-            for (sel_name, sel_ids) in &sample_selections {
-                studio.selected_ids = sel_ids.clone();
-                studio.left_tab = hud_studio::StudioLeftTab::Widgets;
-                for itab in [
-                    hud_studio::StudioInspectorTab::Data,
-                    hud_studio::StudioInspectorTab::Style,
-                    hud_studio::StudioInspectorTab::Layout,
-                    hud_studio::StudioInspectorTab::Rules,
-                ] {
-                    studio.inspector_tab = itab;
-                    let mut layout_ed = true;
-                    let mut actions = Vec::new();
-                    let hit_map = atomic_renderer::FrameHitMap::default();
+                // 3. Windowed workspace across all 3 tabs at 1280x720 and 1024x700
+                let mut snap_win = rich_battle_snapshot(false, true);
+                snap_win.available_update_version = Some("0.17.0".to_owned());
+                for (sname, scr) in [("1280x720", screen_720), ("1024x700", screen_1024)] {
+                    for ws_tab in [
+                        WorkspaceTab::Battle,
+                        WorkspaceTab::HangarSetup,
+                        WorkspaceTab::TelemetryLog,
+                    ] {
+                        let mut tabs = UiTabState {
+                            settings_tab: SettingsTab::Overview,
+                            workspace_tab: ws_tab,
+                            layout_editor: false,
+                        };
+                        let mut out = None;
+                        for _ in 0..2 {
+                            let mut res = FrameResult::default();
+                            let raw = egui::RawInput {
+                                screen_rect: Some(scr),
+                                ..Default::default()
+                            };
+                            out = Some(ctx.run(raw, |ctx| {
+                                render_windowed_workspace(
+                                    ctx,
+                                    &snap_win,
+                                    &mut cfg,
+                                    &mut hud_ws,
+                                    &mut tabs,
+                                    &mut edit_state,
+                                    &mut minimap,
+                                    &mut cmd,
+                                    &mut res,
+                                );
+                            }));
+                        }
+                        inspect_frame(
+                            &format!("Windowed::{sname}::{ws_tab:?}"),
+                            lang,
+                            scr,
+                            &out.unwrap().shapes,
+                            true,
+                            &mut issues,
+                        );
+                    }
+                }
+
+                // 4. Transparent Overlay HUD in battle & hangar
+                for (hname, in_battle) in [("Battle", true), ("Hangar", false)] {
+                    let mut snap_hud = rich_battle_snapshot(false, in_battle);
+                    snap_hud.available_update_version = Some("0.17.0".to_owned());
+                    let mut tabs = UiTabState::default();
                     let mut out = None;
                     for _ in 0..2 {
+                        let mut res = FrameResult::default();
                         let raw = egui::RawInput {
                             screen_rect: Some(screen_1080),
                             ..Default::default()
                         };
                         out = Some(ctx.run(raw, |ctx| {
-                            let _ = hud_studio::render_hud_studio(
+                            let _ = render_transparent_overlay(
                                 ctx,
-                                &snap_edit,
+                                &snap_hud,
+                                &mut cfg,
                                 &mut hud_ws,
-                                lang,
-                                &hit_map,
-                                &mut atomic_rt.formula_cache,
-                                1.0,
-                                &mut layout_ed,
+                                &mut tabs,
+                                &mut edit_state,
+                                &mut minimap,
+                                &mut atomic_rt,
                                 &mut studio,
-                                &mut actions,
+                                &mut res,
                             );
                         }));
                     }
                     inspect_frame(
-                        &format!("StudioChrome::{sel_name}::{itab:?}"),
+                        &format!("OverlayHUD::{font_name}::{hname}"),
                         lang,
                         screen_1080,
                         &out.unwrap().shapes,
@@ -4142,206 +4354,6 @@ mod tests {
                         &mut issues,
                     );
                 }
-            }
-
-            // Studio left tabs at 1080p & 720p (toolbar must stay strictly inside 1280px screen)
-            studio.selected_ids = vec!["m_ias".into()];
-            studio.inspector_tab = hud_studio::StudioInspectorTab::Data;
-            for ltab in [
-                hud_studio::StudioLeftTab::Widgets,
-                hud_studio::StudioLeftTab::Templates,
-                hud_studio::StudioLeftTab::Layers,
-            ] {
-                studio.left_tab = ltab;
-                for (sname, scr) in [("1080p", screen_1080), ("720p", screen_720)] {
-                    let mut layout_ed = true;
-                    let mut actions = Vec::new();
-                    let hit_map = atomic_renderer::FrameHitMap::default();
-                    let mut out = None;
-                    for _ in 0..2 {
-                        let raw = egui::RawInput {
-                            screen_rect: Some(scr),
-                            ..Default::default()
-                        };
-                        out = Some(ctx.run(raw, |ctx| {
-                            let _ = hud_studio::render_hud_studio(
-                                ctx,
-                                &snap_edit,
-                                &mut hud_ws,
-                                lang,
-                                &hit_map,
-                                &mut atomic_rt.formula_cache,
-                                1.0,
-                                &mut layout_ed,
-                                &mut studio,
-                                &mut actions,
-                            );
-                        }));
-                    }
-                    inspect_frame(
-                        &format!("StudioChrome::{sname}::{ltab:?}"),
-                        lang,
-                        scr,
-                        &out.unwrap().shapes,
-                        true,
-                        &mut issues,
-                    );
-                }
-            }
-
-            // Studio Live Simulator + Shortcuts modal + JSON modal (checked for CLIP_X / SCREEN_X)
-            studio.show_simulator = true;
-            studio.shortcuts_modal_open = true;
-            {
-                let mut layout_ed = true;
-                let mut actions = Vec::new();
-                let hit_map = atomic_renderer::FrameHitMap::default();
-                let raw = egui::RawInput {
-                    screen_rect: Some(screen_720),
-                    ..Default::default()
-                };
-                let out = ctx.run(raw, |ctx| {
-                    let _ = hud_studio::render_hud_studio(
-                        ctx,
-                        &snap_edit,
-                        &mut hud_ws,
-                        lang,
-                        &hit_map,
-                        &mut atomic_rt.formula_cache,
-                        1.0,
-                        &mut layout_ed,
-                        &mut studio,
-                        &mut actions,
-                    );
-                });
-                inspect_frame(
-                    "StudioChrome::720p::SimAndShortcuts",
-                    lang,
-                    screen_720,
-                    &out.shapes,
-                    false,
-                    &mut issues,
-                );
-            }
-            studio.show_simulator = false;
-            studio.shortcuts_modal_open = false;
-
-            // Studio Zen floating pill at 720p
-            studio.zen_mode = true;
-            {
-                let mut layout_ed = true;
-                let mut actions = Vec::new();
-                let hit_map = atomic_renderer::FrameHitMap::default();
-                let raw = egui::RawInput {
-                    screen_rect: Some(screen_720),
-                    ..Default::default()
-                };
-                let out = ctx.run(raw, |ctx| {
-                    let _ = hud_studio::render_hud_studio(
-                        ctx,
-                        &snap_edit,
-                        &mut hud_ws,
-                        lang,
-                        &hit_map,
-                        &mut atomic_rt.formula_cache,
-                        1.0,
-                        &mut layout_ed,
-                        &mut studio,
-                        &mut actions,
-                    );
-                });
-                inspect_frame(
-                    "StudioChrome::720p::ZenPill",
-                    lang,
-                    screen_720,
-                    &out.shapes,
-                    true,
-                    &mut issues,
-                );
-            }
-            studio.zen_mode = false;
-
-            // 3. Windowed workspace across all 3 tabs at 1280x720 and 1024x700
-            let mut snap_win = rich_battle_snapshot(false, true);
-            snap_win.available_update_version = Some("0.17.0".to_owned());
-            for (sname, scr) in [("1280x720", screen_720), ("1024x700", screen_1024)] {
-                for ws_tab in [
-                    WorkspaceTab::Battle,
-                    WorkspaceTab::HangarSetup,
-                    WorkspaceTab::TelemetryLog,
-                ] {
-                    let mut tabs = UiTabState {
-                        settings_tab: SettingsTab::Overview,
-                        workspace_tab: ws_tab,
-                        layout_editor: false,
-                    };
-                    let mut out = None;
-                    for _ in 0..2 {
-                        let mut res = FrameResult::default();
-                        let raw = egui::RawInput {
-                            screen_rect: Some(scr),
-                            ..Default::default()
-                        };
-                        out = Some(ctx.run(raw, |ctx| {
-                            render_windowed_workspace(
-                                ctx,
-                                &snap_win,
-                                &mut cfg,
-                                &mut hud_ws,
-                                &mut tabs,
-                                &mut edit_state,
-                                &mut minimap,
-                                &mut cmd,
-                                &mut res,
-                            );
-                        }));
-                    }
-                    inspect_frame(
-                        &format!("Windowed::{sname}::{ws_tab:?}"),
-                        lang,
-                        scr,
-                        &out.unwrap().shapes,
-                        true,
-                        &mut issues,
-                    );
-                }
-            }
-
-            // 4. Transparent Overlay HUD in battle & hangar
-            for (hname, in_battle) in [("Battle", true), ("Hangar", false)] {
-                let mut snap_hud = rich_battle_snapshot(false, in_battle);
-                snap_hud.available_update_version = Some("0.17.0".to_owned());
-                let mut tabs = UiTabState::default();
-                let mut out = None;
-                for _ in 0..2 {
-                    let mut res = FrameResult::default();
-                    let raw = egui::RawInput {
-                        screen_rect: Some(screen_1080),
-                        ..Default::default()
-                    };
-                    out = Some(ctx.run(raw, |ctx| {
-                        let _ = render_transparent_overlay(
-                            ctx,
-                            &snap_hud,
-                            &mut cfg,
-                            &mut hud_ws,
-                            &mut tabs,
-                            &mut edit_state,
-                            &mut minimap,
-                            &mut atomic_rt,
-                            &mut studio,
-                            &mut res,
-                        );
-                    }));
-                }
-                inspect_frame(
-                    &format!("OverlayHUD::{hname}"),
-                    lang,
-                    screen_1080,
-                    &out.unwrap().shapes,
-                    true,
-                    &mut issues,
-                );
             }
         }
 
@@ -4432,345 +4444,350 @@ mod tests {
             }
         }
 
-        let ctx = egui::Context::default();
-        theme::apply_hud_visuals(&ctx);
-        ctx.set_fonts(crate::wt_fonts::default_egui_font_definitions());
+        let mut issues = Vec::new();
+        for (_font_name, font_defs) in crate::wt_fonts::test_font_variants() {
+            let ctx = egui::Context::default();
+            theme::apply_hud_visuals(&ctx);
+            ctx.set_fonts(font_defs);
 
-        let mut cfg = ClientConfig::default();
-        cfg.server.url =
-            "https://very-long-squadron-overlay-host.example.com/custom/endpoint".to_owned();
-        cfg.server.session_token = "wto_test_token".to_owned();
-        let mut hud_ws = HudWorkspace::default();
-        let mut minimap = MiniMapState::new();
-        let mut cmd = CommanderBarState::default();
-        let mut atomic_rt = AtomicHudRuntime::default();
-        let mut studio = HudStudioState::default();
-        let mut edit_state = EditModeState::default();
+            let mut cfg = ClientConfig::default();
+            cfg.server.url =
+                "https://very-long-squadron-overlay-host.example.com/custom/endpoint".to_owned();
+            cfg.server.session_token = "wto_test_token".to_owned();
+            let mut hud_ws = HudWorkspace::default();
+            let mut minimap = MiniMapState::new();
+            let mut cmd = CommanderBarState::default();
+            let mut atomic_rt = AtomicHudRuntime::default();
+            let mut studio = HudStudioState::default();
+            let mut edit_state = EditModeState::default();
 
-        // Build an adversarial snapshot with extreme-length player nicks, vehicles, callouts,
-        // hangar issues, debrief lines, kill-feed lines, and OSD/backup labels.
-        let mut snap = rich_battle_snapshot(false, true);
-        snap.available_update_version = Some("0.99.9-beta.superlongversion".to_owned());
-        snap.hotkey_osd = Some((
+            // Build an adversarial snapshot with extreme-length player nicks, vehicles, callouts,
+            // hangar issues, debrief lines, kill-feed lines, and OSD/backup labels.
+            let mut snap = rich_battle_snapshot(false, true);
+            snap.available_update_version = Some("0.99.9-beta.superlongversion".to_owned());
+            snap.hotkey_osd = Some((
             "HUD Profile Switched: Ultra Long Custom Squadron Tactical Layout Preset v42 (Air/Ground)"
                 .to_owned(),
             u64::MAX,
         ));
-        snap.recent_hud_lines = vec![
+            snap.recent_hud_lines = vec![
             "UltraLongEnemyCommanderName999 (Flakpanzerkampfwagen 38(t) Gepard 1A2) destroyed FriendlySquadronLeaderWithLongName (Leopard 2A7HU) from 2450m"
                 .to_owned(),
         ];
-        if let Some(sv) = snap.scout_view.as_mut() {
-            if let Some(sq) = sv.enemy_squadron.as_mut() {
-                sq.tag = "EXTREME_LONG_TAG".to_owned();
-                sq.raw_tag = Some("=EXTREME_LONG_SQUADRON_TAG=".to_owned());
-            }
-            for p in &mut sv.players {
-                p.nick = "VeryLongEnemyPlayerCallsign_0123456789".to_owned();
-                p.probable_fake_name = Some("DisguisedAltNick99".to_owned());
-                p.top_ordnance_summary = Some("6x Kh-38ML + 2x R-77-1 + 4x FAB-500".to_owned());
-                if let Some(cv) = p.confirmed_vehicle.as_mut() {
-                    cv.name = "Flakpanzerkampfwagen 38(t) Gepard 1A2 LongVariant".to_owned();
+            if let Some(sv) = snap.scout_view.as_mut() {
+                if let Some(sq) = sv.enemy_squadron.as_mut() {
+                    sq.tag = "EXTREME_LONG_TAG".to_owned();
+                    sq.raw_tag = Some("=EXTREME_LONG_SQUADRON_TAG=".to_owned());
                 }
-                for tv in &mut p.top_vehicles {
-                    tv.name = "Pz.Kpfw. VI Ausf. B (H) mit 10.5cm KwK L/68".to_owned();
+                for p in &mut sv.players {
+                    p.nick = "VeryLongEnemyPlayerCallsign_0123456789".to_owned();
+                    p.probable_fake_name = Some("DisguisedAltNick99".to_owned());
+                    p.top_ordnance_summary = Some("6x Kh-38ML + 2x R-77-1 + 4x FAB-500".to_owned());
+                    if let Some(cv) = p.confirmed_vehicle.as_mut() {
+                        cv.name = "Flakpanzerkampfwagen 38(t) Gepard 1A2 LongVariant".to_owned();
+                    }
+                    for tv in &mut p.top_vehicles {
+                        tv.name = "Pz.Kpfw. VI Ausf. B (H) mit 10.5cm KwK L/68".to_owned();
+                    }
                 }
             }
-        }
-        for ally in &mut snap.allies {
-            ally.display_name = "SquadronCommanderWithVeryLongName_99".to_owned();
-            ally.vehicle_name = Some("Leopard 2A7HU (Custom Long Designation)".to_owned());
-            ally.lws = true;
-            ally.burns = true;
-            ally.is_repairing = true;
-            ally.ircm = true;
-            ally.damaged_modules = vec!["BREECH".to_owned(), "ENGINE".to_owned()];
-            ally.crew_current = Some(2);
-            ally.crew_total = Some(4);
-            ally.first_stage_ammo = Some(2);
-            ally.fuel_pct = Some(12);
-        }
-        if let Some(ping) = snap.last_commander_ping.as_mut() {
-            ping.actor_display_name = "VeryLongCommanderDisplayName_SquadronLeader".to_owned();
-            ping.note = Some(
+            for ally in &mut snap.allies {
+                ally.display_name = "SquadronCommanderWithVeryLongName_99".to_owned();
+                ally.vehicle_name = Some("Leopard 2A7HU (Custom Long Designation)".to_owned());
+                ally.lws = true;
+                ally.burns = true;
+                ally.is_repairing = true;
+                ally.ircm = true;
+                ally.damaged_modules = vec!["BREECH".to_owned(), "ENGINE".to_owned()];
+                ally.crew_current = Some(2);
+                ally.crew_total = Some(4);
+                ally.first_stage_ammo = Some(2);
+                ally.fuel_pct = Some(12);
+            }
+            if let Some(ping) = snap.last_commander_ping.as_mut() {
+                ping.actor_display_name = "VeryLongCommanderDisplayName_SquadronLeader".to_owned();
+                ping.note = Some(
                 "Extremely detailed tactical instruction that spans multiple lines and must wrap cleanly inside the commander ping card without ever escaping its horizontal frame."
                     .to_owned(),
             );
-        }
-        if let Some(adv) = snap.tactical_advice.as_mut() {
-            for c in &mut adv.callouts {
-                c.title =
+            }
+            if let Some(adv) = snap.tactical_advice.as_mut() {
+                for c in &mut adv.callouts {
+                    c.title =
                     "CRITICAL AIR THREAT WARNING: MULTIPLE ENEMY STRIKE AIRCRAFT INBOUND SECTOR D5"
                         .to_owned();
-                c.detail =
+                    c.detail =
                     "Extremely verbose tactical recommendation explaining counter-air vectoring, SPAA positioning, and energy management across multiple wrapped lines."
                         .to_owned();
-            }
-            for r in &mut adv.recommendations {
-                r.title = "IMMEDIATE ROTATION REQUIRED TO SECURE CAPTURE ZONE BRAVO".to_owned();
-                r.detail =
+                }
+                for r in &mut adv.recommendations {
+                    r.title = "IMMEDIATE ROTATION REQUIRED TO SECURE CAPTURE ZONE BRAVO".to_owned();
+                    r.detail =
                     "Move two MBTs along the western ridge while SPAA covers the north air approach."
                         .to_owned();
+                }
             }
-        }
-        if let Some(cl) = snap.hangar_checklist.as_mut() {
-            cl.issues.push(overlay_core::protocol::HangarChecklistIssue {
+            if let Some(cl) = snap.hangar_checklist.as_mut() {
+                cl.issues.push(overlay_core::protocol::HangarChecklistIssue {
                 severity: overlay_core::protocol::TacticalSeverity::Critical,
                 code: "LONG_ISSUE".to_owned(),
                 message: "Lineup issue: vehicle exceeds squadron realistic battle BR cap by 0.3 and is missing laser rangefinder / thermal sights"
                     .to_owned(),
                 vehicle_id: None,
             });
-        }
-        if let Some(sh) = snap.setup_hints.as_mut() {
-            for seat in &mut sh.seats {
-                seat.nick = "ExtremelyLongSquadronMemberNick99".to_owned();
-                seat.vehicle_name = "Su-30SM Flanker-H (Multi-Role Heavy Loadout)".to_owned();
             }
-            sh.playbook_gate_b = Some(
+            if let Some(sh) = snap.setup_hints.as_mut() {
+                for seat in &mut sh.seats {
+                    seat.nick = "ExtremelyLongSquadronMemberNick99".to_owned();
+                    seat.vehicle_name = "Su-30SM Flanker-H (Multi-Role Heavy Loadout)".to_owned();
+                }
+                sh.playbook_gate_b = Some(
                 "Push northern ridgeline with dual MBTs while CAP maintains 4500m altitude advantage over enemy airfield."
                     .to_owned(),
             );
-        }
-        if let Some(deb) = snap.post_battle_debrief.as_mut() {
-            deb.battle_summary =
+            }
+            if let Some(deb) = snap.post_battle_debrief.as_mut() {
+                deb.battle_summary =
                 "Victory on Fields of Poland (Domination) — +24.8 PSR · 11 Kills · 2 Captures · Full Team Survival"
                     .to_owned();
-            deb.highlights = vec![
+                deb.highlights = vec![
                 "Opening CAP sweep intercepted 3 enemy CAS aircraft before bomb release over Zone B."
                     .to_owned(),
             ];
-        }
-        snap.available_backups = vec![overlay_core::storage::BackupEntry {
-            kind: overlay_core::storage::BackupKind::Manual,
-            reason: overlay_core::storage::BackupReason::Manual,
-            label: Some(
-                "Super Long Tournament Squadron Configuration Backup 2026-12-30 Final".to_owned(),
-            ),
-            file_name: "manual-1735512345678-001.json".to_owned(),
-            path: std::path::PathBuf::from("backups/manual/manual-1735512345678-001.json"),
-            size_bytes: 24_576,
-            created_unix_ms: 1_735_512_345_678,
-            summary: overlay_core::storage::BackupContentsSummary::from_runtime(&cfg, &hud_ws),
-            content_sha256: None,
-            legacy_root: false,
-        }];
+            }
+            snap.available_backups = vec![overlay_core::storage::BackupEntry {
+                kind: overlay_core::storage::BackupKind::Manual,
+                reason: overlay_core::storage::BackupReason::Manual,
+                label: Some(
+                    "Super Long Tournament Squadron Configuration Backup 2026-12-30 Final"
+                        .to_owned(),
+                ),
+                file_name: "manual-1735512345678-001.json".to_owned(),
+                path: std::path::PathBuf::from("backups/manual/manual-1735512345678-001.json"),
+                size_bytes: 24_576,
+                created_unix_ms: 1_735_512_345_678,
+                summary: overlay_core::storage::BackupContentsSummary::from_runtime(&cfg, &hud_ws),
+                content_sha256: None,
+                legacy_root: false,
+            }];
 
-        let mut issues = Vec::new();
-        let screen_compact = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let screen_720 = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+            let screen_compact =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+            let screen_720 = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
 
-        for &lang in &[UiLanguage::En, UiLanguage::Ru] {
-            cfg.overlay.language = overlay_core::i18n::UiLanguageSetting::Fixed(lang);
-            studio.on_language_changed();
+            for &lang in &[UiLanguage::En, UiLanguage::Ru] {
+                cfg.overlay.language = overlay_core::i18n::UiLanguageSetting::Fixed(lang);
+                studio.on_language_changed();
 
-            // 1. Compact Windowed Workspace across all 3 tabs with adversarial data
-            for ws_tab in [
-                WorkspaceTab::Battle,
-                WorkspaceTab::HangarSetup,
-                WorkspaceTab::TelemetryLog,
-            ] {
-                let mut tabs = UiTabState {
-                    settings_tab: SettingsTab::Overview,
-                    workspace_tab: ws_tab,
-                    layout_editor: false,
-                };
-                let mut out = None;
-                for _ in 0..2 {
-                    let mut res = FrameResult::default();
-                    let raw = egui::RawInput {
-                        screen_rect: Some(screen_compact),
-                        ..Default::default()
+                // 1. Compact Windowed Workspace across all 3 tabs with adversarial data
+                for ws_tab in [
+                    WorkspaceTab::Battle,
+                    WorkspaceTab::HangarSetup,
+                    WorkspaceTab::TelemetryLog,
+                ] {
+                    let mut tabs = UiTabState {
+                        settings_tab: SettingsTab::Overview,
+                        workspace_tab: ws_tab,
+                        layout_editor: false,
                     };
-                    out = Some(ctx.run(raw, |ctx| {
-                        render_windowed_workspace(
-                            ctx,
-                            &snap,
-                            &mut cfg,
-                            &mut hud_ws,
-                            &mut tabs,
-                            &mut edit_state,
-                            &mut minimap,
-                            &mut cmd,
-                            &mut res,
-                        );
-                    }));
+                    let mut out = None;
+                    for _ in 0..2 {
+                        let mut res = FrameResult::default();
+                        let raw = egui::RawInput {
+                            screen_rect: Some(screen_compact),
+                            ..Default::default()
+                        };
+                        out = Some(ctx.run(raw, |ctx| {
+                            render_windowed_workspace(
+                                ctx,
+                                &snap,
+                                &mut cfg,
+                                &mut hud_ws,
+                                &mut tabs,
+                                &mut edit_state,
+                                &mut minimap,
+                                &mut cmd,
+                                &mut res,
+                            );
+                        }));
+                    }
+                    check_visual_containment(
+                        &format!("AdversarialWindowed::800x600::{ws_tab:?}"),
+                        lang,
+                        screen_compact,
+                        &out.unwrap().shapes,
+                        false,
+                        &mut issues,
+                    );
                 }
-                check_visual_containment(
-                    &format!("AdversarialWindowed::800x600::{ws_tab:?}"),
-                    lang,
-                    screen_compact,
-                    &out.unwrap().shapes,
-                    false,
-                    &mut issues,
-                );
+
+                // 2. Transparent Overlay HUD in Battle & Hangar with adversarial data at 1280x720
+                for (hname, in_battle) in [("Battle", true), ("Hangar", false)] {
+                    let mut snap_hud = snap.clone();
+                    snap_hud.in_battle = in_battle;
+                    let mut tabs = UiTabState::default();
+                    let mut out = None;
+                    for _ in 0..3 {
+                        let mut res = FrameResult::default();
+                        let raw = egui::RawInput {
+                            screen_rect: Some(screen_720),
+                            ..Default::default()
+                        };
+                        out = Some(ctx.run(raw, |ctx| {
+                            let _ = render_transparent_overlay(
+                                ctx,
+                                &snap_hud,
+                                &mut cfg,
+                                &mut hud_ws,
+                                &mut tabs,
+                                &mut edit_state,
+                                &mut minimap,
+                                &mut atomic_rt,
+                                &mut studio,
+                                &mut res,
+                            );
+                        }));
+                    }
+                    check_visual_containment(
+                        &format!("AdversarialHUD::720p::{hname}"),
+                        lang,
+                        screen_720,
+                        &out.unwrap().shapes,
+                        true,
+                        &mut issues,
+                    );
+                }
+
+                // 3. ALL 7 Settings tabs with adversarial data at compact 800x600
+                let mut snap_edit = snap.clone();
+                snap_edit.edit_mode = true;
+                edit_state.modal_pos = None;
+                for stab in [
+                    SettingsTab::Overview,
+                    SettingsTab::HudLayout,
+                    SettingsTab::Hotkeys,
+                    SettingsTab::BattleAudio,
+                    SettingsTab::DisplayStartup,
+                    SettingsTab::BackupShare,
+                    SettingsTab::Updates,
+                ] {
+                    let mut tabs = UiTabState {
+                        settings_tab: stab,
+                        workspace_tab: WorkspaceTab::Battle,
+                        layout_editor: false,
+                    };
+                    let mut out = None;
+                    for _ in 0..2 {
+                        let mut res = FrameResult::default();
+                        let raw = egui::RawInput {
+                            screen_rect: Some(screen_compact),
+                            ..Default::default()
+                        };
+                        out = Some(ctx.run(raw, |ctx| {
+                            let _ = edit_mode::render_edit_mode(
+                                ctx,
+                                &snap_edit,
+                                &mut cfg,
+                                &mut hud_ws,
+                                lang,
+                                &mut tabs.settings_tab,
+                                &mut tabs.layout_editor,
+                                true,
+                                &mut edit_state,
+                                &mut res.actions,
+                            );
+                        }));
+                    }
+                    check_visual_containment(
+                        &format!("AdversarialSettings::800x600::{stab:?}"),
+                        lang,
+                        screen_compact,
+                        &out.unwrap().shapes,
+                        true,
+                        &mut issues,
+                    );
+                }
             }
 
-            // 2. Transparent Overlay HUD in Battle & Hangar with adversarial data at 1280x720
-            for (hname, in_battle) in [("Battle", true), ("Hangar", false)] {
-                let mut snap_hud = snap.clone();
-                snap_hud.in_battle = in_battle;
-                let mut tabs = UiTabState::default();
-                let mut out = None;
-                for _ in 0..3 {
-                    let mut res = FrameResult::default();
-                    let raw = egui::RawInput {
-                        screen_rect: Some(screen_720),
-                        ..Default::default()
-                    };
-                    out = Some(ctx.run(raw, |ctx| {
-                        let _ = render_transparent_overlay(
-                            ctx,
-                            &snap_hud,
-                            &mut cfg,
-                            &mut hud_ws,
-                            &mut tabs,
-                            &mut edit_state,
-                            &mut minimap,
-                            &mut atomic_rt,
-                            &mut studio,
-                            &mut res,
-                        );
-                    }));
-                }
-                check_visual_containment(
-                    &format!("AdversarialHUD::720p::{hname}"),
-                    lang,
-                    screen_720,
-                    &out.unwrap().shapes,
-                    true,
-                    &mut issues,
-                );
-            }
-
-            // 3. ALL 7 Settings tabs with adversarial data at compact 800x600
-            let mut snap_edit = snap.clone();
-            snap_edit.edit_mode = true;
-            edit_state.modal_pos = None;
-            for stab in [
-                SettingsTab::Overview,
-                SettingsTab::HudLayout,
-                SettingsTab::Hotkeys,
-                SettingsTab::BattleAudio,
-                SettingsTab::DisplayStartup,
-                SettingsTab::BackupShare,
-                SettingsTab::Updates,
-            ] {
-                let mut tabs = UiTabState {
-                    settings_tab: stab,
-                    workspace_tab: WorkspaceTab::Battle,
-                    layout_editor: false,
-                };
-                let mut out = None;
-                for _ in 0..2 {
-                    let mut res = FrameResult::default();
-                    let raw = egui::RawInput {
-                        screen_rect: Some(screen_compact),
-                        ..Default::default()
-                    };
-                    out = Some(ctx.run(raw, |ctx| {
-                        let _ = edit_mode::render_edit_mode(
-                            ctx,
-                            &snap_edit,
-                            &mut cfg,
-                            &mut hud_ws,
-                            lang,
-                            &mut tabs.settings_tab,
-                            &mut tabs.layout_editor,
-                            true,
-                            &mut edit_state,
-                            &mut res.actions,
-                        );
-                    }));
-                }
-                check_visual_containment(
-                    &format!("AdversarialSettings::800x600::{stab:?}"),
-                    lang,
-                    screen_compact,
-                    &out.unwrap().shapes,
-                    true,
-                    &mut issues,
-                );
-            }
-        }
-
-        // 4. Explicit tiny resized atomic HUD nodes (`node.size = [Some(84.0), Some(24.0)]`)
-        // covering EVERY widget kind from the factory catalog (all 36+ atomic widget types):
-        // place each widget independently in a non-overlapping grid so we can strictly verify
-        // EVERY painted glyph's visible clipped rect stays strictly within its own node's box!
-        let mut tiny_profile = overlay_core::hud_schema::HudProfile {
-            id: "tiny_stress".to_owned(),
-            name: "Tiny Stress".to_owned(),
-            ..Default::default()
-        };
-        let screen_grid = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1440.0));
-        for (i, item) in overlay_core::hud_presets::widget_catalog()
-            .iter()
-            .enumerate()
-        {
-            let mut node = (item.build)();
-            node.id = format!("tiny_cat_{i}");
-            node.parent_id = None;
-            node.anchor = overlay_core::hud_schema::Anchor9::TopLeft;
-            #[allow(clippy::cast_precision_loss)]
-            let col = (i % 10) as f32;
-            #[allow(clippy::cast_precision_loss)]
-            let row = (i / 10) as f32;
-            node.offset = [16.0 + col * 140.0, 16.0 + row * 64.0];
-            node.size = [Some(84.0), Some(24.0)];
-            tiny_profile.nodes.push(node);
-        }
-        let mut tiny_rt = AtomicHudRuntime::default();
-        let mut tiny_actions = Vec::new();
-        let tiny_opts = AtomicRenderOptions {
-            studio_mode: true,
-            studio_show_hidden: true,
-            interactive_widgets: false,
-            simulator: None,
-        };
-        let mut hit_map = atomic_renderer::FrameHitMap::default();
-        let mut out = None;
-        for _ in 0..2 {
-            let raw = egui::RawInput {
-                screen_rect: Some(screen_grid),
+            // 4. Explicit tiny resized atomic HUD nodes (`node.size = [Some(84.0), Some(24.0)]`)
+            // covering EVERY widget kind from the factory catalog (all 36+ atomic widget types):
+            // place each widget independently in a non-overlapping grid so we can strictly verify
+            // EVERY painted glyph's visible clipped rect stays strictly within its own node's box!
+            let mut tiny_profile = overlay_core::hud_schema::HudProfile {
+                id: "tiny_stress".to_owned(),
+                name: "Tiny Stress".to_owned(),
                 ..Default::default()
             };
-            out = Some(ctx.run(raw, |ctx| {
-                hit_map = render_atomic_profile(
-                    ctx,
-                    &tiny_profile,
-                    &snap,
-                    &cfg,
-                    &mut minimap,
-                    &mut tiny_rt,
-                    UiLanguage::Ru,
-                    &tiny_opts,
-                    &mut tiny_actions,
-                );
-            }));
-        }
-        let shapes = &out.unwrap().shapes;
-        let mut texts = Vec::new();
-        for cs in shapes {
-            collect_texts(&cs.shape, cs.clip_rect, &mut texts);
-        }
-        for node in &tiny_profile.nodes {
-            if let Some(&r) = hit_map.rects.get(&node.id) {
-                for tb in &texts {
-                    let vis = tb.rect.intersect(tb.clip);
-                    if vis.width() <= 0.0 || vis.height() <= 0.0 {
-                        continue;
-                    }
-                    if r.intersects(vis)
-                        && (vis.max.x > r.max.x + 2.0
-                            || vis.min.x < r.min.x - 2.0
-                            || vis.max.y > r.max.y + 2.5
-                            || vis.min.y < r.min.y - 2.5)
-                    {
-                        issues.push(format!(
+            let screen_grid =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1440.0));
+            for (i, item) in overlay_core::hud_presets::widget_catalog()
+                .iter()
+                .enumerate()
+            {
+                let mut node = (item.build)();
+                node.id = format!("tiny_cat_{i}");
+                node.parent_id = None;
+                node.anchor = overlay_core::hud_schema::Anchor9::TopLeft;
+                #[allow(clippy::cast_precision_loss)]
+                let col = (i % 10) as f32;
+                #[allow(clippy::cast_precision_loss)]
+                let row = (i / 10) as f32;
+                node.offset = [16.0 + col * 140.0, 16.0 + row * 64.0];
+                node.size = [Some(84.0), Some(24.0)];
+                tiny_profile.nodes.push(node);
+            }
+            let mut tiny_rt = AtomicHudRuntime::default();
+            let mut tiny_actions = Vec::new();
+            let tiny_opts = AtomicRenderOptions {
+                studio_mode: true,
+                studio_show_hidden: true,
+                interactive_widgets: false,
+                simulator: None,
+            };
+            let mut hit_map = atomic_renderer::FrameHitMap::default();
+            let mut out = None;
+            for _ in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen_grid),
+                    ..Default::default()
+                };
+                out = Some(ctx.run(raw, |ctx| {
+                    hit_map = render_atomic_profile(
+                        ctx,
+                        &tiny_profile,
+                        &snap,
+                        &cfg,
+                        &mut minimap,
+                        &mut tiny_rt,
+                        UiLanguage::Ru,
+                        &tiny_opts,
+                        &mut tiny_actions,
+                    );
+                }));
+            }
+            let shapes = &out.unwrap().shapes;
+            let mut texts = Vec::new();
+            for cs in shapes {
+                collect_texts(&cs.shape, cs.clip_rect, &mut texts);
+            }
+            for node in &tiny_profile.nodes {
+                if let Some(&r) = hit_map.rects.get(&node.id) {
+                    for tb in &texts {
+                        let vis = tb.rect.intersect(tb.clip);
+                        if vis.width() <= 0.0 || vis.height() <= 0.0 {
+                            continue;
+                        }
+                        if r.intersects(vis)
+                            && (vis.max.x > r.max.x + 2.0
+                                || vis.min.x < r.min.x - 2.0
+                                || vis.max.y > r.max.y + 2.5
+                                || vis.min.y < r.min.y - 2.5)
+                        {
+                            issues.push(format!(
                             "[NODE_BOUNDS] tiny node {:?} rect=({:.1}..{:.1}, {:.1}..{:.1}) text {:?} vis=({:.1}..{:.1}, {:.1}..{:.1})",
                             node.id, r.min.x, r.max.x, r.min.y, r.max.y, tb.text, vis.min.x, vis.max.x, vis.min.y, vis.max.y
                         ));
+                        }
                     }
                 }
             }

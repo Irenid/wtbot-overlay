@@ -363,7 +363,7 @@ fn node_has_visible_content(
             if opts.studio_mode {
                 return true;
             }
-            if !widget_enabled_by_config(kind, config) {
+            if !widget_enabled_by_config(kind, snap, config) {
                 return false;
             }
             if !node.visibility.hide_when_unavailable {
@@ -374,13 +374,97 @@ fn node_has_visible_content(
     }
 }
 
-fn widget_enabled_by_config(kind: &WidgetKind, config: &ClientConfig) -> bool {
+fn is_squadron_or_scouted_battle(snap: &AppSnapshot) -> bool {
+    snap.scout_view.is_some()
+        || snap
+            .battle_state
+            .as_ref()
+            .is_some_and(|b| !b.enemies.is_empty() || b.ally_summary.connected_count >= 2)
+}
+
+fn filtered_ally_indices(
+    snap: &AppSnapshot,
+    acfg: &overlay_core::hud_schema::AllyRosterConfig,
+) -> Vec<usize> {
+    let mut ordered: Vec<usize> = (0..snap.allies.len())
+        .filter(|&idx| {
+            let ally = &snap.allies[idx];
+            if !acfg.show_self && is_ally_self(snap, ally) {
+                return false;
+            }
+            match acfg.filter {
+                AllyRosterFilter::SquadmatesOnly => ally.is_squadmate,
+                AllyRosterFilter::InBattleOnly => ally.in_battle,
+                AllyRosterFilter::AliveOnly => ally.in_battle && ally.alive,
+                AllyRosterFilter::All => true,
+            }
+        })
+        .collect();
+    ordered.sort_by_key(|&idx| {
+        let a = &snap.allies[idx];
+        (!a.is_squadmate, !a.in_battle, idx)
+    });
+    ordered
+}
+
+fn expr_uses_any_ident(expr: &str, idents: &[&str]) -> bool {
+    expr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+        .any(|tok| idents.iter().any(|id| tok.eq_ignore_ascii_case(id)))
+}
+
+fn hud_expr_enabled_by_config(expr: &str, snap: &AppSnapshot, config: &ClientConfig) -> bool {
+    if !config.hud.enabled {
+        return false;
+    }
+    if !config.hud.show_speed
+        && expr_uses_any_ident(
+            expr,
+            &["ias", "tas", "mach", "spd", "spd_kmh", "ground_speed"],
+        )
+    {
+        return false;
+    }
+    if !config.hud.show_altitude
+        && expr_uses_any_ident(expr, &["alt", "alt_m", "climb", "vy", "sep", "es"])
+    {
+        return false;
+    }
+    if !config.hud.show_g_load && expr_uses_any_ident(expr, &["g_load", "g", "aoa", "aos"]) {
+        return false;
+    }
+    if !config.hud.show_engine_temps
+        && expr_uses_any_ident(expr, &["water_temp", "oil_temp", "temp_water", "temp_oil"])
+    {
+        return false;
+    }
+    if !config.hud.show_fuel
+        && expr_uses_any_ident(expr, &["fuel_pct", "fuel_kg", "fuel_time", "fuel_burn"])
+    {
+        return false;
+    }
+    // In ground vehicles with `ground_alerts_only`, suppress non-alert speed/RPM/gear readouts
+    // (already on War Thunder's native bottom-left HUD) while keeping low-ammo & combat alerts.
+    if config.hud.ground_alerts_only
+        && snap.telemetry.valid
+        && matches!(snap.telemetry.hud_preset(), HudVehiclePreset::Ground)
+        && expr_uses_any_ident(expr, &["spd_kmh", "ground_speed", "rpm", "gear"])
+    {
+        return false;
+    }
+    true
+}
+
+fn widget_enabled_by_config(kind: &WidgetKind, snap: &AppSnapshot, config: &ClientConfig) -> bool {
     match kind {
-        WidgetKind::MetricReadout { .. }
-        | WidgetKind::ProgressBar { .. }
-        | WidgetKind::RadialGauge { .. }
-        | WidgetKind::Sparkline { .. }
-        | WidgetKind::CompassTape { .. }
+        WidgetKind::MetricReadout { expr, .. }
+        | WidgetKind::ProgressBar {
+            value_expr: expr, ..
+        }
+        | WidgetKind::RadialGauge {
+            value_expr: expr, ..
+        }
+        | WidgetKind::Sparkline { expr, .. } => hud_expr_enabled_by_config(expr, snap, config),
+        WidgetKind::CompassTape { .. }
         | WidgetKind::AttitudeIndicator { .. }
         | WidgetKind::StatusBadge { .. }
         | WidgetKind::DamagedModules { .. }
@@ -465,11 +549,15 @@ fn widget_has_live_data(
         }
         WidgetKind::BattleClock { .. } => snap.battle_state.is_some(),
         WidgetKind::OpposingTicketBar { .. } => {
-            snap.battle_state.is_some()
+            snap.battle_state
+                .as_ref()
+                .is_some_and(|b| !b.enemies.is_empty() && b.ally_summary.connected_count > 0)
                 && (perms.contains(Capability::ViewAllies) || perms.contains(Capability::ViewScout))
         }
         WidgetKind::TacticalGateBadge { .. } => {
-            perms.contains(Capability::ViewSetupHints) && snap.tactical_advice.is_some()
+            perms.contains(Capability::ViewSetupHints)
+                && snap.tactical_advice.is_some()
+                && is_squadron_or_scouted_battle(snap)
         }
         WidgetKind::ForceCounter { counter, .. } => {
             force_counter_text(*counter, snap, lang).is_some()
@@ -519,8 +607,12 @@ fn widget_has_live_data(
                     ScoutState::Ready => false,
                 }
         }
-        WidgetKind::SquadHeader { .. } | WidgetKind::AllyRoster(_) => {
-            perms.contains(Capability::ViewAllies) && !snap.allies.is_empty()
+        WidgetKind::SquadHeader { .. } => {
+            perms.contains(Capability::ViewAllies)
+                && snap.allies.iter().any(|a| !is_ally_self(snap, a))
+        }
+        WidgetKind::AllyRoster(acfg) => {
+            perms.contains(Capability::ViewAllies) && !filtered_ally_indices(snap, acfg).is_empty()
         }
         WidgetKind::TacticalMap(_) => snap.in_battle,
         WidgetKind::CommanderPingCard { .. } => {
@@ -3576,19 +3668,22 @@ fn render_atomic_widget(
                     );
                 }
                 styled_label(ui, &title, val_font, val_col, style);
-                if *show_counts && !snap.allies.is_empty() {
-                    let in_battle_total = snap.allies.iter().filter(|a| a.in_battle).count();
-                    let alive = snap
+                if *show_counts {
+                    let teammates: Vec<&AllyStatus> = snap
                         .allies
                         .iter()
-                        .filter(|a| a.in_battle && a.alive)
-                        .count();
-                    let total = if in_battle_total > 0 {
-                        in_battle_total
-                    } else {
-                        snap.allies.len()
-                    };
-                    styled_label(ui, &format!("{alive}/{total}"), lbl_font, lbl_col, style);
+                        .filter(|a| !is_ally_self(snap, a))
+                        .collect();
+                    if !teammates.is_empty() {
+                        let in_battle_total = teammates.iter().filter(|a| a.in_battle).count();
+                        let alive = teammates.iter().filter(|a| a.in_battle && a.alive).count();
+                        let total = if in_battle_total > 0 {
+                            in_battle_total
+                        } else {
+                            teammates.len()
+                        };
+                        styled_label(ui, &format!("{alive}/{total}"), lbl_font, lbl_col, style);
+                    }
                 }
             });
         }
@@ -4287,7 +4382,8 @@ fn force_counter_text(
         .count();
 
     match counter {
-        ForceCounterKind::AlliesAlive => Some(format!("{}{}", a.alive_count, fb.ally_short)),
+        ForceCounterKind::AlliesAlive => (a.connected_count >= 2 || !bs.enemies.is_empty())
+            .then(|| format!("{}{}", a.alive_count, fb.ally_short)),
         ForceCounterKind::AlliesReserve => {
             (a.unspawned_count > 0).then(|| format!("+{}{}", a.unspawned_count, fb.reserve_short))
         }
@@ -5320,24 +5416,7 @@ fn render_atomic_ally_roster(
     }
 
     let total_allies = snap.allies.len().max(1);
-    let mut ordered: Vec<usize> = (0..snap.allies.len())
-        .filter(|&idx| {
-            let ally = &snap.allies[idx];
-            if !acfg.show_self && is_ally_self(snap, ally) {
-                return false;
-            }
-            match acfg.filter {
-                AllyRosterFilter::SquadmatesOnly => ally.is_squadmate,
-                AllyRosterFilter::InBattleOnly => ally.in_battle,
-                AllyRosterFilter::AliveOnly => ally.in_battle && ally.alive,
-                AllyRosterFilter::All => true,
-            }
-        })
-        .collect();
-    ordered.sort_by_key(|&idx| {
-        let a = &snap.allies[idx];
-        (!a.is_squadmate, !a.in_battle, idx)
-    });
+    let ordered = filtered_ally_indices(snap, acfg);
 
     if ordered.is_empty() {
         return;

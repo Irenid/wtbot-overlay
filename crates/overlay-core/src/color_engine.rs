@@ -199,7 +199,11 @@ impl ColorGradient {
             return self.fallback;
         }
         if self.stops.len() == 1 {
-            return self.stops[0].color;
+            return if self.stops[0].at.is_finite() {
+                self.stops[0].color
+            } else {
+                self.fallback
+            };
         }
 
         #[allow(clippy::cast_possible_truncation)]
@@ -237,7 +241,11 @@ impl ColorGradient {
             return last.color;
         }
 
-        let mut sorted: Vec<&GradientStop> = self.stops.iter().collect();
+        let mut sorted: Vec<&GradientStop> =
+            self.stops.iter().filter(|s| s.at.is_finite()).collect();
+        if sorted.is_empty() {
+            return self.fallback;
+        }
         sorted.sort_by(|a, b| a.at.total_cmp(&b.at));
 
         if x <= sorted[0].at {

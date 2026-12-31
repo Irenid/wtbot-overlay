@@ -44,12 +44,17 @@ fn show_hotkey_osd(store: &StateStore, message: String) {
 #[derive(Debug, Default)]
 pub(crate) struct HoldRevertMap {
     visibility: HashMap<String, bool>,
-    profile_id: HashMap<String, String>,
-    edit_mode: HashMap<String, bool>,
+    /// Stores `(prev_active_profile_id, prev_bindings_enabled)` so `WhileHeld` profile switches
+    /// temporarily bypass vehicle auto-switch and restore both fields cleanly on release.
+    profile_id: HashMap<String, (String, bool)>,
+    /// Stores `(prev_edit_mode, prev_overlay_visible)` so `WhileHeld` edit-mode toggles restore both.
+    edit_mode: HashMap<String, (bool, bool)>,
     audio_muted: HashMap<String, bool>,
     auto_switch: HashMap<String, bool>,
     hide_when_unfocused: HashMap<String, bool>,
     audio_enabled: HashMap<String, bool>,
+    /// Stores exact previous legacy module visibility bool before a `WhileHeld` module toggle.
+    legacy_module_flag: HashMap<String, bool>,
     /// Stores `(profile_id, node_id, prev_enabled)` so `HoldEnd` restores the exact profile mutated.
     node_states: HashMap<String, Vec<(String, String, bool)>>,
 }
@@ -512,12 +517,18 @@ fn execute_hold_start(
 ) {
     match action {
         HotkeyAction::ToggleEditMode => {
-            let prev = store.load().edit_mode;
-            hold_memory.edit_mode.insert(binding_id.to_owned(), prev);
+            let snap_before = store.load();
+            let prev_edit = snap_before.edit_mode;
+            let prev_visible = snap_before.overlay_visible;
+            hold_memory
+                .edit_mode
+                .insert(binding_id.to_owned(), (prev_edit, prev_visible));
             store.update(|s| {
-                s.edit_mode = !prev;
-                if !prev {
+                s.edit_mode = !prev_edit;
+                if s.edit_mode {
                     s.overlay_visible = true;
+                } else {
+                    clear_hotkey_recording_fields(s);
                 }
             });
             on_repaint();
@@ -576,44 +587,42 @@ fn execute_hold_start(
         }
         HotkeyAction::SwitchHudProfile { profile_id } => {
             if !profile_id.is_empty() {
-                let prev_id = config_store
-                    .hud_workspace()
-                    .load()
-                    .active_profile_id
-                    .clone();
+                let ws_before = config_store.hud_workspace().load();
+                let prev_id = ws_before.active_profile_id.clone();
+                let prev_auto = ws_before.bindings.enabled;
                 let mut switched = false;
                 config_store.hud_workspace().update(|ws| {
                     if ws.profiles.iter().any(|p| p.id == *profile_id) {
                         ws.active_profile_id.clone_from(profile_id);
+                        ws.bindings.enabled = false;
                         switched = true;
                     }
                 });
                 if switched {
                     hold_memory
                         .profile_id
-                        .insert(binding_id.to_owned(), prev_id);
+                        .insert(binding_id.to_owned(), (prev_id, prev_auto));
                     on_repaint();
                 }
             }
         }
         HotkeyAction::SwitchHudProfileSlot { slot } => {
             let zero_idx = usize::from((*slot).saturating_sub(1));
-            let prev_id = config_store
-                .hud_workspace()
-                .load()
-                .active_profile_id
-                .clone();
+            let ws_before = config_store.hud_workspace().load();
+            let prev_id = ws_before.active_profile_id.clone();
+            let prev_auto = ws_before.bindings.enabled;
             let mut switched = false;
             config_store.hud_workspace().update(|ws| {
                 if let Some(target) = ws.profiles.get(zero_idx) {
                     ws.active_profile_id = target.id.clone();
+                    ws.bindings.enabled = false;
                     switched = true;
                 }
             });
             if switched {
                 hold_memory
                     .profile_id
-                    .insert(binding_id.to_owned(), prev_id);
+                    .insert(binding_id.to_owned(), (prev_id, prev_auto));
                 on_repaint();
             }
         }
@@ -643,39 +652,65 @@ fn execute_hold_start(
             on_repaint();
         }
         HotkeyAction::ToggleLocalTelemetryHud => {
-            let saved =
+            let (prev_flag, saved) =
                 snapshot_and_toggle_module_group(config_store, store, ModuleGroup::Telemetry);
+            hold_memory
+                .legacy_module_flag
+                .insert(binding_id.to_owned(), prev_flag);
             hold_memory.node_states.insert(binding_id.to_owned(), saved);
             on_repaint();
         }
         HotkeyAction::ToggleMinimap => {
-            let saved = snapshot_and_toggle_module_group(config_store, store, ModuleGroup::Minimap);
+            let (prev_flag, saved) =
+                snapshot_and_toggle_module_group(config_store, store, ModuleGroup::Minimap);
+            hold_memory
+                .legacy_module_flag
+                .insert(binding_id.to_owned(), prev_flag);
             hold_memory.node_states.insert(binding_id.to_owned(), saved);
             on_repaint();
         }
         HotkeyAction::ToggleScoutPanel => {
-            let saved = snapshot_and_toggle_module_group(config_store, store, ModuleGroup::Scout);
+            let (prev_flag, saved) =
+                snapshot_and_toggle_module_group(config_store, store, ModuleGroup::Scout);
+            hold_memory
+                .legacy_module_flag
+                .insert(binding_id.to_owned(), prev_flag);
             hold_memory.node_states.insert(binding_id.to_owned(), saved);
             on_repaint();
         }
         HotkeyAction::ToggleForceBar => {
-            let saved =
+            let (prev_flag, saved) =
                 snapshot_and_toggle_module_group(config_store, store, ModuleGroup::ForceBar);
+            hold_memory
+                .legacy_module_flag
+                .insert(binding_id.to_owned(), prev_flag);
             hold_memory.node_states.insert(binding_id.to_owned(), saved);
             on_repaint();
         }
         HotkeyAction::ToggleAllyBar => {
-            let saved = snapshot_and_toggle_module_group(config_store, store, ModuleGroup::AllyBar);
+            let (prev_flag, saved) =
+                snapshot_and_toggle_module_group(config_store, store, ModuleGroup::AllyBar);
+            hold_memory
+                .legacy_module_flag
+                .insert(binding_id.to_owned(), prev_flag);
             hold_memory.node_states.insert(binding_id.to_owned(), saved);
             on_repaint();
         }
         HotkeyAction::ToggleTacticalToasts => {
-            let saved = snapshot_and_toggle_module_group(config_store, store, ModuleGroup::Toasts);
+            let (prev_flag, saved) =
+                snapshot_and_toggle_module_group(config_store, store, ModuleGroup::Toasts);
+            hold_memory
+                .legacy_module_flag
+                .insert(binding_id.to_owned(), prev_flag);
             hold_memory.node_states.insert(binding_id.to_owned(), saved);
             on_repaint();
         }
         HotkeyAction::ToggleHangarPanel => {
-            let saved = snapshot_and_toggle_module_group(config_store, store, ModuleGroup::Hangar);
+            let (prev_flag, saved) =
+                snapshot_and_toggle_module_group(config_store, store, ModuleGroup::Hangar);
+            hold_memory
+                .legacy_module_flag
+                .insert(binding_id.to_owned(), prev_flag);
             hold_memory.node_states.insert(binding_id.to_owned(), saved);
             on_repaint();
         }
@@ -697,9 +732,15 @@ fn execute_hold_end(
 ) {
     match action {
         HotkeyAction::ToggleEditMode => {
-            if let Some(prev) = hold_memory.edit_mode.remove(binding_id) {
-                store.update(|s| s.edit_mode = prev);
-                if !prev {
+            if let Some((prev_edit, prev_visible)) = hold_memory.edit_mode.remove(binding_id) {
+                store.update(|s| {
+                    s.edit_mode = prev_edit;
+                    s.overlay_visible = prev_visible;
+                    if !prev_edit {
+                        clear_hotkey_recording_fields(s);
+                    }
+                });
+                if !prev_edit {
                     let _ = action_tx.try_send(UiAction::CloseEditMode);
                 }
                 on_repaint();
@@ -712,11 +753,12 @@ fn execute_hold_end(
             }
         }
         HotkeyAction::SwitchHudProfile { .. } | HotkeyAction::SwitchHudProfileSlot { .. } => {
-            if let Some(prev_id) = hold_memory.profile_id.remove(binding_id) {
+            if let Some((prev_id, prev_auto)) = hold_memory.profile_id.remove(binding_id) {
                 config_store.hud_workspace().update(|ws| {
                     if ws.profiles.iter().any(|p| p.id == prev_id) {
                         ws.active_profile_id = prev_id;
                     }
+                    ws.bindings.enabled = prev_auto;
                 });
                 on_repaint();
             }
@@ -897,24 +939,59 @@ fn widget_matches_module_group(kind: &WidgetKind, group: ModuleGroup) -> bool {
     }
 }
 
-fn flip_legacy_module_flag(config_store: &ConfigStore, group: ModuleGroup) {
+fn set_legacy_module_flag(config_store: &ConfigStore, group: ModuleGroup, enabled: bool) {
     config_store.update(|c| match group {
-        ModuleGroup::Telemetry => c.hud.enabled = !c.hud.enabled,
-        ModuleGroup::Minimap => c.squadron.show_minimap = !c.squadron.show_minimap,
-        ModuleGroup::Scout => c.squadron.show_scout_panel = !c.squadron.show_scout_panel,
-        ModuleGroup::ForceBar => c.squadron.show_force_bar = !c.squadron.show_force_bar,
-        ModuleGroup::AllyBar => c.squadron.show_ally_bar = !c.squadron.show_ally_bar,
-        ModuleGroup::Toasts => c.squadron.show_tactical_toasts = !c.squadron.show_tactical_toasts,
-        ModuleGroup::Hangar => c.squadron.show_hangar_panel = !c.squadron.show_hangar_panel,
+        ModuleGroup::Telemetry => c.hud.enabled = enabled,
+        ModuleGroup::Minimap => c.squadron.show_minimap = enabled,
+        ModuleGroup::Scout => c.squadron.show_scout_panel = enabled,
+        ModuleGroup::ForceBar => c.squadron.show_force_bar = enabled,
+        ModuleGroup::AllyBar => c.squadron.show_ally_bar = enabled,
+        ModuleGroup::Toasts => c.squadron.show_tactical_toasts = enabled,
+        ModuleGroup::Hangar => c.squadron.show_hangar_panel = enabled,
     });
+}
+
+fn flip_legacy_module_flag(config_store: &ConfigStore, group: ModuleGroup) -> bool {
+    let mut prev = false;
+    config_store.update(|c| match group {
+        ModuleGroup::Telemetry => {
+            prev = c.hud.enabled;
+            c.hud.enabled = !prev;
+        }
+        ModuleGroup::Minimap => {
+            prev = c.squadron.show_minimap;
+            c.squadron.show_minimap = !prev;
+        }
+        ModuleGroup::Scout => {
+            prev = c.squadron.show_scout_panel;
+            c.squadron.show_scout_panel = !prev;
+        }
+        ModuleGroup::ForceBar => {
+            prev = c.squadron.show_force_bar;
+            c.squadron.show_force_bar = !prev;
+        }
+        ModuleGroup::AllyBar => {
+            prev = c.squadron.show_ally_bar;
+            c.squadron.show_ally_bar = !prev;
+        }
+        ModuleGroup::Toasts => {
+            prev = c.squadron.show_tactical_toasts;
+            c.squadron.show_tactical_toasts = !prev;
+        }
+        ModuleGroup::Hangar => {
+            prev = c.squadron.show_hangar_panel;
+            c.squadron.show_hangar_panel = !prev;
+        }
+    });
+    prev
 }
 
 fn snapshot_and_toggle_module_group(
     config_store: &ConfigStore,
     store: &StateStore,
     group: ModuleGroup,
-) -> Vec<(String, String, bool)> {
-    flip_legacy_module_flag(config_store, group);
+) -> (bool, Vec<(String, String, bool)>) {
+    let prev_flag = flip_legacy_module_flag(config_store, group);
     let snap = store.load();
     let veh = live_vehicle_preset(&snap);
     let mut saved = Vec::new();
@@ -934,7 +1011,7 @@ fn snapshot_and_toggle_module_group(
             }
         }
     });
-    saved
+    (prev_flag, saved)
 }
 
 fn toggle_module_group(
@@ -947,8 +1024,8 @@ fn toggle_module_group(
 ) {
     let _ = snapshot_and_toggle_module_group(config_store, store, group);
     if persist {
+        // `SaveConfigQuiet` persists both `settings.json` (including `hud_workspace`) and `local.json`.
         let _ = action_tx.try_send(UiAction::SaveConfigQuiet);
-        let _ = action_tx.try_send(UiAction::SaveHudWorkspaceQuiet);
     }
     on_repaint();
 }
@@ -971,7 +1048,9 @@ fn restore_module_group(
     binding_id: &str,
     hold_memory: &mut HoldRevertMap,
 ) {
-    flip_legacy_module_flag(config_store, group);
+    if let Some(prev_flag) = hold_memory.legacy_module_flag.remove(binding_id) {
+        set_legacy_module_flag(config_store, group, prev_flag);
+    }
     if let Some(saved) = hold_memory.node_states.remove(binding_id) {
         restore_node_states(config_store, &saved);
     }

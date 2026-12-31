@@ -216,6 +216,27 @@ impl<'a> HudEvalContext<'a> {
                 if !node.enabled || node.parent_id.as_deref() != parent_id {
                     continue;
                 }
+                // Respect structural visibility (battle/hangar/spawn/vehicle class) so hidden
+                // Air/Ground/Hangar widgets do not leak stale values into `@widget_id` references.
+                let rule = &node.visibility;
+                let structurally_visible = if self.snap.in_battle {
+                    rule.in_battle
+                        && (!self.snap.telemetry.in_spawn_screen || rule.in_spawn_screen)
+                        && if self.snap.telemetry.valid {
+                            match self.snap.telemetry.hud_preset() {
+                                HudVehiclePreset::Air => rule.in_air,
+                                HudVehiclePreset::Heli => rule.in_heli,
+                                HudVehiclePreset::Ground => rule.in_ground,
+                            }
+                        } else {
+                            rule.in_air && rule.in_heli && rule.in_ground
+                        }
+                } else {
+                    rule.in_hangar
+                };
+                if !structurally_visible {
+                    continue;
+                }
                 match &node.content {
                     NodeContent::Group(_) => {
                         stack.push((Some(node.id.as_str()), depth + 1));
@@ -376,8 +397,7 @@ impl FormulaVars for HudEvalContext<'_> {
             "mach" | "m" => tv.and_then(|t| t.mach).map(f64::from),
             "spd" | "ground_speed" => tv.and_then(|t| t.ground_speed_kmh).map(f64::from),
             "speed" => {
-                let is_ground =
-                    tv.is_some_and(|t| matches!(t.hud_preset(), HudVehiclePreset::Ground));
+                let is_ground = self.get_var("is_ground").is_some_and(|v| v > 0.5);
                 if is_ground {
                     self.get_var("spd")
                         .or_else(|| self.get_var("ias"))
@@ -401,9 +421,20 @@ impl FormulaVars for HudEvalContext<'_> {
             "accel" => tv.and_then(|t| t.accel_ms2).map(f64::from),
             "turn_rate" => tv.and_then(|t| t.turn_rate_deg_s).map(f64::from),
             "energy_m" | "energy" => tv.and_then(|t| t.specific_energy_m).map(f64::from),
-            "ttg" => tv
-                .and_then(overlay_core::wt8111::LocalVehicleTelemetry::time_to_ground_sec)
-                .map(f64::from),
+            "ttg" => {
+                if self.sim.is_some_and(|s| s.overrides_enabled) {
+                    let alt = self.get_var("alt");
+                    let vy = self.get_var("vy");
+                    if let (Some(a), Some(v)) = (alt, vy)
+                        && a > 0.0
+                        && v < -0.5
+                    {
+                        return Some((a / (-v)).clamp(0.0, 999.0));
+                    }
+                }
+                tv.and_then(overlay_core::wt8111::LocalVehicleTelemetry::time_to_ground_sec)
+                    .map(f64::from)
+            }
             "speed_warn" => tv
                 .and_then(|t| t.has_speed_warning)
                 .map(|b| if b { 1.0 } else { 0.0 }),
@@ -425,9 +456,17 @@ impl FormulaVars for HudEvalContext<'_> {
             }
             "fuel_kg" => tv.and_then(|t| t.fuel_kg).map(f64::from),
             "fuel_max_kg" => tv.and_then(|t| t.max_fuel_kg).map(f64::from),
-            "fuel_pct" | "fuel" => tv
-                .and_then(overlay_core::wt8111::LocalVehicleTelemetry::fuel_pct_f32)
-                .map(f64::from),
+            "fuel_pct" | "fuel" => {
+                if self.sim.is_some_and(|s| s.overrides_enabled)
+                    && let (Some(cur), Some(max)) =
+                        (self.get_var("fuel_kg"), self.get_var("fuel_max_kg"))
+                    && max > 0.0
+                {
+                    return Some(((cur / max) * 100.0).clamp(0.0, 100.0));
+                }
+                tv.and_then(overlay_core::wt8111::LocalVehicleTelemetry::fuel_pct_f32)
+                    .map(f64::from)
+            }
             "fuel_sec" | "fuel_rtb" => tv.and_then(|t| t.fuel_remaining_sec).map(f64::from),
             "fuel_burn" => tv.and_then(|t| t.fuel_burn_kg_per_sec).map(f64::from),
             "power_hp" | "power" => tv.and_then(|t| t.power_hp).map(f64::from),
@@ -459,8 +498,8 @@ impl FormulaVars for HudEvalContext<'_> {
             "stab" | "stabilizer" => tv
                 .and_then(|t| t.stabilizer)
                 .map(|b| if b { 1.0 } else { 0.0 }),
-            "lws" => tv.map(|t| if t.lws == Some(true) { 1.0 } else { 0.0 }),
-            "ircm" => tv.map(|t| if t.ircm == Some(true) { 1.0 } else { 0.0 }),
+            "lws" => tv.and_then(|t| t.lws).map(|b| if b { 1.0 } else { 0.0 }),
+            "ircm" => tv.and_then(|t| t.ircm).map(|b| if b { 1.0 } else { 0.0 }),
             "burns" | "fire" => tv.map(|t| if t.burns { 1.0 } else { 0.0 }),
             "repairing" | "is_repairing" => tv.map(|t| if t.is_repairing { 1.0 } else { 0.0 }),
             "repair_sec" | "repair_time" => tv.and_then(|t| t.repair_time_sec).map(f64::from),
@@ -559,15 +598,17 @@ impl FormulaVars for HudEvalContext<'_> {
                 let e = self.get_var("enemies.alive")?;
                 Some(a - e)
             }
-            "ally_ratio" => bs_allies.map(|b| {
-                let tot = f64::from(
-                    b.ally_summary
-                        .connected_count
-                        .max(b.ally_summary.alive_count + b.ally_summary.unspawned_count)
-                        .max(1),
-                );
-                f64::from(b.ally_summary.alive_count + b.ally_summary.unspawned_count) / tot
-            }),
+            "ally_ratio" => bs_allies
+                .filter(|b| !b.enemies.is_empty() || b.ally_summary.connected_count >= 2)
+                .map(|b| {
+                    let tot = f64::from(
+                        b.ally_summary
+                            .connected_count
+                            .max(b.ally_summary.alive_count + b.ally_summary.unspawned_count)
+                            .max(1),
+                    );
+                    f64::from(b.ally_summary.alive_count + b.ally_summary.unspawned_count) / tot
+                }),
             "enemy_ratio" => bs_scout.filter(|b| !b.enemies.is_empty()).map(|b| {
                 #[allow(clippy::cast_precision_loss)]
                 let tot = b.enemies.len() as f64;
@@ -1073,11 +1114,10 @@ pub(crate) fn eval_visibility(
                 HudVehiclePreset::Ground if !rule.in_ground => return false,
                 _ => {}
             }
-        } else if !(snap.telemetry.in_spawn_screen
-            || (rule.in_air && rule.in_heli && rule.in_ground))
-        {
-            // While telemetry is invalid (loading screen, spectator, degraded 8111), hide
-            // vehicle-class-specific widgets so Air/Heli/Ground HUDs never overlap simultaneously.
+        } else if !(rule.in_air && rule.in_heli && rule.in_ground) {
+            // While telemetry is invalid (including `dummy_plane` on the respawn screen, loading
+            // screen, spectator, or degraded 8111), hide vehicle-class-specific widgets so Air,
+            // Heli, and Ground widgets never overlap simultaneously.
             return false;
         }
     } else if !rule.in_hangar {

@@ -318,18 +318,21 @@ fn side_from_object(
     if let Some(rgb) = obj.color_rgb.or_else(|| parse_hex_rgb(&obj.color)) {
         if hues.ally_hue_deg.is_some() || hues.enemy_hue_deg.is_some() {
             let (h, s) = rgb_hue_sat(rgb);
-            if s >= 0.25 {
+            if s >= 0.20 {
                 let ally_h = hues.ally_hue_deg.map_or(220.0_f32, f32::from);
                 let enemy_h = hues.enemy_hue_deg.map_or(0.0_f32, f32::from);
                 let d_ally = hue_dist(h, ally_h);
                 let d_enemy = hue_dist(h, enemy_h);
-                if d_ally <= 40.0 && d_ally + 15.0 < d_enemy {
+                if d_ally <= 55.0 && d_ally + 10.0 < d_enemy {
                     return MapSpawnSide::Friendly;
                 }
-                if d_enemy <= 40.0 && d_enemy + 15.0 < d_ally {
+                if d_enemy <= 55.0 && d_enemy + 10.0 < d_ally {
                     return MapSpawnSide::Enemy;
                 }
             }
+            // Never fall through to hardcoded blue/red RGB thresholds when custom
+            // colorblind palette hues are active (that would invert friendly/enemy sides).
+            return MapSpawnSide::Unknown;
         }
         let r = i16::from(rgb[0]);
         let g = i16::from(rgb[1]);

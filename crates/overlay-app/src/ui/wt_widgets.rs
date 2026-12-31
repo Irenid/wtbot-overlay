@@ -764,6 +764,52 @@ pub(crate) fn layout_single_line_elided(
     painter.layout_job(job)
 }
 
+/// Returns `text` unchanged when it fits inside `max_width`, or elides it cleanly at a Unicode
+/// character boundary with a single trailing `…` so widgets like `TextEdit::hint_text` never
+/// clip mid-glyph under wider system fonts or narrow panes.
+pub(crate) fn elide_string_to_width(
+    painter: &egui::Painter,
+    text: &str,
+    font: &FontId,
+    max_width: f32,
+) -> String {
+    let limit = max_width.max(4.0);
+    if text.is_empty()
+        || painter
+            .layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER)
+            .size()
+            .x
+            <= limit
+    {
+        return text.to_owned();
+    }
+    let boundaries: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let mut lo = 0usize;
+    let mut hi = boundaries.len();
+    let mut best = String::from("…");
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let end = boundaries.get(mid).copied().unwrap_or(text.len());
+        let trimmed = text[..end].trim_end_matches([' ', '.']);
+        let candidate = if trimmed.is_empty() {
+            "…".to_owned()
+        } else {
+            format!("{trimmed}…")
+        };
+        let w = painter
+            .layout_no_wrap(candidate.clone(), font.clone(), Color32::PLACEHOLDER)
+            .size()
+            .x;
+        if w <= limit {
+            best = candidate;
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
 /// Paints drop-shadowed single-line text constrained to `max_width` with clean `…` elision.
 pub(crate) fn paint_shadow_text_elided(
     painter: &egui::Painter,
@@ -928,8 +974,8 @@ pub(crate) fn wt_hud_label(ui: &mut egui::Ui, text: &str, font: FontId, color: C
         .painter()
         .layout_no_wrap(text.to_owned(), font.clone(), color);
     let max_item_w = bounded_item_max_width(ui);
-    let desired_w = (natural.size().x + 2.0).min(max_item_w);
-    let needs_elide = natural.size().x + 2.0 > max_item_w + 0.5;
+    let desired_w = (natural.size().x + 4.0).min(max_item_w);
+    let needs_elide = natural.size().x + 4.0 > max_item_w + 0.5;
     let (rect, resp) = ui.allocate_exact_size(
         Vec2::new(desired_w, natural.size().y.max(14.0)),
         Sense::hover(),
@@ -939,12 +985,12 @@ pub(crate) fn wt_hud_label(ui: &mut egui::Ui, text: &str, font: FontId, color: C
         if needs_elide {
             let elided = paint_hud_text_elided(
                 &cp,
-                Pos2::new(rect.min.x + 1.0, rect.center().y),
+                Pos2::new(rect.min.x + 2.0, rect.center().y),
                 Align2::LEFT_CENTER,
                 text,
                 font,
                 color,
-                (rect.width() - 2.0).max(6.0),
+                (rect.width() - 4.0).max(6.0),
             );
             if elided {
                 resp.on_hover_text(text);
@@ -952,7 +998,7 @@ pub(crate) fn wt_hud_label(ui: &mut egui::Ui, text: &str, font: FontId, color: C
         } else {
             paint_hud_text(
                 &cp,
-                Pos2::new(rect.min.x + 1.0, rect.center().y),
+                Pos2::new(rect.min.x + 2.0, rect.center().y),
                 Align2::LEFT_CENTER,
                 text,
                 font,
@@ -978,12 +1024,12 @@ pub(crate) fn wt_hud_cell(
         let cp = clipped_painter(ui.painter(), rect.expand2(Vec2::new(0.0, 2.0)));
         let elided = paint_hud_text_elided(
             &cp,
-            Pos2::new(rect.min.x + 1.0, rect.center().y),
+            Pos2::new(rect.min.x + 2.0, rect.center().y),
             Align2::LEFT_CENTER,
             text,
             font,
             color,
-            (rect.width() - 2.0).max(6.0),
+            (rect.width() - 4.0).max(6.0),
         );
         if elided {
             resp.on_hover_text(text);
@@ -1385,12 +1431,15 @@ fn wt_flat_row_inner(
     let pad_x = 8.0_f32;
     let inner_w = (avail_w - pad_x * 2.0).max(124.0);
     let gap = 12.0_f32;
-    let min_label_w = (inner_w * 0.34).clamp(48.0, 96.0);
+    let label_natural_w = wt_measure_text_width(ui, label, font_ui(12.5));
+    let min_label_w = (inner_w * 0.34)
+        .clamp(48.0, 96.0)
+        .min((label_natural_w + 6.0).ceil().max(48.0));
     let max_ctrl_w = (inner_w - min_label_w - gap).max(48.0);
     let ctrl_w = control_width.clamp(40.0_f32.min(max_ctrl_w), max_ctrl_w);
     let label_w = (inner_w - ctrl_w - gap).max(min_label_w);
     let row_enabled = enabled && ui.is_enabled();
-    let label_overflows = wt_measure_text_width(ui, label, font_ui(12.5)) > label_w + 0.5;
+    let label_overflows = label_natural_w > label_w + 0.5;
 
     let row_resp = egui::Frame::new()
         .fill(Color32::TRANSPARENT)
@@ -4537,13 +4586,19 @@ pub(crate) fn wt_text_input(
             ui.set_min_size(Vec2::new(inner_w, 18.0));
             ui.set_max_size(Vec2::new(inner_w, 18.0));
             wt_clip_ui_rect(ui, ui.max_rect());
+            let fitted_hint = elide_string_to_width(
+                ui.painter(),
+                hint,
+                &font_ui(12.0),
+                (inner_w - 10.0).max(12.0),
+            );
             let r = ui.add(
                 egui::TextEdit::singleline(value)
                     .interactive(enabled)
                     .frame(false)
                     .font(font_ui(12.0))
                     .hint_text(
-                        egui::RichText::new(hint)
+                        egui::RichText::new(fitted_hint)
                             .font(font_ui(12.0))
                             .color(COLOR_DIM),
                     )

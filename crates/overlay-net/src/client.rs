@@ -502,7 +502,16 @@ impl OverlayApiClient {
         &self,
         payload: &HeartbeatPayload,
     ) -> Result<HeartbeatResponse, String> {
-        let auth = self.require_bearer()?;
+        self.send_heartbeat_detailed(payload)
+            .await
+            .map_err(|err| err.display_message())
+    }
+
+    pub async fn send_heartbeat_detailed(
+        &self,
+        payload: &HeartbeatPayload,
+    ) -> Result<HeartbeatResponse, ApiError> {
+        let auth = self.require_bearer().map_err(ApiError::Transport)?;
         let resp = self
             .http
             .post(self.endpoints.heartbeat())
@@ -511,12 +520,21 @@ impl OverlayApiClient {
             .json(payload)
             .send()
             .await
-            .map_err(|err| format!("POST /heartbeat failed: {err}"))?;
-        decode_json(resp, "POST /heartbeat").await
+            .map_err(|err| ApiError::Transport(format!("POST /heartbeat failed: {err}")))?;
+        decode_json_detailed(resp, "POST /heartbeat").await
     }
 
     pub async fn send_hudmsg(&self, batch: &HudMsgBatch) -> Result<HudMsgResponse, String> {
-        let auth = self.require_bearer()?;
+        self.send_hudmsg_detailed(batch)
+            .await
+            .map_err(|err| err.display_message())
+    }
+
+    pub async fn send_hudmsg_detailed(
+        &self,
+        batch: &HudMsgBatch,
+    ) -> Result<HudMsgResponse, ApiError> {
+        let auth = self.require_bearer().map_err(ApiError::Transport)?;
         let resp = self
             .http
             .post(self.endpoints.hudmsg())
@@ -525,8 +543,8 @@ impl OverlayApiClient {
             .json(batch)
             .send()
             .await
-            .map_err(|err| format!("POST /hudmsg failed: {err}"))?;
-        decode_json(resp, "POST /hudmsg").await
+            .map_err(|err| ApiError::Transport(format!("POST /hudmsg failed: {err}")))?;
+        decode_json_detailed(resp, "POST /hudmsg").await
     }
 
     pub async fn upload_scout_png(
@@ -685,7 +703,12 @@ impl OverlayApiClient {
     ) -> Result<T, ApiError> {
         let mut chunk_size =
             initial_chunk_size.clamp(MIN_UPLOAD_CHUNK_BYTES, MAX_UPLOAD_CHUNK_BYTES);
+        let min_feasible_chunk = png_bytes
+            .len()
+            .div_ceil(MAX_UPLOAD_CHUNKS)
+            .clamp(MIN_UPLOAD_CHUNK_BYTES, MAX_UPLOAD_CHUNK_BYTES);
         for _ in 0..3 {
+            let effective = chunk_size.max(min_feasible_chunk);
             match self
                 .upload_image_chunked(
                     chunk_url,
@@ -695,13 +718,13 @@ impl OverlayApiClient {
                     meta_header,
                     captured_at,
                     png_bytes,
-                    chunk_size,
+                    effective,
                 )
                 .await
             {
                 Ok(ok) => return Ok(ok),
-                Err(ApiError::Http { status: 413, .. }) if chunk_size > MIN_UPLOAD_CHUNK_BYTES => {
-                    chunk_size = (chunk_size / 2).max(MIN_UPLOAD_CHUNK_BYTES);
+                Err(ApiError::Http { status: 413, .. }) if effective > min_feasible_chunk => {
+                    chunk_size = (effective / 2).max(min_feasible_chunk);
                     self.chunk_limit.store(chunk_size, Ordering::Relaxed);
                 }
                 Err(err) => return Err(err),
@@ -715,7 +738,7 @@ impl OverlayApiClient {
             meta_header,
             captured_at,
             png_bytes,
-            chunk_size,
+            chunk_size.max(min_feasible_chunk),
         )
         .await
     }
@@ -778,6 +801,9 @@ impl OverlayApiClient {
                     message,
                 });
             }
+            // Drain the tiny intermediate `202 Accepted` body so hyper reuses the HTTP keep-alive
+            // connection across chunks instead of closing the socket and re-handshaking TLS.
+            let _ = read_bounded_response_bytes(resp, 4096, label).await;
         }
 
         Err(ApiError::Transport(format!(
@@ -997,7 +1023,7 @@ async fn decode_json<T: for<'de> Deserialize<'de>>(
 const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MIN_UPLOAD_CHUNK_BYTES: usize = 128 * 1024;
 const MAX_UPLOAD_CHUNK_BYTES: usize = 1024 * 1024;
-const MAX_UPLOAD_CHUNKS: usize = 40;
+const MAX_UPLOAD_CHUNKS: usize = 64;
 
 async fn read_bounded_response_bytes(
     mut resp: reqwest::Response,
@@ -1012,11 +1038,24 @@ async fn read_bounded_response_bytes(
         ));
     }
     let mut buf = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|err| format!("{label} body read error: {err}"))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        let mut msg = err.to_string();
+        let mut src = std::error::Error::source(&err);
+        let mut depth = 0_usize;
+        while let Some(cause) = src {
+            if depth >= 6 {
+                break;
+            }
+            let c = cause.to_string();
+            if !c.is_empty() && !msg.contains(&c) {
+                msg.push_str(": ");
+                msg.push_str(&c);
+            }
+            src = cause.source();
+            depth += 1;
+        }
+        format!("{label} body read error: {msg}")
+    })? {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             return Err(format!(
                 "{label} response exceeded {max_bytes}-byte safety cap"

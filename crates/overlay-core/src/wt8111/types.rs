@@ -717,7 +717,7 @@ pub fn parse_capture_zone_rgb_with_hues(
     if hues.ally_hue_deg.is_none() && hues.enemy_hue_deg.is_none() {
         return parse_capture_zone_rgb(hex_color, rgb_fallback);
     }
-    let Some(rgb) = parse_hex_rgb(hex_color).or(rgb_fallback) else {
+    let Some(rgb) = rgb_fallback.or_else(|| parse_hex_rgb(hex_color)) else {
         return (CaptureZoneSide::Unknown, 0.0);
     };
     let (h, s, v) = rgb_to_hsv(rgb);
@@ -765,9 +765,11 @@ pub fn extract_capture_zones_with_hues(
         {
             let (color_side, capture_progress) =
                 parse_capture_zone_rgb_with_hues(&obj.color, obj.color_rgb, hues);
-            // A zone is owned (`side != Unknown`) only when steady (`blink == 0`) and saturated;
-            // while blinking (`blink != 0`), an unsaturated neutral cap is NOT yet owned.
-            let side = if obj.blink == 0 && capture_progress >= 0.85 {
+            // A zone is owned (`side != Unknown`) when saturated (`>= 0.85` steady, or `>= 0.90`
+            // just starting to blink on decap); unsaturated blinking caps are not yet owned.
+            let side = if (obj.blink == 0 && capture_progress >= 0.85)
+                || (obj.blink != 0 && capture_progress >= 0.90)
+            {
                 color_side
             } else {
                 CaptureZoneSide::Unknown
@@ -808,20 +810,116 @@ pub fn extract_capture_zones_with_hues(
     zones
 }
 
-const TANK_MODULE_DAMAGE_KEYS: [(&str, &str, bool); 14] = [
+fn opposite_zone_side(side: CaptureZoneSide) -> CaptureZoneSide {
+    match side {
+        CaptureZoneSide::Friendly => CaptureZoneSide::Enemy,
+        CaptureZoneSide::Enemy => CaptureZoneSide::Friendly,
+        CaptureZoneSide::Unknown => CaptureZoneSide::Unknown,
+    }
+}
+
+/// Refines blinking capture-zone ownership (`side`) and `capturing_side` using the previous
+/// poll's capture zones so a friendly zone being decapped by an enemy (still tinted blue while
+/// desaturating) keeps `side = Friendly` and reports `capturing_side = Enemy` instead of
+/// falsely claiming allies are capturing their own zone.
+pub fn refine_capture_zones_with_history(
+    zones: &mut [LocalCaptureZone],
+    prev_zones: &[LocalCaptureZone],
+) {
+    for z in zones.iter_mut() {
+        if z.blink == 0 {
+            continue;
+        }
+        let matched = prev_zones.iter().find(|p| {
+            (z.zone_id.is_some() && p.zone_id == z.zone_id)
+                || (z.label.is_some() && p.label == z.label)
+                || ((p.x - z.x).abs() < 0.02 && (p.y - z.y).abs() < 0.02)
+        });
+        let Some(prev) = matched else {
+            continue;
+        };
+        let color_side = if z.side == CaptureZoneSide::Unknown {
+            z.capturing_side
+        } else {
+            z.side
+        };
+        if color_side == CaptureZoneSide::Unknown {
+            continue;
+        }
+        let was_owned_by_color = prev.side == color_side;
+        let progress_dropping = z.capture_progress + 0.004 < prev.capture_progress;
+        let was_decapping_color = prev.capturing_side == opposite_zone_side(color_side)
+            && prev.side == color_side
+            && z.capture_progress <= prev.capture_progress + 0.004;
+        if progress_dropping
+            || was_decapping_color
+            || (was_owned_by_color && z.capture_progress >= 0.50)
+        {
+            z.side = color_side;
+            z.capturing_side = opposite_zone_side(color_side);
+        }
+    }
+}
+
+/// Returns `true` for raw broken localization keys (e.g. `td! kd?NET_PLAYER_DISCONNECT_FROM_GAME`)
+/// or non-combat battle award spam that would otherwise evict real kills from the local
+/// killfeed and `/hudmsg` upload buffer.
+#[must_use]
+pub fn is_noise_hudmsg(msg: &str) -> bool {
+    const AWARD_MARKERS: &[&str] = &[
+        "has achieved \"",
+        "received the award",
+        "получил \"",
+        "получила \"",
+        "достижение \"",
+        "командная работа:",
+        "teamwork:",
+        "supporting fire",
+        "поддержка огнём",
+        "помощь в починке",
+        "according to intelligence",
+        "по данным разведки",
+    ];
+    let trimmed = msg.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.contains("NET_PLAYER_")
+        || trimmed.starts_with("td!")
+        || trimmed.contains("kd?NET_")
+        || trimmed.starts_with("UI/")
+    {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    AWARD_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+const TANK_MODULE_DAMAGE_KEYS: [(&str, &str, bool); 25] = [
     ("barrel_dead", "BARREL", true),
     ("barrel_broken", "BARREL", true),
     ("barrel_damaged", "BARREL", false),
     ("breach_dead", "BREECH", true),
+    ("breech_dead", "BREECH", true),
     ("breech_broken", "BREECH", true),
     ("breech_damaged", "BREECH", false),
     ("h_drive_dead", "H-DRV", true),
     ("h_drive_broken", "H-DRV", true),
+    ("h_drive_damaged", "H-DRV", false),
+    ("v_drive_dead", "V-DRV", true),
     ("v_drive_broken", "V-DRV", true),
+    ("v_drive_damaged", "V-DRV", false),
     ("engine_dead", "ENG", true),
     ("engine_broken", "ENG", true),
+    ("engine_damaged", "ENG", false),
+    ("transmission_dead", "TRANS", true),
     ("transmission_broken", "TRANS", true),
+    ("transmission_damaged", "TRANS", false),
+    ("track_dead", "TRACK", true),
     ("track_broken", "TRACK", true),
+    ("track_damaged", "TRACK", false),
+    ("rocket_launcher_dead", "RL", true),
+    ("rocket_launcher_broken", "RL", true),
     ("rocket_launcher_damaged", "RL", false),
 ];
 

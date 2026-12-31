@@ -356,8 +356,9 @@ impl TacticalMapProjection {
         (xs, ys)
     }
 
-    /// Authentic War Thunder grid labels (`1..` columns, `a..` rows) placed at cells whose
-    /// center lies strictly inside `active_view`, numbered from `battle_view`'s first visible cell.
+    /// Authentic War Thunder grid labels (`1..` columns, `a..` / `aa..` rows) placed at cells whose
+    /// center lies strictly inside `active_view`. Uses `battle_view` origin in `BattleArea` mode
+    /// and `active_view` origin in `FullMap` mode so west/north margins and rows past `'z'` remain labeled.
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -369,10 +370,11 @@ impl TacticalMapProjection {
         let step_x = self.grid.step_x;
         let step_z = self.grid.step_z;
         let eps = 1e-3;
+        let origin_view = self.active_view;
         if step_x > 1.0 {
             let max_cols = ((self.active_view.width() / step_x).ceil() as usize + 6).clamp(16, 512);
             let first_col =
-                ((self.battle_view.x0 + eps - self.grid.zero_x) / step_x - 0.5).floor() + 1.0;
+                ((origin_view.x0 + eps - self.grid.zero_x) / step_x - 0.5).floor() + 1.0;
             let mut k = ((self.active_view.x0 - self.grid.zero_x) / step_x).floor() - 1.0;
             for _ in 0..max_cols {
                 let x = self.grid.zero_x + (k + 0.5) * step_x;
@@ -391,7 +393,7 @@ impl TacticalMapProjection {
             let max_rows =
                 ((self.active_view.height() / step_z).ceil() as usize + 6).clamp(16, 512);
             let first_row =
-                ((self.grid.zero_z - self.battle_view.z1 + eps) / step_z - 0.5).floor() + 1.0;
+                ((self.grid.zero_z - origin_view.z1 + eps) / step_z - 0.5).floor() + 1.0;
             let mut k = ((self.grid.zero_z - self.active_view.z1) / step_z).floor() - 1.0;
             for _ in 0..max_rows {
                 let z = self.grid.zero_z - (k + 0.5) * step_z;
@@ -400,10 +402,9 @@ impl TacticalMapProjection {
                 }
                 if z < self.active_view.z1 - eps && k >= first_row {
                     let row_idx = (k - first_row).round() as u32;
-                    if row_idx < 26 {
+                    if row_idx < 702 {
                         let ny = ((self.active_view.z1 - z) / self.active_view.height()) as f32;
-                        let ch = (b'a' + row_idx as u8) as char;
-                        rows.push((ny, ch.to_string()));
+                        rows.push((ny, grid_row_label(row_idx, false)));
                     }
                 }
                 k += 1.0;
@@ -461,7 +462,7 @@ impl TacticalMapProjection {
         })
     }
 
-    /// Computes War Thunder's alphanumeric grid square (e.g. `"D5"`) for world meters `(x, z)`.
+    /// Computes War Thunder's alphanumeric grid square (e.g. `"D5"`, `"AA12"`) for world meters `(x, z)`.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn grid_cell_for_world(&self, x: f64, z: f64) -> Option<String> {
         let step_x = self.grid.step_x;
@@ -470,10 +471,9 @@ impl TacticalMapProjection {
             return None;
         }
         let eps = 1e-3;
-        let first_col =
-            ((self.battle_view.x0 + eps - self.grid.zero_x) / step_x - 0.5).floor() + 1.0;
-        let first_row =
-            ((self.grid.zero_z - self.battle_view.z1 + eps) / step_z - 0.5).floor() + 1.0;
+        let origin_view = self.active_view;
+        let first_col = ((origin_view.x0 + eps - self.grid.zero_x) / step_x - 0.5).floor() + 1.0;
+        let first_row = ((self.grid.zero_z - origin_view.z1 + eps) / step_z - 0.5).floor() + 1.0;
         let col_k = ((x - self.grid.zero_x) / step_x).floor();
         let row_k = ((self.grid.zero_z - z) / step_z).floor();
         if col_k < first_col || row_k < first_row {
@@ -481,11 +481,10 @@ impl TacticalMapProjection {
         }
         let col_idx = (col_k - first_col).round() as u32;
         let row_idx = (row_k - first_row).round() as u32;
-        if row_idx >= 26 || col_idx >= 99 {
+        if row_idx >= 702 || col_idx >= 999 {
             return None;
         }
-        let row_ch = (b'A' + row_idx as u8) as char;
-        Some(format!("{row_ch}{}", col_idx + 1))
+        Some(format!("{}{}", grid_row_label(row_idx, true), col_idx + 1))
     }
 
     /// Computes War Thunder's alphanumeric grid square (e.g. `"D5"`) for `8111` normalized `map_pos`.
@@ -493,6 +492,21 @@ impl TacticalMapProjection {
         let (x, z) = self.map_img_norm_to_world(pos.x, pos.y);
         self.grid_cell_for_world(x, z)
     }
+}
+
+/// Converts 0-based grid row index into bijective base-26 letters (`a..z`, `aa..zz`).
+#[allow(clippy::cast_possible_truncation)]
+fn grid_row_label(idx: u32, uppercase: bool) -> String {
+    let base = if uppercase { b'A' } else { b'a' };
+    if idx < 26 {
+        return ((base + idx as u8) as char).to_string();
+    }
+    let hi = ((idx / 26) - 1) as u8;
+    let lo = (idx % 26) as u8;
+    let mut out = String::with_capacity(2);
+    out.push((base + hi) as char);
+    out.push((base + lo) as char);
+    out
 }
 
 /// Perceptually separated cool-hue RGB team palette for 1..=8 squadron players
@@ -737,7 +751,9 @@ impl AllyTrailTracker {
             if !ally.in_battle {
                 continue;
             }
-            let is_kia = !ally.alive && ally.spawned == Some(true);
+            // Match `AllyRoster` / `SquadPanel` KIA semantics consistently even when `spawned == None`.
+            let is_reserve = ally.in_spawn_screen && ally.spawned != Some(true);
+            let is_kia = !ally.alive && !is_reserve;
             self.record_player(
                 &ally.display_name,
                 ally.map_pos,
@@ -842,6 +858,9 @@ impl AllyTrailTracker {
                     died_at_sec: battle_sec,
                 });
             }
+            entry.last_alive = false;
+        } else {
+            // Player is on the respawn screen (or already KIA) — ensure `last_alive` does not stay true.
             entry.last_alive = false;
         }
     }

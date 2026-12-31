@@ -863,6 +863,52 @@ pub enum StatusBanner {
 }
 
 impl StatusBanner {
+    /// Returns `true` for transient battle/capture/scout/room banners that should be cleared
+    /// when transitioning to a new battle or returning to the hangar.
+    #[must_use]
+    pub const fn is_battle_scoped(&self) -> bool {
+        matches!(
+            self,
+            Self::CapturedNoTable { .. }
+                | Self::UploadingScoreboard { .. }
+                | Self::UploadQueueBusy
+                | Self::ScoreboardVerifiedWaitingServer { .. }
+                | Self::CaptureFailed(_)
+                | Self::WaitingMapGeneration
+                | Self::FlagsRefreshAttributed(_)
+                | Self::ScoreboardNotInBattle
+                | Self::MissingUploadPermission
+                | Self::MissingForceRescoutPermission
+                | Self::AlreadyScoutedByTeammate
+                | Self::ScoreboardScouted { .. }
+                | Self::ScoreboardNotAccepted(_)
+                | Self::TabUploadFailed(_)
+                | Self::CommanderActionSent
+                | Self::CommanderActionFailed(_)
+                | Self::LoadoutConfirmed(_)
+                | Self::ConfirmLoadoutFailed(_)
+                | Self::ReserveHoldLogged
+                | Self::ReserveHoldFailed(_)
+                | Self::RoomReset
+                | Self::RoomResetFailed(_)
+        )
+    }
+
+    /// Returns `true` for transient connection/auth notices that should clear automatically
+    /// once the SSE stream reaches `ConnectionState::Connected`.
+    #[must_use]
+    pub const fn is_connection_scoped(&self) -> bool {
+        matches!(
+            self,
+            Self::ConnectingToServer
+                | Self::ConnectionFailed(_)
+                | Self::NotConnectedYet
+                | Self::AccessRevoked(_)
+                | Self::SessionExpired
+                | Self::TooManyStreams
+        )
+    }
+
     /// Whether this notice represents an error condition (styled in danger red).
     pub const fn is_error(&self) -> bool {
         matches!(

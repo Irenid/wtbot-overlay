@@ -690,21 +690,30 @@ async fn resolve_local_wt_identity_with_scan(
                     ));
                 }
                 ReplayStartProbeResult::BusyInBattleOrReplay => {
-                    let top = &scan.candidates[0];
+                    // Preserve a previously live-verified account (including alt accounts at
+                    // `candidates[1..]`) instead of overwriting it with `candidates[0]`.
+                    let chosen = previous
+                        .filter(|p| p.verified_live && !p.not_logged_in)
+                        .and_then(|p| {
+                            scan.candidates
+                                .iter()
+                                .find(|c| c.wt_user_id == p.wt_user_id)
+                        })
+                        .unwrap_or(&scan.candidates[0]);
                     let keep_verified = previous.is_some_and(|p| {
-                        p.verified_live && !p.not_logged_in && p.wt_user_id == top.wt_user_id
+                        p.verified_live && !p.not_logged_in && p.wt_user_id == chosen.wt_user_id
                     });
                     return Some(build_identity(
-                        top.wt_user_id.clone(),
+                        chosen.wt_user_id.clone(),
                         if keep_verified {
                             LocalWtIdentitySource::LiveOracle
                         } else {
-                            top.source
+                            chosen.source
                         },
                         keep_verified,
                         false,
-                        top.streamer_mode,
-                        top.squad_hues,
+                        chosen.streamer_mode,
+                        chosen.squad_hues,
                         candidate_count,
                         &scan.replay_authors,
                         &scan.replay_squads,

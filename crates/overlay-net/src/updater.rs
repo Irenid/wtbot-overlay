@@ -337,6 +337,58 @@ pub fn cleanup_old_binary_at(exe_path: &Path) {
 
 const MAX_MANIFEST_BYTES: usize = 512 * 1024;
 const MAX_UPDATE_BINARY_BYTES: usize = 256 * 1024 * 1024;
+const MAX_MANIFEST_DOWNLOAD_ATTEMPTS: usize = 3;
+const MAX_BINARY_DOWNLOAD_ATTEMPTS: usize = 6;
+const BINARY_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const BINARY_READ_TIMEOUT: Duration = Duration::from_secs(45);
+const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut out = err.to_string();
+    let mut current = err.source();
+    let mut depth = 0_usize;
+    while let Some(cause) = current {
+        if depth >= 8 {
+            break;
+        }
+        let msg = cause.to_string();
+        if !msg.is_empty() && !out.contains(&msg) {
+            out.push_str(": ");
+            out.push_str(&msg);
+        }
+        current = cause.source();
+        depth += 1;
+    }
+    out
+}
+
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
+}
+
+/// Parses RFC 9110 `Content-Range: bytes <start>-<end>/<total|*>`.
+fn parse_content_range(header: &str) -> Option<(u64, u64, Option<u64>)> {
+    let rest = header.trim().strip_prefix("bytes ")?.trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_s, end_s) = range_part.split_once('-')?;
+    let start: u64 = start_s.trim().parse().ok()?;
+    let end: u64 = end_s.trim().parse().ok()?;
+    if start > end {
+        return None;
+    }
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        let t: u64 = total_part.trim().parse().ok()?;
+        if end >= t {
+            return None;
+        }
+        Some(t)
+    };
+    Some((start, end, total))
+}
 
 /// Validates a `github_repo` slug strictly as `owner/repo` without path traversal or URL injection.
 pub fn validate_github_repo(github_repo: &str) -> Result<String, String> {
@@ -369,7 +421,8 @@ async fn read_bounded_bytes(
     label: &str,
 ) -> Result<Vec<u8>, String> {
     use futures_util::StreamExt;
-    if let Some(len) = resp.content_length()
+    let expected_len = resp.content_length();
+    if let Some(len) = expected_len
         && len > max_bytes as u64
     {
         return Err(format!(
@@ -379,7 +432,8 @@ async fn read_bounded_bytes(
     let mut out = Vec::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|err| format!("failed to read {label}: {err}"))?;
+        let chunk =
+            chunk.map_err(|err| format!("failed to read {label}: {}", format_error_chain(&err)))?;
         if out.len().saturating_add(chunk.len()) > max_bytes {
             return Err(format!(
                 "{label} exceeded {max_bytes}-byte safety cap during download"
@@ -387,7 +441,64 @@ async fn read_bounded_bytes(
         }
         out.extend_from_slice(&chunk);
     }
+    if let Some(len) = expected_len
+        && (out.len() as u64) < len
+    {
+        return Err(format!(
+            "failed to read {label}: truncated body ({} of {len} bytes received)",
+            out.len()
+        ));
+    }
     Ok(out)
+}
+
+async fn download_small_with_retry(
+    http: &Client,
+    url: &str,
+    max_bytes: usize,
+    label: &str,
+    retry_backoff: Duration,
+) -> Result<Vec<u8>, String> {
+    let mut last_err = String::new();
+    for attempt in 1..=MAX_MANIFEST_DOWNLOAD_ATTEMPTS {
+        let send_res = http
+            .get(url)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .send()
+            .await;
+        match send_res {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    match read_bounded_bytes(resp, max_bytes, label).await {
+                        Ok(bytes) => return Ok(bytes),
+                        Err(err) => {
+                            last_err = err;
+                            if attempt == MAX_MANIFEST_DOWNLOAD_ATTEMPTS {
+                                return Err(last_err);
+                            }
+                        }
+                    }
+                } else {
+                    last_err = format!("{label} HTTP error: {status}");
+                    if !is_retryable_status(status) || attempt == MAX_MANIFEST_DOWNLOAD_ATTEMPTS {
+                        return Err(last_err);
+                    }
+                }
+            }
+            Err(err) => {
+                last_err = format!("failed to download {label}: {}", format_error_chain(&err));
+                if attempt == MAX_MANIFEST_DOWNLOAD_ATTEMPTS {
+                    return Err(last_err);
+                }
+            }
+        }
+        let delay = retry_backoff.saturating_mul(u32::try_from(attempt).unwrap_or(1));
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    }
+    Err(last_err)
 }
 
 /// Builds GitHub Releases download URLs for `manifest.json` and `manifest.json.sig`.
@@ -416,24 +527,282 @@ pub async fn fetch_signed_manifest(
     let valid_slug = validate_github_repo(github_repo)?;
     let (manifest_url, sig_url) = github_manifest_urls(&valid_slug);
     let http = Client::builder()
-        .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(0)
         .user_agent(concat!("wtbot-overlay/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|err| format!("failed to build updater client: {err}"))?;
 
-    let (m_res, s_res) = tokio::join!(http.get(&manifest_url).send(), http.get(&sig_url).send());
-    let m_resp = m_res
-        .map_err(|err| format!("failed to download manifest.json: {err}"))?
-        .error_for_status()
-        .map_err(|err| format!("manifest.json HTTP error: {err}"))?;
-    let manifest_bytes = read_bounded_bytes(m_resp, MAX_MANIFEST_BYTES, "manifest.json").await?;
-    let s_resp = s_res
-        .map_err(|err| format!("failed to download manifest.json.sig: {err}"))?
-        .error_for_status()
-        .map_err(|err| format!("manifest.json.sig HTTP error: {err}"))?;
-    let sig_bytes = read_bounded_bytes(s_resp, 4_096, "manifest.json.sig").await?;
+    let (manifest_res, sig_res) = tokio::join!(
+        download_small_with_retry(
+            &http,
+            &manifest_url,
+            MAX_MANIFEST_BYTES,
+            "manifest.json",
+            Duration::from_millis(400),
+        ),
+        download_small_with_retry(
+            &http,
+            &sig_url,
+            4_096,
+            "manifest.json.sig",
+            Duration::from_millis(400),
+        ),
+    );
+    let manifest_bytes = manifest_res?;
+    let sig_bytes = sig_res?;
 
     verify_manifest_signature(&manifest_bytes, &sig_bytes, public_key)
+}
+
+async fn download_binary_with_resume(
+    url: &str,
+    expected_sha256: &str,
+    max_bytes: usize,
+    retry_backoff: Duration,
+    is_in_battle: &impl Fn() -> bool,
+) -> Result<Vec<u8>, String> {
+    use futures_util::StreamExt;
+
+    let http = Client::builder()
+        .connect_timeout(BINARY_CONNECT_TIMEOUT)
+        .read_timeout(BINARY_READ_TIMEOUT)
+        .pool_max_idle_per_host(0)
+        .user_agent(concat!("wtbot-overlay/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|err| format!("failed to build updater download client: {err}"))?;
+
+    let expected_sha = expected_sha256.trim();
+    let mut downloaded: Vec<u8> = Vec::new();
+    let mut expected_total: Option<u64> = None;
+    let mut etag: Option<String> = None;
+    let mut used_resume = false;
+    let mut force_fresh = false;
+    let mut did_clean_fallback = false;
+    let mut attempt = 0_usize;
+    let mut last_err = String::new();
+
+    while attempt < MAX_BINARY_DOWNLOAD_ATTEMPTS {
+        if is_in_battle() {
+            return Err("battle started during download; update deferred until hangar".to_owned());
+        }
+        attempt += 1;
+        let resume_offset = if force_fresh { 0 } else { downloaded.len() };
+        let mut req = http
+            .get(url)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity");
+        if resume_offset > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={resume_offset}-"));
+            if let Some(tag) = etag.as_deref() {
+                req = req.header(reqwest::header::IF_RANGE, tag);
+            }
+        }
+        force_fresh = false;
+
+        let resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                last_err = format!(
+                    "failed to download update binary (attempt {attempt}/{MAX_BINARY_DOWNLOAD_ATTEMPTS}): {}",
+                    format_error_chain(&err)
+                );
+                if attempt < MAX_BINARY_DOWNLOAD_ATTEMPTS {
+                    let delay =
+                        retry_backoff.saturating_mul(u32::try_from(attempt.min(6)).unwrap_or(6));
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+                continue;
+            }
+        };
+
+        let status = resp.status();
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            if expected_total.is_some_and(|total| total == downloaded.len() as u64)
+                && !downloaded.is_empty()
+            {
+                let actual_sha = sha256_hex(&downloaded);
+                if actual_sha.eq_ignore_ascii_case(expected_sha) {
+                    return Ok(downloaded);
+                }
+            }
+            downloaded.clear();
+            expected_total = None;
+            etag = None;
+            force_fresh = true;
+            last_err =
+                format!("update download HTTP 416 Range Not Satisfiable (attempt {attempt})");
+            continue;
+        }
+
+        if !status.is_success() {
+            last_err = format!("update download HTTP error: {status}");
+            if !is_retryable_status(status) || attempt >= MAX_BINARY_DOWNLOAD_ATTEMPTS {
+                return Err(last_err);
+            }
+            let delay = retry_backoff.saturating_mul(u32::try_from(attempt.min(6)).unwrap_or(6));
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            continue;
+        }
+
+        let resp_etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned);
+
+        let mut expected_chunk_end: Option<u64> = None;
+        if status == reqwest::StatusCode::PARTIAL_CONTENT && resume_offset > 0 {
+            let parsed_range = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range);
+            match parsed_range {
+                Some((start, end, total)) if start == resume_offset as u64 => {
+                    if let Some(total) = total {
+                        if total > max_bytes as u64 {
+                            return Err(format!(
+                                "update binary size ({total} bytes) exceeds {max_bytes}-byte safety cap"
+                            ));
+                        }
+                        if expected_total.is_some_and(|prev| prev != total) {
+                            downloaded.clear();
+                            expected_total = None;
+                            etag = None;
+                            force_fresh = true;
+                            "update binary size changed on CDN during resume"
+                                .clone_into(&mut last_err);
+                            continue;
+                        }
+                        expected_total = Some(total);
+                    }
+                    expected_chunk_end = Some(end.saturating_add(1));
+                    used_resume = true;
+                }
+                _ => {
+                    downloaded.clear();
+                    expected_total = None;
+                    etag = None;
+                    force_fresh = true;
+                    "invalid Content-Range header during update resume".clone_into(&mut last_err);
+                    continue;
+                }
+            }
+        } else {
+            downloaded.clear();
+            etag = resp_etag;
+            expected_total = resp.content_length();
+            if let Some(len) = expected_total
+                && len > max_bytes as u64
+            {
+                return Err(format!(
+                    "update binary size ({len} bytes) exceeds {max_bytes}-byte safety cap"
+                ));
+            }
+            if let Some(len) = expected_total
+                && let Ok(cap) = usize::try_from(len)
+            {
+                downloaded.reserve(cap.min(32 * 1024 * 1024));
+            }
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut stream_err: Option<String> = None;
+        while let Some(chunk_res) = stream.next().await {
+            if is_in_battle() {
+                return Err(
+                    "battle started during download; update deferred until hangar".to_owned(),
+                );
+            }
+            match chunk_res {
+                Ok(chunk) => {
+                    if downloaded.len().saturating_add(chunk.len()) > max_bytes {
+                        return Err(format!(
+                            "update binary exceeded {max_bytes}-byte safety cap during download"
+                        ));
+                    }
+                    downloaded.extend_from_slice(&chunk);
+                }
+                Err(err) => {
+                    stream_err = Some(format!(
+                        "failed to read update binary at {} bytes (attempt {attempt}/{MAX_BINARY_DOWNLOAD_ATTEMPTS}): {}",
+                        downloaded.len(),
+                        format_error_chain(&err)
+                    ));
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = stream_err {
+            last_err = err;
+            if attempt < MAX_BINARY_DOWNLOAD_ATTEMPTS {
+                let delay =
+                    retry_backoff.saturating_mul(u32::try_from(attempt.min(6)).unwrap_or(6));
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            continue;
+        }
+
+        let target_len = expected_total.or(expected_chunk_end);
+        if let Some(total) = target_len
+            && (downloaded.len() as u64) < total
+        {
+            last_err = format!(
+                "failed to read update binary: truncated download ({} of {total} bytes, attempt {attempt}/{MAX_BINARY_DOWNLOAD_ATTEMPTS})",
+                downloaded.len()
+            );
+            if attempt < MAX_BINARY_DOWNLOAD_ATTEMPTS {
+                let delay =
+                    retry_backoff.saturating_mul(u32::try_from(attempt.min(6)).unwrap_or(6));
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            continue;
+        }
+
+        let actual_sha = sha256_hex(&downloaded);
+        if actual_sha.eq_ignore_ascii_case(expected_sha) {
+            return Ok(downloaded);
+        }
+
+        if used_resume && !did_clean_fallback {
+            did_clean_fallback = true;
+            used_resume = false;
+            downloaded.clear();
+            expected_total = None;
+            etag = None;
+            force_fresh = true;
+            if attempt >= MAX_BINARY_DOWNLOAD_ATTEMPTS {
+                attempt = MAX_BINARY_DOWNLOAD_ATTEMPTS.saturating_sub(1);
+            }
+            last_err = format!(
+                "SHA-256 mismatch after resumed download: expected {expected_sha}, got {actual_sha}"
+            );
+            continue;
+        }
+
+        return Err(format!(
+            "SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
+        ));
+    }
+
+    Err(if last_err.is_empty() {
+        "failed to download update binary after retries".to_owned()
+    } else {
+        last_err
+    })
 }
 
 /// Downloads the target release binary over HTTPS, verifies its SHA-256, and replaces the current executable.
@@ -459,27 +828,14 @@ pub async fn download_and_replace_binary(
         ));
     }
 
-    let http = Client::builder()
-        .timeout(Duration::from_secs(120))
-        .user_agent(concat!("wtbot-overlay/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|err| format!("failed to build updater download client: {err}"))?;
-    let resp = http
-        .get(asset.url.trim())
-        .send()
-        .await
-        .map_err(|err| format!("failed to download update binary: {err}"))?
-        .error_for_status()
-        .map_err(|err| format!("update download HTTP error: {err}"))?;
-    let bytes = read_bounded_bytes(resp, MAX_UPDATE_BINARY_BYTES, "update binary").await?;
-
-    let actual_sha = sha256_hex(&bytes);
-    if !actual_sha.eq_ignore_ascii_case(asset.sha256.trim()) {
-        return Err(format!(
-            "SHA-256 mismatch: expected {}, got {actual_sha}",
-            asset.sha256
-        ));
-    }
+    let bytes = download_binary_with_resume(
+        asset.url.trim(),
+        asset.sha256.trim(),
+        MAX_UPDATE_BINARY_BYTES,
+        DEFAULT_RETRY_BACKOFF,
+        &is_in_battle,
+    )
+    .await?;
 
     if is_in_battle() {
         return Err("battle started during download; update deferred until hangar".to_owned());
@@ -991,5 +1347,193 @@ mod tests {
             evaluate_update("0.9.0", "0.9.0-rc9", None, false, true),
             UpdateDecision::UpToDate
         );
+    }
+
+    #[test]
+    fn parses_valid_and_rejects_malformed_content_range_headers() {
+        assert_eq!(
+            parse_content_range("bytes 100-199/500"),
+            Some((100, 199, Some(500)))
+        );
+        assert_eq!(parse_content_range("bytes 0-9/*"), Some((0, 9, None)));
+        assert_eq!(parse_content_range("bytes 50-40/100"), None);
+        assert_eq!(parse_content_range("bytes 0-100/100"), None);
+        assert_eq!(parse_content_range("items 0-5/10"), None);
+    }
+
+    #[tokio::test]
+    async fn download_binary_resumes_after_mid_stream_tcp_drop_via_http_range() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload: Vec<u8> = (0..65_536_u32)
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
+        let expected_sha = sha256_hex(&payload);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let payload_srv = payload.clone();
+
+        let server = tokio::spawn(async move {
+            for attempt in 0..3_usize {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut req_buf = vec![0_u8; 4096];
+                let n = sock.read(&mut req_buf).await.expect("read req");
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let range_start = req_str
+                    .lines()
+                    .find_map(|l| {
+                        let lower = l.to_ascii_lowercase();
+                        lower
+                            .strip_prefix("range:")
+                            .and_then(|v| v.trim().strip_prefix("bytes="))
+                            .and_then(|v| v.strip_suffix('-'))
+                            .and_then(|v| v.parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+
+                if attempt == 0 {
+                    // Send Content-Length for full payload, stream only 20_000 bytes, then drop TCP!
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v19-test\"\r\nConnection: close\r\n\r\n",
+                        payload_srv.len()
+                    );
+                    sock.write_all(header.as_bytes()).await.expect("write hdr");
+                    sock.write_all(&payload_srv[..20_000])
+                        .await
+                        .expect("write partial 1");
+                    sock.shutdown().await.ok();
+                } else if attempt == 1 {
+                    // Serve partial content from range_start, then drop again at 45_000!
+                    assert_eq!(range_start, 20_000);
+                    let remaining = payload_srv.len() - range_start;
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {range_start}-{}/{}\r\nContent-Length: {remaining}\r\nETag: \"v19-test\"\r\nConnection: close\r\n\r\n",
+                        payload_srv.len() - 1,
+                        payload_srv.len(),
+                    );
+                    sock.write_all(header.as_bytes()).await.expect("write hdr");
+                    sock.write_all(&payload_srv[range_start..45_000])
+                        .await
+                        .expect("write partial 2");
+                    sock.shutdown().await.ok();
+                } else {
+                    // Final resume delivers the tail cleanly.
+                    assert_eq!(range_start, 45_000);
+                    let tail = &payload_srv[range_start..];
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {range_start}-{}/{}\r\nContent-Length: {}\r\nETag: \"v19-test\"\r\nConnection: close\r\n\r\n",
+                        payload_srv.len() - 1,
+                        payload_srv.len(),
+                        tail.len(),
+                    );
+                    sock.write_all(header.as_bytes()).await.expect("write hdr");
+                    sock.write_all(tail).await.expect("write tail");
+                    sock.shutdown().await.ok();
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/wtbot-overlay");
+        let got = download_binary_with_resume(
+            &url,
+            &expected_sha,
+            MAX_UPDATE_BINARY_BYTES,
+            Duration::from_millis(5),
+            &|| false,
+        )
+        .await
+        .expect("resumed binary download must succeed");
+        server.await.expect("mock server");
+        assert_eq!(got, payload);
+    }
+
+    #[tokio::test]
+    async fn download_binary_recovers_when_server_ignores_range_and_returns_200() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload: Vec<u8> = (0..16_384_u32)
+            .map(|i| u8::try_from((i * 7) % 256).unwrap_or(0))
+            .collect();
+        let expected_sha = sha256_hex(&payload);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let payload_srv = payload.clone();
+
+        let server = tokio::spawn(async move {
+            for attempt in 0..2_usize {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut req_buf = vec![0_u8; 4096];
+                let _ = sock.read(&mut req_buf).await.expect("read req");
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                sock.write_all(header.as_bytes()).await.expect("write hdr");
+                if attempt == 0 {
+                    sock.write_all(&payload_srv[..4096]).await.expect("partial");
+                } else {
+                    sock.write_all(&payload_srv).await.expect("full");
+                }
+                sock.shutdown().await.ok();
+            }
+        });
+
+        let url = format!("http://{addr}/wtbot-overlay");
+        let got = download_binary_with_resume(
+            &url,
+            &expected_sha,
+            MAX_UPDATE_BINARY_BYTES,
+            Duration::from_millis(5),
+            &|| false,
+        )
+        .await
+        .expect("200 OK fallback must succeed");
+        server.await.expect("mock server");
+        assert_eq!(got, payload);
+    }
+
+    #[tokio::test]
+    async fn download_binary_defers_immediately_if_battle_starts_during_retry() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let in_battle = Arc::new(AtomicBool::new(false));
+        let in_battle_srv = in_battle.clone();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut req_buf = vec![0_u8; 4096];
+            let _ = sock.read(&mut req_buf).await.expect("read req");
+            let header = "HTTP/1.1 200 OK\r\nContent-Length: 50000\r\nConnection: close\r\n\r\n";
+            sock.write_all(header.as_bytes()).await.expect("write hdr");
+            sock.write_all(&[1_u8; 1024]).await.expect("partial");
+            in_battle_srv.store(true, Ordering::Release);
+            sock.shutdown().await.ok();
+        });
+
+        let url = format!("http://{addr}/wtbot-overlay");
+        let err = download_binary_with_resume(
+            &url,
+            &"00".repeat(32),
+            MAX_UPDATE_BINARY_BYTES,
+            Duration::from_millis(5),
+            &move || in_battle.load(Ordering::Acquire),
+        )
+        .await
+        .expect_err("must defer when battle starts");
+        server.await.expect("mock server");
+        assert!(err.contains("battle started"), "unexpected err: {err}");
     }
 }

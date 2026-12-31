@@ -318,10 +318,15 @@ fn tokenize(input: &str) -> Result<Vec<Token>, FormulaError> {
                 });
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'@' => {
+                let is_widget_shorthand = bytes[i] == b'@';
                 i += 1;
                 while i < bytes.len() {
                     let c = bytes[i];
-                    if c.is_ascii_alphanumeric() || c == b'_' || c == b'.' {
+                    if c.is_ascii_alphanumeric()
+                        || c == b'_'
+                        || c == b'.'
+                        || (is_widget_shorthand && c == b'-')
+                    {
                         i += 1;
                     } else {
                         break;
@@ -979,7 +984,7 @@ fn eval_call(
         }
         "blink" => {
             let hz = eval_expr(&args[0], vars, missing_as_zero)?.clamp(0.0, 30.0);
-            let phase = (vars.time_sec() * hz).fract();
+            let phase = (vars.time_sec() * hz).rem_euclid(1.0);
             Some(if phase < 0.5 { 1.0 } else { 0.0 })
         }
         "saw" => {
@@ -1159,11 +1164,13 @@ pub fn format_hud_number(val: f64, spec: &str) -> String {
             }
         }
         ".0" | "0" => format!("{val:.0}"),
+        ".1" | "1" => format!("{val:.1}"),
         ".2" | "2" => format!("{val:.2}"),
         ".3" | "3" => format!("{val:.3}"),
         "+.0" | "+0" => format!("{val:+.0}"),
         "+.1" | "+1" => format!("{val:+.1}"),
         "+.2" | "+2" => format!("{val:+.2}"),
+        "+.3" | "+3" => format!("{val:+.3}"),
         "pct" => format!("{val:.0}%"),
         "mmss" => {
             let total = val.max(0.0).round() as u32;
@@ -1195,7 +1202,28 @@ pub fn format_hud_number(val: f64, spec: &str) -> String {
                 std::cmp::Ordering::Greater => format!("{g}"),
             }
         }
-        _ => format!("{val:.1}"),
+        other => {
+            // Support general `.N` / `+.N` precision specs (0..=6) and fall back to smart
+            // formatting for unrecognized typos instead of silently forcing `.1`.
+            let (signed, rest) = match other.strip_prefix('+') {
+                Some(r) => (true, r),
+                None => (false, other),
+            };
+            let digits = rest.strip_prefix('.').unwrap_or(rest);
+            if let Ok(prec) = digits.parse::<usize>()
+                && prec <= 6
+            {
+                if signed {
+                    format!("{val:+.prec$}")
+                } else {
+                    format!("{val:.prec$}")
+                }
+            } else if (val - val.round()).abs() < 1e-4 && val.abs() < 1e9 {
+                format!("{val:.0}")
+            } else {
+                format!("{val:.1}")
+            }
+        }
     }
 }
 
@@ -1321,14 +1349,15 @@ pub fn rewrite_widget_refs<S: BuildHasher>(
             out.push_str(&expr[start..i]);
             continue;
         }
-        // Handle `@widget_id` shorthand.
+        // Handle `@widget_id` shorthand (consistent with tokenizer: alnum, `_`, `-`, `.`).
         if b == b'@' {
             let id_start = i + 1;
             let mut id_end = id_start;
             while id_end < bytes.len()
                 && (bytes[id_end].is_ascii_alphanumeric()
                     || bytes[id_end] == b'_'
-                    || bytes[id_end] == b'-')
+                    || bytes[id_end] == b'-'
+                    || bytes[id_end] == b'.')
             {
                 id_end += 1;
             }
@@ -1348,14 +1377,17 @@ pub fn rewrite_widget_refs<S: BuildHasher>(
             i += 1;
             continue;
         }
-        // Handle `w("widget_id")` / `val("widget_id")` calls.
+        // Handle `w(...)` / `val(...)` / `widget(...)` calls (both quoted and unquoted forms).
         if b.is_ascii_alphabetic() || b == b'_' {
             let ident_start = i;
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
             let ident = &expr[ident_start..i];
-            if ident.eq_ignore_ascii_case("w") || ident.eq_ignore_ascii_case("val") {
+            if ident.eq_ignore_ascii_case("w")
+                || ident.eq_ignore_ascii_case("val")
+                || ident.eq_ignore_ascii_case("widget")
+            {
                 let mut j = i;
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                     j += 1;
@@ -1386,6 +1418,35 @@ pub fn rewrite_widget_refs<S: BuildHasher>(
                                 out.push_str(new_id);
                                 out.push(quote as char);
                                 i = k + 1;
+                                continue;
+                            }
+                        }
+                    } else if j < bytes.len()
+                        && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_')
+                    {
+                        let arg_start = j;
+                        let mut k = j;
+                        while k < bytes.len()
+                            && (bytes[k].is_ascii_alphanumeric()
+                                || bytes[k] == b'_'
+                                || bytes[k] == b'.')
+                        {
+                            k += 1;
+                        }
+                        let mut close = k;
+                        while close < bytes.len() && bytes[close].is_ascii_whitespace() {
+                            close += 1;
+                        }
+                        if close < bytes.len() && bytes[close] == b')' {
+                            let raw_id = &expr[arg_start..k];
+                            let mapped = id_map
+                                .get(raw_id)
+                                .or_else(|| id_map.get(&raw_id.to_ascii_lowercase()));
+                            if let Some(new_id) = mapped {
+                                out.push_str(&expr[ident_start..arg_start]);
+                                out.push_str(new_id);
+                                out.push_str(&expr[k..=close]);
+                                i = close + 1;
                                 continue;
                             }
                         }

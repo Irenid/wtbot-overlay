@@ -153,11 +153,15 @@ fn spawn_gui_child(
     custom_config_path: Option<&Path>,
     wt_pid: Option<u32>,
     after_update: bool,
+    disable_updater: bool,
 ) -> Result<Child, String> {
     let mut cmd = Command::new(exe_path);
     cmd.arg("--managed-by-watcher");
     if after_update {
         cmd.arg("--after-update");
+    }
+    if disable_updater {
+        cmd.arg("--disable-updater");
     }
     if let Some(cfg) = custom_config_path {
         cmd.arg("--config").arg(cfg);
@@ -327,6 +331,7 @@ pub(crate) async fn run_game_watcher(
     config_path: PathBuf,
     custom_config_path: Option<PathBuf>,
     after_update: bool,
+    disable_updater: bool,
     max_duration: Option<Duration>,
 ) -> Result<Option<PathBuf>, String> {
     if after_update {
@@ -381,7 +386,13 @@ pub(crate) async fn run_game_watcher(
                 load_config_cached(&config_path, &mut cached_cfg_mtime, &mut cached_cfg).await;
             let wt =
                 wt_detect::detect_war_thunder_running(&cfg_now.war_thunder.local_api_url).await;
-            match spawn_gui_child(&exe, custom_config_path.as_deref(), wt.pid, true) {
+            match spawn_gui_child(
+                &exe,
+                custom_config_path.as_deref(),
+                wt.pid,
+                true,
+                disable_updater,
+            ) {
                 Ok(spawned) => {
                     println!("[watcher] reopened updated overlay GUI in previous mode");
                     child = Some(spawned);
@@ -464,7 +475,13 @@ pub(crate) async fn run_game_watcher(
         ) {
             WatcherAction::SpawnGui => {
                 if let Ok(exe) = resolve_replaceable_binary_path() {
-                    match spawn_gui_child(&exe, custom_config_path.as_deref(), wt.pid, false) {
+                    match spawn_gui_child(
+                        &exe,
+                        custom_config_path.as_deref(),
+                        wt.pid,
+                        false,
+                        disable_updater,
+                    ) {
                         Ok(spawned) => {
                             println!(
                                 "[watcher] War Thunder detected (pid={:?}, via_8111={}) — launched overlay",
@@ -492,6 +509,7 @@ pub(crate) async fn run_game_watcher(
         // Silent non-blocking idle auto-update while War Thunder & GUI are both closed so the
         // next game launch immediately runs the newest signed version without blocking detection.
         if update_rx.is_none()
+            && !disable_updater
             && !wt.running
             && !external_gui_running
             && cfg!(feature = "self-updater")

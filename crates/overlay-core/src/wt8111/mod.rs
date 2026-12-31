@@ -15,7 +15,7 @@ pub use types::{
     LocalHudMessage, LocalMapInfo, LocalMapObject, LocalMissionSummary, LocalSquadmateDot,
     LocalVehicleTelemetry, compute_specific_excess_power_ms, extract_capture_zones,
     extract_capture_zones_with_hues, extract_player_map_pos, extract_squadmate_dots,
-    is_squad_chat_mode, parse_capture_zone_rgb, parse_capture_zone_rgb_with_hues,
+    is_noise_hudmsg, is_squad_chat_mode, parse_capture_zone_rgb, parse_capture_zone_rgb_with_hues,
     parse_gamechat_json, parse_hudmsg_json, parse_map_info_json, parse_map_objects_json,
-    parse_mission_json, parse_vehicle_telemetry_json,
+    parse_mission_json, parse_vehicle_telemetry_json, refine_capture_zones_with_history,
 };

@@ -88,6 +88,12 @@ fn system_ui_regular_bytes() -> Option<&'static [u8]> {
 /// Default `egui::FontDefinitions` with `wt_accent`, `wt_ui`, and `wt_micro` pre-registered
 /// so widgets render crisp Regular typography even before server War Thunder font sync completes.
 pub(crate) fn default_egui_font_definitions() -> FontDefinitions {
+    egui_font_definitions_with_system_font(system_ui_regular_bytes())
+}
+
+/// Builds `egui::FontDefinitions` with `wt_accent`, `wt_ui`, `wt_micro`, and `wt_symbols`
+/// backed by an explicit optional system Regular TTF payload.
+pub(crate) fn egui_font_definitions_with_system_font(sys_bytes: Option<&[u8]>) -> FontDefinitions {
     let mut defs = FontDefinitions::default();
     let prop_fallback = defs
         .families
@@ -96,7 +102,7 @@ pub(crate) fn default_egui_font_definitions() -> FontDefinitions {
         .unwrap_or_default();
 
     let mut ui_chain = Vec::with_capacity(prop_fallback.len() + 1);
-    if let Some(sys_bytes) = system_ui_regular_bytes() {
+    if let Some(sys_bytes) = sys_bytes {
         defs.font_data.insert(
             FONT_KEY_SYSTEM_UI.to_owned(),
             Arc::new(FontData::from_owned(sys_bytes.to_vec())),
@@ -118,6 +124,46 @@ pub(crate) fn default_egui_font_definitions() -> FontDefinitions {
     defs.families
         .insert(FontFamily::Name(FONT_KEY_SYMBOLS.into()), ui_chain);
     defs
+}
+
+/// Returns the host's default font definitions plus wide/fallback variants (such as `DejaVuSans`
+/// on Linux, `Arial` on Windows, and `egui`'s built-in font) so UI containment tests catch
+/// cross-distro and CI font metric differences locally.
+#[cfg(test)]
+pub(crate) fn test_font_variants() -> Vec<(&'static str, FontDefinitions)> {
+    #[cfg(target_os = "windows")]
+    const EXTRA_GROUPS: &[(&str, &[&str])] = &[("arial", &[r"C:\Windows\Fonts\arial.ttf"])];
+    #[cfg(not(target_os = "windows"))]
+    const EXTRA_GROUPS: &[(&str, &[&str])] = &[
+        (
+            "dejavu_sans",
+            &[
+                "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            ],
+        ),
+        (
+            "liberation_sans",
+            &[
+                "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            ],
+        ),
+    ];
+
+    let mut out = vec![
+        ("system_default", default_egui_font_definitions()),
+        ("egui_builtin", egui_font_definitions_with_system_font(None)),
+    ];
+    for &(label, paths) in EXTRA_GROUPS {
+        for path in paths {
+            if let Some(bytes) = read_valid_font_file(Path::new(path)) {
+                out.push((label, egui_font_definitions_with_system_font(Some(&bytes))));
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Verified War Thunder TTF payloads ready to install into `egui::Context`.
@@ -590,6 +636,10 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
         .parent()
         .map_or_else(|| PathBuf::from(&tmp_name), |p| p.join(&tmp_name));
     fs::write(&tmp, bytes).map_err(|err| format!("failed to write {}: {err}", tmp.display()))?;
+    #[cfg(target_os = "windows")]
+    if target.exists() {
+        let _ = fs::remove_file(target);
+    }
     if let Err(err) = fs::rename(&tmp, target) {
         let _ = fs::remove_file(&tmp);
         return Err(format!(
