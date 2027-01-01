@@ -11,11 +11,21 @@ pub use map_evidence::{
 };
 pub use match_detector::{MatchDetector, MatchTransition};
 pub use types::{
-    CaptureZoneSide, HudMsgStream, HudVehiclePreset, LocalCaptureZone, LocalGameChatMessage,
-    LocalHudMessage, LocalMapInfo, LocalMapObject, LocalMissionSummary, LocalSquadmateDot,
-    LocalVehicleTelemetry, compute_specific_excess_power_ms, extract_capture_zones,
-    extract_capture_zones_with_hues, extract_player_map_pos, extract_squadmate_dots,
-    is_noise_hudmsg, is_squad_chat_mode, parse_capture_zone_rgb, parse_capture_zone_rgb_with_hues,
-    parse_gamechat_json, parse_hudmsg_json, parse_map_info_json, parse_map_objects_json,
-    parse_mission_json, parse_vehicle_telemetry_json, refine_capture_zones_with_history,
+    CaptureZoneSide, GameChatChannel, HudMsgKind, HudMsgStream, HudVehiclePreset,
+    LOCAL_FM_EDITOR_ROUTES, LOCAL_WEB_RPC_CATALOG, LocalApiHealth, LocalBattleFeedStats,
+    LocalCaptureZone, LocalDmLogState, LocalEngineTelemetry, LocalFmLogState, LocalFmProperties,
+    LocalGameChatMessage, LocalHudMessage, LocalLocLookupResult, LocalLogEntry, LocalMapInfo,
+    LocalMapObject, LocalMapObjectivePoint, LocalMapObjectsSummary, LocalMissionObjective,
+    LocalMissionSummary, LocalNearestAirfield, LocalNearestObjective, LocalReplayStatus,
+    LocalRpcCallResult, LocalSquadmateDot, LocalVehicleTelemetry, LocalWebLogState,
+    MAX_RAW_TELEMETRY_KEYS, ModuleDamageSeverity, TankModuleStates, classify_hud_message,
+    compute_specific_excess_power_ms, cruise_control_label, drive_mode_label,
+    enrich_capture_zones_with_nav, explain_raw_api_key, extract_capture_zones,
+    extract_capture_zones_with_hues, extract_player_map_pos, extract_player_map_pos_and_heading,
+    extract_squadmate_dots, heading_deg_from_map_dir, hud_type_label, is_noise_hudmsg,
+    is_squad_chat_mode, parse_capture_zone_rgb, parse_capture_zone_rgb_with_hues,
+    parse_fm_log_response, parse_fm_properties_json, parse_gamechat_json, parse_hudmsg_json,
+    parse_map_info_hud_type, parse_map_info_json, parse_map_objects_json, parse_mission_json,
+    parse_replay_status_json, parse_vehicle_telemetry_json, parse_webui_log_json,
+    refine_capture_zones_with_history, rpc_handler_info, summarize_map_objects,
 };

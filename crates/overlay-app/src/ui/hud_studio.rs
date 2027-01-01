@@ -28,11 +28,13 @@ use overlay_core::color_engine::{
     OutlineMode, RgbaColor, SpatialGradientStop, StyleSpec, TextAlign, builtin_gradient_presets,
 };
 use overlay_core::formula::{CompiledExpr, FormulaVars, VARIABLE_CATALOG};
+use overlay_core::game_mode::{BattleDifficulty, GameModeCategory};
 use overlay_core::hud_presets::{CatalogCategory, builtin_templates, widget_catalog};
 use overlay_core::hud_schema::{
-    AllyRosterFilter, Anchor9, BarOrientation, EnemyRosterFilter, ForceCounterKind,
-    GroupLayoutMode, HudNode, HudProfile, HudWorkspace, MetricLayout, NodeContent, SnapGuide,
-    SnapRect, StackAlign, StatusBadgeKind, WidgetKind, compute_magnetic_snap,
+    AllyRosterFilter, Anchor9, BarOrientation, EnemyRosterFilter, ForceCounterKind, GameModeFilter,
+    GroupLayoutMode, HudNode, HudProfile, HudWorkspace, MetricLayout, NodeContent, ProfileRole,
+    SnapGuide, SnapRect, SquadVisibilityScope, StackAlign, StatusBadgeKind, WidgetKind,
+    compute_magnetic_snap,
 };
 use overlay_core::i18n::UiLanguage;
 use overlay_core::permissions::Permissions;
@@ -509,18 +511,42 @@ pub(crate) struct StudioOutput {
 }
 
 /// Builds a realistic preview `AppSnapshot` when editing HUD layouts in Hangar or offline,
-/// honoring the user's selected `StudioPreviewMode` (`Auto | Air | Ground | Heli | Hangar | LiveOnly`).
+/// honoring the user's selected `StudioPreviewMode` (`Auto | Air | Ground | Heli | Naval | Hangar | LiveOnly`).
+#[cfg(test)]
 pub(crate) fn build_studio_preview_snapshot(
     live: &AppSnapshot,
     mode: StudioPreviewMode,
     lang: UiLanguage,
 ) -> AppSnapshot {
+    let sim = StudioSimulator {
+        preview_mode: mode,
+        ..StudioSimulator::default()
+    };
+    build_studio_preview_snapshot_with_sim(live, &sim, lang)
+}
+
+/// Builds a HUD Studio preview snapshot incorporating the selected vehicle scenario,
+/// simulated War Thunder game mode, and squad membership toggle.
+pub(crate) fn build_studio_preview_snapshot_with_sim(
+    live: &AppSnapshot,
+    sim: &StudioSimulator,
+    lang: UiLanguage,
+) -> AppSnapshot {
+    let mode = sim.preview_mode;
     let st = &lang.text().studio;
     let effective_mode = match mode {
         StudioPreviewMode::LiveOnly => return live.clone(),
         StudioPreviewMode::Auto => {
             if live.in_battle && live.telemetry.valid {
-                return live.clone();
+                let mut s = live.clone();
+                s.manual_mode_override = Some(sim.preview_game_mode);
+                s.recompute_resolved_mode();
+                if !sim.preview_in_squad {
+                    for ally in &mut s.allies {
+                        ally.is_squadmate = false;
+                    }
+                }
+                return s;
             }
             StudioPreviewMode::Air
         }
@@ -533,6 +559,7 @@ pub(crate) fn build_studio_preview_snapshot(
     if snap.member.is_none() {
         snap.member = Some(MemberSessionInfo {
             discord_user_id: "0".to_owned(),
+            self_member_key: None,
             display_name: st.preview_pilot.to_owned(),
             clan_tag: "SQDN1".to_owned(),
             wt_account: Some(WtAccountStatus {
@@ -542,6 +569,8 @@ pub(crate) fn build_studio_preview_snapshot(
                 roster_role: Some("commander".to_owned()),
                 verified_via: Some("preview".to_owned()),
             }),
+            known_wt_user_ids: Vec::new(),
+            active_wt_account: None,
             permissions: Permissions::from_bits(u32::MAX),
             access_blocked_reason: None,
         });
@@ -569,12 +598,69 @@ pub(crate) fn build_studio_preview_snapshot(
                 roll_rate_deg_s: Some(42.0),
                 pitch_deg: Some(8.5),
                 roll_deg: Some(-18.0),
+                aileron_pct: Some(14.0),
+                elevator_pct: Some(22.0),
+                rudder_pct: Some(-3.0),
+                flaps_pct: Some(0.0),
+                airbrake_pct: Some(0.0),
                 throttle_pct: Some(108.0),
                 rpm: Some(2650.0),
                 water_temp_c: Some(98.0),
                 oil_temp_c: Some(107.0),
+                radiator_pct: Some(35.0),
+                oil_radiator_pct: Some(40.0),
+                mixture_pct: Some(60.0),
+                rpm_throttle_pct: Some(92.0),
+                compressor_stage: Some(2),
+                nozzle_pct: Some(74.0),
+                radio_altitude_m: Some(380.0),
+                wing_sweep_pct: Some(55.0),
+                head_temp_c: Some(182.0),
+                carb_temp_c: Some(26.0),
+                oil_pressure: Some(5.4),
+                fuel_pressure: Some(1.4),
+                oxygen_pct: Some(96.0),
+                trimmer_pct: Some(4.0),
+                stick_elevator: Some(0.22),
+                stick_ailerons: Some(0.14),
+                pedals: Some(-0.03),
+                cockpit_clock_hms: Some((14, 22, 18)),
+                ammo_counters: [Some(148), Some(4), None, None, None, None, None, None],
+                gear_l_down: Some(false),
+                gear_c_down: Some(false),
+                gear_r_down: Some(false),
+                g_min: Some(-1.2),
+                g_max: Some(8.4),
+                peak_ias_kmh: Some(1035.0),
+                peak_alt_m: Some(4180.0),
+                turn_radius_m: Some(425.0),
+                live_mass_kg: Some(19820.0),
+                twr: Some(0.72),
+                engines: vec![
+                    overlay_core::wt8111::LocalEngineTelemetry {
+                        index: 1,
+                        throttle_pct: Some(108.0),
+                        rpm: Some(2650.0),
+                        thrust_kgs: Some(7100.0),
+                        water_temp_c: Some(98.0),
+                        oil_temp_c: Some(105.0),
+                        nozzle_pct: Some(74.0),
+                        ..overlay_core::wt8111::LocalEngineTelemetry::default()
+                    },
+                    overlay_core::wt8111::LocalEngineTelemetry {
+                        index: 2,
+                        throttle_pct: Some(108.0),
+                        rpm: Some(2640.0),
+                        thrust_kgs: Some(7100.0),
+                        water_temp_c: Some(97.0),
+                        oil_temp_c: Some(107.0),
+                        nozzle_pct: Some(74.0),
+                        ..overlay_core::wt8111::LocalEngineTelemetry::default()
+                    },
+                ],
                 fuel_kg: Some(1420.0),
                 max_fuel_kg: Some(3800.0),
+                fuel_aux_kg: Some(420.0),
                 fuel_remaining_sec: Some(492.0),
                 fuel_burn_kg_per_sec: Some(2.9),
                 thrust_kgs: Some(14200.0),
@@ -584,6 +670,26 @@ pub(crate) fn build_studio_preview_snapshot(
                 specific_energy_m: Some(7680.0),
                 compass_deg: Some(284.0),
                 map_pos: Some(NormalizedMapPos { x: 0.34, y: 0.62 }),
+                raw_state: [
+                    ("IAS, km/h".to_owned(), 892.0),
+                    ("TAS, km/h".to_owned(), 1040.0),
+                    ("M".to_owned(), 0.89),
+                    ("H, m".to_owned(), 3420.0),
+                    ("Ny".to_owned(), 6.4),
+                    ("AoA, deg".to_owned(), 11.5),
+                    ("Vy, m/s".to_owned(), 24.0),
+                    ("Mfuel, kg".to_owned(), 1420.0),
+                ]
+                .into_iter()
+                .collect(),
+                raw_indicators: [
+                    ("compass".to_owned(), 284.0),
+                    ("radio_altitude".to_owned(), 380.0),
+                    ("oil_pressure".to_owned(), 5.4),
+                    ("wing_sweep_indicator".to_owned(), 0.55),
+                ]
+                .into_iter()
+                .collect(),
                 ..LocalVehicleTelemetry::default()
             };
         }
@@ -638,8 +744,34 @@ pub(crate) fn build_studio_preview_snapshot(
                 dmg_breech: true,
                 dmg_track: true,
                 damaged_modules: vec!["BREECH".to_owned(), "TRACK".to_owned()],
+                critical_modules: vec!["TRACK".to_owned()],
+                module_states: overlay_core::wt8111::TankModuleStates {
+                    breech: overlay_core::wt8111::ModuleDamageSeverity::Damaged,
+                    track: overlay_core::wt8111::ModuleDamageSeverity::Broken,
+                    ..overlay_core::wt8111::TankModuleStates::default()
+                },
+                gear_raw: Some(7),
+                gear_neutral: Some(2),
+                crew_distance: Some(0.88),
+                driving_direction_mode: Some(0),
                 compass_deg: Some(74.0),
                 map_pos: Some(NormalizedMapPos { x: 0.44, y: 0.58 }),
+                ..LocalVehicleTelemetry::default()
+            };
+        }
+        StudioPreviewMode::Naval => {
+            snap.telemetry = LocalVehicleTelemetry {
+                valid: true,
+                army: Some("ship".to_owned()),
+                vehicle_name: Some("USS Alaska".to_owned()),
+                vehicle_type: Some("us_cruiser_alaska".to_owned()),
+                ground_speed_kmh: Some(58.0),
+                crew_current: Some(82),
+                crew_total: Some(100),
+                burns: false,
+                is_repairing: false,
+                compass_deg: Some(118.0),
+                map_pos: Some(NormalizedMapPos { x: 0.48, y: 0.54 }),
                 ..LocalVehicleTelemetry::default()
             };
         }
@@ -648,6 +780,180 @@ pub(crate) fn build_studio_preview_snapshot(
 
     if in_battle && snap.battle_state.is_none() {
         snap.battle_state = Some(sample_battle_state());
+    }
+    if in_battle && snap.mission_summary.is_none() {
+        let is_ru = lang == UiLanguage::Ru;
+        snap.mission_summary = Some(overlay_core::wt8111::LocalMissionSummary {
+            status: "running".to_owned(),
+            primary_objective: Some(
+                if is_ru {
+                    "Захватить и удержать точки [A], [B], [C]"
+                } else {
+                    "Capture and hold zones [A], [B], [C]"
+                }
+                .to_owned(),
+            ),
+            objectives: vec![
+                overlay_core::wt8111::LocalMissionObjective {
+                    primary: true,
+                    status: "in_progress".to_owned(),
+                    text: if is_ru {
+                        "Захватить и удержать точки [A], [B], [C]"
+                    } else {
+                        "Capture and hold zones [A], [B], [C]"
+                    }
+                    .to_owned(),
+                },
+                overlay_core::wt8111::LocalMissionObjective {
+                    primary: false,
+                    status: "completed".to_owned(),
+                    text: if is_ru {
+                        "Уничтожить авиацию прикрытия"
+                    } else {
+                        "Destroy enemy air cover"
+                    }
+                    .to_owned(),
+                },
+            ],
+        });
+    }
+    if in_battle && snap.map_info.is_none() {
+        snap.map_info = Some(overlay_core::wt8111::LocalMapInfo {
+            valid: true,
+            map_generation: 3,
+            map_min: (-2048.0, -2048.0),
+            map_max: (2048.0, 2048.0),
+            grid_zero: (-2048.0, 2048.0),
+            grid_size: (4096.0, 4096.0),
+            grid_steps: (400.0, 400.0),
+        });
+    }
+    if in_battle && snap.map_objects_summary.total_objects == 0 {
+        snap.map_objects_summary = overlay_core::wt8111::LocalMapObjectsSummary {
+            total_objects: 22,
+            capture_zone_count: 3,
+            friendly_airfield_count: 2,
+            bombing_point_count: 3,
+            defending_point_count: 1,
+            poi_count: 0,
+            friendly_spawn_count: 3,
+            friendly_air_count: 3,
+            friendly_ground_count: 5,
+            has_tank_spawns: true,
+            has_air_spawns: true,
+            has_ship_spawns: false,
+            has_out_of_bounds_spawns: true,
+            objective_points: Vec::new(),
+            nearest_friendly_airfield: Some(overlay_core::wt8111::LocalNearestAirfield {
+                distance_m: 6400.0,
+                bearing_deg: 245,
+                runway_heading_deg: Some(90),
+            }),
+            friendly_airfields: vec![overlay_core::wt8111::LocalNearestAirfield {
+                distance_m: 6400.0,
+                bearing_deg: 245,
+                runway_heading_deg: Some(90),
+            }],
+            nearest_bombing_point: Some(overlay_core::wt8111::LocalNearestObjective {
+                kind: "bombing_point".to_owned(),
+                distance_m: 8900.0,
+                bearing_deg: 62,
+            }),
+        };
+    }
+    if in_battle && snap.recent_chat_messages.is_empty() {
+        let is_ru = lang == UiLanguage::Ru;
+        snap.recent_chat_messages = vec![
+            overlay_core::wt8111::LocalGameChatMessage {
+                id: 1,
+                sender: "AcePilot".to_owned(),
+                raw_sender: "[SQDN1] AcePilot".to_owned(),
+                msg: if is_ru {
+                    "Заходим на точку B"
+                } else {
+                    "Pushing point B now"
+                }
+                .to_owned(),
+                mode: "Squad".to_owned(),
+                enemy: false,
+                time_sec: Some(94),
+            },
+            overlay_core::wt8111::LocalGameChatMessage {
+                id: 2,
+                sender: "TankLead".to_owned(),
+                raw_sender: "[SQDN1] TankLead".to_owned(),
+                msg: if is_ru {
+                    "Прикрываю воздух с C"
+                } else {
+                    "Covering air from C"
+                }
+                .to_owned(),
+                mode: "Team".to_owned(),
+                enemy: false,
+                time_sec: Some(102),
+            },
+        ];
+    }
+    if in_battle && snap.recent_hud_events.is_empty() {
+        let is_ru = lang == UiLanguage::Ru;
+        snap.recent_hud_events = vec![overlay_core::wt8111::LocalHudMessage {
+            stream: overlay_core::wt8111::HudMsgStream::Event,
+            id: 1,
+            msg: if is_ru {
+                "Перегрев масла — снизьте тягу"
+            } else {
+                "Oil overheated — reduce throttle"
+            }
+            .to_owned(),
+            sender: None,
+            enemy: false,
+            time_sec: Some(134),
+        }];
+    }
+    if snap.replay_status.is_none() {
+        snap.replay_status = Some(overlay_core::wt8111::LocalReplayStatus {
+            status: "ok".to_owned(),
+            version: Some(101_431),
+            replay_active: false,
+            checked_at_ms: 0,
+        });
+    }
+    snap.wt_active_url
+        .get_or_insert_with(|| "http://127.0.0.1:8111".to_owned());
+    snap.local_api_health = overlay_core::wt8111::LocalApiHealth {
+        hud_type: Some(1),
+        client_loc_primary_label: Some("Primary objectives".to_owned()),
+        state_ok: in_battle,
+        indicators_ok: in_battle,
+        map_info_ok: true,
+        map_obj_ok: in_battle,
+        map_img_ok: in_battle,
+        mission_ok: in_battle,
+        hudmsg_ok: in_battle,
+        gamechat_ok: in_battle,
+        replay_status_ok: true,
+        replay_oracle_ok: true,
+        loc_ok: true,
+        dm_log_enabled: false,
+        weblog_ok: true,
+        fm_commands_ok: false,
+        fm_log_ok: false,
+        rpc_ok: true,
+    };
+    if in_battle && snap.battle_feed_stats.kills == 0 {
+        snap.battle_feed_stats = overlay_core::wt8111::LocalBattleFeedStats {
+            vehicle_alerts: 1,
+            kills: 5,
+            crits: 3,
+            fires: 1,
+            awards: 4,
+            crashes: 0,
+            disconnects: 0,
+            other_damage: 1,
+            chat_all: 1,
+            chat_team: 2,
+            chat_squad: 2,
+        };
     }
     if in_battle && snap.scout_view.is_none() {
         snap.scout_view = Some(sample_scout_view());
@@ -668,6 +974,7 @@ pub(crate) fn build_studio_preview_snapshot(
             decision_id: None,
             sector: Some("D5".to_owned()),
             note: Some(st.preview_ping_note.to_owned()),
+            map_pos: None,
             at_ms: 0,
         });
     }
@@ -691,6 +998,13 @@ pub(crate) fn build_studio_preview_snapshot(
             });
         }
     }
+    if !sim.preview_in_squad {
+        for ally in &mut snap.allies {
+            ally.is_squadmate = false;
+        }
+    }
+    snap.manual_mode_override = Some(sim.preview_game_mode);
+    snap.recompute_resolved_mode();
     snap
 }
 
@@ -2425,11 +2739,13 @@ fn render_studio_toolbar(
     //   trigger & item gaps so all controls stay on 1 row inside `screen.width() - 24px`.
     // - On ultra-narrow viewports (e.g. < 1040px or high ui_scale), wraps gracefully inside
     //   `max_bar_w` so `Done` never clips off-screen.
+    let gm = &lang.text().modes;
     let prev_opts = [
         (StudioPreviewMode::Auto, st.preview_auto, false),
         (StudioPreviewMode::Air, st.preview_air, false),
         (StudioPreviewMode::Ground, st.preview_tank, false),
         (StudioPreviewMode::Heli, st.preview_heli, false),
+        (StudioPreviewMode::Naval, gm.preview_naval_chip, false),
         (StudioPreviewMode::Hangar, st.preview_hangar, false),
         (StudioPreviewMode::LiveOnly, st.preview_live, false),
     ];
@@ -2791,9 +3107,14 @@ fn render_profile_popover(
                                     } else {
                                         WtButtonTone::Standard
                                     };
+                                    let role_badge = if p.role == ProfileRole::Layer {
+                                        " [L]"
+                                    } else {
+                                        ""
+                                    };
                                     if wt_small_button(
                                         ui,
-                                        &format!("{disp_name} ({})", p.nodes.len()),
+                                        &format!("{disp_name}{role_badge} ({})", p.nodes.len()),
                                         tone,
                                     )
                                     .clicked()
@@ -4359,6 +4680,28 @@ fn render_profile_overview_inspector(
         }
     });
 
+    let gm = &lang.text().modes;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.allocate_ui_with_layout(
+            Vec2::new(96.0, 24.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(rt_ui(gm.profile_role_label, 11.5, COLOR_LABEL));
+            },
+        );
+        let mut draft_role = profile.role;
+        let role_opts = [
+            (ProfileRole::Full, gm.profile_role_full, false),
+            (ProfileRole::Layer, gm.profile_role_layer, false),
+        ];
+        if wt_segmented_control(ui, &mut draft_role, &role_opts) {
+            studio.push_undo_coalesced(profile, "profile:role");
+            profile.role = draft_role;
+            studio.dirty_workspace = true;
+        }
+    });
+
     let mut draft_opacity = profile.master_opacity;
     let op_lbl = format!("{:.0}%", draft_opacity * 100.0);
     if wt_labeled_slider_f32(
@@ -5490,6 +5833,321 @@ fn render_inspector_data(
                         }
                         changed = true;
                     }
+                }
+                WidgetKind::MissionObjectives {
+                    show_secondary,
+                    show_status_badge,
+                } => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        changed |= wt_toggle_chip(
+                            ui,
+                            show_status_badge,
+                            if lang == UiLanguage::Ru {
+                                "Статус"
+                            } else {
+                                "Status"
+                            },
+                        );
+                        changed |= wt_toggle_chip(
+                            ui,
+                            show_secondary,
+                            if lang == UiLanguage::Ru {
+                                "Второстеп."
+                            } else {
+                                "Secondary"
+                            },
+                        );
+                    });
+                }
+                WidgetKind::BattleChatFeed {
+                    max_lines,
+                    squad_only,
+                    show_timestamps,
+                } => {
+                    let mut lf = f32::from(*max_lines);
+                    let lbl = lang.format_count(u64::from(*max_lines), st.lines_plural);
+                    if wt_slider_f32(ui, &mut lf, 1.0..=15.0, Some(1.0), &lbl, 250.0).changed() {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        {
+                            *max_lines = lf.round() as u8;
+                        }
+                        changed = true;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        changed |= wt_toggle_chip(
+                            ui,
+                            squad_only,
+                            if lang == UiLanguage::Ru {
+                                "Только отряд"
+                            } else {
+                                "Squad Only"
+                            },
+                        );
+                        changed |= wt_toggle_chip(
+                            ui,
+                            show_timestamps,
+                            if lang == UiLanguage::Ru {
+                                "Время"
+                            } else {
+                                "Time"
+                            },
+                        );
+                    });
+                }
+                WidgetKind::VehicleAlertsLog {
+                    max_lines,
+                    show_timestamps,
+                } => {
+                    let mut lf = f32::from(*max_lines);
+                    let lbl = lang.format_count(u64::from(*max_lines), st.lines_plural);
+                    if wt_slider_f32(ui, &mut lf, 1.0..=12.0, Some(1.0), &lbl, 250.0).changed() {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        {
+                            *max_lines = lf.round() as u8;
+                        }
+                        changed = true;
+                    }
+                    changed |= wt_toggle_chip(
+                        ui,
+                        show_timestamps,
+                        if lang == UiLanguage::Ru {
+                            "Время"
+                        } else {
+                            "Time"
+                        },
+                    );
+                }
+                WidgetKind::FlightKinematics {
+                    show_energy,
+                    show_aero,
+                    show_fuel,
+                    show_peaks,
+                } => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        changed |= wt_toggle_chip(
+                            ui,
+                            show_energy,
+                            if lang == UiLanguage::Ru {
+                                "Энергия (SEP/He)"
+                            } else {
+                                "Energy (SEP/He)"
+                            },
+                        );
+                        changed |= wt_toggle_chip(
+                            ui,
+                            show_aero,
+                            if lang == UiLanguage::Ru {
+                                "Аэро (G/AoA)"
+                            } else {
+                                "Aero (G/AoA)"
+                            },
+                        );
+                        changed |= wt_toggle_chip(
+                            ui,
+                            show_fuel,
+                            if lang == UiLanguage::Ru {
+                                "Топливо / TWR"
+                            } else {
+                                "Fuel / TWR"
+                            },
+                        );
+                        changed |= wt_toggle_chip(
+                            ui,
+                            show_peaks,
+                            if lang == UiLanguage::Ru {
+                                "Пики вылета"
+                            } else {
+                                "Sortie Peaks"
+                            },
+                        );
+                    });
+                }
+                WidgetKind::ControlSurfaces {
+                    show_surfaces,
+                    show_trim_and_sweep,
+                    show_gear_lamps,
+                } => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        changed |= wt_toggle_chip(
+                            ui,
+                            show_surfaces,
+                            if lang == UiLanguage::Ru {
+                                "Рули (AIL/ELV/RUD)"
+                            } else {
+                                "Surfaces (AIL/ELV/RUD)"
+                            },
+                        );
+                        changed |= wt_toggle_chip(
+                            ui,
+                            show_trim_and_sweep,
+                            if lang == UiLanguage::Ru {
+                                "Триммер / Крыло"
+                            } else {
+                                "Trim / Sweep"
+                            },
+                        );
+                        changed |= wt_toggle_chip(
+                            ui,
+                            show_gear_lamps,
+                            if lang == UiLanguage::Ru {
+                                "Шасси / Тормоз"
+                            } else {
+                                "Gear / Flaps"
+                            },
+                        );
+                    });
+                }
+                WidgetKind::EnginePowerplant {
+                    show_per_engine,
+                    show_mec,
+                } => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        changed |= wt_toggle_chip(
+                            ui,
+                            show_per_engine,
+                            if lang == UiLanguage::Ru {
+                                "По двигателям"
+                            } else {
+                                "Per-Engine"
+                            },
+                        );
+                        changed |= wt_toggle_chip(
+                            ui,
+                            show_mec,
+                            if lang == UiLanguage::Ru {
+                                "РУД / MEC"
+                            } else {
+                                "MEC / Nozzle"
+                            },
+                        );
+                    });
+                }
+                WidgetKind::CockpitSystems {
+                    show_controls,
+                    show_weapons,
+                    show_tank_systems,
+                } => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        changed |= wt_toggle_chip(
+                            ui,
+                            show_controls,
+                            if lang == UiLanguage::Ru {
+                                "Управление"
+                            } else {
+                                "Controls"
+                            },
+                        );
+                        changed |= wt_toggle_chip(
+                            ui,
+                            show_weapons,
+                            if lang == UiLanguage::Ru {
+                                "Вооружение"
+                            } else {
+                                "Weapons"
+                            },
+                        );
+                        changed |= wt_toggle_chip(
+                            ui,
+                            show_tank_systems,
+                            if lang == UiLanguage::Ru {
+                                "Системы танка"
+                            } else {
+                                "Tank Systems"
+                            },
+                        );
+                    });
+                }
+                WidgetKind::TacticalMapSummary {
+                    show_dimensions,
+                    show_airfield_rtb,
+                    show_objectives,
+                    show_friendly_counts,
+                } => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        changed |= wt_toggle_chip(
+                            ui,
+                            show_dimensions,
+                            if lang == UiLanguage::Ru {
+                                "Размеры"
+                            } else {
+                                "Map Size"
+                            },
+                        );
+                        changed |= wt_toggle_chip(
+                            ui,
+                            show_airfield_rtb,
+                            if lang == UiLanguage::Ru {
+                                "Аэродром RTB"
+                            } else {
+                                "Airfield RTB"
+                            },
+                        );
+                        changed |= wt_toggle_chip(
+                            ui,
+                            show_objectives,
+                            if lang == UiLanguage::Ru {
+                                "Объекты"
+                            } else {
+                                "Objectives"
+                            },
+                        );
+                        changed |= wt_toggle_chip(
+                            ui,
+                            show_friendly_counts,
+                            if lang == UiLanguage::Ru {
+                                "Союзники"
+                            } else {
+                                "Friendlies"
+                            },
+                        );
+                    });
+                }
+                WidgetKind::ProtectionAnalysisLog {
+                    max_lines,
+                    show_dm_log,
+                    show_weblog,
+                } => {
+                    let mut lf = f32::from(*max_lines);
+                    let lbl = lang.format_count(u64::from(*max_lines), st.lines_plural);
+                    if wt_slider_f32(ui, &mut lf, 1.0..=15.0, Some(1.0), &lbl, 250.0).changed() {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        {
+                            *max_lines = lf.round() as u8;
+                        }
+                        changed = true;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        changed |= wt_toggle_chip(ui, show_weblog, "/weblog");
+                        changed |= wt_toggle_chip(ui, show_dm_log, "/dm_log");
+                    });
+                }
+                WidgetKind::LocalApiDashboard {
+                    show_endpoints,
+                    show_replay_and_loc,
+                    show_fm_mass,
+                } => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        changed |= wt_toggle_chip(
+                            ui,
+                            show_endpoints,
+                            if lang == UiLanguage::Ru {
+                                "Маршруты"
+                            } else {
+                                "Endpoints"
+                            },
+                        );
+                        changed |= wt_toggle_chip(ui, show_replay_and_loc, "Replay /loc");
+                        changed |= wt_toggle_chip(ui, show_fm_mass, "FM Mass");
+                    });
                 }
                 WidgetKind::DamagedModules {
                     filter_module,
@@ -7685,6 +8343,7 @@ fn render_inspector_rules(
     studio: &mut HudStudioState,
 ) {
     let st = &lang.text().studio;
+    let gm = &lang.text().modes;
     let Some(mut node) = profile.node(node_id).cloned() else {
         return;
     };
@@ -7699,6 +8358,7 @@ fn render_inspector_rules(
         changed |= wt_toggle_chip(ui, &mut node.visibility.in_air, st.vis_air);
         changed |= wt_toggle_chip(ui, &mut node.visibility.in_heli, st.vis_heli);
         changed |= wt_toggle_chip(ui, &mut node.visibility.in_ground, st.vis_ground);
+        changed |= wt_toggle_chip(ui, &mut node.visibility.in_naval, st.vis_naval);
         changed |= wt_toggle_chip(ui, &mut node.visibility.in_spawn_screen, st.vis_spawn);
         changed |= wt_toggle_chip(
             ui,
@@ -7706,6 +8366,87 @@ fn render_inspector_rules(
             st.vis_hide_na,
         );
     });
+
+    inspector_heading(ui, gm.filter_label);
+    let mut filter_kind = match &node.visibility.mode_filter {
+        GameModeFilter::Any => 0_u8,
+        GameModeFilter::SquadronOnly => 1,
+        GameModeFilter::NonSquadronOnly => 2,
+        GameModeFilter::Custom { .. } => 3,
+    };
+    let filter_opts = [
+        (0_u8, gm.filter_all, false),
+        (1_u8, gm.filter_sre_only, false),
+        (2_u8, gm.filter_non_sre, false),
+        (3_u8, gm.filter_custom, false),
+    ];
+    if wt_segmented_control(ui, &mut filter_kind, &filter_opts) {
+        node.visibility.mode_filter = match filter_kind {
+            0 => GameModeFilter::Any,
+            1 => GameModeFilter::SquadronOnly,
+            2 => GameModeFilter::NonSquadronOnly,
+            _ => GameModeFilter::Custom {
+                modes: vec![GameModeCategory::GroundRealistic],
+                difficulties: Vec::new(),
+                exclude_replay: true,
+                exclude_test_drive: false,
+            },
+        };
+        changed = true;
+    }
+    if let GameModeFilter::Custom {
+        modes,
+        difficulties,
+        exclude_replay,
+        exclude_test_drive,
+    } = &mut node.visibility.mode_filter
+    {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            for &cat in GameModeCategory::ALL_SELECTABLE {
+                let mut on = modes.contains(&cat);
+                if wt_toggle_chip(ui, &mut on, lang.game_mode_short_label(cat)) {
+                    if on {
+                        if !modes.contains(&cat) {
+                            modes.push(cat);
+                        }
+                    } else {
+                        modes.retain(|&c| c != cat);
+                    }
+                    changed = true;
+                }
+            }
+            for (diff, lbl) in [
+                (BattleDifficulty::Arcade, "AB"),
+                (BattleDifficulty::Realistic, "RB"),
+                (BattleDifficulty::Simulator, "SB"),
+            ] {
+                let mut on = difficulties.contains(&diff);
+                if wt_toggle_chip(ui, &mut on, lbl) {
+                    if on {
+                        if !difficulties.contains(&diff) {
+                            difficulties.push(diff);
+                        }
+                    } else {
+                        difficulties.retain(|&d| d != diff);
+                    }
+                    changed = true;
+                }
+            }
+            changed |= wt_toggle_chip(ui, exclude_replay, gm.filter_exclude_replay);
+            changed |= wt_toggle_chip(ui, exclude_test_drive, gm.filter_exclude_test_drive);
+        });
+    }
+
+    inspector_heading(ui, gm.squad_scope_label);
+    let sq_opts = [
+        (SquadVisibilityScope::Any, gm.squad_any, false),
+        (SquadVisibilityScope::InSquadOnly, gm.squad_in_squad, false),
+        (SquadVisibilityScope::SoloOnly, gm.squad_solo, false),
+    ];
+    if wt_segmented_control(ui, &mut node.visibility.squad_scope, &sq_opts) {
+        changed = true;
+    }
 
     inspector_heading(ui, st.visibility_formula_section);
     ui.label(rt_micro(st.visibility_formula_hint, 10.0, COLOR_MUTED));
@@ -7757,7 +8498,31 @@ fn render_live_simulator_section(
     studio: &mut HudStudioState,
 ) {
     let st = &lang.text().studio;
+    let gm = &lang.text().modes;
     let cmn = &lang.text().common;
+    inspector_heading(ui, gm.preview_game_mode_label);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        for &cat in &[
+            GameModeCategory::SquadronRealistic,
+            GameModeCategory::GroundRealistic,
+            GameModeCategory::AirRealistic,
+            GameModeCategory::NavalRealistic,
+            GameModeCategory::CustomBattle,
+            GameModeCategory::TestDrive,
+            GameModeCategory::Replay,
+        ] {
+            let mut active = studio.simulator.preview_game_mode == cat;
+            if wt_toggle_chip(ui, &mut active, lang.game_mode_short_label(cat)) && active {
+                studio.simulator.preview_game_mode = cat;
+            }
+        }
+        wt_toggle_chip(
+            ui,
+            &mut studio.simulator.preview_in_squad,
+            gm.preview_in_squad_chip,
+        );
+    });
     inspector_heading(ui, st.live_simulator_section);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
@@ -8673,11 +9438,13 @@ fn sample_hangar_checklist(lang: UiLanguage) -> HangarChecklistView {
                 nick: st.preview_pilot.to_owned(),
                 status: "hangar".to_owned(),
                 source: "overlay".to_owned(),
+                has_overlay: true,
             },
             ClanmateRadarEntry {
                 nick: "player2".to_owned(),
                 status: "hangar".to_owned(),
                 source: "overlay".to_owned(),
+                has_overlay: true,
             },
         ],
     }
@@ -8700,6 +9467,7 @@ fn sample_setup_hints(lang: UiLanguage) -> OverlaySetupHintsView {
                 vehicle_name: "Su-30SM".to_owned(),
                 is_reserve: false,
                 hangar_state: None,
+                has_overlay: true,
             },
             OverlaySetupHintSeat {
                 wt_user_id: Some("1002".to_owned()),
@@ -8709,6 +9477,7 @@ fn sample_setup_hints(lang: UiLanguage) -> OverlaySetupHintsView {
                 vehicle_name: "T-90M".to_owned(),
                 is_reserve: false,
                 hangar_state: None,
+                has_overlay: true,
             },
         ],
         reslot_hints: Vec::new(),

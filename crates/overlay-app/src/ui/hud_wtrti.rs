@@ -718,6 +718,7 @@ pub(crate) fn render_hud_contents(
                     HudVehiclePreset::Air => VehicleClass::Fighter,
                     HudVehiclePreset::Heli => VehicleClass::Helicopter,
                     HudVehiclePreset::Ground => VehicleClass::Tank,
+                    HudVehiclePreset::Naval => VehicleClass::Unknown,
                 };
                 paint_class_icon(ui, cls, class_color(cls), 13.0);
             }

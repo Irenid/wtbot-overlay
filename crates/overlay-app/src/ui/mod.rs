@@ -10,6 +10,7 @@ pub(crate) mod hangar_panel;
 pub(crate) mod hotkeys_tab;
 pub(crate) mod hud_studio;
 pub(crate) mod hud_wtrti;
+pub(crate) mod local_api_panel;
 pub(crate) mod minimap_panel;
 pub(crate) mod scout_panel;
 pub(crate) mod squad_panel;
@@ -34,10 +35,10 @@ use overlay_core::state::{AppSnapshot, SettingsTab, WorkspaceTab};
 use overlay_core::wt8111::HudVehiclePreset;
 
 use crate::platform::InteractiveRect;
-use atomic_renderer::{AtomicHudRuntime, AtomicRenderOptions, render_atomic_profile};
+use atomic_renderer::{AtomicHudRuntime, AtomicRenderOptions, render_atomic_profile_stack};
 use commander_bar::CommanderBarState;
 use edit_mode::{EditModeState, UiAction};
-use hud_studio::{HudStudioState, build_studio_preview_snapshot, render_hud_studio};
+use hud_studio::{HudStudioState, build_studio_preview_snapshot_with_sim, render_hud_studio};
 use minimap_panel::MiniMapState;
 use theme::{
     BG_HEADER, BG_OBSIDIAN, BORDER_RULE, COLOR_DANGER, COLOR_GOLD, COLOR_MUTED, COLOR_OK,
@@ -611,6 +612,7 @@ impl OverlayRenderer {
                         HudVehiclePreset::Air => hud_ws.bindings.air_profile_id = None,
                         HudVehiclePreset::Heli => hud_ws.bindings.heli_profile_id = None,
                         HudVehiclePreset::Ground => hud_ws.bindings.ground_profile_id = None,
+                        HudVehiclePreset::Naval => hud_ws.bindings.naval_profile_id = None,
                     }
                 }
                 self.pending_reset_layout = true;
@@ -1088,6 +1090,54 @@ fn render_windowed_workspace(
                 &[wt.audio_muted, wt.audio_on, wt.audio_off],
                 76.0,
             ) + 18.0;
+            let gm = &lang.text().modes;
+            let detected_mode = snap.effective_mode();
+            let mode_badge_lbl = match snap.manual_mode_override {
+                Some(m) => format!(
+                    "{}: {}",
+                    gm.manual_override_prefix,
+                    lang.game_mode_short_label(m)
+                ),
+                None => format!(
+                    "{}: {}",
+                    gm.auto_detected_prefix,
+                    lang.game_mode_short_label(detected_mode)
+                ),
+            };
+            let mode_dd_w = 152.0_f32;
+            let mut mode_opts: Vec<(Option<overlay_core::game_mode::GameModeCategory>, String)> =
+                Vec::with_capacity(
+                    overlay_core::game_mode::GameModeCategory::ALL_SELECTABLE.len() + 1,
+                );
+            mode_opts.push((
+                None,
+                format!(
+                    "{} ({})",
+                    gm.auto_detected_prefix,
+                    lang.game_mode_label(detected_mode)
+                ),
+            ));
+            for &cat in overlay_core::game_mode::GameModeCategory::ALL_SELECTABLE {
+                mode_opts.push((Some(cat), lang.game_mode_label(cat).to_owned()));
+            }
+            let mut mode_hover = format!(
+                "{} — {}",
+                lang.game_mode_label(detected_mode),
+                lang.mode_source_label(snap.resolved_mode.source)
+            );
+            if let Some(leader) = &snap.resolved_mode.leader_mode {
+                let leader_name = leader
+                    .leader_nick
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Squad Leader");
+                mode_hover.push('\n');
+                mode_hover.push_str(gm.leader_mode_prefix);
+                mode_hover.push_str(": ");
+                mode_hover.push_str(leader_name);
+                mode_hover.push_str(" — ");
+                mode_hover.push_str(lang.game_mode_label(leader.mode));
+            }
 
             // Measure left header+tabs vs right action buttons so narrow windows or long
             // localized labels split cleanly onto 2 rows instead of colliding in `right_to_left`.
@@ -1108,8 +1158,11 @@ fn render_windowed_workspace(
                     theme::font_ui(13.0),
                 )
                 + 180.0;
-            let right_est_w =
-                opt_w + audio_w + 16.0 + upd_info.as_ref().map_or(0.0, |(_, _, _, w)| *w + 8.0);
+            let right_est_w = opt_w
+                + audio_w
+                + mode_dd_w
+                + 24.0
+                + upd_info.as_ref().map_or(0.0, |(_, _, _, w)| *w + 8.0);
             let split_two_rows = left_est_w + right_est_w + 16.0 > ui.available_width();
 
             let render_left = |ui: &mut egui::Ui, tabs: &mut UiTabState| {
@@ -1200,6 +1253,25 @@ fn render_windowed_workspace(
                 {
                     result.actions.push(UiAction::ToggleAudioMute);
                 }
+                let mut mode_sel = snap.manual_mode_override;
+                let (mode_changed, _) = wt_widgets::wt_dropdown(
+                    ui,
+                    "windowed_game_mode_selector",
+                    &mode_badge_lbl,
+                    mode_dd_w,
+                    &mut mode_sel,
+                    &mode_opts,
+                );
+                if mode_changed {
+                    result.actions.push(UiAction::SetManualGameMode(mode_sel));
+                }
+                let mode_dot_col = if snap.is_squadron_battle() {
+                    COLOR_GOLD
+                } else {
+                    COLOR_OK
+                };
+                ui.label(rt_mono("●", 10.0, mode_dot_col))
+                    .on_hover_text(&mode_hover);
             };
 
             if split_two_rows {
@@ -1219,13 +1291,17 @@ fn render_windowed_workspace(
                 });
             }
 
-            // Only show live Force Bar & Commander Bar when relevant (battle state present or Battle tab),
-            // eliminating empty dividers & irrelevant battle controls on the Hangar workspace tab.
-            let show_force_strip = snap.in_battle
-                || snap.battle_state.is_some()
-                || snap.tactical_advice.is_some()
+            // Show SRE 8v8 Force Bar & Commander Bar strictly when Squadron Battles are active
+            // (or keep Commander Bar when in a premade squad during battle for squad pings).
+            let sre_mode = snap.is_squadron_battle();
+            let show_force_strip = (sre_mode
+                && (snap.in_battle
+                    || snap.battle_state.is_some()
+                    || snap.tactical_advice.is_some()))
                 || snap.audio_muted;
-            let show_commander_strip = snap.in_battle || tabs.workspace_tab == WorkspaceTab::Battle;
+            let show_commander_strip = (sre_mode
+                && (snap.in_battle || tabs.workspace_tab == WorkspaceTab::Battle))
+                || (snap.in_battle && snap.is_in_squad());
             if show_force_strip || show_commander_strip {
                 wt_widgets::wt_divider(ui);
             }
@@ -1250,71 +1326,205 @@ fn render_windowed_workspace(
         COLOR_UI_ACCENT,
     );
 
+    let sre_mode = snap.is_squadron_battle();
     egui::CentralPanel::default()
         .frame(body_frame)
         .show(ctx, |ui| match tabs.workspace_tab {
             WorkspaceTab::Battle => {
                 let perms = snap.permissions();
                 let show_allies = snap.member.is_none() || perms.contains(Capability::ViewAllies);
-                let show_scout = snap.member.is_none() || perms.contains(Capability::ViewScout);
+                let show_scout =
+                    sre_mode && (snap.member.is_none() || perms.contains(Capability::ViewScout));
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.columns(2, |cols| {
                         cols[0].vertical(|ui| {
                             let r = wt_clipped_frame(ui, workspace_panel_frame(), |ui| {
-                                minimap.render(ui, snap, cfg, lang);
+                                minimap.render(ui, snap, cfg, lang, &mut result.actions);
                             });
                             paint_panel_chrome(ui.painter(), r.response.rect, false, None);
                             if show_allies {
                                 ui.add_space(14.0);
                                 let r = wt_clipped_frame(ui, workspace_panel_frame(), |ui| {
                                     squad_panel::render_squad_panel_contents(
-                                        ui, snap, minimap, lang, 0.95,
+                                        ui,
+                                        snap,
+                                        minimap,
+                                        lang,
+                                        0.95,
+                                        &mut edit_state.squad_code_input,
+                                        &mut result.actions,
                                     );
                                 });
                                 paint_panel_chrome(ui.painter(), r.response.rect, false, None);
                             }
                         });
                         cols[1].vertical(|ui| {
-                            if show_scout {
+                            if sre_mode {
+                                if show_scout {
+                                    let r = wt_clipped_frame(ui, workspace_panel_frame(), |ui| {
+                                        scout_panel::render_scout_panel_contents(
+                                            ui, snap, cfg, lang,
+                                        );
+                                    });
+                                    paint_panel_chrome(ui.painter(), r.response.rect, false, None);
+                                    ui.add_space(14.0);
+                                }
+                                tactical_toast::render_tactical_toast_contents(
+                                    ui, snap, lang, 0.95, true,
+                                );
+                            } else {
+                                // Outside Squadron Battles, show live WTRTI telemetry + battle
+                                // feed instead of SRE enemy scouting / Gate A-D panels.
                                 let r = wt_clipped_frame(ui, workspace_panel_frame(), |ui| {
-                                    scout_panel::render_scout_panel_contents(ui, snap, cfg, lang);
+                                    hud_wtrti::render_hud_contents(ui, snap, cfg, lang);
                                 });
                                 paint_panel_chrome(ui.painter(), r.response.rect, false, None);
                                 ui.add_space(14.0);
+                                let r1 = wt_clipped_frame(ui, workspace_panel_frame(), |ui| {
+                                    wt_panel_header(ui, wt.battle_feed_title, 0.95, |_| {});
+                                    egui::Frame::new()
+                                        .fill(egui::Color32::TRANSPARENT)
+                                        .inner_margin(egui::Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            wt_clip_ui_x(ui);
+                                            if snap.recent_hud_lines.is_empty() {
+                                                ui.add(
+                                                    egui::Label::new(rt_micro(
+                                                        wt.battle_feed_empty,
+                                                        11.0,
+                                                        COLOR_MUTED,
+                                                    ))
+                                                    .wrap(),
+                                                );
+                                            } else {
+                                                for line in &snap.recent_hud_lines {
+                                                    ui.add(
+                                                        egui::Label::new(rt_body(
+                                                            line,
+                                                            12.0,
+                                                            theme::COLOR_TEXT,
+                                                        ))
+                                                        .wrap(),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                });
+                                paint_panel_chrome(ui.painter(), r1.response.rect, false, None);
                             }
-                            tactical_toast::render_tactical_toast_contents(
-                                ui, snap, lang, 0.95, true,
-                            );
                         });
                     });
                 });
             }
             WorkspaceTab::HangarSetup => {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    if !snap.allies.is_empty()
-                        && snap.permissions().contains(Capability::ViewAllies)
+                    if snap.member.is_some() && snap.permissions().contains(Capability::ViewAllies)
                     {
                         let r = wt_clipped_frame(ui, workspace_panel_frame(), |ui| {
-                            squad_panel::render_squad_panel_contents(ui, snap, minimap, lang, 0.95);
+                            squad_panel::render_squad_panel_contents(
+                                ui,
+                                snap,
+                                minimap,
+                                lang,
+                                0.95,
+                                &mut edit_state.squad_code_input,
+                                &mut result.actions,
+                            );
                         });
                         paint_panel_chrome(ui.painter(), r.response.rect, false, None);
                         ui.add_space(14.0);
                     }
-                    let r = wt_clipped_frame(ui, workspace_panel_frame(), |ui| {
-                        hangar_panel::render_hangar_panel_contents(
-                            ui,
-                            snap,
-                            lang,
-                            &mut result.actions,
-                            true,
-                            0.95,
-                        );
-                    });
-                    paint_panel_chrome(ui.painter(), r.response.rect, false, None);
+                    if sre_mode {
+                        let r = wt_clipped_frame(ui, workspace_panel_frame(), |ui| {
+                            hangar_panel::render_hangar_panel_contents(
+                                ui,
+                                snap,
+                                lang,
+                                &mut result.actions,
+                                true,
+                                0.95,
+                            );
+                        });
+                        paint_panel_chrome(ui.painter(), r.response.rect, false, None);
+                    } else {
+                        let gm = &lang.text().modes;
+                        let r = wt_clipped_frame(ui, workspace_panel_frame(), |ui| {
+                            wt_panel_header(ui, gm.non_sre_hangar_title, 0.95, |_| {});
+                            egui::Frame::new()
+                                .fill(egui::Color32::TRANSPARENT)
+                                .inner_margin(egui::Margin::symmetric(12, 10))
+                                .show(ui, |ui| {
+                                    wt_clip_ui_x(ui);
+                                    ui.spacing_mut().item_spacing.y = 8.0;
+                                    ui.label(rt_accent(
+                                        format!(
+                                            "{} ({})",
+                                            lang.game_mode_label(snap.effective_mode()),
+                                            lang.mode_source_label(snap.resolved_mode.source)
+                                        ),
+                                        13.0,
+                                        COLOR_TEXT_BRIGHT,
+                                    ));
+                                    if let Some(leader) = &snap.resolved_mode.leader_mode {
+                                        let lname = leader
+                                            .leader_nick
+                                            .as_deref()
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or("Squad Leader");
+                                        ui.label(rt_body(
+                                            format!(
+                                                "{}: {} — {}",
+                                                gm.leader_mode_prefix,
+                                                lname,
+                                                lang.game_mode_label(leader.mode)
+                                            ),
+                                            11.5,
+                                            COLOR_GOLD,
+                                        ));
+                                    }
+                                    ui.add(
+                                        egui::Label::new(rt_body(
+                                            gm.non_sre_hangar_hint,
+                                            11.5,
+                                            COLOR_MUTED,
+                                        ))
+                                        .wrap(),
+                                    );
+                                    if wt_widgets::wt_small_button(
+                                        ui,
+                                        gm.switch_to_sre_btn,
+                                        WtButtonTone::PrimaryBlue,
+                                    )
+                                    .clicked()
+                                    {
+                                        result.actions.push(UiAction::SetManualGameMode(Some(
+                                            overlay_core::game_mode::GameModeCategory::SquadronRealistic,
+                                        )));
+                                    }
+                                });
+                        });
+                        paint_panel_chrome(ui.painter(), r.response.rect, false, None);
+                    }
                 });
             }
             WorkspaceTab::TelemetryLog => {
                 egui::ScrollArea::vertical().show(ui, |ui| {
+                    let r_api = wt_clipped_frame(ui, workspace_panel_frame(), |ui| {
+                        egui::Frame::new()
+                            .fill(egui::Color32::TRANSPARENT)
+                            .inner_margin(egui::Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                local_api_panel::render_local_api_panel(
+                                    ui,
+                                    snap,
+                                    lang,
+                                    &mut edit_state.local_api,
+                                    &mut result.actions,
+                                );
+                            });
+                    });
+                    paint_panel_chrome(ui.painter(), r_api.response.rect, false, None);
+                    ui.add_space(12.0);
                     ui.columns(2, |cols| {
                         let r0 = wt_clipped_frame(&mut cols[0], workspace_panel_frame(), |ui| {
                             hud_wtrti::render_hud_contents(ui, snap, cfg, lang);
@@ -1428,7 +1638,7 @@ fn render_transparent_overlay_inner(
 
     let preview_owned;
     let effective_snap: &AppSnapshot = if studio_active {
-        preview_owned = build_studio_preview_snapshot(snap, studio.simulator.preview_mode, lang);
+        preview_owned = build_studio_preview_snapshot_with_sim(snap, &studio.simulator, lang);
         &preview_owned
     } else {
         snap
@@ -1444,10 +1654,17 @@ fn render_transparent_overlay_inner(
         None
     };
 
-    let render_profile = if studio_active {
-        hud_ws_ref.active_profile()
+    let render_profiles: Vec<&overlay_core::hud_schema::HudProfile> = if studio_active {
+        vec![hud_ws_ref.active_profile()]
     } else {
-        hud_ws_ref.resolve_profile(effective_snap.in_battle, vehicle_preset)
+        let res_ctx = overlay_core::hud_schema::HudResolutionContext {
+            in_battle: effective_snap.in_battle,
+            vehicle: vehicle_preset,
+            mode: effective_snap.effective_mode(),
+            difficulty: effective_snap.resolved_mode.difficulty,
+            in_squad: effective_snap.is_in_squad(),
+        };
+        hud_ws_ref.resolve_profile_stack(&res_ctx)
     };
 
     let render_opts = AtomicRenderOptions {
@@ -1457,9 +1674,9 @@ fn render_transparent_overlay_inner(
         simulator: studio_active.then_some(&studio.simulator),
     };
 
-    let mut hit_map = render_atomic_profile(
+    let mut hit_map = render_atomic_profile_stack(
         ctx,
-        render_profile,
+        &render_profiles,
         effective_snap,
         cfg_ref,
         minimap,
@@ -1470,17 +1687,20 @@ fn render_transparent_overlay_inner(
     );
 
     if render_opts.interactive_widgets && !studio_active {
-        for node in &render_profile.nodes {
-            if matches!(
-                node.content,
-                NodeContent::Widget(
-                    WidgetKind::PreBattleSetupTable { .. } | WidgetKind::PostBattleDebrief { .. }
-                )
-            ) && let Some(&rect) = hit_map.rects.get(&node.id)
-            {
-                result
-                    .interactive_rects
-                    .push(to_logical_rect(rect, ui_scale));
+        for render_profile in &render_profiles {
+            for node in &render_profile.nodes {
+                if matches!(
+                    node.content,
+                    NodeContent::Widget(
+                        WidgetKind::PreBattleSetupTable { .. }
+                            | WidgetKind::PostBattleDebrief { .. }
+                    )
+                ) && let Some(&rect) = hit_map.rects.get(&node.id)
+                {
+                    result
+                        .interactive_rects
+                        .push(to_logical_rect(rect, ui_scale));
+                }
             }
         }
     }
@@ -1783,11 +2003,15 @@ mod tests {
         snap.wt_fonts_loaded = true;
         snap.in_battle = in_battle;
         snap.edit_mode = edit_mode;
+        snap.manual_mode_override =
+            Some(overlay_core::game_mode::GameModeCategory::SquadronRealistic);
+        snap.recompute_resolved_mode();
         snap.connection = ConnectionState::Connected;
         snap.active_monitor_name = Some("DP-1".to_owned());
         snap.wt_monitor_name = Some("DP-1".to_owned());
         snap.member = Some(MemberSessionInfo {
             discord_user_id: "1".to_owned(),
+            self_member_key: None,
             display_name: "player1".to_owned(),
             clan_tag: "SQDN1".to_owned(),
             wt_account: Some(WtAccountStatus {
@@ -1797,6 +2021,8 @@ mod tests {
                 roster_role: Some("commander".to_owned()),
                 verified_via: Some("irc".to_owned()),
             }),
+            known_wt_user_ids: Vec::new(),
+            active_wt_account: None,
             permissions: Permissions::from_bits(u32::MAX),
             access_blocked_reason: None,
         });
@@ -1851,6 +2077,8 @@ mod tests {
                 capturing_side: CaptureZoneSide::Friendly,
                 x: 0.40,
                 y: 0.45,
+                distance_m: Some(540.0),
+                bearing_deg: Some(42),
             },
             LocalCaptureZone {
                 zone_id: Some(2),
@@ -1864,6 +2092,8 @@ mod tests {
                 capturing_side: CaptureZoneSide::Enemy,
                 x: 0.50,
                 y: 0.50,
+                distance_m: Some(320.0),
+                bearing_deg: Some(115),
             },
             LocalCaptureZone {
                 zone_id: Some(3),
@@ -1877,6 +2107,8 @@ mod tests {
                 capturing_side: CaptureZoneSide::Unknown,
                 x: 0.60,
                 y: 0.55,
+                distance_m: Some(890.0),
+                bearing_deg: Some(188),
             },
         ];
         snap.battle_state = Some(OverlayBattleStateView {
@@ -2423,6 +2655,7 @@ mod tests {
             decision_id: None,
             sector: Some("D5".to_owned()),
             note: Some("Concentrate fire on Pantsir-S1, then assault Zone B".to_owned()),
+            map_pos: None,
             at_ms: 0,
         });
         snap.hangar_checklist = Some(HangarChecklistView {
@@ -2450,11 +2683,13 @@ mod tests {
                     nick: "player1".to_owned(),
                     status: "hangar".to_owned(),
                     source: "overlay".to_owned(),
+                    has_overlay: true,
                 },
                 ClanmateRadarEntry {
                     nick: "player2".to_owned(),
                     status: "hangar".to_owned(),
                     source: "overlay".to_owned(),
+                    has_overlay: true,
                 },
             ],
         });
@@ -2473,6 +2708,7 @@ mod tests {
                     vehicle_name: "Su-30SM".to_owned(),
                     is_reserve: false,
                     hangar_state: None,
+                    has_overlay: true,
                 },
                 OverlaySetupHintSeat {
                     wt_user_id: Some("1002".to_owned()),
@@ -2482,6 +2718,7 @@ mod tests {
                     vehicle_name: "T-90M".to_owned(),
                     is_reserve: false,
                     hangar_state: None,
+                    has_overlay: true,
                 },
                 OverlaySetupHintSeat {
                     wt_user_id: Some("1003".to_owned()),
@@ -2491,6 +2728,7 @@ mod tests {
                     vehicle_name: "Pantsir-S1".to_owned(),
                     is_reserve: true,
                     hangar_state: None,
+                    has_overlay: false,
                 },
             ],
             reslot_hints: Vec::new(),
@@ -2671,6 +2909,56 @@ mod tests {
             );
         });
         assert_ne!(out_hangar.shapes.len(), 0);
+
+        // 3b. Non-SRE Random Ground RB transparent overlay & windowed workspace:
+        // hides SRE hangar/scout/force widgets while keeping telemetry + premade squad + mode card.
+        let mut rand_battle = rich_battle_snapshot(false, true);
+        rand_battle.manual_mode_override =
+            Some(overlay_core::game_mode::GameModeCategory::GroundRealistic);
+        rand_battle.recompute_resolved_mode();
+        let mut rand_hangar = rich_battle_snapshot(false, false);
+        rand_hangar.manual_mode_override =
+            Some(overlay_core::game_mode::GameModeCategory::GroundRealistic);
+        rand_hangar.recompute_resolved_mode();
+        let mut rand_res = FrameResult::default();
+        let out_rand_hangar = ctx.run(raw.clone(), |ctx| {
+            let _ = render_transparent_overlay(
+                ctx,
+                &rand_hangar,
+                &mut cfg,
+                &mut hud_ws,
+                &mut tabs,
+                &mut edit_state,
+                &mut minimap,
+                &mut atomic_rt,
+                &mut studio,
+                &mut rand_res,
+            );
+        });
+        // Non-SRE hangar should render zero SRE hangar checklist/setup/queue widgets!
+        assert_eq!(out_rand_hangar.shapes.len(), 0);
+        for wtab in [WorkspaceTab::Battle, WorkspaceTab::HangarSetup] {
+            tabs.workspace_tab = wtab;
+            let mut win_res = FrameResult::default();
+            let out_win = ctx.run(raw.clone(), |ctx| {
+                render_windowed_workspace(
+                    ctx,
+                    if wtab == WorkspaceTab::Battle {
+                        &rand_battle
+                    } else {
+                        &rand_hangar
+                    },
+                    &mut cfg,
+                    &mut hud_ws,
+                    &mut tabs,
+                    &mut edit_state,
+                    &mut minimap,
+                    &mut cmd_bar,
+                    &mut win_res,
+                );
+            });
+            assert_ne!(out_win.shapes.len(), 0);
+        }
 
         // 4. Windowed 2nd-monitor Commander Workspace across all 3 tabs
         for wtab in [
@@ -4752,7 +5040,7 @@ mod tests {
                     ..Default::default()
                 };
                 out = Some(ctx.run(raw, |ctx| {
-                    hit_map = render_atomic_profile(
+                    hit_map = atomic_renderer::render_atomic_profile(
                         ctx,
                         &tiny_profile,
                         &snap,

@@ -14,6 +14,7 @@
 //! **Fair-play invariant:** NEVER renders live enemy positions from `/map_obj.json`.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use egui::{
     Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
@@ -21,12 +22,17 @@ use egui::{
 use overlay_core::config::ClientConfig;
 use overlay_core::i18n::UiLanguage;
 use overlay_core::permissions::Capability;
-use overlay_core::protocol::{OverlayTacticalMapView, TacticalMapShape, VehicleClass, ZoneOwner};
+use overlay_core::protocol::{
+    CommanderActionKind, NormalizedMapPos, OverlayTacticalMapView, TacticalMapShape, VehicleClass,
+    ZoneOwner,
+};
 use overlay_core::state::AppSnapshot;
 use overlay_core::tactical_map::{
     AllyTrailTracker, GridSpec, MapViewZoom, TacticalMapProjection, WorldRect, stop_ring_radius_px,
 };
 use overlay_core::wt8111::{CaptureZoneSide, MapSpawnKind, MapSpawnSide};
+
+use super::edit_mode::UiAction;
 
 use super::theme::{
     BG_OBSIDIAN, BORDER_PANEL, COLOR_ACCENT, COLOR_DANGER, COLOR_ENEMY, COLOR_FRIENDLY, COLOR_GOLD,
@@ -114,6 +120,14 @@ impl MiniMapLayerFlags {
     }
 }
 
+/// Exponentially smoothed visual map position per ally (eliminates step jumps between WS updates).
+#[derive(Debug, Clone, Copy)]
+struct SmoothedAllyPos {
+    x: f32,
+    y: f32,
+    updated_at: Instant,
+}
+
 /// Persistent GPU texture & live squadron trail tracker shared between overlay & windowed maps.
 pub(crate) struct MiniMapState {
     cached_generation: Option<u64>,
@@ -122,6 +136,7 @@ pub(crate) struct MiniMapState {
     zoom: MapViewZoom,
     selected_horizon_sec: u32,
     trails: AllyTrailTracker,
+    ally_motion: HashMap<String, SmoothedAllyPos>,
     local_battle_started_at: Option<std::time::Instant>,
     local_battle_generation: Option<u64>,
 }
@@ -141,6 +156,7 @@ impl MiniMapState {
             zoom: MapViewZoom::BattleArea,
             selected_horizon_sec: 90,
             trails: AllyTrailTracker::new(),
+            ally_motion: HashMap::new(),
             local_battle_started_at: None,
             local_battle_generation: None,
         }
@@ -178,23 +194,91 @@ impl MiniMapState {
         }
     }
 
-    /// Synchronizes local `map.img` texture and live ally trail / KIA history once per frame.
+    /// Synchronizes local `map.img` texture, smooth ally visual motion, and trail / KIA history once per frame.
     pub(crate) fn sync_battle_state(&mut self, ctx: &egui::Context, snap: &AppSnapshot) {
         let elapsed = self.effective_battle_elapsed_sec(snap);
-        let self_name = resolve_self_trail_key(snap);
+        let self_key = resolve_self_trail_key(snap);
         self.trails.update(
             snap.in_battle,
             snap.map_generation,
             elapsed,
             &snap.allies,
-            Some(self_name),
+            Some(&self_key),
             snap.telemetry.map_pos,
             snap.telemetry.is_alive(),
         );
+        self.update_ally_motion(ctx, snap);
         self.sync_texture(ctx, snap);
     }
 
+    fn update_ally_motion(&mut self, ctx: &egui::Context, snap: &AppSnapshot) {
+        if !snap.in_battle {
+            self.ally_motion.clear();
+            return;
+        }
+        let now = Instant::now();
+        let mut active_keys = std::collections::HashSet::with_capacity(snap.allies.len());
+        let mut any_interpolating = false;
+        for ally in &snap.allies {
+            if !ally.in_battle || !ally.alive || ally.in_spawn_screen {
+                continue;
+            }
+            let Some(target) = ally.map_pos else { continue };
+            if !target.x.is_finite() || !target.y.is_finite() {
+                continue;
+            }
+            let key = overlay_core::tactical_map::ally_identity_key(ally);
+            active_keys.insert(key.clone());
+            match self.ally_motion.get_mut(&key) {
+                Some(cur) => {
+                    let dx = target.x - cur.x;
+                    let dy = target.y - cur.y;
+                    let dist = dx.hypot(dy);
+                    if dist > 0.18 || dist < 0.0005 {
+                        cur.x = target.x;
+                        cur.y = target.y;
+                    } else {
+                        let dt = now
+                            .duration_since(cur.updated_at)
+                            .as_secs_f32()
+                            .clamp(0.0, 0.25);
+                        let alpha = (1.0 - (-dt / 0.14).exp()).clamp(0.08, 1.0);
+                        cur.x += dx * alpha;
+                        cur.y += dy * alpha;
+                        if (target.x - cur.x).hypot(target.y - cur.y) > 0.0012 {
+                            any_interpolating = true;
+                        }
+                    }
+                    cur.updated_at = now;
+                }
+                None => {
+                    self.ally_motion.insert(
+                        key,
+                        SmoothedAllyPos {
+                            x: target.x,
+                            y: target.y,
+                            updated_at: now,
+                        },
+                    );
+                }
+            }
+        }
+        self.ally_motion.retain(|k, _| active_keys.contains(k));
+        if any_interpolating {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+    }
+
+    /// Recorded battle timestamp (`sec`) when `ally` was destroyed, keyed by exact identity.
+    pub(crate) fn death_time_for_ally(
+        &self,
+        ally: &overlay_core::protocol::AllyStatus,
+    ) -> Option<u32> {
+        self.trails.death_time_for_ally(ally)
+    }
+
     /// Recorded battle timestamp (`sec`) when `display_name` was destroyed, if observed live.
+    #[allow(dead_code)]
     pub(crate) fn death_time_for(&self, display_name: &str) -> Option<u32> {
         self.trails.death_time_for(display_name)
     }
@@ -290,6 +374,7 @@ impl MiniMapState {
         snap: &AppSnapshot,
         config: &mut ClientConfig,
         lang: UiLanguage,
+        actions: &mut Vec<UiAction>,
     ) {
         self.sync_battle_state(ui.ctx(), snap);
         let mm = &lang.text().minimap;
@@ -377,11 +462,47 @@ impl MiniMapState {
                         if pad_x > 1.0 {
                             ui.add_space(pad_x);
                         }
-                        ui.allocate_exact_size(Vec2::splat(side), Sense::hover())
+                        ui.allocate_exact_size(Vec2::splat(side), Sense::click())
                     })
                     .inner;
 
                 let proj = active_projection(snap, self.zoom);
+                // Right-click or Shift+click sends an instant squad tactical ping at exact map coordinates.
+                let ping_triggered =
+                    resp.secondary_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.shift));
+                if ping_triggered
+                    && snap.in_battle
+                    && snap.permissions().contains(Capability::SubmitTelemetry)
+                    && let Some(click_pos) = resp.interact_pointer_pos()
+                    && rect.contains(click_pos)
+                {
+                    let vx = ((click_pos.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                    let vy = ((click_pos.y - rect.min.y) / rect.height().max(1.0)).clamp(0.0, 1.0);
+                    let (sector, map_pos) = if let Some(p) = proj.as_ref() {
+                        let (wx, wz) = p.view_norm_to_world(vx, vy);
+                        let cell = p.grid_cell_for_world(wx, wz);
+                        let (nx, ny) = if let Some(info) = &snap.map_info {
+                            let sx = (info.map_max.0 - info.map_min.0).max(1.0);
+                            let sz = (info.map_max.1 - info.map_min.1).max(1.0);
+                            #[allow(clippy::cast_possible_truncation)]
+                            (
+                                ((wx - info.map_min.0) / sx) as f32,
+                                ((wz - info.map_min.1) / sz) as f32,
+                            )
+                        } else {
+                            (vx, vy)
+                        };
+                        (cell, Some(NormalizedMapPos { x: nx, y: ny }))
+                    } else {
+                        (None, Some(NormalizedMapPos { x: vx, y: vy }))
+                    };
+                    actions.push(UiAction::CommanderAction {
+                        action: CommanderActionKind::Ping,
+                        sector,
+                        note: None,
+                        map_pos,
+                    });
+                }
                 self.paint_map_canvas(
                     ui,
                     rect,
@@ -718,7 +839,8 @@ impl MiniMapState {
 
         // 6. Historical enemy opening-position circles & numbered markers (`ViewPositions`, NEVER live enemy ESP)
         let mut air_approaches: Vec<String> = Vec::new();
-        if layers.show_positions
+        if snap.is_squadron_battle()
+            && layers.show_positions
             && perms.contains(Capability::ViewPositions)
             && let Some(scout) = &snap.scout_view
         {
@@ -1173,7 +1295,7 @@ impl MiniMapState {
                 .map_or(0, |t| t.elapsed().as_secs() as u32);
             sec
         };
-        let self_trail_key = resolve_self_trail_key(snap);
+        let sre_mode = snap.is_squadron_battle();
         let ally_total = snap.allies.len().max(1);
         if perms.contains(Capability::ViewAllies) {
             if layers.show_ally_trails {
@@ -1182,7 +1304,11 @@ impl MiniMapState {
                     (35.0 / p.texture_bounds.width().max(200.0)) as f32
                 });
                 for (idx, ally) in snap.allies.iter().enumerate() {
-                    let Some(trail) = self.trails.trail_for(&ally.display_name) else {
+                    let is_self = super::squad_panel::is_ally_self(snap, ally);
+                    if !sre_mode && !ally.is_squadmate && !is_self {
+                        continue;
+                    }
+                    let Some(trail) = self.trails.trail_for_ally(ally) else {
                         continue;
                     };
                     let col = with_alpha(ally_palette_color(idx, ally_total), alpha_mul);
@@ -1272,13 +1398,22 @@ impl MiniMapState {
                 if !ally.in_battle || !ally.alive || ally.in_spawn_screen {
                     continue;
                 }
+                if !sre_mode && !ally.is_squadmate {
+                    continue;
+                }
                 // Avoid double-drawing the local player (drawn as golden chevron in section 12).
-                if snap.telemetry.map_pos.is_some()
-                    && ally.display_name.eq_ignore_ascii_case(self_trail_key)
+                if snap.telemetry.map_pos.is_some() && super::squad_panel::is_ally_self(snap, ally)
                 {
                     continue;
                 }
-                let Some(pos) = ally.map_pos else { continue };
+                let Some(raw_pos) = ally.map_pos else {
+                    continue;
+                };
+                let motion_key = overlay_core::tactical_map::ally_identity_key(ally);
+                let pos = self
+                    .ally_motion
+                    .get(&motion_key)
+                    .map_or(raw_pos, |m| NormalizedMapPos { x: m.x, y: m.y });
                 let col = with_alpha(ally_palette_color(idx, ally_total), alpha_mul);
                 let (vx, vy) = map_img_to_view(pos.x, pos.y);
                 let inside = (0.0..=1.0).contains(&vx) && (0.0..=1.0).contains(&vy);
@@ -1305,12 +1440,20 @@ impl MiniMapState {
                             Stroke::new(1.2_f32, with_alpha(super::theme::COLOR_SQUAD, alpha_mul)),
                         );
                     }
-                    painter.circle_filled(pt, 4.8, col);
-                    painter.circle_stroke(
-                        pt,
-                        4.8,
-                        Stroke::new(1.4_f32, scale_alpha(rgba_const(12, 14, 18, 225))),
-                    );
+                    let outline = Stroke::new(1.3_f32, scale_alpha(rgba_const(12, 14, 18, 225)));
+                    if let Some(hdg) = ally.heading_deg {
+                        let angle = f32::from(hdg).to_radians();
+                        let rot = |dx: f32, dy: f32| -> Pos2 {
+                            let (s, c) = angle.sin_cos();
+                            Pos2::new(pt.x + dx * c - dy * s, pt.y + dx * s + dy * c)
+                        };
+                        let arrow =
+                            vec![rot(0.0, -6.3), rot(4.4, 4.9), rot(0.0, 2.2), rot(-4.4, 4.9)];
+                        painter.add(egui::Shape::convex_polygon(arrow, col, outline));
+                    } else {
+                        painter.circle_filled(pt, 4.8, col);
+                        painter.circle_stroke(pt, 4.8, outline);
+                    }
                     if !compact_overlay || snap.allies.len() <= 5 || ally.is_squadmate {
                         let right_space = (rect.max.x - 4.0 - (pt.x + 6.5)).max(0.0);
                         let left_space = ((pt.x - 6.5) - (rect.min.x + 4.0)).max(0.0);
@@ -1353,8 +1496,11 @@ impl MiniMapState {
             for dot in &snap.squadmate_dots {
                 let already_covered = perms.contains(Capability::ViewAllies)
                     && snap.allies.iter().any(|a| {
-                        a.in_battle
+                        !super::squad_panel::is_ally_self(snap, a)
+                            && a.in_battle
                             && a.alive
+                            && !a.in_spawn_screen
+                            && (sre_mode || a.is_squadmate)
                             && a.map_pos
                                 .is_some_and(|p| (p.x - dot.x).hypot(p.y - dot.y) < 0.025)
                     });
@@ -1372,15 +1518,63 @@ impl MiniMapState {
             }
         }
 
+        // 10c. Active squad/commander exact map-coordinate tactical ping beacon (12 s TTL)
+        if let Some(ping) = &snap.last_commander_ping
+            && let Some(ping_pos) = ping.map_pos
+            && ping_pos.x.is_finite()
+            && ping_pos.y.is_finite()
+        {
+            let local_now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0_u64, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            let offset = snap.connection_metrics.server_clock_offset_ms.unwrap_or(0);
+            let approx_server_now = i128::from(local_now_ms).saturating_add(i128::from(offset));
+            let age_ms = approx_server_now
+                .saturating_sub(i128::from(ping.at_ms))
+                .max(0);
+            if age_ms <= 12_000 {
+                let age_u16 = u16::try_from(age_ms).unwrap_or(12_000);
+                let (vx, vy) = map_img_to_view(ping_pos.x, ping_pos.y);
+                if (0.0..=1.0).contains(&vx) && (0.0..=1.0).contains(&vy) {
+                    let pt = to_screen(vx, vy);
+                    let phase = f32::from(age_u16 % 1_000) / 1_000.0;
+                    let fade = (1.0 - (f32::from(age_u16) / 12_000.0)).clamp(0.25, 1.0) * alpha_mul;
+                    let ring_r = 6.0 + phase * 16.0;
+                    let ping_col = with_alpha(COLOR_GOLD, fade * (1.0 - phase * 0.65));
+                    painter.circle_stroke(pt, ring_r, Stroke::new(2.0_f32, ping_col));
+                    painter.circle_filled(pt, 3.6, with_alpha(COLOR_GOLD, fade));
+                    painter.circle_stroke(
+                        pt,
+                        3.6,
+                        Stroke::new(1.2_f32, scale_alpha(rgba_const(10, 12, 16, 225))),
+                    );
+                    let label = ping.sector.as_deref().map_or_else(
+                        || ping.actor_display_name.clone(),
+                        |s| format!("{s} · {}", ping.actor_display_name),
+                    );
+                    paint_hud_text(
+                        &painter,
+                        Pos2::new(pt.x + 8.0, pt.y - 6.0),
+                        Align2::LEFT_BOTTOM,
+                        label,
+                        font_accent(10.0),
+                        with_alpha(COLOR_GOLD, fade),
+                    );
+                    ui.ctx().request_repaint_after(Duration::from_millis(50));
+                }
+            }
+        }
+
         // 11. Solo self breadcrumb trail (when offline / not listed in `snap.allies`)
+        let self_trail_key = resolve_self_trail_key(snap);
         let self_already_rendered = perms.contains(Capability::ViewAllies)
             && snap
                 .allies
                 .iter()
-                .any(|a| a.display_name.eq_ignore_ascii_case(self_trail_key));
+                .any(|a| super::squad_panel::is_ally_self(snap, a));
         if layers.show_ally_trails
             && !self_already_rendered
-            && let Some(trail) = self.trails.trail_for(self_trail_key)
+            && let Some(trail) = self.trails.trail_for(&self_trail_key)
         {
             let self_col = with_alpha(COLOR_GOLD, alpha_mul);
             if trail.points.len() >= 2 {
@@ -1492,29 +1686,42 @@ impl MiniMapState {
 }
 
 /// Resolves a canonical trail key for the local player so `self` never duplicates an entry
-/// already tracked in `snap.allies` (matching by `wt_user_id` first, then nick/display name,
-/// and falling back to `"__self__"` in solo/offline mode).
-fn resolve_self_trail_key(snap: &AppSnapshot) -> &str {
-    let own_uid = snap.effective_wt_user_id();
-    let own_display = snap.member.as_ref().map(|m| m.display_name.as_str());
-    let own_nick = snap
+/// already tracked in `snap.allies` (matching by `member_key`, `active_game_wt_user_id`,
+/// then non-generic nick/display name, falling back to `"__self__"` in solo/offline mode).
+fn resolve_self_trail_key(snap: &AppSnapshot) -> String {
+    if let Some(ally) = snap
+        .allies
+        .iter()
+        .find(|a| super::squad_panel::is_ally_self(snap, a))
+    {
+        return overlay_core::tactical_map::ally_identity_key(ally);
+    }
+    if let Some(mk) = snap
         .member
         .as_ref()
-        .and_then(|m| m.wt_account.as_ref())
-        .map(|a| a.nick.as_str())
-        .or_else(|| {
-            snap.local_wt_identity
-                .as_ref()
-                .and_then(|id| id.nick.as_deref())
-        });
-    if let Some(ally) = snap.allies.iter().find(|a| {
-        (own_uid.is_some() && a.wt_user_id.as_deref() == own_uid)
-            || own_display.is_some_and(|n| n.eq_ignore_ascii_case(&a.display_name))
-            || own_nick.is_some_and(|n| n.eq_ignore_ascii_case(&a.display_name))
-    }) {
-        return ally.display_name.as_str();
+        .and_then(|m| m.self_member_key.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("mk:{}", mk.to_ascii_lowercase());
     }
-    own_nick.or(own_display).unwrap_or("__self__")
+    if let Some(uid) = snap.active_game_wt_user_id() {
+        return format!("wt:{uid}");
+    }
+    let own_nick = snap
+        .local_wt_identity
+        .as_ref()
+        .filter(|id| !id.not_logged_in)
+        .and_then(|id| id.nick.as_deref())
+        .or_else(|| {
+            snap.member
+                .as_ref()
+                .and_then(|m| m.wt_account.as_ref())
+                .map(|a| a.nick.as_str())
+        })
+        .or_else(|| snap.member.as_ref().map(|m| m.display_name.as_str()))
+        .filter(|n| !n.eq_ignore_ascii_case("Overlay Player"));
+    own_nick.unwrap_or("__self__").to_owned()
 }
 
 /// Paints exact War Thunder grid lattice, alphanumeric `1..` / `a..` labels, and metric scale bar.

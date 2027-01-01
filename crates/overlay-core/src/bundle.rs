@@ -32,7 +32,8 @@ use crate::config::{
 use crate::hotkeys::{HotkeyAction, HotkeyBinding, HotkeyRiskReason};
 use crate::hud_schema::{
     HudNode, HudProfile, HudWorkspace, MAX_PROFILE_NODES, MAX_PROFILES, MAX_SAVED_STYLES,
-    MAX_USER_TEMPLATES, NodeContent, SavedStylePreset, VehicleProfileBindings, WidgetKind,
+    MAX_USER_TEMPLATES, NodeContent, ProfileRoutingConfig, SavedStylePreset,
+    VehicleProfileBindings, WidgetKind,
 };
 use crate::storage::{
     GeneralSettings, MAX_CONFIG_FILE_BYTES, PortableCaptureSettings, PortableHotkeysSettings,
@@ -108,6 +109,8 @@ pub struct PartialHudBundle {
     )]
     pub bindings: Option<VehicleProfileBindings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<ProfileRoutingConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profiles: Option<Vec<HudProfile>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_templates: Option<Vec<HudProfile>>,
@@ -119,6 +122,7 @@ impl PartialHudBundle {
     pub fn is_empty(&self) -> bool {
         self.active_profile_id.is_none()
             && self.bindings.is_none()
+            && self.routing.is_none()
             && self.profiles.is_none()
             && self.user_templates.is_none()
             && self.saved_styles.is_none()
@@ -600,6 +604,7 @@ impl OverlayPackage {
         }
         if selection.hud_auto_switch {
             hud.bindings = Some(portable.hud.bindings);
+            hud.routing = Some(portable.hud.routing);
         }
         if selection.hud_templates {
             hud.user_templates = Some(portable.hud.user_templates);
@@ -1175,7 +1180,7 @@ pub fn analyze_import(
                         );
                     }
                 }
-                preview.has_hud_auto_switch = hud.bindings.is_some();
+                preview.has_hud_auto_switch = hud.bindings.is_some() || hud.routing.is_some();
                 if let Some(tpls) = &hud.user_templates {
                     preview.has_hud_templates = !tpls.is_empty();
                     preview.template_count = tpls.len();
@@ -1548,12 +1553,20 @@ pub fn apply_import(
                     report.workspace_changed = true;
                     report.summary_items.push("hud_profiles".to_owned());
                 }
-                if options.hud_auto_switch
-                    && let Some(bindings) = &hud.bindings
-                {
-                    workspace.bindings = bindings.clone();
-                    report.workspace_changed = true;
-                    report.summary_items.push("hud_auto_switch".to_owned());
+                if options.hud_auto_switch {
+                    let mut changed = false;
+                    if let Some(bindings) = &hud.bindings {
+                        workspace.bindings = bindings.clone();
+                        changed = true;
+                    }
+                    if let Some(routing) = &hud.routing {
+                        workspace.routing = routing.clone();
+                        changed = true;
+                    }
+                    if changed {
+                        report.workspace_changed = true;
+                        report.summary_items.push("hud_auto_switch".to_owned());
+                    }
                 }
                 if options.hud_templates
                     && let Some(templates) = &hud.user_templates

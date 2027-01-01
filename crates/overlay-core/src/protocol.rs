@@ -5,6 +5,9 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::config::GameLocale;
+use crate::game_mode::{
+    BattleModeSignals, GameModeCategory, LocalGameModeHint, OverlayGameModeView,
+};
 use crate::permissions::Permissions;
 use crate::tactical_map::WorldRect;
 use crate::wt8111::{CaptureZoneSide, ScoutLocalMapEvidence};
@@ -12,10 +15,10 @@ use crate::wt8111::{CaptureZoneSide, ScoutLocalMapEvidence};
 /// Major wire protocol version negotiated with `GET /api/overlay/v1/me`.
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// Minor wire protocol version (v1.2 adds `/api/overlay/v1/ws` full-duplex WebSocket
-/// transport with optional raw-DEFLATE binary framing, `Last-Event-ID` delta replay,
-/// and `X-Overlay-Instance-Id` stale-stream replacement).
-pub const PROTOCOL_MINOR: u32 = 2;
+/// Minor wire protocol version (v1.5 adds first-class `squad_update` / `OverlaySquadView`
+/// lifecycle tracking, `selfMemberKey` / `memberKey` exact self-identity, and voice-assisted sync;
+/// backwards-compatible with v1.1–v1.4 servers and clients).
+pub const PROTOCOL_MINOR: u32 = 5;
 
 /// Maximum PNG/JPEG scoreboard image size accepted by `POST /scout-image` and `/flags-refresh`.
 pub const MAX_SCOUT_IMAGE_BYTES: usize = 25 * 1024 * 1024;
@@ -28,6 +31,9 @@ pub const SCOUT_CHUNK_HEADER: &str = "x-overlay-upload-chunk";
 
 /// Per-process client instance header so rapid reconnects replace stale prior streams instead of hitting HTTP 429.
 pub const INSTANCE_ID_HEADER: &str = "x-overlay-instance-id";
+
+/// Strictly increasing per-client heartbeat sequence header for server-side out-of-order rejection.
+pub const HEARTBEAT_SEQ_HEADER: &str = "x-overlay-heartbeat-seq";
 
 /// Negotiated WebSocket frame compression header (`deflate` | `none`).
 pub const COMPRESSION_HEADER: &str = "x-overlay-compression";
@@ -103,9 +109,15 @@ pub struct WtAccountStatus {
 #[serde(rename_all = "camelCase")]
 pub struct MemberSessionWire {
     pub discord_user_id: String,
+    #[serde(default)]
+    pub self_member_key: Option<String>,
     pub display_name: String,
     pub clan_tag: String,
     pub wt_account: Option<WtAccountStatus>,
+    #[serde(default)]
+    pub known_wt_user_ids: Vec<String>,
+    #[serde(default)]
+    pub active_wt_account: Option<DetectedWtAccountWire>,
     #[serde(default)]
     pub permissions: Vec<String>,
     #[serde(default)]
@@ -116,9 +128,12 @@ pub struct MemberSessionWire {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberSessionInfo {
     pub discord_user_id: String,
+    pub self_member_key: Option<String>,
     pub display_name: String,
     pub clan_tag: String,
     pub wt_account: Option<WtAccountStatus>,
+    pub known_wt_user_ids: Vec<String>,
+    pub active_wt_account: Option<DetectedWtAccountWire>,
     pub permissions: Permissions,
     pub access_blocked_reason: Option<String>,
 }
@@ -128,9 +143,12 @@ impl From<MemberSessionWire> for MemberSessionInfo {
         let perms = Permissions::from_wire_list(wire.permissions.iter().map(String::as_str));
         Self {
             discord_user_id: wire.discord_user_id,
+            self_member_key: wire.self_member_key,
             display_name: wire.display_name,
             clan_tag: wire.clan_tag,
             wt_account: wire.wt_account,
+            known_wt_user_ids: wire.known_wt_user_ids,
+            active_wt_account: wire.active_wt_account,
             permissions: perms,
             access_blocked_reason: wire.access_blocked_reason,
         }
@@ -217,6 +235,10 @@ pub struct MeResponse {
     pub ws_enabled: bool,
     #[serde(default)]
     pub ping_interval_ms: Option<u64>,
+    #[serde(default)]
+    pub ws_telemetry_interval_ms: Option<u64>,
+    #[serde(default)]
+    pub server_time_ms: Option<u64>,
     #[serde(default)]
     pub fonts_version: Option<String>,
     #[serde(default)]
@@ -476,12 +498,26 @@ fn default_true() -> bool {
 }
 
 /// Compact teammate/squadmate telemetry item shown in `squad_panel` (`view_allies`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AllyStatus {
+    #[serde(default)]
+    pub member_key: Option<String>,
     pub display_name: String,
     #[serde(default)]
     pub wt_user_id: Option<String>,
+    /// Active in-game War Thunder nick (surfaced when playing on an alt or differing from Discord name).
+    #[serde(default)]
+    pub wt_nick: Option<String>,
+    /// `true` when this teammate has a connected overlay; `false` for non-overlay in-game squadmates.
+    #[serde(default = "default_true")]
+    pub has_overlay: bool,
+    /// `true` when War Thunder `msquad` reports this member as squad leader.
+    #[serde(default)]
+    pub is_squad_leader: bool,
+    /// `true` when this overlay teammate's active WT account was live-verified via `8111`.
+    #[serde(default)]
+    pub verified_live: Option<bool>,
     #[serde(default = "default_true")]
     pub in_battle: bool,
     #[serde(default)]
@@ -505,6 +541,10 @@ pub struct AllyStatus {
     #[serde(default)]
     pub mach: Option<f32>,
     pub map_pos: Option<NormalizedMapPos>,
+    #[serde(default)]
+    pub heading_deg: Option<u16>,
+    #[serde(default)]
+    pub age_ms: Option<u32>,
     #[serde(default)]
     pub in_spawn_screen: bool,
     #[serde(default)]
@@ -549,6 +589,63 @@ pub struct AllyStatus {
     pub kills: u8,
     #[serde(default)]
     pub captures: u8,
+    /// Optional game mode selected by this squadmate/leader in hangar (Protocol v1.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_game_mode: Option<GameModeCategory>,
+}
+
+impl Default for AllyStatus {
+    fn default() -> Self {
+        Self {
+            member_key: None,
+            display_name: String::new(),
+            wt_user_id: None,
+            wt_nick: None,
+            has_overlay: true,
+            is_squad_leader: false,
+            verified_live: None,
+            in_battle: false,
+            is_squadmate: false,
+            squad_source: None,
+            alive: false,
+            vehicle_type: String::new(),
+            vehicle_name: None,
+            vehicle_country: None,
+            altitude_m: None,
+            ias_kmh: None,
+            ground_speed_kmh: None,
+            fuel_pct: None,
+            fuel_remaining_sec: None,
+            climb_ms: None,
+            mach: None,
+            map_pos: None,
+            heading_deg: None,
+            age_ms: None,
+            in_spawn_screen: false,
+            spawned: None,
+            burns: false,
+            is_repairing: false,
+            repair_time_sec: None,
+            lws: false,
+            ircm: false,
+            first_stage_ammo: None,
+            damaged_modules: Vec::new(),
+            critical_modules: Vec::new(),
+            crew_current: None,
+            crew_total: None,
+            gunner_down: false,
+            gunner_time_sec: None,
+            driver_down: false,
+            driver_time_sec: None,
+            crew_heal_sec: None,
+            reload_remaining_sec: None,
+            reload_total_sec: None,
+            reload_auto_loader: false,
+            kills: 0,
+            captures: 0,
+            selected_game_mode: None,
+        }
+    }
 }
 
 /// Normalized `[0..1]` squadmate map dot sent in `POST /heartbeat` for automatic battle squad linking.
@@ -558,6 +655,10 @@ pub struct HeartbeatSquadmateDot {
     pub x: f32,
     pub y: f32,
     pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dx: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dy: Option<f32>,
 }
 
 /// One member of a premade squad (`autoSquad == false`) reported in `POST /heartbeat.recentSquad`.
@@ -657,6 +758,8 @@ pub struct HeartbeatSelfStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_stage_ammo: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub heading_deg: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub map_pos: Option<NormalizedMapPos>,
 }
 
@@ -730,6 +833,12 @@ pub struct HeartbeatPayload {
     /// `true` when `detected_wt_user_id` was confirmed live via `127.0.0.1:8111/replay/start`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detected_wt_verified_live: Option<bool>,
+    /// Locally observed WT nick (e.g. from client `.wrpl`) to display alts immediately.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detected_wt_nick: Option<String>,
+    /// `true` when `127.0.0.1:8111/replay/start` explicitly reported `"not logged in"` (login screen).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detected_wt_not_logged_in: Option<bool>,
     /// Squadmate map dots (`colorTeam` / `colorTeamGround`) from `/map_obj.json` for battle auto-linking.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub squadmate_dots: Option<Vec<HeartbeatSquadmateDot>>,
@@ -741,6 +850,14 @@ pub struct HeartbeatPayload {
     /// to explicitly clear a stale server-side replay link after a solo battle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent_squad: Option<Option<HeartbeatRecentSquad>>,
+    /// Locally detected hangar or battle game mode hint (Protocol v1.4).
+    /// `None` omits the field; `Some(None)` serializes as `null` to explicitly clear a stale
+    /// server-side hangar/manual mode override when returning to Auto.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_game_mode: Option<Option<LocalGameModeHint>>,
+    /// Technical non-PII in-battle mode classification signals (Protocol v1.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battle_signals: Option<BattleModeSignals>,
 }
 
 /// Batched `/hudmsg` lines sent to `POST /hudmsg`.
@@ -985,7 +1102,7 @@ pub enum CommanderActionKind {
     ResetMatch,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommanderActionRequest {
     pub action: CommanderActionKind,
@@ -997,9 +1114,11 @@ pub struct CommanderActionRequest {
     pub sector: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub map_pos: Option<NormalizedMapPos>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlayCommanderPingView {
     pub action: CommanderActionKind,
@@ -1015,7 +1134,36 @@ pub struct OverlayCommanderPingView {
     #[serde(default)]
     pub note: Option<String>,
     #[serde(default)]
+    pub map_pos: Option<NormalizedMapPos>,
+    #[serde(default)]
     pub at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SquadSyncAction {
+    Create,
+    Join,
+    Leave,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SquadSyncRequest {
+    pub action: SquadSyncAction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SquadSyncResponse {
+    pub ok: bool,
+    pub action: SquadSyncAction,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub member_count: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1052,6 +1200,8 @@ pub struct ClanmateRadarEntry {
     pub nick: String,
     pub status: String,
     pub source: String,
+    #[serde(default)]
+    pub has_overlay: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1098,6 +1248,8 @@ pub struct OverlaySetupHintSeat {
     pub is_reserve: bool,
     #[serde(default)]
     pub hangar_state: Option<String>,
+    #[serde(default)]
+    pub has_overlay: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1183,6 +1335,140 @@ pub struct RecordSetupHoldRequest {
     pub spawned_vehicle_id: Option<String>,
 }
 
+/// Squad member live activity state (`Protocol v1.5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SquadMemberState {
+    #[default]
+    Hangar,
+    Queue,
+    Loading,
+    InBattle,
+    Kia,
+    Disconnected,
+    #[serde(other)]
+    Unknown,
+}
+
+/// How the squad leader was identified (`Protocol v1.5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SquadLeaderSource {
+    Msquad,
+    ManualCreator,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Structured squad lifecycle transition event (`Protocol v1.5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SquadEventKind {
+    SquadFormed,
+    SquadDisbanded,
+    MemberJoined,
+    MemberLeft,
+    LeaderChanged,
+    ModeChanged,
+    MemberBattleStarted,
+    MemberBattleEnded,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One member inside canonical `OverlaySquadView` (`Protocol v1.5`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlaySquadMemberView {
+    pub member_key: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub wt_user_id: Option<String>,
+    #[serde(default)]
+    pub wt_nick: Option<String>,
+    #[serde(default = "default_true")]
+    pub has_overlay: bool,
+    #[serde(default)]
+    pub is_leader: bool,
+    #[serde(default)]
+    pub verified_live: Option<bool>,
+    #[serde(default)]
+    pub state: SquadMemberState,
+    #[serde(default)]
+    pub in_battle: bool,
+    #[serde(default)]
+    pub alive: bool,
+    #[serde(default)]
+    pub ready: Option<bool>,
+    #[serde(default)]
+    pub vehicle_type: Option<String>,
+    #[serde(default)]
+    pub vehicle_name: Option<String>,
+    #[serde(default)]
+    pub selected_game_mode: Option<GameModeCategory>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub joined_at_ms: Option<u64>,
+}
+
+/// One recent squad lifecycle event (`Protocol v1.5`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlaySquadEvent {
+    pub seq: u64,
+    pub kind: SquadEventKind,
+    pub at_ms: u64,
+    #[serde(default)]
+    pub actor_member_key: Option<String>,
+    #[serde(default)]
+    pub actor_nick: Option<String>,
+    #[serde(default)]
+    pub actor_wt_user_id: Option<String>,
+    #[serde(default)]
+    pub previous_leader_nick: Option<String>,
+    #[serde(default)]
+    pub mode: Option<GameModeCategory>,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+/// Canonical synchronized squad state (`event: squad_update` and `room_snapshot.squadState`, Protocol v1.5).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlaySquadView {
+    #[serde(default)]
+    pub in_squad: bool,
+    #[serde(default)]
+    pub squad_id: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub sync_code: Option<String>,
+    #[serde(default)]
+    pub member_count: usize,
+    #[serde(default)]
+    pub max_members: Option<u8>,
+    #[serde(default)]
+    pub in_queue: bool,
+    #[serde(default)]
+    pub leader_member_key: Option<String>,
+    #[serde(default)]
+    pub leader_wt_user_id: Option<String>,
+    #[serde(default)]
+    pub leader_nick: Option<String>,
+    #[serde(default)]
+    pub leader_source: Option<SquadLeaderSource>,
+    #[serde(default)]
+    pub effective_mode: OverlayGameModeView,
+    #[serde(default)]
+    pub members: Vec<OverlaySquadMemberView>,
+    #[serde(default)]
+    pub recent_events: Vec<OverlaySquadEvent>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
 /// Known SSE event types pushed on `GET /api/overlay/v1/stream`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SseEventKind {
@@ -1195,12 +1481,14 @@ pub enum SseEventKind {
     ScoutReport,
     ScoutUpdate,
     AlliesUpdate,
+    SquadUpdate,
     BattleState,
     TacticalAdvice,
     CommanderPing,
     HangarChecklist,
     SetupHints,
     PostBattleDebrief,
+    ModeUpdate,
     MatchEnded,
     Unknown,
 }
@@ -1217,12 +1505,14 @@ impl SseEventKind {
             "scout_report" => Self::ScoutReport,
             "scout_update" => Self::ScoutUpdate,
             "allies_update" => Self::AlliesUpdate,
+            "squad_update" => Self::SquadUpdate,
             "battle_state" => Self::BattleState,
             "tactical_advice" => Self::TacticalAdvice,
             "commander_ping" => Self::CommanderPing,
             "hangar_checklist" => Self::HangarChecklist,
             "setup_hints" => Self::SetupHints,
             "post_battle_debrief" => Self::PostBattleDebrief,
+            "mode_update" => Self::ModeUpdate,
             "match_ended" => Self::MatchEnded,
             _ => Self::Unknown,
         }
@@ -1247,6 +1537,10 @@ pub struct RoomSnapshotEvent {
     #[serde(default)]
     pub allies: Vec<AllyStatus>,
     #[serde(default)]
+    pub squad_code: Option<String>,
+    #[serde(default)]
+    pub squad_state: Option<OverlaySquadView>,
+    #[serde(default)]
     pub battle_state: Option<OverlayBattleStateView>,
     #[serde(default)]
     pub tactical_advice: Option<TacticalAdviceView>,
@@ -1257,7 +1551,20 @@ pub struct RoomSnapshotEvent {
     #[serde(default)]
     pub setup_hints: Option<OverlaySetupHintsView>,
     #[serde(default)]
+    pub game_mode: Option<OverlayGameModeView>,
+    #[serde(default)]
     pub permissions: Vec<String>,
+}
+
+/// Incremental server-pushed mode update (`event: mode_update`, Protocol v1.4).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModeUpdateEvent {
+    #[serde(default)]
+    pub match_key: Option<String>,
+    #[serde(default)]
+    pub match_fingerprint: Option<String>,
+    pub game_mode: OverlayGameModeView,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1290,6 +1597,8 @@ pub struct AlliesUpdateEvent {
     #[serde(default)]
     pub match_fingerprint: Option<String>,
     #[serde(default)]
+    pub squad_code: Option<String>,
+    #[serde(default)]
     pub allies: Vec<AllyStatus>,
 }
 
@@ -1302,6 +1611,10 @@ pub struct PermissionsUpdatedEvent {
     #[serde(default)]
     pub allies: Vec<AllyStatus>,
     #[serde(default)]
+    pub squad_code: Option<String>,
+    #[serde(default)]
+    pub squad_state: Option<OverlaySquadView>,
+    #[serde(default)]
     pub battle_state: Option<OverlayBattleStateView>,
     #[serde(default)]
     pub tactical_advice: Option<TacticalAdviceView>,
@@ -1313,6 +1626,15 @@ pub struct PermissionsUpdatedEvent {
 #[serde(rename_all = "camelCase")]
 pub struct WtLinkVerifiedEvent {
     pub wt_account: WtAccountStatus,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchEndedEvent {
+    #[serde(default)]
+    pub match_key: Option<String>,
+    #[serde(default)]
+    pub match_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

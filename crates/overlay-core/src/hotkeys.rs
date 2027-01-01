@@ -979,6 +979,10 @@ pub enum HotkeyAction {
     CycleHudProfileNext,
     CycleHudProfilePrev,
     ToggleAutoSwitchProfiles,
+    /// Cycles manual game-mode override (`Auto -> SRE -> Ground RB -> Air RB -> Naval RB -> Auto`).
+    CycleGameModeOverride,
+    /// Clears any manual game-mode override and returns to automatic detection.
+    SetGameModeAuto,
     AdjustHudOpacity {
         #[serde(default = "default_opacity_delta_pct")]
         delta_pct: i8,
@@ -1043,6 +1047,8 @@ impl HotkeyAction {
             | Self::CycleHudProfileNext
             | Self::CycleHudProfilePrev
             | Self::ToggleAutoSwitchProfiles
+            | Self::CycleGameModeOverride
+            | Self::SetGameModeAuto
             | Self::AdjustHudOpacity { .. }
             | Self::ToggleHideWhenUnfocused => HotkeyCategory::Hud,
             Self::ToggleAtomicNode { .. }
@@ -1077,6 +1083,8 @@ impl HotkeyAction {
             Self::CycleHudProfileNext => "cycle_hud_profile_next",
             Self::CycleHudProfilePrev => "cycle_hud_profile_prev",
             Self::ToggleAutoSwitchProfiles => "toggle_auto_switch_profiles",
+            Self::CycleGameModeOverride => "cycle_game_mode_override",
+            Self::SetGameModeAuto => "set_game_mode_auto",
             Self::AdjustHudOpacity { .. } => "adjust_hud_opacity",
             Self::ToggleHideWhenUnfocused => "toggle_hide_when_unfocused",
             Self::ToggleAtomicNode { .. } => "toggle_atomic_node",
@@ -1114,6 +1122,8 @@ impl HotkeyAction {
             "cycle_hud_profile_next" => Self::CycleHudProfileNext,
             "cycle_hud_profile_prev" => Self::CycleHudProfilePrev,
             "toggle_auto_switch_profiles" => Self::ToggleAutoSwitchProfiles,
+            "cycle_game_mode_override" => Self::CycleGameModeOverride,
+            "set_game_mode_auto" => Self::SetGameModeAuto,
             "adjust_hud_opacity" => Self::AdjustHudOpacity { delta_pct: 10 },
             "toggle_hide_when_unfocused" => Self::ToggleHideWhenUnfocused,
             "toggle_atomic_node" => Self::ToggleAtomicNode {
@@ -1154,6 +1164,8 @@ impl HotkeyAction {
         "cycle_hud_profile_next",
         "cycle_hud_profile_prev",
         "toggle_auto_switch_profiles",
+        "cycle_game_mode_override",
+        "set_game_mode_auto",
         "adjust_hud_opacity",
         "toggle_hide_when_unfocused",
         "toggle_atomic_node",

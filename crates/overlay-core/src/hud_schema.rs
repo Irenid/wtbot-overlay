@@ -14,21 +14,26 @@ use crate::color_engine::{
     ColorSource, FillStyle, MAX_GRADIENT_STOPS, MAX_STYLE_EXPR_CHARS, RgbaColor, StyleSpec,
 };
 use crate::formula::{rewrite_template_widget_refs, rewrite_widget_refs};
-use crate::hud_presets::default_workspace;
+use crate::game_mode::{BattleDifficulty, GameModeCategory};
+use crate::hud_presets::{default_workspace, preset_sre_tactical_layer};
 use crate::storage::{
     atomic_write_private, sanitize_formula_expr, sanitize_identifier, sanitize_multiline,
     sanitize_single_line,
 };
 use crate::wt8111::HudVehiclePreset;
 
-/// Current JSON schema version for `hud_layout.json`.
-pub const HUD_SCHEMA_VERSION: u32 = 2;
+/// Current JSON schema version for `hud_layout.json` / `settings.json` HUD workspace.
+pub const HUD_SCHEMA_VERSION: u32 = 3;
 /// Maximum group nesting depth enforced during sanitization.
 pub const MAX_GROUP_DEPTH: usize = 8;
 /// Maximum nodes allowed in a single profile (guards against corrupted imports).
 pub const MAX_PROFILE_NODES: usize = 512;
 /// Maximum profiles allowed in a workspace (anti-DoS bound).
 pub const MAX_PROFILES: usize = 64;
+/// Maximum context-routing rules allowed in a workspace.
+pub const MAX_ROUTING_RULES: usize = 64;
+/// Maximum composable add-on layer profiles stacked simultaneously over one base profile.
+pub const MAX_ACTIVE_LAYERS: usize = 4;
 /// Maximum user-created templates allowed in a workspace (anti-DoS bound).
 pub const MAX_USER_TEMPLATES: usize = 128;
 /// Maximum reusable named style presets allowed in a workspace (anti-DoS bound).
@@ -192,6 +197,160 @@ pub struct GroupConfig {
     pub hide_when_empty: bool,
 }
 
+const fn default_true_vis() -> bool {
+    true
+}
+
+/// Game-mode condition attached to both `VisibilityRule` (per widget/group) and `ProfileRoutingRule`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GameModeFilter {
+    /// Matches every game mode (default; backwards-compatible with v1/v2 profiles).
+    #[default]
+    Any,
+    /// Matches strictly 8v8 no-respawn Squadron Battles (`SquadronRealistic` / `SquadronArcade`).
+    SquadronOnly,
+    /// Matches every mode EXCEPT Squadron Battles (Random, Custom, Test Drive, Replay, Unknown).
+    NonSquadronOnly,
+    /// Custom subset of modes and/or difficulties with optional Replay/Test-Drive exclusions.
+    Custom {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modes: Vec<GameModeCategory>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        difficulties: Vec<BattleDifficulty>,
+        #[serde(default)]
+        exclude_replay: bool,
+        #[serde(default)]
+        exclude_test_drive: bool,
+    },
+}
+
+impl GameModeFilter {
+    /// Evaluates whether `mode` (with resolved `difficulty`) satisfies this filter.
+    #[must_use]
+    pub fn matches(&self, mode: GameModeCategory, difficulty: BattleDifficulty) -> bool {
+        match self {
+            Self::Any => true,
+            Self::SquadronOnly => mode.is_squadron_battle(),
+            Self::NonSquadronOnly => !mode.is_squadron_battle(),
+            Self::Custom {
+                modes,
+                difficulties,
+                exclude_replay,
+                exclude_test_drive,
+            } => {
+                if *exclude_replay && mode == GameModeCategory::Replay {
+                    return false;
+                }
+                if *exclude_test_drive && mode == GameModeCategory::TestDrive {
+                    return false;
+                }
+                if !modes.is_empty() && !modes.contains(&mode) {
+                    return false;
+                }
+                if !difficulties.is_empty() {
+                    let eff_diff = if difficulty == BattleDifficulty::Unknown {
+                        mode.difficulty()
+                    } else {
+                        difficulty
+                    };
+                    if !difficulties.contains(&eff_diff) {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        if let Self::Custom {
+            modes,
+            difficulties,
+            ..
+        } = self
+        {
+            modes.truncate(16);
+            difficulties.truncate(8);
+            let mut seen_m = HashSet::new();
+            modes.retain(|m| seen_m.insert(*m));
+            let mut seen_d = HashSet::new();
+            difficulties.retain(|d| seen_d.insert(*d));
+        }
+    }
+
+    #[must_use]
+    pub fn summary_label(&self, is_ru: bool) -> String {
+        match self {
+            Self::Any => if is_ru {
+                "Все режимы"
+            } else {
+                "All Modes"
+            }
+            .to_owned(),
+            Self::SquadronOnly => if is_ru {
+                "Только полковые (SRE/SAB)"
+            } else {
+                "Squadron Only (SRE/SAB)"
+            }
+            .to_owned(),
+            Self::NonSquadronOnly => if is_ru {
+                "Кроме полковых"
+            } else {
+                "Non-Squadron Modes"
+            }
+            .to_owned(),
+            Self::Custom {
+                modes,
+                difficulties,
+                ..
+            } => {
+                let mut parts: Vec<String> = Vec::new();
+                for m in modes.iter().take(3) {
+                    parts.push(m.short_label(is_ru).to_owned());
+                }
+                if modes.len() > 3 {
+                    parts.push(format!("+{}", modes.len() - 3));
+                }
+                for d in difficulties.iter().take(3) {
+                    parts.push(d.short_label(is_ru).to_owned());
+                }
+                if parts.is_empty() {
+                    if is_ru {
+                        "Выборочно"
+                    } else {
+                        "Custom"
+                    }
+                    .to_owned()
+                } else {
+                    parts.join(" · ")
+                }
+            }
+        }
+    }
+}
+
+/// Optional squad-membership condition for widgets and profile routing rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SquadVisibilityScope {
+    #[default]
+    Any,
+    InSquadOnly,
+    SoloOnly,
+}
+
+impl SquadVisibilityScope {
+    #[must_use]
+    pub const fn matches(self, in_squad: bool) -> bool {
+        match self {
+            Self::Any => true,
+            Self::InSquadOnly => in_squad,
+            Self::SoloOnly => !in_squad,
+        }
+    }
+}
+
 /// Context and formula-driven visibility rule attached to every widget and group.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -201,10 +360,18 @@ pub struct VisibilityRule {
     pub in_air: bool,
     pub in_heli: bool,
     pub in_ground: bool,
+    #[serde(default = "default_true_vis")]
+    pub in_naval: bool,
     pub in_spawn_screen: bool,
+    /// Optional War Thunder game-mode filter (`Any`, `SquadronOnly`, `NonSquadronOnly`, or `Custom`).
+    #[serde(default)]
+    pub mode_filter: GameModeFilter,
+    /// Optional squad-presence filter (`Any`, `InSquadOnly`, `SoloOnly`).
+    #[serde(default)]
+    pub squad_scope: SquadVisibilityScope,
     /// Hide automatically (and collapse slot in stack groups) when underlying data is unavailable.
     pub hide_when_unavailable: bool,
-    /// Optional custom formula (e.g. `lws || burns`, `fuel_pct < 30`, `abs(g) > 4`). Empty = always true.
+    /// Optional custom formula (e.g. `lws || burns`, `mode.is_sre`, `abs(g) > 4`). Empty = always true.
     pub formula: String,
 }
 
@@ -222,9 +389,26 @@ impl VisibilityRule {
             in_air: true,
             in_heli: true,
             in_ground: true,
+            in_naval: true,
             in_spawn_screen: true,
+            mode_filter: GameModeFilter::Any,
+            squad_scope: SquadVisibilityScope::Any,
             hide_when_unavailable: true,
             formula: String::new(),
+        }
+    }
+
+    pub fn squadron_battle_all() -> Self {
+        Self {
+            mode_filter: GameModeFilter::SquadronOnly,
+            ..Self::battle_all()
+        }
+    }
+
+    pub fn squadron_hangar_only() -> Self {
+        Self {
+            mode_filter: GameModeFilter::SquadronOnly,
+            ..Self::hangar_only()
         }
     }
 
@@ -235,7 +419,10 @@ impl VisibilityRule {
             in_air: true,
             in_heli: true,
             in_ground: false,
+            in_naval: false,
             in_spawn_screen: false,
+            mode_filter: GameModeFilter::Any,
+            squad_scope: SquadVisibilityScope::Any,
             hide_when_unavailable: true,
             formula: String::new(),
         }
@@ -248,7 +435,26 @@ impl VisibilityRule {
             in_air: false,
             in_heli: false,
             in_ground: true,
+            in_naval: false,
             in_spawn_screen: false,
+            mode_filter: GameModeFilter::Any,
+            squad_scope: SquadVisibilityScope::Any,
+            hide_when_unavailable: true,
+            formula: String::new(),
+        }
+    }
+
+    pub fn naval_only() -> Self {
+        Self {
+            in_battle: true,
+            in_hangar: false,
+            in_air: false,
+            in_heli: false,
+            in_ground: false,
+            in_naval: true,
+            in_spawn_screen: false,
+            mode_filter: GameModeFilter::Any,
+            squad_scope: SquadVisibilityScope::Any,
             hide_when_unavailable: true,
             formula: String::new(),
         }
@@ -261,7 +467,10 @@ impl VisibilityRule {
             in_air: true,
             in_heli: true,
             in_ground: true,
+            in_naval: true,
             in_spawn_screen: true,
+            mode_filter: GameModeFilter::Any,
+            squad_scope: SquadVisibilityScope::Any,
             hide_when_unavailable: true,
             formula: String::new(),
         }
@@ -274,7 +483,10 @@ impl VisibilityRule {
             in_air: true,
             in_heli: true,
             in_ground: true,
+            in_naval: true,
             in_spawn_screen: true,
+            mode_filter: GameModeFilter::Any,
+            squad_scope: SquadVisibilityScope::Any,
             hide_when_unavailable: false,
             formula: String::new(),
         }
@@ -731,6 +943,65 @@ pub enum WidgetKind {
     },
     /// Atomic scrolling recent `/hudmsg` kill-feed & battle event log.
     KillFeedLog { max_lines: u8 },
+    /// Atomic `/mission.json` mission status & primary/secondary objectives checklist.
+    MissionObjectives {
+        show_secondary: bool,
+        show_status_badge: bool,
+    },
+    /// Atomic local `/gamechat` in-battle chat feed (All/Team/Squad, strictly local).
+    BattleChatFeed {
+        max_lines: u8,
+        squad_only: bool,
+        show_timestamps: bool,
+    },
+    /// Atomic `/hudmsg` `events[]` personal aircraft/vehicle warning stream.
+    VehicleAlertsLog {
+        max_lines: u8,
+        show_timestamps: bool,
+    },
+    /// Atomic `/state` unified Flight Kinematics, Energy (`SEP`/`He`), Aero (`G`/`AoA`/`AoS`/`Wx`/Turn) & Fuel card.
+    FlightKinematics {
+        show_energy: bool,
+        show_aero: bool,
+        show_fuel: bool,
+        show_peaks: bool,
+    },
+    /// Atomic `/state` + `/indicators` visual Control Surfaces (`AIL`/`ELV`/`RUD` bars, Flaps/Airbrake/Gear/Sweep/Trim).
+    ControlSurfaces {
+        show_surfaces: bool,
+        show_trim_and_sweep: bool,
+        show_gear_lamps: bool,
+    },
+    /// Atomic `/state` multi-engine powerplant & Manual Engine Control (MEC) panel.
+    EnginePowerplant {
+        show_per_engine: bool,
+        show_mec: bool,
+    },
+    /// Atomic `/indicators` deep cockpit instruments & ground tank systems monitor.
+    CockpitSystems {
+        show_controls: bool,
+        show_weapons: bool,
+        show_tank_systems: bool,
+    },
+    /// Atomic `/map_info.json` + `/map_obj.json` fair-play tactical summary & RTB airfield helper.
+    TacticalMapSummary {
+        show_dimensions: bool,
+        show_airfield_rtb: bool,
+        show_objectives: bool,
+        show_friendly_counts: bool,
+    },
+    /// Atomic `/weblog` (Hangar Protection Analysis) & `/dm_log` (Test Drive/Replay DM) card.
+    ProtectionAnalysisLog {
+        max_lines: u8,
+        show_dm_log: bool,
+        show_weblog: bool,
+    },
+    /// Atomic live monitor of all `127.0.0.1:{8111,9222,10333}` localhost API subsystems.
+    LocalApiDashboard {
+        show_endpoints: bool,
+        show_replay_and_loc: bool,
+        show_fm_mass: bool,
+    },
     /// Atomic Hangar Gate A readiness checklist & air loadout roles.
     HangarChecklist {
         show_issues: bool,
@@ -796,6 +1067,16 @@ impl WidgetKind {
             Self::CommanderPingCard { .. } => "Commander Designation",
             Self::TacticalCalloutsFeed { .. } => "Tactical Reports",
             Self::KillFeedLog { .. } => "Battle Log",
+            Self::MissionObjectives { .. } => "Mission Objectives",
+            Self::BattleChatFeed { .. } => "Battle Chat",
+            Self::VehicleAlertsLog { .. } => "Vehicle HUD Alerts",
+            Self::FlightKinematics { .. } => "Flight & Energy",
+            Self::ControlSurfaces { .. } => "Control Surfaces",
+            Self::EnginePowerplant { .. } => "Powerplant & MEC",
+            Self::CockpitSystems { .. } => "Cockpit & Tank Systems",
+            Self::TacticalMapSummary { .. } => "Map Info & Airfield RTB",
+            Self::ProtectionAnalysisLog { .. } => "Protection & DM Log",
+            Self::LocalApiDashboard { .. } => "Local API Monitor (8111)",
             Self::HangarChecklist { .. } => "Hangar Checklist",
             Self::HangarQueueRadar { .. } => "Queue & Online",
             Self::PreBattleSetupTable { .. } => "Pre-Battle Setup",
@@ -926,6 +1207,7 @@ impl HudNode {
                 *pid = clean;
             }
         }
+        self.visibility.mode_filter.sanitize();
         self.visibility.formula =
             sanitize_formula_expr(&self.visibility.formula, MAX_STYLE_EXPR_CHARS);
         for v in &mut self.offset {
@@ -1170,7 +1452,10 @@ impl HudNode {
                     *max_callouts = (*max_callouts).min(12);
                     *max_recommendations = (*max_recommendations).min(12);
                 }
-                WidgetKind::KillFeedLog { max_lines } => {
+                WidgetKind::KillFeedLog { max_lines }
+                | WidgetKind::BattleChatFeed { max_lines, .. }
+                | WidgetKind::VehicleAlertsLog { max_lines, .. }
+                | WidgetKind::ProtectionAnalysisLog { max_lines, .. } => {
                     *max_lines = (*max_lines).clamp(1, 32);
                 }
                 WidgetKind::PostBattleDebrief { max_highlights } => {
@@ -1230,7 +1515,14 @@ impl HudNode {
                 | WidgetKind::HangarChecklist { .. }
                 | WidgetKind::HangarQueueRadar { .. }
                 | WidgetKind::PreBattleSetupTable { .. }
-                | WidgetKind::ConnectionStatusBadge { .. } => {}
+                | WidgetKind::ConnectionStatusBadge { .. }
+                | WidgetKind::MissionObjectives { .. }
+                | WidgetKind::FlightKinematics { .. }
+                | WidgetKind::ControlSurfaces { .. }
+                | WidgetKind::EnginePowerplant { .. }
+                | WidgetKind::CockpitSystems { .. }
+                | WidgetKind::TacticalMapSummary { .. }
+                | WidgetKind::LocalApiDashboard { .. } => {}
             }
         }
     }
@@ -1392,6 +1684,16 @@ impl Default for SnapConfig {
     }
 }
 
+/// Role hint for a `HudProfile`: standalone full HUD or composable add-on overlay layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileRole {
+    #[default]
+    Full,
+    /// Reusable add-on layer (e.g. Squadron Battles Layer) stacked on top of any base vehicle profile.
+    Layer,
+}
+
 /// Complete named HUD layout profile composed exclusively of atomic widgets & groups.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1399,6 +1701,9 @@ pub struct HudProfile {
     pub id: String,
     pub name: String,
     pub description: String,
+    /// Whether this profile is a full standalone HUD or a composable add-on overlay layer.
+    #[serde(default)]
+    pub role: ProfileRole,
     /// Optional ID of the built-in or user template this profile was instantiated from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_template_id: Option<String>,
@@ -1414,6 +1719,7 @@ impl Default for HudProfile {
             id: "default".to_owned(),
             name: "War Thunder Tactical".to_owned(),
             description: "Default atomic tactical layout".to_owned(),
+            role: ProfileRole::Full,
             source_template_id: None,
             master_opacity: 1.0,
             snap: SnapConfig::default(),
@@ -1954,7 +2260,169 @@ pub struct VehicleProfileBindings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ground_profile_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub naval_profile_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hangar_profile_id: Option<String>,
+    /// Optional composable add-on layer stacked automatically during Squadron Battles (SRE/SAB).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sre_layer_profile_id: Option<String>,
+}
+
+/// Phase matcher for an ordered `ProfileRoutingRule`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RulePhase {
+    #[default]
+    Any,
+    Hangar,
+    InBattle,
+}
+
+impl RulePhase {
+    #[must_use]
+    pub const fn matches(self, in_battle: bool) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Hangar => !in_battle,
+            Self::InBattle => in_battle,
+        }
+    }
+}
+
+/// One ordered context-matching rule selecting a base profile and/or composable add-on layers.
+///
+/// Wildcards (`RulePhase::Any`, `GameModeFilter::Any`, empty `vehicles`, `SquadVisibilityScope::Any`)
+/// allow a single rule to cover multiple similar modes (e.g. Ground RB + Squadron RB) while
+/// specific rules can target an exact `(mode, vehicle)` pair. Layer-only rules (`profile_id: None`)
+/// stack `overlay_profile_ids` on top of whichever base profile matched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProfileRoutingRule {
+    pub id: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub phase: RulePhase,
+    pub mode_filter: GameModeFilter,
+    /// Empty = any vehicle class; non-empty = match any listed vehicle class.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vehicles: Vec<HudVehiclePreset>,
+    pub squad_scope: SquadVisibilityScope,
+    /// Base profile to activate (`None` = layer-only rule that preserves the resolved base profile).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    /// Optional add-on layer profiles rendered on top of the resolved base profile.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlay_profile_ids: Vec<String>,
+}
+
+impl Default for ProfileRoutingRule {
+    fn default() -> Self {
+        Self {
+            id: "rule".to_owned(),
+            enabled: true,
+            name: String::new(),
+            phase: RulePhase::Any,
+            mode_filter: GameModeFilter::Any,
+            vehicles: Vec::new(),
+            squad_scope: SquadVisibilityScope::Any,
+            profile_id: None,
+            overlay_profile_ids: Vec::new(),
+        }
+    }
+}
+
+impl ProfileRoutingRule {
+    pub fn sanitize(&mut self) {
+        self.id = sanitize_identifier(&self.id, 64);
+        self.name = sanitize_single_line(&self.name, 96);
+        self.mode_filter.sanitize();
+        let mut seen_v = HashSet::new();
+        self.vehicles.retain(|v| seen_v.insert(*v));
+        if let Some(pid) = &mut self.profile_id {
+            let clean = sanitize_identifier(pid, 64);
+            if clean.is_empty() {
+                self.profile_id = None;
+            } else {
+                *pid = clean;
+            }
+        }
+        let mut seen_l = HashSet::new();
+        self.overlay_profile_ids.retain_mut(|id| {
+            let clean = sanitize_identifier(id, 64);
+            if clean.is_empty() {
+                false
+            } else {
+                *id = clean;
+                seen_l.insert(id.clone())
+            }
+        });
+        self.overlay_profile_ids.truncate(MAX_ACTIVE_LAYERS);
+    }
+
+    #[must_use]
+    pub fn matches(&self, ctx: &HudResolutionContext) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if !self.phase.matches(ctx.in_battle) {
+            return false;
+        }
+        if !self.mode_filter.matches(ctx.mode, ctx.difficulty) {
+            return false;
+        }
+        if !self.squad_scope.matches(ctx.in_squad) {
+            return false;
+        }
+        if !self.vehicles.is_empty() {
+            let Some(v) = ctx.vehicle else {
+                return false;
+            };
+            if !self.vehicles.contains(&v) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Ordered context-routing rules table (`HudWorkspace.routing`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProfileRoutingConfig {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<ProfileRoutingRule>,
+}
+
+/// Live gameplay context passed to `HudWorkspace::resolve_stack`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HudResolutionContext {
+    pub in_battle: bool,
+    pub vehicle: Option<HudVehiclePreset>,
+    pub mode: GameModeCategory,
+    pub difficulty: BattleDifficulty,
+    pub in_squad: bool,
+}
+
+impl Default for HudResolutionContext {
+    fn default() -> Self {
+        Self {
+            in_battle: false,
+            vehicle: None,
+            mode: GameModeCategory::Unknown,
+            difficulty: BattleDifficulty::Unknown,
+            in_squad: false,
+        }
+    }
+}
+
+/// Resolved profile stack for a single frame: one primary base profile plus 0..4 overlay layers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedHudStack {
+    pub base_profile_id: String,
+    pub overlay_profile_ids: Vec<String>,
+    pub matched_rule_id: Option<String>,
 }
 
 /// Reusable named HUD style preset persisted inside `settings.json` (`hud.saved_styles`).
@@ -1998,6 +2466,10 @@ pub struct HudWorkspace {
     pub schema_version: u32,
     pub active_profile_id: String,
     pub bindings: VehicleProfileBindings,
+    /// Ordered context-routing rules supporting arbitrary `(Phase x Mode x Vehicle x Squad)`
+    /// mappings and composable add-on layers (Schema v3).
+    #[serde(default)]
+    pub routing: ProfileRoutingConfig,
     pub profiles: Vec<HudProfile>,
     /// Unlimited user-created reusable HUD templates persisted alongside profiles (bounded to `MAX_USER_TEMPLATES`).
     #[serde(default)]
@@ -2052,6 +2524,34 @@ impl HudWorkspace {
                         r.show_kills = true;
                     }
                 }
+            }
+        }
+        // v2 -> v3 migration:
+        // 1. Scope Squadron Battle (8v8 no-respawn) widgets/groups to `GameModeFilter::SquadronOnly`
+        //    so Random Ground/Air/Naval/Sim/Custom battles stay clean automatically.
+        // 2. Make the built-in composable `sre_tactical_layer` available alongside existing profiles.
+        if self.schema_version < 3 {
+            for profile in self
+                .profiles
+                .iter_mut()
+                .chain(self.user_templates.iter_mut())
+            {
+                for node in &mut profile.nodes {
+                    let is_sre_only = match &node.content {
+                        NodeContent::Group(_) => {
+                            matches!(node.id.as_str(), "grp_enemy_intel" | "grp_hangar")
+                        }
+                        NodeContent::Widget(kind) => is_squadron_exclusive_widget(kind),
+                    };
+                    if is_sre_only && matches!(node.visibility.mode_filter, GameModeFilter::Any) {
+                        node.visibility.mode_filter = GameModeFilter::SquadronOnly;
+                    }
+                }
+            }
+            if !self.profiles.iter().any(|p| p.id == "sre_tactical_layer")
+                && self.profiles.len() < MAX_PROFILES
+            {
+                self.profiles.push(preset_sre_tactical_layer());
             }
         }
         self.schema_version = HUD_SCHEMA_VERSION;
@@ -2113,17 +2613,45 @@ impl HudWorkspace {
         if !self.profiles.iter().any(|p| p.id == self.active_profile_id) {
             self.active_profile_id = self.profiles[0].id.clone();
         }
-        // Prune dangling auto-switch profile bindings so dropdowns never show raw deleted IDs.
+        // Prune dangling auto-switch profile bindings & routing rule targets so dropdowns never
+        // show raw deleted IDs.
         let valid_ids: HashSet<&str> = self.profiles.iter().map(|p| p.id.as_str()).collect();
         for binding in [
             &mut self.bindings.air_profile_id,
             &mut self.bindings.heli_profile_id,
             &mut self.bindings.ground_profile_id,
+            &mut self.bindings.naval_profile_id,
             &mut self.bindings.hangar_profile_id,
+            &mut self.bindings.sre_layer_profile_id,
         ] {
             if binding.as_deref().is_some_and(|id| !valid_ids.contains(id)) {
                 *binding = None;
             }
+        }
+        if self.routing.rules.len() > MAX_ROUTING_RULES {
+            self.routing.rules.truncate(MAX_ROUTING_RULES);
+        }
+        let mut seen_rule = HashSet::new();
+        for (idx, rule) in self.routing.rules.iter_mut().enumerate() {
+            rule.sanitize();
+            if rule.id.is_empty() || !seen_rule.insert(rule.id.clone()) {
+                let mut cand = format!("rule_{idx}");
+                let mut n = idx + 1;
+                while !seen_rule.insert(cand.clone()) {
+                    cand = format!("rule_{n}");
+                    n += 1;
+                }
+                rule.id = cand;
+            }
+            if rule
+                .profile_id
+                .as_deref()
+                .is_some_and(|id| !valid_ids.contains(id))
+            {
+                rule.profile_id = None;
+            }
+            rule.overlay_profile_ids
+                .retain(|id| valid_ids.contains(id.as_str()));
         }
     }
 
@@ -2390,26 +2918,136 @@ impl HudWorkspace {
         *self.active_profile_mut() = next;
     }
 
-    /// Resolves the active profile ID for current live context (or explicit `active_profile_id`).
-    pub fn resolve_profile_id(&self, in_battle: bool, vehicle: Option<HudVehiclePreset>) -> String {
-        if self.bindings.enabled {
-            let target_id = if in_battle {
-                match vehicle {
+    /// Resolves the full active profile stack (base profile + composable add-on layers) for `ctx`.
+    #[must_use]
+    pub fn resolve_stack(&self, ctx: &HudResolutionContext) -> ResolvedHudStack {
+        let mut base_profile_id: Option<String> = None;
+        let mut matched_rule_id: Option<String> = None;
+        let mut overlay_profile_ids: Vec<String> = Vec::new();
+        let has_profile = |id: &str| self.profiles.iter().any(|p| p.id == id);
+
+        if self.routing.enabled {
+            for rule in &self.routing.rules {
+                if !rule.matches(ctx) {
+                    continue;
+                }
+                if let Some(pid) = rule.profile_id.as_deref() {
+                    if base_profile_id.is_none() && has_profile(pid) {
+                        base_profile_id = Some(pid.to_owned());
+                        matched_rule_id = Some(rule.id.clone());
+                        for lid in &rule.overlay_profile_ids {
+                            if has_profile(lid)
+                                && !overlay_profile_ids.contains(lid)
+                                && overlay_profile_ids.len() < MAX_ACTIVE_LAYERS
+                            {
+                                overlay_profile_ids.push(lid.clone());
+                            }
+                        }
+                    }
+                } else {
+                    // Layer-only rule: stacks add-on layers regardless of which base profile matched!
+                    if matched_rule_id.is_none() {
+                        matched_rule_id = Some(rule.id.clone());
+                    }
+                    for lid in &rule.overlay_profile_ids {
+                        if has_profile(lid)
+                            && !overlay_profile_ids.contains(lid)
+                            && overlay_profile_ids.len() < MAX_ACTIVE_LAYERS
+                        {
+                            overlay_profile_ids.push(lid.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        if base_profile_id.is_none() && self.bindings.enabled {
+            let bound = if ctx.in_battle {
+                match ctx.vehicle {
                     Some(HudVehiclePreset::Air) => self.bindings.air_profile_id.as_deref(),
                     Some(HudVehiclePreset::Heli) => self.bindings.heli_profile_id.as_deref(),
                     Some(HudVehiclePreset::Ground) => self.bindings.ground_profile_id.as_deref(),
+                    Some(HudVehiclePreset::Naval) => self
+                        .bindings
+                        .naval_profile_id
+                        .as_deref()
+                        .or(self.bindings.ground_profile_id.as_deref()),
                     None => None,
                 }
             } else {
                 self.bindings.hangar_profile_id.as_deref()
             };
-            if let Some(id) = target_id
-                && self.profiles.iter().any(|p| p.id == id)
+            if let Some(id) = bound
+                && has_profile(id)
             {
-                return id.to_owned();
+                base_profile_id = Some(id.to_owned());
             }
         }
-        self.active_profile().id.clone()
+
+        if self.bindings.enabled
+            && ctx.mode.is_squadron_battle()
+            && let Some(layer_id) = self.bindings.sre_layer_profile_id.as_deref()
+            && has_profile(layer_id)
+            && !overlay_profile_ids.iter().any(|x| x == layer_id)
+            && overlay_profile_ids.len() < MAX_ACTIVE_LAYERS
+        {
+            overlay_profile_ids.push(layer_id.to_owned());
+        }
+
+        let resolved_base = base_profile_id.unwrap_or_else(|| self.active_profile().id.clone());
+        overlay_profile_ids.retain(|id| id != &resolved_base);
+
+        ResolvedHudStack {
+            base_profile_id: resolved_base,
+            overlay_profile_ids,
+            matched_rule_id,
+        }
+    }
+
+    /// Returns concrete `&HudProfile` references for `[base_profile, layer_1, ...]` in paint order.
+    #[must_use]
+    pub fn resolve_profile_stack(&self, ctx: &HudResolutionContext) -> Vec<&HudProfile> {
+        let stack = self.resolve_stack(ctx);
+        let mut out = Vec::with_capacity(1 + stack.overlay_profile_ids.len());
+        let base = self
+            .profiles
+            .iter()
+            .find(|p| p.id == stack.base_profile_id)
+            .unwrap_or_else(|| self.active_profile());
+        out.push(base);
+        for lid in &stack.overlay_profile_ids {
+            if let Some(layer) = self.profiles.iter().find(|p| &p.id == lid) {
+                out.push(layer);
+            }
+        }
+        out
+    }
+
+    /// Generates a unique rule ID for `routing.rules`.
+    #[must_use]
+    pub fn next_unique_rule_id(&self, base: &str) -> String {
+        let stem = slugify_hud_id(base, "rule");
+        if !self.routing.rules.iter().any(|r| r.id == stem) {
+            return stem;
+        }
+        let mut idx = 2_usize;
+        loop {
+            let cand = format!("{stem}_{idx}");
+            if !self.routing.rules.iter().any(|r| r.id == cand) {
+                return cand;
+            }
+            idx += 1;
+        }
+    }
+
+    /// Resolves the active profile ID for current live context (or explicit `active_profile_id`).
+    pub fn resolve_profile_id(&self, in_battle: bool, vehicle: Option<HudVehiclePreset>) -> String {
+        self.resolve_stack(&HudResolutionContext {
+            in_battle,
+            vehicle,
+            ..HudResolutionContext::default()
+        })
+        .base_profile_id
     }
 
     /// Resolves the active profile for current live context (or explicit `active_profile_id`).
@@ -2916,6 +3554,28 @@ pub fn compute_magnetic_snap(
 }
 
 /// Default semantic palette helper for presets.
+/// Returns `true` for widgets that belong strictly to 8v8 no-respawn Squadron Battles (SRE/SAB).
+#[must_use]
+pub const fn is_squadron_exclusive_widget(kind: &WidgetKind) -> bool {
+    matches!(
+        kind,
+        WidgetKind::EnemySquadronHeader { .. }
+            | WidgetKind::EnemyClassRatioBar { .. }
+            | WidgetKind::EnemyFlagsBar
+            | WidgetKind::EnemyRoster(_)
+            | WidgetKind::OpeningSectorsSummary { .. }
+            | WidgetKind::ScoutStatusHint
+            | WidgetKind::TacticalGateBadge { .. }
+            | WidgetKind::OpposingTicketBar { .. }
+            | WidgetKind::ForceCounter { .. }
+            | WidgetKind::TacticalCalloutsFeed { .. }
+            | WidgetKind::HangarChecklist { .. }
+            | WidgetKind::HangarQueueRadar { .. }
+            | WidgetKind::PreBattleSetupTable { .. }
+            | WidgetKind::PostBattleDebrief { .. }
+    )
+}
+
 pub const fn default_accent() -> ColorSource {
     ColorSource::static_rgba(RgbaColor::ACCENT)
 }
@@ -3171,6 +3831,234 @@ mod tests {
             "unexpectedly bloated JSON: pretty={} compact={}",
             pretty.len(),
             compact.len()
+        );
+    }
+
+    #[test]
+    fn v2_to_v3_migration_tags_sre_widgets_and_adds_sre_layer_template() {
+        let mut ws = HudWorkspace {
+            schema_version: 2,
+            ..HudWorkspace::default()
+        };
+        ws.profiles.retain(|p| p.id != "sre_tactical_layer");
+        for p in &mut ws.profiles {
+            for n in &mut p.nodes {
+                n.visibility.mode_filter = GameModeFilter::Any;
+            }
+        }
+        ws.sanitize();
+        assert_eq!(ws.schema_version, HUD_SCHEMA_VERSION);
+        assert!(
+            ws.profiles
+                .iter()
+                .any(|p| p.id == "sre_tactical_layer" && p.role == ProfileRole::Layer),
+            "v2->v3 migration must register the built-in Squadron Battles Layer"
+        );
+        let default_prof = ws
+            .profiles
+            .iter()
+            .find(|p| p.id == "default_tactical")
+            .expect("default profile");
+        for sre_id in ["grp_enemy_intel", "grp_hangar", "w_gate", "w_ticket_bar"] {
+            let node = default_prof.node(sre_id).expect("sre node");
+            assert_eq!(
+                node.visibility.mode_filter,
+                GameModeFilter::SquadronOnly,
+                "v2->v3 migration must gate {sre_id} to SquadronOnly"
+            );
+        }
+        // Universal battle widgets (tactical map, capture zones, battle clock) stay visible across modes.
+        let map_node = default_prof
+            .nodes
+            .iter()
+            .find(|n| matches!(n.content, NodeContent::Widget(WidgetKind::TacticalMap(_))))
+            .expect("tactical map");
+        assert_eq!(map_node.visibility.mode_filter, GameModeFilter::Any);
+        let cap_node = default_prof
+            .nodes
+            .iter()
+            .find(|n| {
+                matches!(
+                    n.content,
+                    NodeContent::Widget(WidgetKind::CaptureZoneDiamond { .. })
+                )
+            })
+            .expect("capture zones");
+        assert_eq!(cap_node.visibility.mode_filter, GameModeFilter::Any);
+    }
+
+    #[test]
+    fn game_mode_filter_and_squad_scope_evaluate_all_variants() {
+        assert!(GameModeFilter::Any.matches(GameModeCategory::Unknown, BattleDifficulty::Unknown));
+        assert!(GameModeFilter::SquadronOnly.matches(
+            GameModeCategory::SquadronRealistic,
+            BattleDifficulty::Realistic
+        ));
+        assert!(
+            GameModeFilter::SquadronOnly
+                .matches(GameModeCategory::SquadronArcade, BattleDifficulty::Arcade)
+        );
+        assert!(!GameModeFilter::SquadronOnly.matches(
+            GameModeCategory::GroundRealistic,
+            BattleDifficulty::Realistic
+        ));
+        assert!(
+            !GameModeFilter::SquadronOnly
+                .matches(GameModeCategory::Unknown, BattleDifficulty::Unknown)
+        );
+        assert!(GameModeFilter::NonSquadronOnly.matches(
+            GameModeCategory::GroundRealistic,
+            BattleDifficulty::Realistic
+        ));
+        assert!(!GameModeFilter::NonSquadronOnly.matches(
+            GameModeCategory::SquadronRealistic,
+            BattleDifficulty::Realistic
+        ));
+
+        let custom = GameModeFilter::Custom {
+            modes: vec![
+                GameModeCategory::GroundRealistic,
+                GameModeCategory::AirRealistic,
+            ],
+            difficulties: vec![BattleDifficulty::Realistic],
+            exclude_replay: true,
+            exclude_test_drive: true,
+        };
+        assert!(custom.matches(
+            GameModeCategory::GroundRealistic,
+            BattleDifficulty::Realistic
+        ));
+        assert!(!custom.matches(GameModeCategory::GroundArcade, BattleDifficulty::Arcade));
+        assert!(!custom.matches(GameModeCategory::Replay, BattleDifficulty::Realistic));
+        assert!(!custom.matches(GameModeCategory::TestDrive, BattleDifficulty::Realistic));
+
+        assert!(SquadVisibilityScope::Any.matches(false));
+        assert!(SquadVisibilityScope::Any.matches(true));
+        assert!(SquadVisibilityScope::InSquadOnly.matches(true));
+        assert!(!SquadVisibilityScope::InSquadOnly.matches(false));
+        assert!(SquadVisibilityScope::SoloOnly.matches(false));
+        assert!(!SquadVisibilityScope::SoloOnly.matches(true));
+    }
+
+    #[test]
+    fn resolve_stack_supports_simple_vehicle_bindings_sre_layer_and_routing_rules() {
+        let mut ws = HudWorkspace::default();
+        ws.bindings.enabled = true;
+        ws.bindings.air_profile_id = Some("air_rb_pro".to_owned());
+        ws.bindings.ground_profile_id = Some("ground_minimal".to_owned());
+        ws.bindings.naval_profile_id = Some("local_api_pro".to_owned());
+        ws.bindings.sre_layer_profile_id = Some("sre_tactical_layer".to_owned());
+        ws.routing.enabled = false;
+        ws.sanitize();
+
+        // In Random Air RB -> base air_rb_pro, NO SRE layer stacked.
+        let random_air = HudResolutionContext {
+            in_battle: true,
+            vehicle: Some(HudVehiclePreset::Air),
+            mode: GameModeCategory::AirRealistic,
+            difficulty: BattleDifficulty::Realistic,
+            in_squad: true,
+        };
+        let stack = ws.resolve_stack(&random_air);
+        assert_eq!(stack.base_profile_id, "air_rb_pro");
+        assert_eq!(stack.overlay_profile_ids, Vec::<String>::new());
+
+        // In Squadron RB flying Air -> base air_rb_pro + sre_tactical_layer stacked!
+        let sre_air = HudResolutionContext {
+            in_battle: true,
+            vehicle: Some(HudVehiclePreset::Air),
+            mode: GameModeCategory::SquadronRealistic,
+            difficulty: BattleDifficulty::Realistic,
+            in_squad: true,
+        };
+        let sre_stack = ws.resolve_stack(&sre_air);
+        assert_eq!(sre_stack.base_profile_id, "air_rb_pro");
+        assert_eq!(sre_stack.overlay_profile_ids, vec!["sre_tactical_layer"]);
+
+        // In Naval RB -> naval_profile_id binding.
+        let naval = HudResolutionContext {
+            in_battle: true,
+            vehicle: Some(HudVehiclePreset::Naval),
+            mode: GameModeCategory::NavalRealistic,
+            difficulty: BattleDifficulty::Realistic,
+            in_squad: false,
+        };
+        assert_eq!(ws.resolve_stack(&naval).base_profile_id, "local_api_pro");
+
+        // Now enable advanced routing rules:
+        // Rule 1 (specific): Squadron RB + Ground -> squadron_commander base
+        // Rule 2 (layer-only): SquadronOnly + any vehicle -> stack sre_tactical_layer
+        // Rule 3 (fallback): NonSquadron + Air -> air_rb_pro
+        ws.routing.enabled = true;
+        ws.routing.rules = vec![
+            ProfileRoutingRule {
+                id: "r_sre_ground".to_owned(),
+                enabled: true,
+                name: "SRE Ground".to_owned(),
+                phase: RulePhase::InBattle,
+                mode_filter: GameModeFilter::SquadronOnly,
+                vehicles: vec![HudVehiclePreset::Ground],
+                squad_scope: SquadVisibilityScope::Any,
+                profile_id: Some("squadron_commander".to_owned()),
+                overlay_profile_ids: Vec::new(),
+            },
+            ProfileRoutingRule {
+                id: "r_sre_layer".to_owned(),
+                enabled: true,
+                name: "SRE Layer".to_owned(),
+                phase: RulePhase::Any,
+                mode_filter: GameModeFilter::SquadronOnly,
+                vehicles: Vec::new(),
+                squad_scope: SquadVisibilityScope::Any,
+                profile_id: None,
+                overlay_profile_ids: vec!["sre_tactical_layer".to_owned()],
+            },
+            ProfileRoutingRule {
+                id: "r_random_air".to_owned(),
+                enabled: true,
+                name: "Random Air".to_owned(),
+                phase: RulePhase::InBattle,
+                mode_filter: GameModeFilter::NonSquadronOnly,
+                vehicles: vec![HudVehiclePreset::Air],
+                squad_scope: SquadVisibilityScope::Any,
+                profile_id: Some("air_rb_pro".to_owned()),
+                overlay_profile_ids: Vec::new(),
+            },
+        ];
+        ws.sanitize();
+
+        let sre_ground = HudResolutionContext {
+            in_battle: true,
+            vehicle: Some(HudVehiclePreset::Ground),
+            mode: GameModeCategory::SquadronRealistic,
+            difficulty: BattleDifficulty::Realistic,
+            in_squad: true,
+        };
+        let resolved = ws.resolve_stack(&sre_ground);
+        assert_eq!(resolved.base_profile_id, "squadron_commander");
+        assert_eq!(resolved.matched_rule_id.as_deref(), Some("r_sre_ground"));
+        assert_eq!(resolved.overlay_profile_ids, vec!["sre_tactical_layer"]);
+
+        let resolved_rand_air = ws.resolve_stack(&random_air);
+        assert_eq!(resolved_rand_air.base_profile_id, "air_rb_pro");
+        assert_eq!(
+            resolved_rand_air.matched_rule_id.as_deref(),
+            Some("r_random_air")
+        );
+        assert_eq!(resolved_rand_air.overlay_profile_ids, Vec::<String>::new());
+
+        // Regression: `bindings.sre_layer_profile_id` still stacks when a routing rule selects the base profile.
+        ws.routing.rules.retain(|r| r.id != "r_sre_layer");
+        ws.bindings.enabled = true;
+        ws.bindings.sre_layer_profile_id = Some("sre_tactical_layer".to_owned());
+        let resolved_with_binding_layer = ws.resolve_stack(&sre_ground);
+        assert_eq!(
+            resolved_with_binding_layer.base_profile_id,
+            "squadron_commander"
+        );
+        assert_eq!(
+            resolved_with_binding_layer.overlay_profile_ids,
+            vec!["sre_tactical_layer"]
         );
     }
 }

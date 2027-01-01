@@ -387,6 +387,7 @@ mod tests {
             LocalMapObject {
                 kind: "capture_zone".to_owned(),
                 icon: "capture_zone_a".to_owned(),
+                icon_bg: "none".to_owned(),
                 color: "#ffffff".to_owned(),
                 color_rgb: None,
                 blink: 0,
@@ -405,6 +406,7 @@ mod tests {
             LocalMapObject {
                 kind: "respawn_base_tank".to_owned(),
                 icon: "respawn_base_tank".to_owned(),
+                icon_bg: "none".to_owned(),
                 color: "#174dff".to_owned(),
                 color_rgb: Some([23, 77, 255]),
                 blink: 0,

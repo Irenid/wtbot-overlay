@@ -16,6 +16,7 @@ pub enum SettingsTab {
     Hotkeys,
     BattleAudio,
     DisplayStartup,
+    LocalApi,
     BackupShare,
     Updates,
 }
@@ -29,6 +30,7 @@ impl SettingsTab {
             Self::Hotkeys => "hotkeys",
             Self::BattleAudio => "battle_audio",
             Self::DisplayStartup => "display_startup",
+            Self::LocalApi => "local_api",
             Self::BackupShare => "backup_share",
             Self::Updates => "updates",
         }
@@ -42,6 +44,7 @@ impl SettingsTab {
             "hotkeys" => Some(Self::Hotkeys),
             "battle_audio" => Some(Self::BattleAudio),
             "display_startup" => Some(Self::DisplayStartup),
+            "local_api" | "8111" => Some(Self::LocalApi),
             "backup_share" | "backup" | "import_export" => Some(Self::BackupShare),
             "updates" => Some(Self::Updates),
             _ => None,
@@ -81,19 +84,26 @@ impl WorkspaceTab {
 }
 
 use crate::crash::{CrashReportV1, PendingCrashItem};
+use crate::game_mode::{
+    BattleModeSignals, GameModeCategory, LocalGameModeHint, ModeResolutionInput,
+    OverlayGameModeView, resolve_effective_mode,
+};
 use crate::hotkeys::HotkeyChord;
 use crate::i18n::{AutostartDetail, StatusBanner, UiLanguage};
 use crate::permissions::Permissions;
 use crate::protocol::{
     AllyStatus, HangarChecklistView, MemberSessionInfo, OverlayBattleStateView,
     OverlayCommanderPingView, OverlayPostBattleDebriefView, OverlayScoutView,
-    OverlaySetupHintsView, ScoutState, TacticalAdviceView,
+    OverlaySetupHintsView, OverlaySquadView, ScoutState, TacticalAdviceView,
 };
 use crate::storage::BackupEntry;
 use crate::wt_identity::LocalWtIdentity;
 use crate::wt8111::{
-    HudVehiclePreset, LocalAirfield, LocalCaptureZone, LocalMapInfo, LocalSquadmateDot,
-    LocalVehicleTelemetry, ScoutLocalMapEvidence,
+    HudVehiclePreset, LocalAirfield, LocalApiHealth, LocalBattleFeedStats, LocalCaptureZone,
+    LocalDmLogState, LocalFmLogState, LocalFmProperties, LocalGameChatMessage, LocalHudMessage,
+    LocalLocLookupResult, LocalMapInfo, LocalMapObjectsSummary, LocalMissionSummary,
+    LocalReplayStatus, LocalRpcCallResult, LocalSquadmateDot, LocalVehicleTelemetry,
+    LocalWebLogState, ScoutLocalMapEvidence,
 };
 
 /// Display/output discovered by the active platform host for the Settings monitor picker.
@@ -124,6 +134,10 @@ pub struct ConnectionMetrics {
     pub reconnect_count: u32,
     /// True when the connection is open but recently experienced high latency or missed heartbeats.
     pub degraded: bool,
+    /// Server-advertised in-battle WS telemetry cadence in ms (Protocol v1.3).
+    pub ws_telemetry_interval_ms: Option<u64>,
+    /// Smoothed `server_unix_ms - local_unix_ms` clock skew estimate in milliseconds.
+    pub server_clock_offset_ms: Option<i64>,
 }
 
 impl ConnectionMetrics {
@@ -135,6 +149,23 @@ impl ConnectionMetrics {
             None => clamped,
         });
         self.degraded = self.rtt_ms.is_some_and(|r| r >= 600);
+    }
+
+    /// Updates `server_clock_offset_ms` from NTP-style half-RTT compensated server timestamp.
+    pub fn record_server_clock_sample(
+        &mut self,
+        server_unix_ms: u64,
+        local_unix_ms: u64,
+        rtt_ms: u32,
+    ) {
+        let adjusted_server = server_unix_ms.saturating_add(u64::from(rtt_ms / 2));
+        let sample = i64::try_from(adjusted_server)
+            .unwrap_or(i64::MAX)
+            .saturating_sub(i64::try_from(local_unix_ms).unwrap_or(i64::MAX));
+        self.server_clock_offset_ms = Some(match self.server_clock_offset_ms {
+            Some(prev) => (prev.saturating_mul(7) + sample.saturating_mul(3)) / 10,
+            None => sample,
+        });
     }
 }
 
@@ -157,21 +188,67 @@ pub struct AppSnapshot {
     pub wt_active_url: Option<String>,
     pub webui_hud_degraded: bool,
     pub local_wt_identity: Option<LocalWtIdentity>,
+    /// True when the running game client's `127.0.0.1:8111/replay/start` oracle explicitly rejected
+    /// all known local/linked candidate UIDs (`403 invalid user`), meaning an unknown alt is logged in.
+    pub wt_identity_unknown_live: bool,
     pub in_battle: bool,
+    /// True during the brief 150–600 ms deferral window right after `map_info.json` reports
+    /// a new battle while `/mission.json` is still resolving Test Drive vs live battle.
+    pub battle_start_pending: bool,
     /// True when local `8111` battle session is a client replay or Test Drive/Flight/Sail
     /// (local telemetry/minimap stay active, live squadron sync & auto-Tab capture are paused).
     pub is_replay_or_test_drive: bool,
+    /// Technical in-battle mode signals collected locally from `8111` + live `.wrpl` + `/hudmsg`.
+    pub local_battle_signals: BattleModeSignals,
+    /// Locally inferred battle or hangar game mode before merging with server/squad-leader state.
+    pub local_mode_hint: Option<LocalGameModeHint>,
+    /// Server-resolved game mode (incl. squad leader's hangar mode and OCR battle mode).
+    pub server_game_mode: Option<OverlayGameModeView>,
+    /// Explicit user manual mode override (`None` = automatic detection).
+    pub manual_mode_override: Option<GameModeCategory>,
+    /// Final resolved effective game mode consumed by HUD profile routing, visibility rules,
+    /// windowed workspace layout, and auto-Tab capture gating.
+    pub resolved_mode: OverlayGameModeView,
     pub map_generation: Option<u64>,
     pub mission_objective: Option<String>,
+    /// Full parsed `/mission.json` status and primary/secondary objectives list.
+    pub mission_summary: Option<LocalMissionSummary>,
     pub map_info: Option<LocalMapInfo>,
     pub local_map: Option<ScoutLocalMapEvidence>,
+    /// Fair-play safe `/map_obj.json` summary (zones, friendly airfields/RTB, bombing/defending
+    /// objectives, friendly unit counts — never enemy positions).
+    pub map_objects_summary: LocalMapObjectsSummary,
     pub airfields: Vec<LocalAirfield>,
     pub map_image_generation: Option<u64>,
     pub map_image_bytes: Option<Arc<Vec<u8>>>,
     pub capture_zones: Vec<LocalCaptureZone>,
     pub squadmate_dots: Vec<LocalSquadmateDot>,
     pub squad_chat_senders: Vec<String>,
+    /// Recent local in-battle `/gamechat` messages (strictly local — never uploaded).
+    pub recent_chat_messages: Vec<LocalGameChatMessage>,
     pub recent_hud_lines: Vec<String>,
+    /// Recent personal vehicle HUD alerts from `/hudmsg` `events[]` (`HUD_MSG_EVENT`).
+    pub recent_hud_events: Vec<LocalHudMessage>,
+    /// Recent structured combat/award/killfeed entries from `/hudmsg` `damage[]`.
+    pub recent_hud_damage: Vec<LocalHudMessage>,
+    /// Cumulative battle counters for `/hudmsg` & `/gamechat` (strictly local).
+    pub battle_feed_stats: LocalBattleFeedStats,
+    /// Live `GET /replay/status` readiness & protocol version.
+    pub replay_status: Option<LocalReplayStatus>,
+    /// Local damage-model diagnostic log (`GET /dm_log`, Test Drive / Replay / SP only).
+    pub dm_log: LocalDmLogState,
+    /// Hangar Protection Analysis & daScript web log (`GET /weblog`).
+    pub weblog: LocalWebLogState,
+    /// Flight-model bench properties (`GET /editor/fm_commands?cmd=getFmProperties`, Test Flight).
+    pub fm_properties: Option<LocalFmProperties>,
+    /// Flight-model diagnostic log (`GET /editor/fm_log?cmd=getLogs`, Test Flight).
+    pub fm_log: LocalFmLogState,
+    /// Most recent on-demand `GET /loc/<key>` lookup result.
+    pub last_loc_lookup: Option<LocalLocLookupResult>,
+    /// Most recent on-demand `POST /rpc` call result.
+    pub last_rpc_result: Option<LocalRpcCallResult>,
+    /// Per-endpoint live availability & metadata flags for `127.0.0.1:{8111,9222,10333}`.
+    pub local_api_health: LocalApiHealth,
     pub telemetry: LocalVehicleTelemetry,
     pub connection: ConnectionState,
     pub connection_metrics: ConnectionMetrics,
@@ -182,9 +259,16 @@ pub struct AppSnapshot {
     pub wants_flags_refresh: bool,
     pub wants_flags_refresh_reason: Option<String>,
     pub scout_view: Option<OverlayScoutView>,
+    /// Monotonic timestamp when `scout_view` was last populated from server SSE/upload
+    /// (distinguishes a teammate's concurrent `scout_report` from a stale Hangar/Battle #1 view).
+    pub scout_view_updated_at: Option<Instant>,
     pub allies: Vec<AllyStatus>,
     /// Monotonic timestamp when `allies` was last refreshed from SSE (drives smooth local countdowns).
     pub allies_updated_at: Option<Instant>,
+    /// Active ephemeral guild-scoped manual squad sync code (if user created/joined one).
+    pub active_squad_code: Option<String>,
+    /// Canonical synchronized squad state (`squad_update` / `room_snapshot.squadState`, Protocol v1.5).
+    pub squad_state: Option<OverlaySquadView>,
     pub battle_state: Option<OverlayBattleStateView>,
     /// Monotonic timestamp when `battle_state` was last refreshed from SSE (ticks clocks locally).
     pub battle_state_updated_at: Option<Instant>,
@@ -273,19 +357,40 @@ impl Default for AppSnapshot {
             wt_active_url: None,
             webui_hud_degraded: false,
             local_wt_identity: None,
+            wt_identity_unknown_live: false,
             in_battle: false,
+            battle_start_pending: false,
             is_replay_or_test_drive: false,
+            local_battle_signals: BattleModeSignals::default(),
+            local_mode_hint: None,
+            server_game_mode: None,
+            manual_mode_override: None,
+            resolved_mode: OverlayGameModeView::default(),
             map_generation: None,
             mission_objective: None,
+            mission_summary: None,
             map_info: None,
             local_map: None,
+            map_objects_summary: LocalMapObjectsSummary::default(),
             airfields: Vec::new(),
             map_image_generation: None,
             map_image_bytes: None,
             capture_zones: Vec::new(),
             squadmate_dots: Vec::new(),
             squad_chat_senders: Vec::new(),
+            recent_chat_messages: Vec::new(),
             recent_hud_lines: Vec::new(),
+            recent_hud_events: Vec::new(),
+            recent_hud_damage: Vec::new(),
+            battle_feed_stats: LocalBattleFeedStats::default(),
+            replay_status: None,
+            dm_log: LocalDmLogState::default(),
+            weblog: LocalWebLogState::default(),
+            fm_properties: None,
+            fm_log: LocalFmLogState::default(),
+            last_loc_lookup: None,
+            last_rpc_result: None,
+            local_api_health: LocalApiHealth::default(),
             telemetry: LocalVehicleTelemetry::default(),
             connection: ConnectionState::Disconnected,
             connection_metrics: ConnectionMetrics::default(),
@@ -296,8 +401,11 @@ impl Default for AppSnapshot {
             wants_flags_refresh: false,
             wants_flags_refresh_reason: None,
             scout_view: None,
+            scout_view_updated_at: None,
             allies: Vec::new(),
             allies_updated_at: None,
+            active_squad_code: None,
+            squad_state: None,
             battle_state: None,
             battle_state_updated_at: None,
             tactical_advice: None,
@@ -397,8 +505,17 @@ impl AppSnapshot {
     }
 
     /// War Thunder numeric user ID currently active inside the running game client (prefers
-    /// locally detected live client identity so `/replay/start` matches the actual open account).
+    /// locally detected live client identity so `/replay/start` matches the actual open account;
+    /// returns `None` when the game client explicitly reports the login screen or unknown live account).
     pub fn active_game_wt_user_id(&self) -> Option<&str> {
+        if self.wt_identity_unknown_live
+            || self
+                .local_wt_identity
+                .as_ref()
+                .is_some_and(|id| id.not_logged_in)
+        {
+            return None;
+        }
         if let Some(uid) = self
             .local_wt_identity
             .as_ref()
@@ -412,6 +529,146 @@ impl AppSnapshot {
             .and_then(|m| m.wt_account.as_ref())
             .map(|a| a.wt_user_id.as_str())
             .filter(|s| !s.is_empty())
+    }
+
+    /// Active resolved War Thunder game mode category.
+    #[must_use]
+    pub const fn effective_mode(&self) -> GameModeCategory {
+        self.resolved_mode.effective_mode
+    }
+
+    /// `true` strictly when the active resolved mode is a Squadron Battle (SRE / SAB).
+    #[must_use]
+    pub const fn is_squadron_battle(&self) -> bool {
+        self.resolved_mode.is_squadron_battle
+    }
+
+    /// Number of known premade squad members including self (`0` or `1` when solo).
+    #[must_use]
+    pub fn squad_member_count(&self) -> usize {
+        if let Some(sq) = self.squad_state.as_ref()
+            && sq.in_squad
+            && sq.member_count >= 2
+        {
+            return sq.member_count;
+        }
+        let from_allies = self.allies.iter().filter(|a| a.is_squadmate).count();
+        if from_allies >= 2 {
+            return from_allies;
+        }
+        if self.in_battle && !self.squadmate_dots.is_empty() {
+            return self.squadmate_dots.len().saturating_add(1);
+        }
+        self.local_wt_identity
+            .as_ref()
+            .and_then(|id| id.recent_premade_squad.as_ref())
+            .map_or(from_allies, |sq| sq.members.len())
+    }
+
+    /// `true` when the player is currently grouped in an active squad (`>= 2` members).
+    #[must_use]
+    pub fn is_in_squad(&self) -> bool {
+        if let Some(sq) = self.squad_state.as_ref() {
+            if sq.in_squad {
+                return true;
+            }
+            return self.in_battle && !self.squadmate_dots.is_empty();
+        }
+        let from_allies = self.allies.iter().filter(|a| a.is_squadmate).count();
+        if from_allies >= 2 {
+            return true;
+        }
+        if self.resolved_mode.leader_mode.is_some() {
+            return true;
+        }
+        self.in_battle && !self.squadmate_dots.is_empty()
+    }
+
+    /// `true` when the server reports this player as the current squad leader (`msquad` or manual creator).
+    #[must_use]
+    pub fn is_squad_leader(&self) -> bool {
+        let self_member_key = self
+            .member
+            .as_ref()
+            .and_then(|m| m.self_member_key.as_deref());
+        let self_uid = self.active_game_wt_user_id();
+        if let Some(sq) = self.squad_state.as_ref()
+            && sq.in_squad
+        {
+            if let Some(sk) = self_member_key
+                && sq.leader_member_key.as_deref() == Some(sk)
+            {
+                return true;
+            }
+            if let Some(uid) = self_uid
+                && sq.leader_wt_user_id.as_deref() == Some(uid)
+            {
+                return true;
+            }
+        }
+        if let Some(uid) = self_uid {
+            if self
+                .resolved_mode
+                .leader_mode
+                .as_ref()
+                .and_then(|l| l.leader_wt_user_id.as_deref())
+                == Some(uid)
+            {
+                return true;
+            }
+            if self
+                .allies
+                .iter()
+                .any(|a| a.is_squad_leader && a.wt_user_id.as_deref() == Some(uid))
+            {
+                return true;
+            }
+        }
+        if let Some(sk) = self_member_key
+            && self
+                .allies
+                .iter()
+                .any(|a| a.is_squad_leader && a.member_key.as_deref() == Some(sk))
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Recomputes `self.resolved_mode` deterministically from all local and server mode signals.
+    pub fn recompute_resolved_mode(&mut self) {
+        let local_hangar_mode = self
+            .local_wt_identity
+            .as_ref()
+            .filter(|id| !id.not_logged_in)
+            .and_then(|id| id.hangar_game_mode);
+        let recent_replay_mode = self
+            .local_wt_identity
+            .as_ref()
+            .filter(|id| !id.not_logged_in)
+            .and_then(|id| id.recent_battle_mode);
+        let in_squad = self.squad_state.as_ref().map_or_else(
+            || {
+                self.allies.iter().filter(|a| a.is_squadmate).count() >= 2
+                    || self
+                        .server_game_mode
+                        .as_ref()
+                        .and_then(|m| m.leader_mode.as_ref())
+                        .is_some()
+            },
+            |sq| sq.in_squad,
+        ) || (self.in_battle && !self.squadmate_dots.is_empty());
+
+        self.resolved_mode = resolve_effective_mode(&ModeResolutionInput {
+            in_battle: self.in_battle,
+            manual_override: self.manual_mode_override,
+            local_battle_hint: self.local_mode_hint.as_ref(),
+            local_battle_signals: self.in_battle.then_some(&self.local_battle_signals),
+            server_mode: self.server_game_mode.as_ref(),
+            local_hangar_mode,
+            recent_replay_mode,
+            in_squad,
+        });
     }
 }
 
@@ -469,8 +726,11 @@ impl StateStore {
             s.wants_flags_refresh = false;
             s.wants_flags_refresh_reason = None;
             s.scout_view = None;
+            s.scout_view_updated_at = None;
             s.allies.clear();
             s.allies_updated_at = None;
+            s.active_squad_code = None;
+            s.squad_state = None;
             s.battle_state = None;
             s.battle_state_updated_at = None;
             s.tactical_advice = None;
@@ -478,8 +738,10 @@ impl StateStore {
             s.hangar_checklist = None;
             s.setup_hints = None;
             s.post_battle_debrief = None;
+            s.server_game_mode = None;
             s.active_link_code = None;
             s.active_wt_verify_code = None;
+            s.recompute_resolved_mode();
         })
     }
 }
@@ -516,5 +778,108 @@ mod tests {
         assert_eq!(final_snap.map_generation, Some(199));
         assert!(final_snap.edit_mode);
         assert!(final_snap.wt_connected);
+    }
+
+    #[test]
+    fn squad_state_drives_in_squad_member_count_and_leader_without_fake_sync_code_squad() {
+        // Creating a manual sync code alone before anyone joins must NOT fake a 2-player squad!
+        let mut snap = AppSnapshot {
+            member: Some(MemberSessionInfo {
+                discord_user_id: "u1".to_owned(),
+                self_member_key: Some("u:111122223333".to_owned()),
+                display_name: "Alpha".to_owned(),
+                clan_tag: "SQDN".to_owned(),
+                wt_account: None,
+                known_wt_user_ids: Vec::new(),
+                active_wt_account: None,
+                permissions: Permissions::EMPTY,
+                access_blocked_reason: None,
+            }),
+            active_squad_code: Some("ABCD1234".to_owned()),
+            squad_state: Some(OverlaySquadView {
+                in_squad: false,
+                sync_code: Some("ABCD1234".to_owned()),
+                member_count: 1,
+                ..OverlaySquadView::default()
+            }),
+            ..AppSnapshot::default()
+        };
+        assert!(!snap.is_in_squad());
+        assert_eq!(snap.squad_member_count(), 0);
+        assert!(!snap.is_squad_leader());
+
+        // Canonical Protocol v1.5 squad_state reports exact count and leader match by self_member_key.
+        snap.squad_state = Some(OverlaySquadView {
+            in_squad: true,
+            squad_id: Some("msquad:42".to_owned()),
+            member_count: 3,
+            max_members: Some(4),
+            leader_member_key: Some("u:111122223333".to_owned()),
+            leader_nick: Some("Alpha".to_owned()),
+            ..OverlaySquadView::default()
+        });
+        assert!(snap.is_in_squad());
+        assert_eq!(snap.squad_member_count(), 3);
+        assert!(snap.is_squad_leader());
+
+        // Leader transfer to another member clears self leader flag immediately.
+        if let Some(sq) = snap.squad_state.as_mut() {
+            sq.leader_member_key = Some("u:999988887777".to_owned());
+            sq.leader_nick = Some("Bravo".to_owned());
+        }
+        assert!(!snap.is_squad_leader());
+    }
+
+    #[test]
+    fn active_game_wt_user_id_returns_none_on_login_screen_or_unknown_live_identity() {
+        use crate::protocol::WtAccountStatus;
+        use crate::wt_identity::{LocalWtIdentitySource, SquadPaletteHues};
+
+        let mut snap = AppSnapshot {
+            member: Some(MemberSessionInfo {
+                discord_user_id: "wt:12345".to_owned(),
+                self_member_key: Some("u:12345".to_owned()),
+                display_name: "Pilot".to_owned(),
+                clan_tag: "OPEN".to_owned(),
+                wt_account: Some(WtAccountStatus {
+                    wt_user_id: "12345".to_owned(),
+                    nick: "Pilot".to_owned(),
+                    in_roster: false,
+                    roster_role: None,
+                    verified_via: None,
+                }),
+                known_wt_user_ids: Vec::new(),
+                active_wt_account: None,
+                permissions: Permissions::EMPTY,
+                access_blocked_reason: None,
+            }),
+            ..AppSnapshot::default()
+        };
+        assert_eq!(snap.active_game_wt_user_id(), Some("12345"));
+
+        // Explicit login screen must not fall back to stale server-bound member.wt_account.
+        snap.local_wt_identity = Some(LocalWtIdentity {
+            wt_user_id: String::new(),
+            nick: None,
+            clan_tag: None,
+            in_roster: None,
+            verified_live: true,
+            not_logged_in: true,
+            source: LocalWtIdentitySource::LiveOracle,
+            streamer_mode: None,
+            candidate_count: 0,
+            squad_hues: SquadPaletteHues::default(),
+            recent_premade_squad: None,
+            hangar_game_mode: None,
+            hangar_game_mode_raw: None,
+            recent_battle_mode: None,
+            active_wrpl_header: None,
+        });
+        assert_eq!(snap.active_game_wt_user_id(), None);
+
+        // Unknown live game identity must likewise return None instead of stale member.wt_account.
+        snap.local_wt_identity = None;
+        snap.wt_identity_unknown_live = true;
+        assert_eq!(snap.active_game_wt_user_id(), None);
     }
 }

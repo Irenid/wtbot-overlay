@@ -110,17 +110,97 @@ pub(crate) fn detect_system_language() -> Option<UiLanguage> {
     }
 }
 
-/// Collects OS-specific War Thunder `Saves/` and Steam path hints (e.g. Windows Registry
-/// `Documents` / `OneDrive` redirection and custom `SteamPath`).
+/// Collects OS-specific War Thunder `Saves/`, `Replays/`, and Steam path hints:
+/// - Windows: read-only Registry (`Documents`/`OneDrive`, `SteamPath`, Gaijin/Steam `InstallLocation`);
+/// - Linux: running `aces` `/proc/<pid>/exe` install directory + Proton/Wine `/proc/<pid>/environ`.
 pub(crate) fn collect_local_wt_path_hints() -> overlay_net::wt_identity::LocalWtPathHints {
     #[cfg(target_os = "windows")]
     {
         win32::resolve_windows_wt_path_hints()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        resolve_linux_wt_path_hints()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         overlay_net::wt_identity::LocalWtPathHints::default()
     }
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_linux_wt_path_hints() -> overlay_net::wt_identity::LocalWtPathHints {
+    use std::path::PathBuf;
+
+    let mut hints = overlay_net::wt_identity::LocalWtPathHints::default();
+    let Some(pid) = wt_detect::find_running_war_thunder_pid() else {
+        return hints;
+    };
+    if let Ok(exe_path) = std::fs::read_link(format!("/proc/{pid}/exe"))
+        && let Some(exe_dir) = exe_path.parent()
+    {
+        hints.extra_game_dirs.push(exe_dir.to_path_buf());
+        if let Some(parent) = exe_dir.parent() {
+            // Native Linux `linux64/aces` and Proton `win64/aces.exe` live one level under game root.
+            hints.extra_game_dirs.push(parent.to_path_buf());
+        }
+    }
+    if let Ok(raw_env) = std::fs::read(format!("/proc/{pid}/environ")) {
+        for chunk in raw_env.split(|&b| b == 0) {
+            let Ok(entry) = std::str::from_utf8(chunk) else {
+                continue;
+            };
+            let Some((k, v)) = entry.split_once('=') else {
+                continue;
+            };
+            let val = v.trim();
+            if val.is_empty() {
+                continue;
+            }
+            match k {
+                "STEAM_COMPAT_DATA_PATH" => {
+                    hints.extra_saves_roots.push(
+                        PathBuf::from(val)
+                            .join("pfx")
+                            .join("drive_c")
+                            .join("users")
+                            .join("steamuser")
+                            .join("Documents")
+                            .join("My Games")
+                            .join("WarThunder")
+                            .join("Saves"),
+                    );
+                }
+                "WINEPREFIX" => {
+                    let users_dir = PathBuf::from(val).join("drive_c").join("users");
+                    if let Ok(entries) = std::fs::read_dir(&users_dir) {
+                        for user_dir in entries.flatten() {
+                            if user_dir.path().is_dir() {
+                                hints.extra_saves_roots.push(
+                                    user_dir
+                                        .path()
+                                        .join("Documents")
+                                        .join("My Games")
+                                        .join("WarThunder")
+                                        .join("Saves"),
+                                );
+                            }
+                        }
+                    }
+                }
+                "XDG_CONFIG_HOME" => {
+                    hints
+                        .extra_saves_roots
+                        .push(PathBuf::from(val).join("WarThunder").join("Saves"));
+                }
+                "STEAM_COMPAT_CLIENT_INSTALL_PATH" => {
+                    hints.extra_steam_roots.push(PathBuf::from(val));
+                }
+                _ => {}
+            }
+        }
+    }
+    hints
 }
 
 /// Resolves `OverlayBackend::Auto` + `DisplayMode` to a concrete host backend.

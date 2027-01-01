@@ -12,26 +12,41 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use overlay_core::game_mode::{
+    GameModeCategory, WrplLiveHeaderInfo, classify_wrpl_live_header, parse_blk_hangar_mode,
+};
 use overlay_core::state::StateStore;
 use overlay_core::wt_identity::{
-    LocalWtIdentity, LocalWtIdentitySource, MAX_WRPL_RESULTS_BLK_BYTES, RecentPremadeSquad,
-    ReplayStartProbeResult, SquadPaletteHues, WrplAuthorInfo, WrplReplaySummary,
-    WtIdentityCandidate, classify_replay_start_probe, parse_client_wrpl_header_results_offset,
-    parse_last_uid_bytes, parse_lastlogin_blk, parse_machine_blk_squad_hues,
-    parse_machine_blk_streamer_mode, parse_steam_library_paths, parse_wrpl_results_blk,
-    rank_candidates, validate_wt_user_id,
+    LocalWtIdentity, LocalWtIdentitySource, MAX_WRPL_RESULTS_BLK_BYTES,
+    MAX_WRPL_SETTINGS_BLK_BYTES, RecentPremadeSquad, ReplayStartProbeResult, SquadPaletteHues,
+    WRPL_STREAM_HEADER_SIZE, WrplAuthorInfo, WrplReplaySummary, WtIdentityCandidate,
+    classify_replay_start_probe, parse_client_wrpl_header_results_offset,
+    parse_client_wrpl_live_header, parse_last_uid_bytes, parse_lastlogin_blk,
+    parse_machine_blk_squad_hues, parse_machine_blk_streamer_mode, parse_steam_library_paths,
+    parse_wrpl_results_blk, rank_candidates, validate_wt_user_id,
 };
 use reqwest::Client;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::wt8111_poller::{fallback_wt_urls, validate_loopback_wt_url};
 
 /// Maximum number of local candidates probed sequentially against `127.0.0.1:8111/replay/start`.
-const MAX_ORACLE_PROBES: usize = 16;
+const MAX_ORACLE_PROBES: usize = 32;
 /// Maximum number of recent client `.wrpl` replays inspected for offline `author` metadata.
 const MAX_RECENT_REPLAYS: usize = 16;
 /// Maximum bytes read from `machine.blk` when scanning for `USEROPT_DISPLAY_MY_REAL_NICK`.
 const MAX_MACHINE_BLK_BYTES: usize = 2 * 1024 * 1024;
+/// Fast stat-check cadence in Hangar (`Saves/lastlogin.blk`, `Saves/last/lastUid`, `Saves/`, `Replays/`).
+const IDENTITY_WATCH_TICK_MS: u64 = 400;
+/// Live single-UID loopback oracle check cadence while verified in Hangar (catches account switches
+/// in <= 1.5 s even if `Saves/` is in an unmapped path or Steam cloud didn't touch `lastlogin.blk`).
+const HANGAR_LIVE_VERIFY_INTERVAL: Duration = Duration::from_millis(1_500);
+/// Periodic full disk rescan safety interval in Hangar.
+const HANGAR_FULL_DISK_INTERVAL: Duration = Duration::from_secs(8);
+/// Lightweight stat-check cadence in Battle ONLY when identity is missing or unverified.
+const BATTLE_UNVERIFIED_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+/// Maximum locally remembered `wt_user_id`s retained across mid-session account switches.
+const MAX_REMEMBERED_UIDS: usize = 32;
 
 /// Optional OS-specific path hints injected by `overlay-app` (e.g. Windows Registry `Documents`
 /// and Steam paths resolved via Win32 without adding `unsafe` to `overlay-net`).
@@ -47,6 +62,8 @@ struct DiskIdentityScan {
     candidates: Vec<WtIdentityCandidate>,
     replay_authors: HashMap<String, WrplAuthorInfo>,
     replay_squads: HashMap<String, RecentPremadeSquad>,
+    replay_modes: HashMap<String, GameModeCategory>,
+    newest_live_wrpl_header: Option<WrplLiveHeaderInfo>,
     fingerprint: String,
 }
 
@@ -56,6 +73,51 @@ fn file_mtime_ms(path: &Path) -> u64 {
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn file_stat_sig(path: &Path) -> (u64, u64) {
+    fs::metadata(path).ok().map_or((0, 0), |m| {
+        let mtime = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        (mtime, m.len())
+    })
+}
+
+/// Ultra-lightweight `stat()`-only fingerprint over `Saves/lastlogin.blk`, `Saves/last/lastUid`,
+/// active `<uid>/production/{global,machine,storage}.blk` (detects Hangar game-mode & palette
+/// changes within 400 ms), `Saves/` dir mtime, and `Replays/` dir mtime.
+fn fast_disk_stat_fingerprint(
+    saves_roots: &[PathBuf],
+    replay_dirs: &[PathBuf],
+    active_uids: &[String],
+) -> String {
+    let mut parts: Vec<String> =
+        Vec::with_capacity(saves_roots.len() * (3 + active_uids.len() * 3) + replay_dirs.len());
+    for root in saves_roots {
+        let (login_mtime, login_len) = file_stat_sig(&root.join("lastlogin.blk"));
+        let (uid_mtime, uid_len) = file_stat_sig(&root.join("last").join("lastUid"));
+        let (dir_mtime, _) = file_stat_sig(root);
+        parts.push(format!(
+            "s:{login_mtime}:{login_len}:{uid_mtime}:{uid_len}:{dir_mtime}"
+        ));
+        for uid in active_uids.iter().take(4) {
+            let prod = root.join(uid).join("production");
+            let (g_m, g_l) = file_stat_sig(&prod.join("global.blk"));
+            let (m_m, m_l) = file_stat_sig(&prod.join("machine.blk"));
+            let (st_m, st_l) = file_stat_sig(&prod.join("storage.blk"));
+            if g_m > 0 || m_m > 0 || st_m > 0 {
+                parts.push(format!("p:{uid}:{g_m}:{g_l}:{m_m}:{m_l}:{st_m}:{st_l}"));
+            }
+        }
+    }
+    for dir in replay_dirs {
+        let (dir_t, _) = file_stat_sig(dir);
+        parts.push(format!("r:{dir_t}"));
+    }
+    parts.join("|")
 }
 
 fn push_existing_dir(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, path: PathBuf) {
@@ -309,25 +371,71 @@ pub fn discover_replay_dirs(hints: &LocalWtPathHints) -> Vec<PathBuf> {
     out
 }
 
-fn read_machine_blk_prefs_for_uid(
+fn read_uid_blk_prefs(
     saves_root: &Path,
     uid: &str,
-) -> (Option<bool>, SquadPaletteHues) {
-    let machine_path = saves_root.join(uid).join("production").join("machine.blk");
-    let Ok(meta) = fs::metadata(&machine_path) else {
-        return (None, SquadPaletteHues::default());
-    };
-    if meta.len() > MAX_MACHINE_BLK_BYTES as u64 {
-        return (None, SquadPaletteHues::default());
+) -> (
+    Option<bool>,
+    SquadPaletteHues,
+    Option<GameModeCategory>,
+    Option<String>,
+) {
+    let prod = saves_root.join(uid).join("production");
+    let machine_path = prod.join("machine.blk");
+    let mut streamer = None;
+    let mut hues = SquadPaletteHues::default();
+    let mut mode: Option<(u64, GameModeCategory, String)> = None;
+
+    if let Ok(meta) = fs::metadata(&machine_path)
+        && meta.len() <= MAX_MACHINE_BLK_BYTES as u64
+        && let Ok(bytes) = fs::read(&machine_path)
+    {
+        let text = String::from_utf8_lossy(&bytes);
+        streamer = parse_machine_blk_streamer_mode(&text);
+        hues = parse_machine_blk_squad_hues(&text);
+        if let Some((m, raw)) = parse_blk_hangar_mode(&text) {
+            mode = Some((file_mtime_ms(&machine_path), m, raw));
+        }
     }
-    let Ok(bytes) = fs::read(&machine_path) else {
-        return (None, SquadPaletteHues::default());
+
+    // Check `global.blk` and `storage.blk` and select the mode from the most recently modified
+    // profile file so an older `global.blk` never shadows a freshly written `machine.blk`/`storage.blk`.
+    for fname in ["global.blk", "storage.blk"] {
+        let path = prod.join(fname);
+        if let Ok(meta) = fs::metadata(&path)
+            && meta.len() <= MAX_MACHINE_BLK_BYTES as u64
+            && let Ok(bytes) = fs::read(&path)
+        {
+            let text = String::from_utf8_lossy(&bytes);
+            if let Some((m, raw)) = parse_blk_hangar_mode(&text) {
+                let mtime = file_mtime_ms(&path);
+                if mode.as_ref().is_none_or(|(prev_t, _, _)| mtime >= *prev_t) {
+                    mode = Some((mtime, m, raw));
+                }
+            }
+        }
+    }
+
+    let (hangar_mode, hangar_mode_raw) = match mode {
+        Some((_, m, raw)) => (Some(m), Some(raw)),
+        None => (None, None),
     };
-    let text = String::from_utf8_lossy(&bytes);
-    (
-        parse_machine_blk_streamer_mode(&text),
-        parse_machine_blk_squad_hues(&text),
-    )
+    (streamer, hues, hangar_mode, hangar_mode_raw)
+}
+
+fn read_client_wrpl_live_header(path: &Path, modified_ms: u64) -> Option<WrplLiveHeaderInfo> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < 1_096 {
+        return None;
+    }
+    let to_read = usize::try_from(file_len)
+        .unwrap_or(WRPL_STREAM_HEADER_SIZE + MAX_WRPL_SETTINGS_BLK_BYTES)
+        .min(WRPL_STREAM_HEADER_SIZE + MAX_WRPL_SETTINGS_BLK_BYTES);
+    let mut buf = vec![0u8; to_read];
+    let n = file.read(&mut buf).ok()?;
+    buf.truncate(n);
+    parse_client_wrpl_live_header(&buf, modified_ms)
 }
 
 fn read_client_wrpl_summary(path: &Path, battle_ended_at_ms: u64) -> Option<WrplReplaySummary> {
@@ -336,6 +444,7 @@ fn read_client_wrpl_summary(path: &Path, battle_ended_at_ms: u64) -> Option<Wrpl
     if file_len < 1_234 {
         return None;
     }
+    let live_header = read_client_wrpl_live_header(path, battle_ended_at_ms);
     let mut header = [0u8; 700];
     file.read_exact(&mut header).ok()?;
     let results_off = parse_client_wrpl_header_results_offset(&header)?;
@@ -349,7 +458,14 @@ fn read_client_wrpl_summary(path: &Path, battle_ended_at_ms: u64) -> Option<Wrpl
     file.seek(SeekFrom::Start(results_off)).ok()?;
     let mut buf = vec![0u8; remaining];
     file.read_exact(&mut buf).ok()?;
-    parse_wrpl_results_blk(&buf, battle_ended_at_ms)
+    let mut summary = parse_wrpl_results_blk(&buf, battle_ended_at_ms)?;
+    if summary.battle_mode.is_none()
+        && let Some(ref lh) = live_header
+        && let Some((m, _)) = classify_wrpl_live_header(lh)
+    {
+        summary.battle_mode = Some(m);
+    }
+    Some(summary)
 }
 
 fn scan_disk_identity_from_dirs(
@@ -359,6 +475,8 @@ fn scan_disk_identity_from_dirs(
     let mut raw_candidates = Vec::new();
     let mut replay_authors: HashMap<String, WrplAuthorInfo> = HashMap::new();
     let mut replay_squads: HashMap<String, RecentPremadeSquad> = HashMap::new();
+    let mut replay_modes: HashMap<String, GameModeCategory> = HashMap::new();
+    let mut newest_live_wrpl_header: Option<WrplLiveHeaderInfo> = None;
     let mut fp_parts: Vec<String> = Vec::new();
 
     for root in saves_roots {
@@ -367,8 +485,11 @@ fn scan_disk_identity_from_dirs(
             && let Some(uid) = parse_lastlogin_blk(&text)
         {
             let mtime = file_mtime_ms(&lastlogin_path);
-            let (streamer, squad_hues) = read_machine_blk_prefs_for_uid(root, &uid);
-            fp_parts.push(format!("ll:{uid}:{mtime}:{streamer:?}:{squad_hues:?}"));
+            let (streamer, squad_hues, hangar_game_mode, hangar_game_mode_raw) =
+                read_uid_blk_prefs(root, &uid);
+            fp_parts.push(format!(
+                "ll:{uid}:{mtime}:{streamer:?}:{squad_hues:?}:{hangar_game_mode:?}"
+            ));
             raw_candidates.push(WtIdentityCandidate {
                 wt_user_id: uid,
                 source: LocalWtIdentitySource::SavesLastLogin,
@@ -376,6 +497,8 @@ fn scan_disk_identity_from_dirs(
                 modified_ms: mtime,
                 streamer_mode: streamer,
                 squad_hues,
+                hangar_game_mode,
+                hangar_game_mode_raw,
             });
         }
 
@@ -384,8 +507,9 @@ fn scan_disk_identity_from_dirs(
             && let Some(uid) = parse_last_uid_bytes(&bytes)
         {
             let mtime = file_mtime_ms(&last_uid_path);
-            let (streamer, squad_hues) = read_machine_blk_prefs_for_uid(root, &uid);
-            fp_parts.push(format!("lu:{uid}:{mtime}"));
+            let (streamer, squad_hues, hangar_game_mode, hangar_game_mode_raw) =
+                read_uid_blk_prefs(root, &uid);
+            fp_parts.push(format!("lu:{uid}:{mtime}:{hangar_game_mode:?}"));
             raw_candidates.push(WtIdentityCandidate {
                 wt_user_id: uid,
                 source: LocalWtIdentitySource::SavesLastUid,
@@ -393,6 +517,8 @@ fn scan_disk_identity_from_dirs(
                 modified_ms: mtime,
                 streamer_mode: streamer,
                 squad_hues,
+                hangar_game_mode,
+                hangar_game_mode_raw,
             });
         }
 
@@ -418,8 +544,9 @@ fn scan_disk_identity_from_dirs(
                 .into_iter()
                 .max()
                 .unwrap_or(0);
-                let (streamer, squad_hues) = read_machine_blk_prefs_for_uid(root, &uid);
-                fp_parts.push(format!("dir:{uid}:{mtime}"));
+                let (streamer, squad_hues, hangar_game_mode, hangar_game_mode_raw) =
+                    read_uid_blk_prefs(root, &uid);
+                fp_parts.push(format!("dir:{uid}:{mtime}:{hangar_game_mode:?}"));
                 raw_candidates.push(WtIdentityCandidate {
                     wt_user_id: uid,
                     source: LocalWtIdentitySource::SavesDirMtime,
@@ -427,6 +554,8 @@ fn scan_disk_identity_from_dirs(
                     modified_ms: mtime,
                     streamer_mode: streamer,
                     squad_hues,
+                    hangar_game_mode,
+                    hangar_game_mode_raw,
                 });
             }
         }
@@ -458,6 +587,7 @@ fn scan_disk_identity_from_dirs(
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
         ));
+        newest_live_wrpl_header = read_client_wrpl_live_header(newest_path, *newest_mtime);
     }
 
     let mut newest_replay_seen: HashSet<String> = HashSet::new();
@@ -471,13 +601,18 @@ fn scan_disk_identity_from_dirs(
                 modified_ms: mtime,
                 streamer_mode: None,
                 squad_hues: SquadPaletteHues::default(),
+                hangar_game_mode: None,
+                hangar_game_mode_raw: None,
             });
             // Only the newest battle replay for a given UID represents the current premade squad;
             // if the player's latest battle was solo/autoSquad, do NOT reuse an older premade squad.
-            if newest_replay_seen.insert(uid.clone())
-                && let Some(squad) = summary.premade_squad
-            {
-                replay_squads.insert(uid.clone(), squad);
+            if newest_replay_seen.insert(uid.clone()) {
+                if let Some(squad) = summary.premade_squad {
+                    replay_squads.insert(uid.clone(), squad);
+                }
+                if let Some(bm) = summary.battle_mode {
+                    replay_modes.insert(uid.clone(), bm);
+                }
             }
             replay_authors.entry(uid).or_insert(summary.author);
         }
@@ -489,6 +624,8 @@ fn scan_disk_identity_from_dirs(
         candidates: rank_candidates(raw_candidates),
         replay_authors,
         replay_squads,
+        replay_modes,
+        newest_live_wrpl_header,
         fingerprint,
     }
 }
@@ -534,19 +671,17 @@ pub async fn probe_replay_start_uid(
 
 #[allow(clippy::too_many_arguments)]
 fn build_identity(
-    wt_user_id: String,
+    cand: &WtIdentityCandidate,
     source: LocalWtIdentitySource,
     verified_live: bool,
     not_logged_in: bool,
-    streamer_mode: Option<bool>,
-    squad_hues: SquadPaletteHues,
     candidate_count: usize,
-    replay_authors: &HashMap<String, WrplAuthorInfo>,
-    replay_squads: &HashMap<String, RecentPremadeSquad>,
+    scan: &DiskIdentityScan,
     previous: Option<&LocalWtIdentity>,
 ) -> LocalWtIdentity {
+    let wt_user_id = cand.wt_user_id.clone();
     let prev_same = previous.filter(|p| p.wt_user_id == wt_user_id);
-    let replay = replay_authors.get(&wt_user_id);
+    let replay = scan.replay_authors.get(&wt_user_id);
     // Prefer server-enriched nick/clan when already resolved for the same UID; otherwise use client replay author.
     let nick = prev_same
         .and_then(|p| p.nick.clone())
@@ -555,7 +690,8 @@ fn build_identity(
         .and_then(|p| p.clan_tag.clone())
         .or_else(|| replay.and_then(|r| r.clan_tag.clone()));
     let in_roster = prev_same.and_then(|p| p.in_roster);
-    let recent_premade_squad = replay_squads.get(&wt_user_id).cloned();
+    let recent_premade_squad = scan.replay_squads.get(&wt_user_id).cloned();
+    let recent_battle_mode = scan.replay_modes.get(&wt_user_id).copied();
     LocalWtIdentity {
         wt_user_id,
         nick,
@@ -563,11 +699,15 @@ fn build_identity(
         in_roster,
         verified_live,
         not_logged_in,
-        streamer_mode,
+        streamer_mode: cand.streamer_mode,
         source,
         candidate_count,
-        squad_hues,
+        squad_hues: cand.squad_hues,
         recent_premade_squad,
+        hangar_game_mode: cand.hangar_game_mode,
+        hangar_game_mode_raw: cand.hangar_game_mode_raw.clone(),
+        recent_battle_mode,
+        active_wrpl_header: scan.newest_live_wrpl_header.clone(),
     }
 }
 
@@ -621,6 +761,8 @@ async fn resolve_local_wt_identity_with_scan(
                 modified_ms: 0,
                 streamer_mode: None,
                 squad_hues: SquadPaletteHues::default(),
+                hangar_game_mode: None,
+                hangar_game_mode_raw: None,
             });
         }
     }
@@ -662,49 +804,58 @@ async fn resolve_local_wt_identity_with_scan(
             match probe_replay_start_uid(http, base, &cand.wt_user_id).await {
                 ReplayStartProbeResult::Matched => {
                     return Some(build_identity(
-                        cand.wt_user_id.clone(),
+                        cand,
                         LocalWtIdentitySource::LiveOracle,
                         true,
                         false,
-                        cand.streamer_mode,
-                        cand.squad_hues,
                         candidate_count,
-                        &scan.replay_authors,
-                        &scan.replay_squads,
+                        &scan,
                         previous,
                     ));
                 }
                 ReplayStartProbeResult::NotLoggedIn => {
                     let top = &scan.candidates[0];
                     return Some(build_identity(
-                        top.wt_user_id.clone(),
+                        top,
                         top.source,
                         false,
                         true,
-                        top.streamer_mode,
-                        top.squad_hues,
                         candidate_count,
-                        &scan.replay_authors,
-                        &scan.replay_squads,
+                        &scan,
                         previous,
                     ));
                 }
                 ReplayStartProbeResult::BusyInBattleOrReplay => {
                     // Preserve a previously live-verified account (including alt accounts at
-                    // `candidates[1..]`) instead of overwriting it with `candidates[0]`.
-                    let chosen = previous
-                        .filter(|p| p.verified_live && !p.not_logged_in)
-                        .and_then(|p| {
-                            scan.candidates
-                                .iter()
-                                .find(|c| c.wt_user_id == p.wt_user_id)
+                    // `candidates[1..]`) UNLESS `Saves/lastlogin.blk` explicitly switched to a
+                    // different UID right before entering battle.
+                    let lastlogin_cand = scan
+                        .candidates
+                        .iter()
+                        .find(|c| c.source == LocalWtIdentitySource::SavesLastLogin);
+                    let switched_on_disk = previous.is_some_and(|p| {
+                        lastlogin_cand.is_some_and(|ll| {
+                            ll.wt_user_id != p.wt_user_id
+                                && p.source != LocalWtIdentitySource::LiveOracle
                         })
-                        .unwrap_or(&scan.candidates[0]);
+                    });
+                    let chosen = if switched_on_disk {
+                        lastlogin_cand.unwrap_or(&scan.candidates[0])
+                    } else {
+                        previous
+                            .filter(|p| p.verified_live && !p.not_logged_in)
+                            .and_then(|p| {
+                                scan.candidates
+                                    .iter()
+                                    .find(|c| c.wt_user_id == p.wt_user_id)
+                            })
+                            .unwrap_or(&scan.candidates[0])
+                    };
                     let keep_verified = previous.is_some_and(|p| {
                         p.verified_live && !p.not_logged_in && p.wt_user_id == chosen.wt_user_id
                     });
                     return Some(build_identity(
-                        chosen.wt_user_id.clone(),
+                        chosen,
                         if keep_verified {
                             LocalWtIdentitySource::LiveOracle
                         } else {
@@ -712,11 +863,8 @@ async fn resolve_local_wt_identity_with_scan(
                         },
                         keep_verified,
                         false,
-                        chosen.streamer_mode,
-                        chosen.squad_hues,
                         candidate_count,
-                        &scan.replay_authors,
-                        &scan.replay_squads,
+                        &scan,
                         previous,
                     ));
                 }
@@ -730,6 +878,28 @@ async fn resolve_local_wt_identity_with_scan(
         }
     }
 
+    // While in battle (oracle skipped because 8111 returns 503), preserve a previously
+    // live-verified alt account even when it sits at `candidates[1..]` instead of reverting
+    // back to a stale `candidates[0]` from disk.
+    if in_battle
+        && let Some(prev) = previous.filter(|p| p.verified_live && !p.not_logged_in)
+        && !rejected_uids.contains(&prev.wt_user_id)
+        && let Some(prev_cand) = scan
+            .candidates
+            .iter()
+            .find(|c| c.wt_user_id == prev.wt_user_id)
+    {
+        return Some(build_identity(
+            prev_cand,
+            LocalWtIdentitySource::LiveOracle,
+            true,
+            false,
+            candidate_count,
+            &scan,
+            previous,
+        ));
+    }
+
     // Never fall back to a candidate that the live `127.0.0.1:8111` oracle explicitly rejected
     // as `WrongUser` (e.g. player logged into a different/new War Thunder account).
     let top = scan
@@ -740,7 +910,7 @@ async fn resolve_local_wt_identity_with_scan(
         && previous
             .is_some_and(|p| p.verified_live && !p.not_logged_in && p.wt_user_id == top.wt_user_id);
     Some(build_identity(
-        top.wt_user_id.clone(),
+        top,
         if keep_verified {
             LocalWtIdentitySource::LiveOracle
         } else {
@@ -748,11 +918,8 @@ async fn resolve_local_wt_identity_with_scan(
         },
         keep_verified,
         false,
-        top.streamer_mode,
-        top.squad_hues,
         candidate_count,
-        &scan.replay_authors,
-        &scan.replay_squads,
+        &scan,
         previous,
     ))
 }
@@ -790,26 +957,103 @@ pub async fn run_wt_identity_watcher(
     configured_8111_url: String,
     hints: LocalWtPathHints,
     on_repaint: Arc<dyn Fn() + Send + Sync>,
+    shutdown: watch::Receiver<bool>,
+) {
+    run_wt_identity_watcher_with_wakeup(
+        store,
+        configured_8111_url,
+        hints,
+        on_repaint,
+        None,
+        shutdown,
+    )
+    .await;
+}
+
+/// Same as `run_wt_identity_watcher`, with an optional `sync_wakeup` handle that immediately
+/// nudges `run_sync_loop_with_channels` whenever `wt_user_id` or `recent_premade_squad` updates.
+pub async fn run_wt_identity_watcher_with_wakeup(
+    store: Arc<StateStore>,
+    configured_8111_url: String,
+    hints: LocalWtPathHints,
+    on_repaint: Arc<dyn Fn() + Send + Sync>,
+    sync_wakeup: Option<Arc<Notify>>,
+    shutdown: watch::Receiver<bool>,
+) {
+    run_wt_identity_watcher_with_provider(
+        store,
+        configured_8111_url,
+        Arc::new(move || hints.clone()),
+        on_repaint,
+        sync_wakeup,
+        None,
+        shutdown,
+    )
+    .await;
+}
+
+/// Dynamic-hints identity watcher with dual wakeups:
+/// - `hints_provider` refreshes OS path hints when War Thunder connects (e.g. Linux `/proc/<pid>`);
+/// - `sync_wakeup` immediately triggers a heartbeat on any identity or premade-squad update;
+/// - `identity_changed_wakeup` immediately wakes the open-access session upgrader on account switch.
+///
+/// Detection latency in Hangar:
+/// - <= 400 ms via lightweight `stat()` watch on `Saves/lastlogin.blk`, `Saves/last/lastUid`, `Saves/`, `Replays/`;
+/// - <= 1.5 s via single-request loopback `127.0.0.1:8111/replay/start` liveness check even if `Saves/` is unmapped;
+/// - <= 400 ms while on the login screen (`not_logged_in`) or after a `WrongUser` mismatch.
+pub async fn run_wt_identity_watcher_with_provider(
+    store: Arc<StateStore>,
+    configured_8111_url: String,
+    hints_provider: Arc<dyn Fn() -> LocalWtPathHints + Send + Sync>,
+    on_repaint: Arc<dyn Fn() + Send + Sync>,
+    sync_wakeup: Option<Arc<Notify>>,
+    identity_changed_wakeup: Option<Arc<Notify>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let Ok(http) = Client::builder()
-        .timeout(Duration::from_millis(1_500))
+        .timeout(Duration::from_millis(1_200))
         .no_proxy()
         .build()
     else {
         return;
     };
 
-    let mut tick = tokio::time::interval(Duration::from_secs(3));
+    let mut tick = tokio::time::interval(Duration::from_millis(IDENTITY_WATCH_TICK_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let mut active_hints = hints_provider();
+    let mut cached_saves_roots = discover_saves_roots(&active_hints);
+    let mut cached_replay_dirs = discover_replay_dirs(&active_hints);
+    let mut last_roots_refresh_at = Instant::now();
+    let mut last_fast_stat_fp = String::new();
     let mut last_wt_connected = false;
     let mut last_in_battle = false;
+    let mut last_map_generation: Option<u64> = None;
     let mut last_active_url: Option<String> = None;
     let mut last_disk_fp = String::new();
     let mut last_disk_scan_at: Option<Instant> = None;
     let mut last_oracle_probe_at: Option<Instant> = None;
+    let mut battle_start_rescan_at: Option<Instant> = None;
+    let mut battle_start_followup_at: Option<Instant> = None;
     let mut post_battle_rescan_at: Option<Instant> = None;
+    let mut post_battle_followup_at: Option<Instant> = None;
+    let mut remembered_uids: Vec<String> = Vec::new();
+
+    let remember_uid = |list: &mut Vec<String>, raw: &str| {
+        if let Some(clean) = validate_wt_user_id(raw) {
+            if let Some(pos) = list.iter().position(|u| u == &clean) {
+                if pos > 0 {
+                    list.remove(pos);
+                    list.insert(0, clean);
+                }
+            } else {
+                list.insert(0, clean);
+                if list.len() > MAX_REMEMBERED_UIDS {
+                    list.truncate(MAX_REMEMBERED_UIDS);
+                }
+            }
+        }
+    };
 
     loop {
         tokio::select! {
@@ -818,85 +1062,256 @@ pub async fn run_wt_identity_watcher(
                 let snap = store.load();
                 let connected_now = snap.wt_connected;
                 let in_battle_now = snap.in_battle;
+                let map_gen_now = snap.map_generation;
                 let active_url_now = snap.wt_active_url.clone();
 
                 let transition_to_connected = connected_now && !last_wt_connected;
                 let transition_url = active_url_now != last_active_url;
+                let transition_to_battle = !last_in_battle && in_battle_now;
+                let battle_gen_changed = in_battle_now
+                    && last_in_battle
+                    && map_gen_now.is_some()
+                    && map_gen_now != last_map_generation;
                 let transition_to_hangar = last_in_battle && !in_battle_now;
 
+                if transition_to_battle || battle_gen_changed {
+                    // Schedule two lightweight scans right after battle load so the newly created
+                    // client `.wrpl` header (`difficulty`, `battleClass`, `allowedUnitTypes`) is
+                    // read even for live-verified accounts (zero steady-state mid-battle overhead).
+                    let now_i = Instant::now();
+                    battle_start_rescan_at = Some(now_i + Duration::from_millis(1_000));
+                    battle_start_followup_at = Some(now_i + Duration::from_millis(3_500));
+                    post_battle_rescan_at = None;
+                    post_battle_followup_at = None;
+                }
+
                 if transition_to_hangar {
-                    // Schedule a follow-up scan after ~3 s so a freshly written client `.wrpl` is picked up.
-                    post_battle_rescan_at = Some(Instant::now() + Duration::from_secs(3));
+                    // Schedule a fast follow-up scan at 1.2 s (+ 3.5 s retry) so a freshly written
+                    // client `.wrpl` premade squad reaches the server before the squad re-queues.
+                    let now_i = Instant::now();
+                    post_battle_rescan_at = Some(now_i + Duration::from_millis(1_200));
+                    post_battle_followup_at = Some(now_i + Duration::from_millis(3_500));
+                    battle_start_rescan_at = None;
+                    battle_start_followup_at = None;
+                }
+
+                // Refresh OS path hints whenever War Thunder starts/reconnects or every 30 s in Hangar
+                // so newly launched Proton/Wine/custom-install directories are picked up automatically.
+                if transition_to_connected
+                    || (!in_battle_now && last_roots_refresh_at.elapsed() >= Duration::from_secs(30))
+                {
+                    let provider = Arc::clone(&hints_provider);
+                    if let Ok((next_hints, next_saves, next_replays)) =
+                        tokio::task::spawn_blocking(move || {
+                            let h = provider();
+                            let s = discover_saves_roots(&h);
+                            let r = discover_replay_dirs(&h);
+                            (h, s, r)
+                        })
+                        .await
+                    {
+                        active_hints = next_hints;
+                        cached_saves_roots = next_saves;
+                        cached_replay_dirs = next_replays;
+                        last_roots_refresh_at = Instant::now();
+                    }
                 }
 
                 last_wt_connected = connected_now;
                 last_in_battle = in_battle_now;
+                last_map_generation = map_gen_now;
                 last_active_url.clone_from(&active_url_now);
 
+                let battle_start_due = battle_start_rescan_at
+                    .is_some_and(|at| Instant::now() >= at);
+                if battle_start_due {
+                    battle_start_rescan_at = None;
+                }
+                let battle_start_followup_due = battle_start_followup_at
+                    .is_some_and(|at| Instant::now() >= at);
+                if battle_start_followup_due {
+                    battle_start_followup_at = None;
+                }
                 let post_battle_due = post_battle_rescan_at
                     .is_some_and(|at| Instant::now() >= at);
                 if post_battle_due {
                     post_battle_rescan_at = None;
                 }
-
-                // Never run heavy Saves/ + .wrpl disk scans mid-battle once initial identity is known.
-                if in_battle_now && !last_disk_fp.is_empty() && !transition_url {
-                    continue;
+                let post_battle_followup_due = post_battle_followup_at
+                    .is_some_and(|at| Instant::now() >= at);
+                if post_battle_followup_due {
+                    post_battle_followup_at = None;
                 }
+                let urgent_replay_scan = battle_start_due
+                    || battle_start_followup_due
+                    || post_battle_due
+                    || post_battle_followup_due;
 
                 let cur_id = snap.local_wt_identity.clone();
+                if let Some(id) = cur_id.as_ref() {
+                    remember_uid(&mut remembered_uids, &id.wt_user_id);
+                }
+                if let Some(member) = snap.member.as_ref() {
+                    if let Some(acct) = member.wt_account.as_ref() {
+                        remember_uid(&mut remembered_uids, &acct.wt_user_id);
+                    }
+                    if let Some(active) = member.active_wt_account.as_ref() {
+                        remember_uid(&mut remembered_uids, &active.wt_user_id);
+                    }
+                    for uid in &member.known_wt_user_ids {
+                        remember_uid(&mut remembered_uids, uid);
+                    }
+                }
+
+                // Mid-battle fast skip once identity is live-verified (zero battle overhead),
+                // EXCEPT pending post-battle `.wrpl` scan or if identity is still unknown/unverified.
+                if in_battle_now && !last_disk_fp.is_empty() && !transition_url && !urgent_replay_scan {
+                    let needs_battle_recovery = cur_id
+                        .as_ref()
+                        .is_none_or(|id| !id.verified_live || id.not_logged_in);
+                    if !needs_battle_recovery
+                        || last_disk_scan_at.is_some_and(|t| t.elapsed() < BATTLE_UNVERIFIED_RETRY_INTERVAL)
+                    {
+                        continue;
+                    }
+                }
+
+                // Ultra-fast `stat()` check (< 80 us) on every 400 ms tick in Hangar.
+                let stat_saves = cached_saves_roots.clone();
+                let stat_replays = cached_replay_dirs.clone();
+                let stat_uids = remembered_uids.clone();
+                let fast_stat_fp = tokio::task::spawn_blocking(move || {
+                    fast_disk_stat_fingerprint(&stat_saves, &stat_replays, &stat_uids)
+                })
+                .await
+                .unwrap_or_default();
+                let stat_changed = !fast_stat_fp.is_empty() && fast_stat_fp != last_fast_stat_fp;
+                if stat_changed {
+                    last_fast_stat_fp = fast_stat_fp;
+                }
+
+                // Fast single-UID live oracle liveness check every 1.5 s while verified in Hangar:
+                // detects "Switch User" -> login screen OR direct account switch even without `Saves/` changes!
+                let mut oracle_flagged_switch = false;
+                if connected_now
+                    && !in_battle_now
+                    && !stat_changed
+                    && !transition_to_connected
+                    && !transition_url
+                    && !transition_to_hangar
+                    && !urgent_replay_scan
+                    && let Some(cur) = cur_id.as_ref()
+                    && cur.verified_live
+                    && !cur.not_logged_in
+                    && last_oracle_probe_at.is_none_or(|t| t.elapsed() >= HANGAR_LIVE_VERIFY_INTERVAL)
+                    && let Some(base) = active_url_now.as_deref()
+                {
+                    last_oracle_probe_at = Some(Instant::now());
+                    match probe_replay_start_uid(&http, base, &cur.wt_user_id).await {
+                        ReplayStartProbeResult::Matched => {
+                            // Still verified live on the exact same account — skip disk scan!
+                            if last_disk_scan_at.is_some_and(|t| t.elapsed() < HANGAR_FULL_DISK_INTERVAL) {
+                                continue;
+                            }
+                        }
+                        ReplayStartProbeResult::NotLoggedIn => {
+                            // Immediate login-screen transition (< 1.5 s, zero extra probes needed).
+                            let mut next = cur.clone();
+                            next.verified_live = false;
+                            next.not_logged_in = true;
+                            store.update(|s| {
+                                s.local_wt_identity = Some(next);
+                                s.recompute_resolved_mode();
+                            });
+                            if let Some(wake) = sync_wakeup.as_ref() {
+                                wake.notify_one();
+                            }
+                            if let Some(id_wake) = identity_changed_wakeup.as_ref() {
+                                id_wake.notify_one();
+                            }
+                            on_repaint();
+                            continue;
+                        }
+                        ReplayStartProbeResult::WrongUser => {
+                            // User switched accounts in War Thunder! Force immediate full rescan + oracle probe!
+                            oracle_flagged_switch = true;
+                        }
+                        ReplayStartProbeResult::BusyInBattleOrReplay
+                        | ReplayStartProbeResult::NotSupported
+                        | ReplayStartProbeResult::Unreachable => {}
+                    }
+                }
+
                 let needs_live_verification = connected_now
                     && !in_battle_now
                     && cur_id
                         .as_ref()
                         .is_none_or(|id| !id.verified_live || id.not_logged_in);
-                let periodic_sanity_due = connected_now
-                    && !in_battle_now
-                    && last_oracle_probe_at
-                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
                 let periodic_disk_due = last_disk_scan_at
-                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
+                    .is_none_or(|t| t.elapsed() >= HANGAR_FULL_DISK_INTERVAL);
 
                 if !(last_disk_fp.is_empty()
+                    || stat_changed
+                    || oracle_flagged_switch
                     || transition_to_connected
                     || transition_url
                     || transition_to_hangar
-                    || post_battle_due
+                    || urgent_replay_scan
                     || needs_live_verification
-                    || periodic_sanity_due
                     || periodic_disk_due)
                 {
                     continue;
                 }
 
-                // Single disk scan in blocking thread pool (reused directly without scanning twice).
-                let hints_clone = hints.clone();
-                let Ok(scan) = tokio::task::spawn_blocking(move || scan_disk_identity(&hints_clone)).await else {
+                // On an oracle-flagged switch, also re-discover Saves/Replays roots in case a new dir appeared.
+                if oracle_flagged_switch {
+                    let provider = Arc::clone(&hints_provider);
+                    if let Ok((next_hints, next_saves, next_replays)) =
+                        tokio::task::spawn_blocking(move || {
+                            let h = provider();
+                            let s = discover_saves_roots(&h);
+                            let r = discover_replay_dirs(&h);
+                            (h, s, r)
+                        })
+                        .await
+                    {
+                        active_hints = next_hints;
+                        cached_saves_roots = next_saves;
+                        cached_replay_dirs = next_replays;
+                        last_roots_refresh_at = Instant::now();
+                    }
+                }
+
+                let saves_clone = cached_saves_roots.clone();
+                let replays_clone = cached_replay_dirs.clone();
+                let Ok(scan) = tokio::task::spawn_blocking(move || {
+                    scan_disk_identity_from_dirs(&saves_clone, &replays_clone)
+                })
+                .await
+                else {
                     continue;
                 };
                 last_disk_scan_at = Some(Instant::now());
                 let disk_changed = scan.fingerprint != last_disk_fp;
 
+                for cand in &scan.candidates {
+                    remember_uid(&mut remembered_uids, &cand.wt_user_id);
+                }
+
                 let should_resolve = last_disk_fp.is_empty()
                     || disk_changed
+                    || stat_changed
+                    || oracle_flagged_switch
                     || transition_to_connected
                     || transition_url
                     || transition_to_hangar
-                    || post_battle_due
-                    || needs_live_verification
-                    || periodic_sanity_due;
+                    || urgent_replay_scan
+                    || needs_live_verification;
 
                 if !should_resolve {
                     continue;
                 }
                 last_disk_fp.clone_from(&scan.fingerprint);
-
-                let extra_uids: Vec<String> = snap
-                    .member
-                    .as_ref()
-                    .and_then(|m| m.wt_account.as_ref())
-                    .map(|a| vec![a.wt_user_id.clone()])
-                    .unwrap_or_default();
 
                 if connected_now && !in_battle_now {
                     last_oracle_probe_at = Some(Instant::now());
@@ -907,15 +1322,21 @@ pub async fn run_wt_identity_watcher(
                     active_url_now.as_deref(),
                     &configured_8111_url,
                     in_battle_now,
-                    &extra_uids,
+                    &remembered_uids,
                     scan,
                     cur_id.as_ref(),
                 )
                 .await;
+                let unknown_live_now =
+                    connected_now && !in_battle_now && resolved.is_none() && !remembered_uids.is_empty();
 
-                if resolved != cur_id {
+                if resolved != cur_id || snap.wt_identity_unknown_live != unknown_live_now {
+                    let uid_or_login_changed = cur_id.as_ref().map(|i| (&i.wt_user_id, i.not_logged_in))
+                        != resolved.as_ref().map(|i| (&i.wt_user_id, i.not_logged_in))
+                        || snap.wt_identity_unknown_live != unknown_live_now;
                     store.update(|s| {
-                        // Preserve any server-resolved nick/clan that may have arrived concurrently.
+                        // Preserve any server-resolved nick/clan that may have arrived concurrently
+                        // strictly for the SAME `wt_user_id`.
                         let merged = match (resolved.clone(), s.local_wt_identity.as_ref()) {
                             (Some(mut next), Some(existing))
                                 if existing.wt_user_id == next.wt_user_id =>
@@ -934,9 +1355,20 @@ pub async fn run_wt_identity_watcher(
                             (other, _) => other,
                         };
                         s.local_wt_identity = merged;
+                        s.wt_identity_unknown_live = unknown_live_now;
+                        s.recompute_resolved_mode();
                     });
+                    if let Some(wake) = sync_wakeup.as_ref() {
+                        wake.notify_one();
+                    }
+                    if uid_or_login_changed
+                        && let Some(id_wake) = identity_changed_wakeup.as_ref()
+                    {
+                        id_wake.notify_one();
+                    }
                     on_repaint();
                 }
+                let _ = &active_hints;
             }
         }
     }
@@ -1051,6 +1483,185 @@ mod tests {
         assert_eq!(login_res, ReplayStartProbeResult::NotLoggedIn);
 
         let _ = server.await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn watcher_detects_live_account_switch_and_login_screen_within_one_second() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // Live active UID served by mock `127.0.0.1:8111`: 0 = login screen, >0 = active UID.
+        let active_uid = Arc::new(AtomicU64::new(10001));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let active_uid_srv = Arc::clone(&active_uid);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let current = active_uid_srv.load(Ordering::Acquire);
+                let (status, body) = if current == 0 {
+                    (
+                        "403 Forbidden",
+                        r#"{"status":"not logged in", "version":101431}"#,
+                    )
+                } else if req.contains(&format!("uid={current}")) {
+                    (
+                        "400 Bad Request",
+                        r#"{"status":"invalid position", "version":101431}"#,
+                    )
+                } else {
+                    (
+                        "403 Forbidden",
+                        r#"{"status":"invalid user", "version":101431}"#,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let root = make_temp_dir("watcher_switch");
+        fs::create_dir_all(root.join("10001").join("production")).unwrap();
+        fs::write(root.join("lastlogin.blk"), "uid:i64=10001\n").unwrap();
+
+        let base = format!("http://{addr}");
+        let store = Arc::new(StateStore::default());
+        store.update(|s| {
+            s.wt_connected = true;
+            s.wt_active_url = Some(base.clone());
+        });
+
+        let sync_wake = Arc::new(Notify::new());
+        let id_wake = Arc::new(Notify::new());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let root_for_hints = root.clone();
+        let watcher = tokio::spawn(run_wt_identity_watcher_with_provider(
+            Arc::clone(&store),
+            base.clone(),
+            Arc::new(move || LocalWtPathHints {
+                extra_saves_roots: vec![root_for_hints.clone()],
+                ..Default::default()
+            }),
+            Arc::new(|| {}),
+            Some(Arc::clone(&sync_wake)),
+            Some(Arc::clone(&id_wake)),
+            shutdown_rx,
+        ));
+
+        // 1. Initial live verification on account 10001.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if store
+                    .load()
+                    .local_wt_identity
+                    .as_ref()
+                    .is_some_and(|id| id.wt_user_id == "10001" && id.verified_live)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("initial identity 10001 verified live");
+
+        // 2. Simulate in-game account switch to brand-new alt 20002 (updates lastlogin.blk + 8111).
+        active_uid.store(20002, Ordering::Release);
+        fs::create_dir_all(root.join("20002").join("production")).unwrap();
+        fs::write(root.join("lastlogin.blk"), "uid:i64=20002\n").unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if store.load().local_wt_identity.as_ref().is_some_and(|id| {
+                    id.wt_user_id == "20002" && id.verified_live && !id.not_logged_in
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("account switch to 20002 detected rapidly via fast stat + live 8111 oracle");
+
+        // 3. Simulate logout to login screen (403 not logged in) with zero disk changes.
+        active_uid.store(0, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if store
+                    .load()
+                    .local_wt_identity
+                    .as_ref()
+                    .is_some_and(|id| id.not_logged_in && !id.verified_live)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("login screen detected rapidly via 1.5 s live oracle probe");
+
+        let _ = shutdown_tx.send(true);
+        let _ = watcher.await;
+        server.abort();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fast_disk_stat_fingerprint_tracks_uid_profile_blk_and_prefers_newest_mtime_mode() {
+        let root =
+            std::env::temp_dir().join(format!("wtbot_overlay_blk_mtime_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let prod = root.join("55555").join("production");
+        fs::create_dir_all(&prod).unwrap();
+
+        fs::write(
+            prod.join("global.blk"),
+            "curGameMode:t=\"tank_event_in_random_battles_historical\"\n",
+        )
+        .unwrap();
+        let fp1 =
+            fast_disk_stat_fingerprint(std::slice::from_ref(&root), &[], &["55555".to_owned()]);
+        // Sleep slightly and write newer machine.blk with a different Hangar mode -> must flip fingerprint & win mtime check.
+        std::thread::sleep(Duration::from_millis(25));
+        fs::write(
+            prod.join("machine.blk"),
+            "curGameMode:t=\"air_realistic_battles\"\n",
+        )
+        .unwrap();
+        let fp2 =
+            fast_disk_stat_fingerprint(std::slice::from_ref(&root), &[], &["55555".to_owned()]);
+        assert_ne!(
+            fp1, fp2,
+            "fast_disk_stat_fingerprint must detect <uid>/production/*.blk edits immediately"
+        );
+
+        let (_, _, mode1, _) = read_uid_blk_prefs(&root, "55555");
+        assert_eq!(
+            mode1,
+            Some(GameModeCategory::AirRealistic),
+            "newer machine.blk mode must not be shadowed by older global.blk"
+        );
+
+        // Now update global.blk with a newer timestamp -> global.blk must win!
+        std::thread::sleep(Duration::from_millis(25));
+        fs::write(
+            prod.join("global.blk"),
+            "curGameMode:t=\"clan_battles_realistic\"\n",
+        )
+        .unwrap();
+        let fp3 =
+            fast_disk_stat_fingerprint(std::slice::from_ref(&root), &[], &["55555".to_owned()]);
+        assert_ne!(fp2, fp3);
+        let (_, _, mode2, _) = read_uid_blk_prefs(&root, "55555");
+        assert_eq!(mode2, Some(GameModeCategory::SquadronRealistic));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

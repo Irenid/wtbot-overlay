@@ -6,10 +6,11 @@ use crate::color_engine::{
     OutlineMode, RgbaColor, SpatialGradientStop, StyleSpec, TextAlign, TextOutlineStyle,
 };
 use crate::hud_schema::{
-    AllyRosterConfig, Anchor9, BarOrientation, EnemyRosterConfig, ForceCounterKind, GroupConfig,
-    GroupLayoutMode, HUD_SCHEMA_VERSION, HudNode, HudProfile, HudWorkspace, MetricLayout,
-    NodeContent, SnapConfig, StackAlign, StatusBadgeKind, TacticalMapWidgetConfig,
-    VehicleProfileBindings, VisibilityRule, WidgetKind,
+    AllyRosterConfig, Anchor9, BarOrientation, EnemyRosterConfig, ForceCounterKind, GameModeFilter,
+    GroupConfig, GroupLayoutMode, HUD_SCHEMA_VERSION, HudNode, HudProfile, HudWorkspace,
+    MetricLayout, NodeContent, ProfileRole, ProfileRoutingConfig, SnapConfig, StackAlign,
+    StatusBadgeKind, TacticalMapWidgetConfig, VehicleProfileBindings, VisibilityRule, WidgetKind,
+    is_squadron_exclusive_widget,
 };
 
 /// Category in the HUD Studio Widget Palette.
@@ -1229,12 +1230,25 @@ pub fn preset_default_tactical() -> HudProfile {
     let mut profile = HudProfile {
         id: "default_tactical".to_owned(),
         name: "War Thunder Tactical".to_owned(),
-        description: "Full modular tactical HUD with smooth telemetry gradients".to_owned(),
+        description: "Full modular tactical HUD with automatic Squadron Battles mode separation"
+            .to_owned(),
+        role: ProfileRole::Full,
         source_template_id: Some("default_tactical".to_owned()),
         master_opacity: 1.0,
         snap: SnapConfig::default(),
         nodes,
     };
+    // Scope Squadron Battle (8v8 no-respawn) elements to `SquadronOnly` while keeping
+    // vehicle telemetry, battle clock, capture zones, minimap, and squad coop universal.
+    for node in &mut profile.nodes {
+        let is_sre = match &node.content {
+            NodeContent::Group(_) => matches!(node.id.as_str(), "grp_enemy_intel" | "grp_hangar"),
+            NodeContent::Widget(kind) => is_squadron_exclusive_widget(kind),
+        };
+        if is_sre {
+            node.visibility.mode_filter = GameModeFilter::SquadronOnly;
+        }
+    }
     profile.sanitize();
     profile
 }
@@ -1753,11 +1767,19 @@ pub fn preset_air_rb_pro() -> HudProfile {
         description:
             "Aviator cockpit HUD with crosshair flanks, G-dial, SEP graph & cross-field gradients"
                 .to_owned(),
+        role: ProfileRole::Full,
         source_template_id: Some("air_rb_pro".to_owned()),
         master_opacity: 1.0,
         snap: SnapConfig::default(),
         nodes,
     };
+    for node in &mut profile.nodes {
+        if let NodeContent::Widget(kind) = &node.content
+            && is_squadron_exclusive_widget(kind)
+        {
+            node.visibility.mode_filter = GameModeFilter::SquadronOnly;
+        }
+    }
     profile.sanitize();
     profile
 }
@@ -1857,6 +1879,7 @@ pub fn preset_blank_canvas() -> HudProfile {
         name: "Blank Canvas".to_owned(),
         description: "Empty canvas — add atomic widgets from the palette to build your own UI"
             .to_owned(),
+        role: ProfileRole::Full,
         source_template_id: Some("blank_canvas".to_owned()),
         master_opacity: 1.0,
         snap: SnapConfig::default(),
@@ -1864,13 +1887,559 @@ pub fn preset_blank_canvas() -> HudProfile {
     }
 }
 
-/// All 5 built-in factory layout templates.
+/// Template 7 (Composable Layer): Squadron Battles Layer — contains ONLY 8v8 no-respawn SRE
+/// tactical elements (Enemy Intel, 8v8 Force/Gate bar, Gate C Callouts, SRE Hangar Readiness)
+/// designed to stack cleanly on top of any vehicle profile (`Air RB Pro`, `Ground Minimal`, etc.).
+pub fn preset_sre_tactical_layer() -> HudProfile {
+    let base = preset_default_tactical();
+    let keep_ids = [
+        "grp_force_bar",
+        "grp_force_row",
+        "w_gate",
+        "w_allies_cluster",
+        "w_ticket_bar",
+        "w_enemies_cluster",
+        "grp_enemy_intel",
+        "w_enemy_hdr",
+        "w_enemy_ratio",
+        "w_enemy_roster",
+        "w_opening_sectors",
+        "w_scout_hint",
+        "grp_callouts",
+        "w_tactical_feed",
+        "grp_hangar",
+        "w_hangar_check",
+        "w_hangar_queue",
+        "w_setup_table",
+        "w_debrief",
+    ];
+    let mut nodes: Vec<HudNode> = base
+        .nodes
+        .into_iter()
+        .filter(|n| keep_ids.contains(&n.id.as_str()))
+        .collect();
+    for node in &mut nodes {
+        node.visibility.mode_filter = GameModeFilter::SquadronOnly;
+    }
+    let mut profile = HudProfile {
+        id: "sre_tactical_layer".to_owned(),
+        name: "Squadron Battles Layer".to_owned(),
+        description: "Composable SRE add-on layer (Enemy Intel, 8v8 Force/Gate bar, Gate C callouts, Hangar Readiness) stacked over any vehicle profile"
+            .to_owned(),
+        role: ProfileRole::Layer,
+        source_template_id: Some("sre_tactical_layer".to_owned()),
+        master_opacity: 1.0,
+        snap: SnapConfig::default(),
+        nodes,
+    };
+    profile.sanitize();
+    profile
+}
+
+/// Template 6: Local API Complete (8111) — complete, scannable live layout covering every
+/// War Thunder localhost endpoint: compass & capture zones, flight kinematics/energy/aero/fuel,
+/// E1..E8 powerplant & MEC, visual control surfaces, cockpit/tank/naval systems, damaged modules
+/// & crew, personal HUD alerts, mission objectives, map info/RTB, tactical map, combat feed,
+/// local battle chat, hangar Protection Analysis/DM log & 14-endpoint health monitor.
+#[allow(clippy::too_many_lines)]
+pub fn preset_local_api_complete() -> HudProfile {
+    let mut nodes = Vec::new();
+    let card_bg = FillStyle::Solid {
+        color: ColorSource::static_rgba(RgbaColor::rgba(14, 19, 25, 138)),
+    };
+    let card_border = BorderStyle {
+        width: 1.0,
+        color: ColorSource::static_rgba(RgbaColor::rgba(255, 255, 255, 34)),
+        corner_radius: 2.0,
+        padding: [5.0, 8.0, 5.0, 8.0],
+        ..BorderStyle::default()
+    };
+
+    // Top-Center: Compass Tape + Capture Zone Diamonds
+    nodes.push(HudNode {
+        id: "grp_8111_top".to_owned(),
+        name: "Navigation & Zones (8111)".to_owned(),
+        anchor: Anchor9::TopCenter,
+        offset: [0.0, 12.0],
+        z_index: 12,
+        style: StyleSpec {
+            background: FillStyle::None,
+            ..StyleSpec::default()
+        },
+        visibility: VisibilityRule::battle_all(),
+        content: NodeContent::Group(GroupConfig {
+            layout: GroupLayoutMode::Vertical {
+                gap: 4.0,
+                align: StackAlign::Center,
+                collapse_hidden: true,
+            },
+            hide_when_empty: true,
+        }),
+        ..HudNode::default()
+    });
+    nodes.push(attach_to(
+        HudNode {
+            id: "api_compass".to_owned(),
+            name: "Compass Tape".to_owned(),
+            size: [Some(280.0), Some(24.0)],
+            style: StyleSpec {
+                background: card_bg.clone(),
+                border: BorderStyle {
+                    width: 1.0,
+                    color: ColorSource::static_rgba(RgbaColor::rgba(255, 255, 255, 28)),
+                    corner_radius: 2.0,
+                    padding: [2.0, 6.0, 2.0, 6.0],
+                    ..BorderStyle::default()
+                },
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::battle_all(),
+            content: NodeContent::Widget(WidgetKind::CompassTape {
+                span_deg: 120.0,
+                show_heading_readout: true,
+                tick_color: ColorSource::static_rgba(RgbaColor::WHITE),
+            }),
+            ..HudNode::default()
+        },
+        "grp_8111_top",
+        0,
+    ));
+    nodes.push(attach_to(
+        HudNode {
+            id: "api_zones".to_owned(),
+            name: "Capture Zones".to_owned(),
+            style: StyleSpec {
+                background: FillStyle::None,
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::battle_all(),
+            content: NodeContent::Widget(WidgetKind::CaptureZoneDiamond {
+                zone_index: None,
+                diamond_radius: 10.0,
+                show_timer: true,
+                spacing: 8.0,
+                friendly_color: ColorSource::static_rgba(RgbaColor::FRIENDLY),
+                enemy_color: ColorSource::static_rgba(RgbaColor::ENEMY),
+                neutral_color: ColorSource::static_rgba(RgbaColor::MUTED),
+                contested_color: ColorSource::static_rgba(RgbaColor::WARN),
+            }),
+            ..HudNode::default()
+        },
+        "grp_8111_top",
+        1,
+    ));
+
+    // Top-Left: Vehicle Identity + Flight Kinematics + Powerplant/MEC + Control Surfaces + Cockpit/Tank Systems + Damage/Crew + Alerts
+    nodes.push(HudNode {
+        id: "grp_8111_left".to_owned(),
+        name: "Vehicle & Systems (8111)".to_owned(),
+        anchor: Anchor9::TopLeft,
+        offset: [16.0, 50.0],
+        z_index: 12,
+        style: StyleSpec {
+            background: FillStyle::None,
+            ..StyleSpec::default()
+        },
+        visibility: VisibilityRule::battle_all(),
+        content: NodeContent::Group(GroupConfig {
+            layout: GroupLayoutMode::Vertical {
+                gap: 5.0,
+                align: StackAlign::Start,
+                collapse_hidden: true,
+            },
+            hide_when_empty: true,
+        }),
+        ..HudNode::default()
+    });
+    nodes.push(attach_to(
+        HudNode {
+            id: "api_vehicle_id".to_owned(),
+            name: "Vehicle Identity".to_owned(),
+            style: StyleSpec {
+                text_color: ColorSource::static_rgba(RgbaColor::WHITE),
+                font_family: FontChoice::Accent,
+                font_size: Some(13.5),
+                background: card_bg.clone(),
+                border: card_border.clone(),
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::battle_all(),
+            content: NodeContent::Widget(WidgetKind::VehicleIdentity {
+                show_icon: true,
+                show_name: true,
+                prettify_name: true,
+            }),
+            ..HudNode::default()
+        },
+        "grp_8111_left",
+        0,
+    ));
+    nodes.push(attach_to(
+        HudNode {
+            id: "api_flight_kin".to_owned(),
+            name: "Flight & Energy (/state)".to_owned(),
+            size: [Some(320.0), None],
+            style: StyleSpec {
+                background: card_bg.clone(),
+                border: card_border.clone(),
+                font_size: Some(11.5),
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::air_and_heli(),
+            content: NodeContent::Widget(WidgetKind::FlightKinematics {
+                show_energy: true,
+                show_aero: true,
+                show_fuel: true,
+                show_peaks: true,
+            }),
+            ..HudNode::default()
+        },
+        "grp_8111_left",
+        1,
+    ));
+    nodes.push(attach_to(
+        HudNode {
+            id: "api_powerplant".to_owned(),
+            name: "Powerplant & MEC (/state)".to_owned(),
+            size: [Some(320.0), None],
+            style: StyleSpec {
+                background: card_bg.clone(),
+                border: card_border.clone(),
+                font_size: Some(11.5),
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::air_and_heli(),
+            content: NodeContent::Widget(WidgetKind::EnginePowerplant {
+                show_per_engine: true,
+                show_mec: true,
+            }),
+            ..HudNode::default()
+        },
+        "grp_8111_left",
+        2,
+    ));
+    nodes.push(attach_to(
+        HudNode {
+            id: "api_controls".to_owned(),
+            name: "Control Surfaces (/state)".to_owned(),
+            size: [Some(320.0), None],
+            style: StyleSpec {
+                background: card_bg.clone(),
+                border: card_border.clone(),
+                font_size: Some(11.0),
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::air_and_heli(),
+            content: NodeContent::Widget(WidgetKind::ControlSurfaces {
+                show_surfaces: true,
+                show_trim_and_sweep: true,
+                show_gear_lamps: true,
+            }),
+            ..HudNode::default()
+        },
+        "grp_8111_left",
+        3,
+    ));
+    nodes.push(attach_to(
+        HudNode {
+            id: "api_cockpit_sys".to_owned(),
+            name: "Cockpit & Tank Systems (/indicators)".to_owned(),
+            size: [Some(320.0), None],
+            style: StyleSpec {
+                background: card_bg.clone(),
+                border: card_border.clone(),
+                font_size: Some(11.5),
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::battle_all(),
+            content: NodeContent::Widget(WidgetKind::CockpitSystems {
+                show_controls: true,
+                show_weapons: true,
+                show_tank_systems: true,
+            }),
+            ..HudNode::default()
+        },
+        "grp_8111_left",
+        4,
+    ));
+    nodes.push(attach_to(
+        HudNode {
+            id: "api_crew_pips".to_owned(),
+            name: "Crew Pips".to_owned(),
+            style: StyleSpec {
+                background: card_bg.clone(),
+                border: card_border.clone(),
+                font_size: Some(11.5),
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::ground_only(),
+            content: NodeContent::Widget(WidgetKind::CrewPips {
+                show_count: true,
+                pip_width: 12.0,
+                pip_height: 8.0,
+                pip_gap: 3.0,
+                alive_color: ColorSource::static_rgba(RgbaColor::OK),
+                dead_color: ColorSource::static_rgba(RgbaColor::rgba(90, 95, 102, 160)),
+            }),
+            ..HudNode::default()
+        },
+        "grp_8111_left",
+        5,
+    ));
+    nodes.push(attach_to(
+        HudNode {
+            id: "api_damaged_mods".to_owned(),
+            name: "Damaged Modules".to_owned(),
+            style: StyleSpec {
+                background: card_bg.clone(),
+                border: card_border.clone(),
+                font_size: Some(11.5),
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::ground_only(),
+            content: NodeContent::Widget(WidgetKind::DamagedModules {
+                filter_module: None,
+                separator: " · ".to_owned(),
+                show_icon: true,
+            }),
+            ..HudNode::default()
+        },
+        "grp_8111_left",
+        6,
+    ));
+    nodes.push(attach_to(
+        HudNode {
+            id: "api_vehicle_alerts".to_owned(),
+            name: "Vehicle HUD Alerts (/hudmsg events)".to_owned(),
+            size: [Some(320.0), None],
+            style: StyleSpec {
+                background: card_bg.clone(),
+                border: card_border.clone(),
+                font_size: Some(11.5),
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::battle_all(),
+            content: NodeContent::Widget(WidgetKind::VehicleAlertsLog {
+                max_lines: 4,
+                show_timestamps: true,
+            }),
+            ..HudNode::default()
+        },
+        "grp_8111_left",
+        7,
+    ));
+
+    // Top-Right: Local API Monitor + Mission Objectives + Map Info & RTB + Protection Analysis / DM Log
+    nodes.push(HudNode {
+        id: "grp_8111_right".to_owned(),
+        name: "Mission, Map & Status (8111)".to_owned(),
+        anchor: Anchor9::TopRight,
+        offset: [-16.0, 50.0],
+        z_index: 12,
+        style: StyleSpec {
+            background: FillStyle::None,
+            ..StyleSpec::default()
+        },
+        visibility: VisibilityRule::always(),
+        content: NodeContent::Group(GroupConfig {
+            layout: GroupLayoutMode::Vertical {
+                gap: 5.0,
+                align: StackAlign::End,
+                collapse_hidden: true,
+            },
+            hide_when_empty: false,
+        }),
+        ..HudNode::default()
+    });
+    nodes.push(attach_to(
+        HudNode {
+            id: "api_dashboard".to_owned(),
+            name: "Local API Monitor (8111)".to_owned(),
+            size: [Some(310.0), None],
+            style: StyleSpec {
+                background: card_bg.clone(),
+                border: card_border.clone(),
+                font_size: Some(11.0),
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::always(),
+            content: NodeContent::Widget(WidgetKind::LocalApiDashboard {
+                show_endpoints: true,
+                show_replay_and_loc: true,
+                show_fm_mass: true,
+            }),
+            ..HudNode::default()
+        },
+        "grp_8111_right",
+        0,
+    ));
+    nodes.push(attach_to(
+        HudNode {
+            id: "api_mission".to_owned(),
+            name: "Mission Objectives (/mission.json)".to_owned(),
+            size: [Some(310.0), None],
+            style: StyleSpec {
+                background: card_bg.clone(),
+                border: card_border.clone(),
+                font_size: Some(11.5),
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::battle_all(),
+            content: NodeContent::Widget(WidgetKind::MissionObjectives {
+                show_secondary: true,
+                show_status_badge: true,
+            }),
+            ..HudNode::default()
+        },
+        "grp_8111_right",
+        1,
+    ));
+    nodes.push(attach_to(
+        HudNode {
+            id: "api_map_summary".to_owned(),
+            name: "Map Info & Airfield RTB".to_owned(),
+            size: [Some(310.0), None],
+            style: StyleSpec {
+                background: card_bg.clone(),
+                border: card_border.clone(),
+                font_size: Some(11.5),
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::battle_all(),
+            content: NodeContent::Widget(WidgetKind::TacticalMapSummary {
+                show_dimensions: true,
+                show_airfield_rtb: true,
+                show_objectives: true,
+                show_friendly_counts: true,
+            }),
+            ..HudNode::default()
+        },
+        "grp_8111_right",
+        2,
+    ));
+    nodes.push(attach_to(
+        HudNode {
+            id: "api_protection_log".to_owned(),
+            name: "Protection Analysis & DM Log".to_owned(),
+            size: [Some(340.0), None],
+            style: StyleSpec {
+                background: card_bg.clone(),
+                border: card_border.clone(),
+                font_size: Some(11.0),
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::always(),
+            content: NodeContent::Widget(WidgetKind::ProtectionAnalysisLog {
+                max_lines: 6,
+                show_dm_log: true,
+                show_weblog: true,
+            }),
+            ..HudNode::default()
+        },
+        "grp_8111_right",
+        3,
+    ));
+
+    // Bottom-Left: Local Battle Chat + Combat Feed
+    nodes.push(HudNode {
+        id: "grp_8111_feeds".to_owned(),
+        name: "Battle Feeds (/hudmsg & /gamechat)".to_owned(),
+        anchor: Anchor9::BottomLeft,
+        offset: [16.0, -24.0],
+        z_index: 10,
+        style: StyleSpec {
+            background: FillStyle::None,
+            ..StyleSpec::default()
+        },
+        visibility: VisibilityRule::battle_all(),
+        content: NodeContent::Group(GroupConfig {
+            layout: GroupLayoutMode::Vertical {
+                gap: 5.0,
+                align: StackAlign::Start,
+                collapse_hidden: true,
+            },
+            hide_when_empty: true,
+        }),
+        ..HudNode::default()
+    });
+    nodes.push(attach_to(
+        HudNode {
+            id: "api_kill_feed".to_owned(),
+            name: "Combat Feed (/hudmsg damage)".to_owned(),
+            size: [Some(360.0), None],
+            style: StyleSpec {
+                background: card_bg.clone(),
+                border: card_border.clone(),
+                font_size: Some(11.0),
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::battle_all(),
+            content: NodeContent::Widget(WidgetKind::KillFeedLog { max_lines: 6 }),
+            ..HudNode::default()
+        },
+        "grp_8111_feeds",
+        0,
+    ));
+    nodes.push(attach_to(
+        HudNode {
+            id: "api_battle_chat".to_owned(),
+            name: "Battle Chat (/gamechat)".to_owned(),
+            size: [Some(360.0), None],
+            style: StyleSpec {
+                background: card_bg,
+                border: card_border,
+                font_size: Some(11.0),
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::battle_all(),
+            content: NodeContent::Widget(WidgetKind::BattleChatFeed {
+                max_lines: 5,
+                squad_only: false,
+                show_timestamps: true,
+            }),
+            ..HudNode::default()
+        },
+        "grp_8111_feeds",
+        1,
+    ));
+
+    // Bottom-Right: Live Tactical Map (`/map.img` + friendly markers + capture zones)
+    nodes.push(HudNode {
+        id: "api_minimap".to_owned(),
+        name: "Tactical Map (/map.img)".to_owned(),
+        anchor: Anchor9::BottomRight,
+        offset: [-16.0, -24.0],
+        size: [Some(220.0), Some(220.0)],
+        z_index: 10,
+        visibility: VisibilityRule::battle_all(),
+        content: NodeContent::Widget(WidgetKind::TacticalMap(TacticalMapWidgetConfig {
+            size_px: 220.0,
+            ..TacticalMapWidgetConfig::default()
+        })),
+        ..HudNode::default()
+    });
+
+    HudProfile {
+        id: "local_api_pro".to_owned(),
+        name: "Local API Complete (8111)".to_owned(),
+        description: "Complete human-readable overlay for every War Thunder localhost:8111 endpoint (flight/energy, E1..E8 powerplant/MEC, controls, cockpit/tank/naval, mission, map RTB, minimap, alerts, chat, weblog & status)".to_owned(),
+        role: ProfileRole::Full,
+        source_template_id: Some("local_api_pro".to_owned()),
+        master_opacity: 1.0,
+        snap: SnapConfig::default(),
+        nodes,
+    }
+}
+
+/// All 7 built-in factory layout templates (6 full profiles + 1 composable SRE add-on layer).
 pub fn builtin_templates() -> Vec<HudProfile> {
     vec![
         preset_default_tactical(),
         preset_air_rb_pro(),
         preset_ground_minimal(),
         preset_squadron_commander(),
+        preset_sre_tactical_layer(),
+        preset_local_api_complete(),
         preset_blank_canvas(),
     ]
 }
@@ -1881,11 +2450,14 @@ pub fn default_workspace() -> HudWorkspace {
         schema_version: HUD_SCHEMA_VERSION,
         active_profile_id: "default_tactical".to_owned(),
         bindings: VehicleProfileBindings::default(),
+        routing: ProfileRoutingConfig::default(),
         profiles: vec![
             preset_default_tactical(),
             preset_air_rb_pro(),
             preset_ground_minimal(),
             preset_squadron_commander(),
+            preset_sre_tactical_layer(),
+            preset_local_api_complete(),
         ],
         user_templates: Vec::new(),
         saved_styles: Vec::new(),
@@ -2340,6 +2912,488 @@ pub fn widget_catalog() -> &'static [CatalogEntry] {
                 ..HudNode::default()
             },
         },
+        CatalogEntry {
+            key: "flight_kinematics",
+            name: "Flight, Energy & Aero (/state)",
+            description: "Unified flight card: IAS/TAS/Mach, Alt/AGL/Vy/SEP/He, G min/max, AoA/AoS/Wx/Turn/Radius, Fuel & TWR",
+            category: CatalogCategory::Telemetry,
+            build: || HudNode {
+                id: "flight_kin".to_owned(),
+                name: "Flight & Energy".to_owned(),
+                size: [Some(320.0), None],
+                style: StyleSpec {
+                    background: FillStyle::Solid {
+                        color: ColorSource::static_rgba(RgbaColor::rgba(14, 19, 25, 130)),
+                    },
+                    border: BorderStyle {
+                        width: 1.0,
+                        color: ColorSource::static_rgba(RgbaColor::BORDER),
+                        padding: [5.0, 8.0, 5.0, 8.0],
+                        ..BorderStyle::default()
+                    },
+                    font_size: Some(11.5),
+                    ..StyleSpec::default()
+                },
+                visibility: VisibilityRule::air_and_heli(),
+                content: NodeContent::Widget(WidgetKind::FlightKinematics {
+                    show_energy: true,
+                    show_aero: true,
+                    show_fuel: true,
+                    show_peaks: true,
+                }),
+                ..HudNode::default()
+            },
+        },
+        CatalogEntry {
+            key: "control_surfaces",
+            name: "Control Surfaces & Gear (/state)",
+            description: "Visual bidirectional AIL/ELV/RUD bars, trim, flaps, airbrake, wing sweep & 3-green gear lamps",
+            category: CatalogCategory::Telemetry,
+            build: || HudNode {
+                id: "ctrl_surf".to_owned(),
+                name: "Control Surfaces".to_owned(),
+                size: [Some(320.0), None],
+                style: StyleSpec {
+                    background: FillStyle::Solid {
+                        color: ColorSource::static_rgba(RgbaColor::rgba(14, 19, 25, 130)),
+                    },
+                    border: BorderStyle {
+                        width: 1.0,
+                        color: ColorSource::static_rgba(RgbaColor::BORDER),
+                        padding: [5.0, 8.0, 5.0, 8.0],
+                        ..BorderStyle::default()
+                    },
+                    font_size: Some(11.0),
+                    ..StyleSpec::default()
+                },
+                visibility: VisibilityRule::air_and_heli(),
+                content: NodeContent::Widget(WidgetKind::ControlSurfaces {
+                    show_surfaces: true,
+                    show_trim_and_sweep: true,
+                    show_gear_lamps: true,
+                }),
+                ..HudNode::default()
+            },
+        },
+        CatalogEntry {
+            key: "engine_powerplant",
+            name: "Powerplant & MEC (/state)",
+            description: "Per-engine E1..E8 temps, throttle/power/thrust & MEC radiators/mixture/stage/governor",
+            category: CatalogCategory::Telemetry,
+            build: || HudNode {
+                id: "powerplant".to_owned(),
+                name: "Powerplant & MEC".to_owned(),
+                style: StyleSpec {
+                    background: FillStyle::Solid {
+                        color: ColorSource::static_rgba(RgbaColor::rgba(14, 19, 25, 130)),
+                    },
+                    border: BorderStyle {
+                        width: 1.0,
+                        color: ColorSource::static_rgba(RgbaColor::BORDER),
+                        padding: [5.0, 8.0, 5.0, 8.0],
+                        ..BorderStyle::default()
+                    },
+                    font_size: Some(11.5),
+                    ..StyleSpec::default()
+                },
+                visibility: VisibilityRule::air_and_heli(),
+                content: NodeContent::Widget(WidgetKind::EnginePowerplant {
+                    show_per_engine: true,
+                    show_mec: true,
+                }),
+                ..HudNode::default()
+            },
+        },
+        CatalogEntry {
+            key: "cockpit_systems",
+            name: "Cockpit & Tank Systems (/indicators)",
+            description: "Wing sweep, canopy, weapon lamps, head temp OR tank gear, tristate LWS/IRCM, crew & repair",
+            category: CatalogCategory::Telemetry,
+            build: || HudNode {
+                id: "cockpit_sys".to_owned(),
+                name: "Cockpit & Tank Systems".to_owned(),
+                style: StyleSpec {
+                    background: FillStyle::Solid {
+                        color: ColorSource::static_rgba(RgbaColor::rgba(14, 19, 25, 130)),
+                    },
+                    border: BorderStyle {
+                        width: 1.0,
+                        color: ColorSource::static_rgba(RgbaColor::BORDER),
+                        padding: [5.0, 8.0, 5.0, 8.0],
+                        ..BorderStyle::default()
+                    },
+                    font_size: Some(11.5),
+                    ..StyleSpec::default()
+                },
+                visibility: VisibilityRule::battle_all(),
+                content: NodeContent::Widget(WidgetKind::CockpitSystems {
+                    show_controls: true,
+                    show_weapons: true,
+                    show_tank_systems: true,
+                }),
+                ..HudNode::default()
+            },
+        },
+        CatalogEntry {
+            key: "radiator",
+            name: "Water Radiator (MEC)",
+            description: "Coolant radiator flap opening % from /state",
+            category: CatalogCategory::Telemetry,
+            build: || {
+                hud_metric(
+                    "radiator",
+                    "Water Radiator",
+                    "RAD",
+                    "radiator",
+                    "%",
+                    ".0",
+                    ColorSource::static_rgba(RgbaColor::ACCENT),
+                    VisibilityRule::air_and_heli(),
+                )
+            },
+        },
+        CatalogEntry {
+            key: "oil_radiator",
+            name: "Oil Radiator (MEC)",
+            description: "Oil radiator flap opening % from /state",
+            category: CatalogCategory::Telemetry,
+            build: || {
+                hud_metric(
+                    "oil_rad",
+                    "Oil Radiator",
+                    "ORAD",
+                    "oil_radiator",
+                    "%",
+                    ".0",
+                    ColorSource::static_rgba(RgbaColor::GOLD),
+                    VisibilityRule::air_and_heli(),
+                )
+            },
+        },
+        CatalogEntry {
+            key: "mixture",
+            name: "Fuel Mixture (MEC)",
+            description: "Fuel-air mixture ratio % from /state",
+            category: CatalogCategory::Telemetry,
+            build: || {
+                hud_metric(
+                    "mixture",
+                    "Mixture",
+                    "MIX",
+                    "mixture",
+                    "%",
+                    ".0",
+                    ColorSource::static_rgba(RgbaColor::TEXT),
+                    VisibilityRule::air_and_heli(),
+                )
+            },
+        },
+        CatalogEntry {
+            key: "nozzle",
+            name: "Exhaust Nozzle %",
+            description: "Jet exhaust nozzle opening % from /state",
+            category: CatalogCategory::Telemetry,
+            build: || {
+                hud_metric(
+                    "nozzle",
+                    "Nozzle",
+                    "NOZ",
+                    "nozzle",
+                    "%",
+                    ".0",
+                    ColorSource::static_rgba(RgbaColor::WARN),
+                    VisibilityRule::air_and_heli(),
+                )
+            },
+        },
+        CatalogEntry {
+            key: "wing_sweep",
+            name: "Wing Sweep %",
+            description: "Variable-geometry wing sweep indicator from /indicators",
+            category: CatalogCategory::Telemetry,
+            build: || {
+                hud_metric(
+                    "wing_sweep",
+                    "Wing Sweep",
+                    "SWP",
+                    "wing_sweep",
+                    "%",
+                    ".0",
+                    ColorSource::static_rgba(RgbaColor::ACCENT),
+                    VisibilityRule::air_and_heli(),
+                )
+            },
+        },
+        CatalogEntry {
+            key: "head_temp",
+            name: "Cylinder Head Temp",
+            description: "Air-cooled radial cylinder head temperature (°C)",
+            category: CatalogCategory::Telemetry,
+            build: || {
+                hud_metric(
+                    "head_temp",
+                    "Head Temp",
+                    "CHT",
+                    "head_temp",
+                    "°C",
+                    ".0",
+                    ColorSource::static_rgba(RgbaColor::WARN),
+                    VisibilityRule::air_and_heli(),
+                )
+            },
+        },
+        CatalogEntry {
+            key: "manifold_atm",
+            name: "Manifold Pressure",
+            description: "Engine intake manifold boost pressure (atm)",
+            category: CatalogCategory::Telemetry,
+            build: || {
+                hud_metric(
+                    "manifold",
+                    "Manifold",
+                    "MAP",
+                    "manifold_atm",
+                    "atm",
+                    ".2",
+                    ColorSource::static_rgba(RgbaColor::TEXT),
+                    VisibilityRule::air_and_heli(),
+                )
+            },
+        },
+        CatalogEntry {
+            key: "prop_eff",
+            name: "Propeller Efficiency",
+            description: "Propeller conversion efficiency % from /state",
+            category: CatalogCategory::Telemetry,
+            build: || {
+                hud_metric(
+                    "prop_eff",
+                    "Prop Efficiency",
+                    "EFF",
+                    "eff_pct",
+                    "%",
+                    ".0",
+                    ColorSource::static_rgba(RgbaColor::OK),
+                    VisibilityRule::air_and_heli(),
+                )
+            },
+        },
+        CatalogEntry {
+            key: "oil_press",
+            name: "Oil Pressure",
+            description: "Engine oil pressure gauge from cockpit /indicators",
+            category: CatalogCategory::Telemetry,
+            build: || {
+                hud_metric(
+                    "oil_press",
+                    "Oil Pressure",
+                    "OILP",
+                    "oil_press",
+                    "",
+                    ".1",
+                    ColorSource::static_rgba(RgbaColor::TEXT),
+                    VisibilityRule::air_and_heli(),
+                )
+            },
+        },
+        CatalogEntry {
+            key: "carb_temp",
+            name: "Carburetor Temp",
+            description: "Piston carburetor temperature (°C) from /indicators",
+            category: CatalogCategory::Telemetry,
+            build: || {
+                hud_metric(
+                    "carb_temp",
+                    "Carb Temp",
+                    "CARB",
+                    "carb_temp",
+                    "°C",
+                    ".0",
+                    ColorSource::static_rgba(RgbaColor::ACCENT),
+                    VisibilityRule::air_and_heli(),
+                )
+            },
+        },
+        CatalogEntry {
+            key: "radio_alt",
+            name: "Radar Altitude (AGL)",
+            description: "Radar height above ground level (m) from /indicators",
+            category: CatalogCategory::Telemetry,
+            build: || {
+                hud_metric(
+                    "radio_alt",
+                    "Radar Alt (AGL)",
+                    "AGL",
+                    "radio_alt",
+                    "m",
+                    ".0",
+                    ColorSource::static_rgba(RgbaColor::GOLD),
+                    VisibilityRule::air_and_heli(),
+                )
+            },
+        },
+        CatalogEntry {
+            key: "turn_radius",
+            name: "Turn Radius",
+            description: "Instantaneous turn radius (m) computed from TAS & turn rate",
+            category: CatalogCategory::Telemetry,
+            build: || {
+                hud_metric(
+                    "turn_radius",
+                    "Turn Radius",
+                    "RAD",
+                    "turn_radius",
+                    "m",
+                    ".0",
+                    ColorSource::static_rgba(RgbaColor::ACCENT),
+                    VisibilityRule::air_and_heli(),
+                )
+            },
+        },
+        CatalogEntry {
+            key: "g_max",
+            name: "Peak G-Load",
+            description: "Maximum G-load recorded in current sortie or cockpit G-meter",
+            category: CatalogCategory::Telemetry,
+            build: || {
+                hud_metric(
+                    "g_max",
+                    "Peak G",
+                    "GMAX",
+                    "g_max",
+                    "G",
+                    ".1",
+                    ColorSource::static_rgba(RgbaColor::WARN),
+                    VisibilityRule::air_and_heli(),
+                )
+            },
+        },
+        CatalogEntry {
+            key: "twr",
+            name: "Thrust-to-Weight (TWR)",
+            description: "Live jet thrust-to-weight ratio using /state + Test Flight FM mass",
+            category: CatalogCategory::Telemetry,
+            build: || {
+                hud_metric(
+                    "twr",
+                    "Thrust/Weight",
+                    "TWR",
+                    "twr",
+                    "",
+                    ".2",
+                    ColorSource::static_rgba(RgbaColor::OK),
+                    VisibilityRule::air_and_heli(),
+                )
+            },
+        },
+        CatalogEntry {
+            key: "oxygen",
+            name: "Cockpit Oxygen %",
+            description: "High-altitude pilot oxygen supply from /indicators",
+            category: CatalogCategory::Telemetry,
+            build: || {
+                hud_metric(
+                    "oxygen",
+                    "Oxygen",
+                    "O2",
+                    "oxygen",
+                    "%",
+                    ".0",
+                    ColorSource::static_rgba(RgbaColor::ACCENT),
+                    VisibilityRule::air_and_heli(),
+                )
+            },
+        },
+        CatalogEntry {
+            key: "rotor_rpm",
+            name: "Rotor RPM (Heli)",
+            description: "Main rotor RPM for helicopters",
+            category: CatalogCategory::Telemetry,
+            build: || {
+                hud_metric(
+                    "rotor_rpm",
+                    "Rotor RPM",
+                    "ROTOR",
+                    "rotor_rpm",
+                    "rpm",
+                    ".0",
+                    ColorSource::static_rgba(RgbaColor::TEXT),
+                    VisibilityRule::air_and_heli(),
+                )
+            },
+        },
+        CatalogEntry {
+            key: "vtol_nozzle",
+            name: "VTOL Nozzle Angle",
+            description: "VTOL thrust-vectoring nozzle angle (°) from /indicators",
+            category: CatalogCategory::Telemetry,
+            build: || {
+                hud_metric(
+                    "vtol_nozzle",
+                    "VTOL Nozzle",
+                    "VTOL",
+                    "vtol_nozzle",
+                    "°",
+                    ".0",
+                    ColorSource::static_rgba(RgbaColor::GOLD),
+                    VisibilityRule::air_and_heli(),
+                )
+            },
+        },
+        CatalogEntry {
+            key: "crew_heal",
+            name: "Crew Heal Timer",
+            description: "Remaining injured crew recovery countdown (s) from /indicators",
+            category: CatalogCategory::Alerts,
+            build: || {
+                hud_metric(
+                    "crew_heal",
+                    "Crew Heal",
+                    "HEAL",
+                    "crew_heal_sec",
+                    "s",
+                    ".1",
+                    ColorSource::static_rgba(RgbaColor::WARN),
+                    VisibilityRule::ground_only(),
+                )
+            },
+        },
+        CatalogEntry {
+            key: "hull_tilt",
+            name: "Tank Hull Tilt",
+            description: "Hull roll angle (°) & rollover proximity from /indicators",
+            category: CatalogCategory::Alerts,
+            build: || {
+                hud_metric(
+                    "hull_tilt",
+                    "Hull Tilt",
+                    "TILT",
+                    "roll_angle",
+                    "°",
+                    ".0",
+                    ColorSource::static_rgba(RgbaColor::WARN),
+                    VisibilityRule::ground_only(),
+                )
+            },
+        },
+        CatalogEntry {
+            key: "hud_kills",
+            name: "Battle Kills Counter",
+            description: "Total kill-feed eliminations logged in current battle (/hudmsg)",
+            category: CatalogCategory::CalloutsFeed,
+            build: || {
+                hud_metric(
+                    "hud_kills",
+                    "Battle Kills",
+                    "KILLS",
+                    "hud_kills",
+                    "",
+                    ".0",
+                    ColorSource::static_rgba(RgbaColor::GOLD),
+                    VisibilityRule::battle_all(),
+                )
+            },
+        },
         // ── Gauges & Graphs ─────────────────────────────────────────────────
         CatalogEntry {
             key: "progress_bar",
@@ -2691,6 +3745,36 @@ pub fn widget_catalog() -> &'static [CatalogEntry] {
                 ..HudNode::default()
             },
         },
+        CatalogEntry {
+            key: "vehicle_alerts",
+            name: "Vehicle HUD Alerts (/hudmsg events)",
+            description: "Personal vehicle/aircraft warnings (overheat, oil leak, overspeed, fire)",
+            category: CatalogCategory::Alerts,
+            build: || HudNode {
+                id: "veh_alerts".to_owned(),
+                name: "Vehicle HUD Alerts".to_owned(),
+                size: [Some(280.0), None],
+                style: StyleSpec {
+                    background: FillStyle::Solid {
+                        color: ColorSource::static_rgba(RgbaColor::rgba(28, 18, 16, 130)),
+                    },
+                    border: BorderStyle {
+                        width: 1.0,
+                        color: ColorSource::static_rgba(RgbaColor::WARN),
+                        padding: [4.0, 6.0, 4.0, 6.0],
+                        ..BorderStyle::default()
+                    },
+                    font_size: Some(11.5),
+                    ..StyleSpec::default()
+                },
+                visibility: VisibilityRule::battle_all(),
+                content: NodeContent::Widget(WidgetKind::VehicleAlertsLog {
+                    max_lines: 4,
+                    show_timestamps: true,
+                }),
+                ..HudNode::default()
+            },
+        },
         // ── Battle Force & Zones ────────────────────────────────────────────
         CatalogEntry {
             key: "battle_clock",
@@ -2816,6 +3900,36 @@ pub fn widget_catalog() -> &'static [CatalogEntry] {
                     enemy_color: ColorSource::static_rgba(RgbaColor::ENEMY),
                     neutral_color: ColorSource::static_rgba(RgbaColor::rgb(196, 206, 214)),
                     contested_color: ColorSource::static_rgba(RgbaColor::WARN),
+                }),
+                ..HudNode::default()
+            },
+        },
+        CatalogEntry {
+            key: "mission_objectives",
+            name: "Mission Objectives (/mission.json)",
+            description: "Live mission status & primary/secondary objectives checklist",
+            category: CatalogCategory::BattleForce,
+            build: || HudNode {
+                id: "mission_obj".to_owned(),
+                name: "Mission Objectives".to_owned(),
+                size: [Some(300.0), None],
+                style: StyleSpec {
+                    background: FillStyle::Solid {
+                        color: ColorSource::static_rgba(RgbaColor::rgba(14, 19, 25, 130)),
+                    },
+                    border: BorderStyle {
+                        width: 1.0,
+                        color: ColorSource::static_rgba(RgbaColor::BORDER),
+                        padding: [5.0, 8.0, 5.0, 8.0],
+                        ..BorderStyle::default()
+                    },
+                    font_size: Some(11.5),
+                    ..StyleSpec::default()
+                },
+                visibility: VisibilityRule::battle_all(),
+                content: NodeContent::Widget(WidgetKind::MissionObjectives {
+                    show_secondary: true,
+                    show_status_badge: true,
                 }),
                 ..HudNode::default()
             },
@@ -2983,6 +4097,56 @@ pub fn widget_catalog() -> &'static [CatalogEntry] {
                 ..HudNode::default()
             },
         },
+        CatalogEntry {
+            key: "map_summary",
+            name: "Map Info & Airfield RTB",
+            description: "Map dimensions, grid scale, nearest friendly airfield RTB bearing & fair-play unit counts",
+            category: CatalogCategory::Map,
+            build: || HudNode {
+                id: "map_summary".to_owned(),
+                name: "Map Info & RTB".to_owned(),
+                size: [Some(300.0), None],
+                style: StyleSpec {
+                    background: FillStyle::Solid {
+                        color: ColorSource::static_rgba(RgbaColor::rgba(14, 19, 25, 130)),
+                    },
+                    border: BorderStyle {
+                        width: 1.0,
+                        color: ColorSource::static_rgba(RgbaColor::BORDER),
+                        padding: [5.0, 8.0, 5.0, 8.0],
+                        ..BorderStyle::default()
+                    },
+                    font_size: Some(11.5),
+                    ..StyleSpec::default()
+                },
+                visibility: VisibilityRule::battle_all(),
+                content: NodeContent::Widget(WidgetKind::TacticalMapSummary {
+                    show_dimensions: true,
+                    show_airfield_rtb: true,
+                    show_objectives: true,
+                    show_friendly_counts: true,
+                }),
+                ..HudNode::default()
+            },
+        },
+        CatalogEntry {
+            key: "af_rtb",
+            name: "Nearest Airfield Distance",
+            description: "Distance in km to nearest friendly airfield from /map_info + /map_obj",
+            category: CatalogCategory::Map,
+            build: || {
+                hud_metric(
+                    "af_rtb",
+                    "Airfield RTB",
+                    "AF",
+                    "af_dist_km",
+                    "km",
+                    ".1",
+                    ColorSource::static_rgba(RgbaColor::OK),
+                    VisibilityRule::air_and_heli(),
+                )
+            },
+        },
         // ── Callouts & Feed ─────────────────────────────────────────────────
         CatalogEntry {
             key: "commander_ping",
@@ -3050,6 +4214,37 @@ pub fn widget_catalog() -> &'static [CatalogEntry] {
                 },
                 visibility: VisibilityRule::battle_all(),
                 content: NodeContent::Widget(WidgetKind::KillFeedLog { max_lines: 6 }),
+                ..HudNode::default()
+            },
+        },
+        CatalogEntry {
+            key: "battle_chat",
+            name: "Battle Chat (/gamechat)",
+            description: "Color-coded local All/Team/Squad chat feed (never leaves localhost)",
+            category: CatalogCategory::CalloutsFeed,
+            build: || HudNode {
+                id: "battle_chat".to_owned(),
+                name: "Battle Chat".to_owned(),
+                size: [Some(360.0), None],
+                style: StyleSpec {
+                    background: FillStyle::Solid {
+                        color: ColorSource::static_rgba(RgbaColor::rgba(14, 18, 24, 118)),
+                    },
+                    border: BorderStyle {
+                        width: 1.0,
+                        color: ColorSource::static_rgba(RgbaColor::BORDER),
+                        padding: [4.0, 6.0, 4.0, 6.0],
+                        ..BorderStyle::default()
+                    },
+                    font_size: Some(11.5),
+                    ..StyleSpec::default()
+                },
+                visibility: VisibilityRule::battle_all(),
+                content: NodeContent::Widget(WidgetKind::BattleChatFeed {
+                    max_lines: 5,
+                    squad_only: false,
+                    show_timestamps: true,
+                }),
                 ..HudNode::default()
             },
         },
@@ -3143,6 +4338,68 @@ pub fn widget_catalog() -> &'static [CatalogEntry] {
                     show_wt: true,
                     show_server: true,
                     show_update: true,
+                }),
+                ..HudNode::default()
+            },
+        },
+        CatalogEntry {
+            key: "protection_log",
+            name: "Protection Analysis & DM Log",
+            description: "Hangar armor analysis (/weblog) and Test Drive/Replay damage log (/dm_log)",
+            category: CatalogCategory::Hangar,
+            build: || HudNode {
+                id: "protection_log".to_owned(),
+                name: "Protection & DM Log".to_owned(),
+                size: [Some(340.0), None],
+                style: StyleSpec {
+                    background: FillStyle::Solid {
+                        color: ColorSource::static_rgba(RgbaColor::rgba(14, 19, 25, 136)),
+                    },
+                    border: BorderStyle {
+                        width: 1.0,
+                        color: ColorSource::static_rgba(RgbaColor::BORDER),
+                        padding: [5.0, 8.0, 5.0, 8.0],
+                        ..BorderStyle::default()
+                    },
+                    font_size: Some(11.0),
+                    ..StyleSpec::default()
+                },
+                visibility: VisibilityRule::always(),
+                content: NodeContent::Widget(WidgetKind::ProtectionAnalysisLog {
+                    max_lines: 6,
+                    show_dm_log: true,
+                    show_weblog: true,
+                }),
+                ..HudNode::default()
+            },
+        },
+        CatalogEntry {
+            key: "local_api_dashboard",
+            name: "Local API Monitor (8111)",
+            description: "Compact live status of all localhost:8111 endpoints, replay version, /loc & FM mass",
+            category: CatalogCategory::Hangar,
+            build: || HudNode {
+                id: "local_api_dash".to_owned(),
+                name: "Local API Monitor".to_owned(),
+                size: [Some(300.0), None],
+                style: StyleSpec {
+                    background: FillStyle::Solid {
+                        color: ColorSource::static_rgba(RgbaColor::rgba(14, 19, 25, 136)),
+                    },
+                    border: BorderStyle {
+                        width: 1.0,
+                        color: ColorSource::static_rgba(RgbaColor::BORDER),
+                        padding: [5.0, 8.0, 5.0, 8.0],
+                        ..BorderStyle::default()
+                    },
+                    font_size: Some(11.0),
+                    ..StyleSpec::default()
+                },
+                visibility: VisibilityRule::always(),
+                content: NodeContent::Widget(WidgetKind::LocalApiDashboard {
+                    show_endpoints: true,
+                    show_replay_and_loc: true,
+                    show_fm_mass: true,
                 }),
                 ..HudNode::default()
             },

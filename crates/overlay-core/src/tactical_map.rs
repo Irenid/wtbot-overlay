@@ -709,6 +709,38 @@ const MAX_STATIONARY_GAP_SEC: u32 = 6;
 /// Local client-side tracker for squadron ally trails, stops, and KIA marks.
 ///
 /// Resets cleanly whenever `map_generation` changes or the player leaves battle.
+/// Canonical per-ally identity key (`member_key` -> `wt_user_id` -> `display_name`) that
+/// prevents trail, motion, and KIA-timestamp collisions between anonymous `"Overlay Player"` guests.
+#[must_use]
+pub fn ally_identity_key(ally: &AllyStatus) -> String {
+    if let Some(mk) = ally
+        .member_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("mk:{}", mk.to_ascii_lowercase());
+    }
+    if let Some(uid) = ally
+        .wt_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("wt:{uid}");
+    }
+    format!("name:{}", ally.display_name.trim().to_ascii_lowercase())
+}
+
+fn normalize_trail_key(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.starts_with("mk:") || lower.starts_with("wt:") || lower.starts_with("name:") {
+        lower
+    } else {
+        format!("name:{lower}")
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct AllyTrailTracker {
     generation: Option<u64>,
@@ -754,7 +786,9 @@ impl AllyTrailTracker {
             // Match `AllyRoster` / `SquadPanel` KIA semantics consistently even when `spawned == None`.
             let is_reserve = ally.in_spawn_screen && ally.spawned != Some(true);
             let is_kia = !ally.alive && !is_reserve;
-            self.record_player(
+            let key = ally_identity_key(ally);
+            self.record_player_by_key(
+                &key,
                 &ally.display_name,
                 ally.map_pos,
                 ally.alive && !ally.in_spawn_screen,
@@ -764,27 +798,36 @@ impl AllyTrailTracker {
         }
 
         if let Some(name) = self_name {
-            let already_tracked = allies
-                .iter()
-                .any(|a| a.display_name.eq_ignore_ascii_case(name));
+            let self_key = normalize_trail_key(name);
+            let already_tracked = allies.iter().any(|a| {
+                ally_identity_key(a) == self_key || a.display_name.eq_ignore_ascii_case(name)
+            });
             if !already_tracked {
-                let was_alive = self.trail_for(name).is_some_and(|t| t.last_alive);
+                let was_alive = self.trails.get(&self_key).is_some_and(|t| t.last_alive);
                 let self_is_kia = !self_alive && was_alive;
-                self.record_player(name, self_pos, self_alive, self_is_kia, battle_elapsed_sec);
+                self.record_player_by_key(
+                    &self_key,
+                    name,
+                    self_pos,
+                    self_alive,
+                    self_is_kia,
+                    battle_elapsed_sec,
+                );
             }
         }
     }
 
-    fn record_player(
+    fn record_player_by_key(
         &mut self,
+        raw_key: &str,
         display_name: &str,
         pos: Option<NormalizedMapPos>,
         is_active_alive: bool,
         is_kia: bool,
         battle_sec: u32,
     ) {
-        let key = display_name.trim().to_ascii_lowercase();
-        if key.is_empty() {
+        let key = raw_key.trim().to_ascii_lowercase();
+        if key.is_empty() || key == "name:" {
             return;
         }
         let entry = self.trails.entry(key).or_insert_with(|| AllyTrail {
@@ -865,9 +908,24 @@ impl AllyTrailTracker {
         }
     }
 
-    pub fn trail_for(&self, display_name: &str) -> Option<&AllyTrail> {
-        let key = display_name.trim().to_ascii_lowercase();
+    pub fn trail_for_ally(&self, ally: &AllyStatus) -> Option<&AllyTrail> {
+        let key = ally_identity_key(ally);
         self.trails.get(&key)
+    }
+
+    pub fn death_time_for_ally(&self, ally: &AllyStatus) -> Option<u32> {
+        self.trail_for_ally(ally)
+            .and_then(|t| t.death.map(|d| d.died_at_sec))
+    }
+
+    pub fn trail_for(&self, display_name: &str) -> Option<&AllyTrail> {
+        let key = normalize_trail_key(display_name);
+        self.trails.get(&key).or_else(|| {
+            let lower = display_name.trim().to_ascii_lowercase();
+            self.trails
+                .values()
+                .find(|t| t.display_name.eq_ignore_ascii_case(&lower))
+        })
     }
 
     pub fn death_time_for(&self, display_name: &str) -> Option<u32> {
@@ -1025,5 +1083,91 @@ mod tests {
         // New battle generation resets cleanly
         tracker.update(true, Some(2), 5, &[], None, None, true);
         assert!(tracker.trail_for("player1").is_none());
+    }
+
+    #[test]
+    fn ally_trail_tracker_separates_anonymous_guests_by_member_key() {
+        let mut tracker = AllyTrailTracker::new();
+        let make_guest = |mk: &str, alive: bool, x: f32, y: f32| AllyStatus {
+            member_key: Some(mk.to_owned()),
+            display_name: "Overlay Player".to_owned(),
+            wt_user_id: None,
+            wt_nick: None,
+            has_overlay: true,
+            is_squad_leader: false,
+            verified_live: Some(false),
+            in_battle: true,
+            is_squadmate: true,
+            squad_source: Some("map_geo".to_owned()),
+            alive,
+            vehicle_type: "tank".to_owned(),
+            vehicle_name: Some("M1A2".to_owned()),
+            vehicle_country: None,
+            altitude_m: None,
+            ias_kmh: None,
+            ground_speed_kmh: None,
+            fuel_pct: None,
+            fuel_remaining_sec: None,
+            climb_ms: None,
+            mach: None,
+            map_pos: Some(NormalizedMapPos { x, y }),
+            heading_deg: None,
+            in_spawn_screen: false,
+            spawned: Some(true),
+            burns: false,
+            is_repairing: false,
+            repair_time_sec: None,
+            lws: false,
+            ircm: false,
+            first_stage_ammo: None,
+            damaged_modules: Vec::new(),
+            critical_modules: Vec::new(),
+            crew_current: None,
+            crew_total: None,
+            gunner_down: false,
+            gunner_time_sec: None,
+            driver_down: false,
+            driver_time_sec: None,
+            crew_heal_sec: None,
+            reload_remaining_sec: None,
+            reload_total_sec: None,
+            reload_auto_loader: false,
+            kills: 0,
+            captures: 0,
+            age_ms: Some(0),
+            selected_game_mode: None,
+        };
+
+        let g1_alive = make_guest("u:guest1", true, 0.20, 0.20);
+        let g2_alive = make_guest("u:guest2", true, 0.80, 0.80);
+        tracker.update(
+            true,
+            Some(1),
+            10,
+            &[g1_alive.clone(), g2_alive.clone()],
+            None,
+            None,
+            true,
+        );
+        let g1_dead = make_guest("u:guest1", false, 0.22, 0.22);
+        let g2_still_alive = make_guest("u:guest2", true, 0.82, 0.82);
+        tracker.update(
+            true,
+            Some(1),
+            55,
+            &[g1_dead.clone(), g2_still_alive.clone()],
+            None,
+            None,
+            true,
+        );
+
+        assert_eq!(tracker.death_time_for_ally(&g1_dead), Some(55));
+        assert_eq!(tracker.death_time_for_ally(&g2_still_alive), None);
+        let t1 = tracker.trail_for_ally(&g1_dead).expect("guest1 trail");
+        let t2 = tracker
+            .trail_for_ally(&g2_still_alive)
+            .expect("guest2 trail");
+        assert!((t1.points[0].x - 0.20).abs() < 0.01);
+        assert!((t2.points[0].x - 0.80).abs() < 0.01);
     }
 }

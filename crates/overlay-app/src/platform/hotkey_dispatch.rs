@@ -8,8 +8,11 @@ use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use overlay_core::config::ConfigStore;
+use overlay_core::game_mode::GameModeCategory;
 use overlay_core::hotkeys::{HotkeyAction, HotkeyContext, HotkeyDispatch, RecorderStep};
-use overlay_core::hud_schema::{NodeContent, WidgetKind};
+use overlay_core::hud_schema::{
+    HudProfile, HudResolutionContext, HudWorkspace, NodeContent, WidgetKind,
+};
 use overlay_core::i18n::UiLanguage;
 use overlay_core::permissions::Capability;
 use overlay_core::protocol::ScoutState;
@@ -65,6 +68,30 @@ fn live_vehicle_preset(snap: &AppSnapshot) -> Option<overlay_core::wt8111::HudVe
     } else {
         None
     }
+}
+
+fn resolution_context_from_snap(snap: &AppSnapshot) -> HudResolutionContext {
+    HudResolutionContext {
+        in_battle: snap.in_battle,
+        vehicle: live_vehicle_preset(snap),
+        mode: snap.effective_mode(),
+        difficulty: snap.resolved_mode.difficulty,
+        in_squad: snap.is_in_squad(),
+    }
+}
+
+fn resolve_base_profile_mut<'a>(
+    ws: &'a mut HudWorkspace,
+    snap: &AppSnapshot,
+) -> &'a mut HudProfile {
+    let ctx = resolution_context_from_snap(snap);
+    let base_id = ws.resolve_stack(&ctx).base_profile_id;
+    let idx = ws
+        .profiles
+        .iter()
+        .position(|p| p.id == base_id)
+        .unwrap_or(0);
+    &mut ws.profiles[idx]
 }
 
 fn clear_hotkey_recording_fields(s: &mut AppSnapshot) {
@@ -231,15 +258,16 @@ fn execute_one_shot(
         HotkeyAction::SwitchHudProfile { profile_id } => {
             if !profile_id.is_empty() {
                 let snap = store.load();
-                let veh = live_vehicle_preset(&snap);
+                let res_ctx = resolution_context_from_snap(&snap);
                 let lang = active_lang(config_store, store);
                 let mut switched: Option<(String, usize, usize)> = None;
                 config_store.hud_workspace().update(|ws| {
                     if let Some(pos) = ws.profiles.iter().position(|p| p.id == *profile_id) {
-                        if ws.bindings.enabled
-                            && ws.resolve_profile_id(snap.in_battle, veh) != *profile_id
+                        if (ws.bindings.enabled || ws.routing.enabled)
+                            && ws.resolve_stack(&res_ctx).base_profile_id != *profile_id
                         {
                             ws.bindings.enabled = false;
+                            ws.routing.enabled = false;
                         }
                         ws.active_profile_id.clone_from(profile_id);
                         let p = &ws.profiles[pos];
@@ -265,7 +293,7 @@ fn execute_one_shot(
         HotkeyAction::SwitchHudProfileSlot { slot } => {
             let zero_idx = usize::from((*slot).saturating_sub(1));
             let snap = store.load();
-            let veh = live_vehicle_preset(&snap);
+            let res_ctx = resolution_context_from_snap(&snap);
             let lang = active_lang(config_store, store);
             let mut switched: Option<(String, usize, usize)> = None;
             config_store.hud_workspace().update(|ws| {
@@ -274,10 +302,11 @@ fn execute_one_shot(
                     let name = lang
                         .template_meta(&target.id)
                         .map_or_else(|| target.name.clone(), |(n, _)| n.to_owned());
-                    if ws.bindings.enabled
-                        && ws.resolve_profile_id(snap.in_battle, veh) != target_id
+                    if (ws.bindings.enabled || ws.routing.enabled)
+                        && ws.resolve_stack(&res_ctx).base_profile_id != target_id
                     {
                         ws.bindings.enabled = false;
+                        ws.routing.enabled = false;
                     }
                     ws.active_profile_id = target_id;
                     switched = Some((name, zero_idx + 1, ws.profiles.len()));
@@ -326,8 +355,18 @@ fn execute_one_shot(
         HotkeyAction::ToggleAutoSwitchProfiles => {
             let mut now_enabled = false;
             config_store.hud_workspace().update(|ws| {
-                ws.bindings.enabled = !ws.bindings.enabled;
-                now_enabled = ws.bindings.enabled;
+                let any_on = ws.bindings.enabled || ws.routing.enabled;
+                if any_on {
+                    ws.bindings.enabled = false;
+                    ws.routing.enabled = false;
+                    now_enabled = false;
+                } else {
+                    ws.bindings.enabled = true;
+                    if !ws.routing.rules.is_empty() {
+                        ws.routing.enabled = true;
+                    }
+                    now_enabled = true;
+                }
             });
             let ht = &active_lang(config_store, store).text().hotkeys;
             show_hotkey_osd(
@@ -342,13 +381,61 @@ fn execute_one_shot(
             let _ = action_tx.try_send(UiAction::SaveHudWorkspaceQuiet);
             on_repaint();
         }
+        HotkeyAction::CycleGameModeOverride => {
+            const CYCLE: &[Option<GameModeCategory>] = &[
+                None,
+                Some(GameModeCategory::SquadronRealistic),
+                Some(GameModeCategory::GroundRealistic),
+                Some(GameModeCategory::AirRealistic),
+                Some(GameModeCategory::NavalRealistic),
+            ];
+            let current = store.load().manual_mode_override;
+            let pos = CYCLE.iter().position(|&m| m == current).unwrap_or(0);
+            let next = CYCLE[(pos + 1) % CYCLE.len()];
+            let lang = active_lang(config_store, store);
+            store.update(|s| {
+                s.manual_mode_override = next;
+                s.recompute_resolved_mode();
+            });
+            let ht = &lang.text().hotkeys;
+            let lbl = match next {
+                None => format!(
+                    "{}: {} ({})",
+                    ht.osd_game_mode_prefix,
+                    ht.osd_game_mode_auto,
+                    lang.game_mode_label(store.load().effective_mode())
+                ),
+                Some(m) => format!("{}: {}", ht.osd_game_mode_prefix, lang.game_mode_label(m)),
+            };
+            show_hotkey_osd(store, lbl);
+            let _ = action_tx.try_send(UiAction::SetManualGameMode(next));
+            on_repaint();
+        }
+        HotkeyAction::SetGameModeAuto => {
+            let lang = active_lang(config_store, store);
+            store.update(|s| {
+                s.manual_mode_override = None;
+                s.recompute_resolved_mode();
+            });
+            let ht = &lang.text().hotkeys;
+            show_hotkey_osd(
+                store,
+                format!(
+                    "{}: {} ({})",
+                    ht.osd_game_mode_prefix,
+                    ht.osd_game_mode_auto,
+                    lang.game_mode_label(store.load().effective_mode())
+                ),
+            );
+            let _ = action_tx.try_send(UiAction::SetManualGameMode(None));
+            on_repaint();
+        }
         HotkeyAction::AdjustHudOpacity { delta_pct } => {
             let delta = f32::from(*delta_pct) / 100.0;
             let snap = store.load();
-            let veh = live_vehicle_preset(&snap);
             let mut new_opacity = 1.0_f32;
             config_store.hud_workspace().update(|ws| {
-                let prof = ws.resolve_profile_mut(snap.in_battle, veh);
+                let prof = resolve_base_profile_mut(ws, &snap);
                 prof.master_opacity = (prof.master_opacity + delta).clamp(0.10, 1.0);
                 new_opacity = prof.master_opacity;
             });
@@ -373,11 +460,9 @@ fn execute_one_shot(
         HotkeyAction::ToggleAtomicNode { node_id } => {
             if !node_id.is_empty() {
                 let snap = store.load();
-                let veh = live_vehicle_preset(&snap);
                 let mut changed = false;
                 config_store.hud_workspace().update(|ws| {
-                    if let Some(node) = ws
-                        .resolve_profile_mut(snap.in_battle, veh)
+                    if let Some(node) = resolve_base_profile_mut(ws, &snap)
                         .nodes
                         .iter_mut()
                         .find(|n| n.id == *node_id)
@@ -500,6 +585,7 @@ fn execute_one_shot(
                 action: *action,
                 sector: (!sector.trim().is_empty()).then(|| sector.trim().to_owned()),
                 note: (!note.trim().is_empty()).then(|| note.trim().to_owned()),
+                map_pos: None,
             });
         }
     }
@@ -629,10 +715,9 @@ fn execute_hold_start(
         HotkeyAction::ToggleAtomicNode { node_id } => {
             if !node_id.is_empty() {
                 let snap = store.load();
-                let veh = live_vehicle_preset(&snap);
                 let mut saved = Vec::new();
                 config_store.hud_workspace().update(|ws| {
-                    let prof = ws.resolve_profile_mut(snap.in_battle, veh);
+                    let prof = resolve_base_profile_mut(ws, &snap);
                     let prof_id = prof.id.clone();
                     if let Some(node) = prof.nodes.iter_mut().find(|n| n.id == *node_id) {
                         saved.push((prof_id, node.id.clone(), node.enabled));
@@ -841,13 +926,13 @@ fn cycle_hud_profile(
     lang: UiLanguage,
 ) -> Option<(String, usize, usize)> {
     let snap = store.load();
-    let veh = live_vehicle_preset(&snap);
+    let res_ctx = resolution_context_from_snap(&snap);
     let mut switched = None;
     config_store.hud_workspace().update(|ws| {
         if ws.profiles.is_empty() {
             return;
         }
-        let resolved_id = ws.resolve_profile_id(snap.in_battle, veh);
+        let resolved_id = ws.resolve_stack(&res_ctx).base_profile_id;
         let cur = ws
             .profiles
             .iter()
@@ -866,8 +951,11 @@ fn cycle_hud_profile(
             let name = lang
                 .template_meta(&target.id)
                 .map_or_else(|| target.name.clone(), |(n, _)| n.to_owned());
-            if ws.bindings.enabled && ws.resolve_profile_id(snap.in_battle, veh) != target_id {
+            if (ws.bindings.enabled || ws.routing.enabled)
+                && ws.resolve_stack(&res_ctx).base_profile_id != target_id
+            {
                 ws.bindings.enabled = false;
+                ws.routing.enabled = false;
             }
             ws.active_profile_id = target_id;
             switched = Some((name, next + 1, len));
@@ -993,10 +1081,9 @@ fn snapshot_and_toggle_module_group(
 ) -> (bool, Vec<(String, String, bool)>) {
     let prev_flag = flip_legacy_module_flag(config_store, group);
     let snap = store.load();
-    let veh = live_vehicle_preset(&snap);
     let mut saved = Vec::new();
     config_store.hud_workspace().update(|ws| {
-        let prof = ws.resolve_profile_mut(snap.in_battle, veh);
+        let prof = resolve_base_profile_mut(ws, &snap);
         let prof_id = prof.id.clone();
         let any_enabled = prof.nodes.iter().any(|n| {
             matches!(&n.content, NodeContent::Widget(w) if widget_matches_module_group(w, group))
@@ -1205,6 +1292,7 @@ mod tests {
                 action,
                 sector,
                 note,
+                ..
             } => {
                 assert_eq!(action, CommanderActionKind::Ping);
                 assert_eq!(sector.as_deref(), Some("D5"));
@@ -1268,5 +1356,38 @@ mod tests {
             &mut hold_mem,
         );
         assert_eq!(cfg_store.hud_workspace().load().active_profile_id, air_id);
+
+        // Regression: toggling auto-switch off then back on restores `routing.enabled` when rules exist.
+        cfg_store.hud_workspace().update(|ws| {
+            ws.routing.enabled = true;
+            ws.routing
+                .rules
+                .push(overlay_core::hud_schema::ProfileRoutingRule::default());
+        });
+        dispatch_hotkey_events(
+            vec![HotkeyDispatch::Trigger {
+                binding_id: "toggle_auto".to_owned(),
+                action: HotkeyAction::ToggleAutoSwitchProfiles,
+            }],
+            &cfg_store,
+            &state_store,
+            &tx,
+            &noop,
+            &mut hold_mem,
+        );
+        assert!(!cfg_store.hud_workspace().load().routing.enabled);
+        dispatch_hotkey_events(
+            vec![HotkeyDispatch::Trigger {
+                binding_id: "toggle_auto".to_owned(),
+                action: HotkeyAction::ToggleAutoSwitchProfiles,
+            }],
+            &cfg_store,
+            &state_store,
+            &tx,
+            &noop,
+            &mut hold_mem,
+        );
+        assert!(cfg_store.hud_workspace().load().bindings.enabled);
+        assert!(cfg_store.hud_workspace().load().routing.enabled);
     }
 }

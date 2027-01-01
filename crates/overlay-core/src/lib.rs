@@ -12,6 +12,7 @@ pub mod color_engine;
 pub mod config;
 pub mod crash;
 pub mod formula;
+pub mod game_mode;
 pub mod hotkeys;
 pub mod hud_presets;
 pub mod hud_schema;

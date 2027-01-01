@@ -35,7 +35,10 @@ use overlay_core::protocol::{
 };
 use overlay_core::state::{AppSnapshot, ConnectionState};
 use overlay_core::tactical_map::MapViewZoom;
-use overlay_core::wt8111::{CaptureZoneSide, HudVehiclePreset};
+use overlay_core::wt8111::{
+    CaptureZoneSide, GameChatChannel, HudMsgKind, HudVehiclePreset, ModuleDamageSeverity,
+    classify_hud_message, cruise_control_label, drive_mode_label, hud_type_label,
+};
 
 use super::edit_mode::UiAction;
 use super::minimap_panel::{MiniMapState, active_projection};
@@ -48,7 +51,7 @@ use super::telemetry_ctx::{
     font_for_choice, rgba_to_color32,
 };
 use super::theme::{
-    BORDER_RULE, BORDER_SPECULAR_TOP, COLOR_ACCENT, COLOR_DANGER, COLOR_DIM, COLOR_ENEMY,
+    BG_WELL, BORDER_RULE, BORDER_SPECULAR_TOP, COLOR_ACCENT, COLOR_DANGER, COLOR_DIM, COLOR_ENEMY,
     COLOR_ENEMY_DIM, COLOR_FRIENDLY, COLOR_GOLD, COLOR_LABEL, COLOR_MUTED, COLOR_OK,
     COLOR_OPENING_MARKER, COLOR_PARACHUTE, COLOR_SQUAD, COLOR_TEXT, COLOR_TEXT_BRIGHT,
     COLOR_UI_ACCENT, COLOR_UI_ACCENT_BRIGHT, COLOR_WARN, ally_palette_color, class_color,
@@ -116,6 +119,7 @@ pub(crate) struct AtomicRenderOptions<'a> {
 
 /// Renders an entire `HudProfile` onto the transparent overlay canvas and returns hit rects
 /// plus animation/repaint hints.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_atomic_profile(
     ctx: &egui::Context,
@@ -128,11 +132,53 @@ pub(crate) fn render_atomic_profile(
     opts: &AtomicRenderOptions<'_>,
     actions: &mut Vec<UiAction>,
 ) -> FrameHitMap {
+    render_atomic_profile_stack(
+        ctx,
+        &[profile],
+        snap,
+        config,
+        minimap,
+        runtime,
+        lang,
+        opts,
+        actions,
+    )
+}
+
+/// Renders an ordered stack of `[base_profile, layer_1, ...]` onto the transparent overlay canvas.
+///
+/// Later add-on layers stack on top of the base profile while skipping any root node whose `id`
+/// was already rendered by an earlier profile in the stack (preventing duplicate Force Bars or
+/// Scout Panels if an add-on layer is combined with a full profile that already contains them).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_atomic_profile_stack(
+    ctx: &egui::Context,
+    profiles: &[&HudProfile],
+    snap: &AppSnapshot,
+    config: &ClientConfig,
+    minimap: &mut MiniMapState,
+    runtime: &mut AtomicHudRuntime,
+    lang: UiLanguage,
+    opts: &AtomicRenderOptions<'_>,
+    actions: &mut Vec<UiAction>,
+) -> FrameHitMap {
     let mut hit_map = FrameHitMap::default();
-    if runtime.last_profile_id.as_deref() != Some(profile.id.as_str()) {
+    if profiles.is_empty() {
+        return hit_map;
+    }
+    let stack_key = if profiles.len() == 1 {
+        profiles[0].id.clone()
+    } else {
+        profiles
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>()
+            .join("+")
+    };
+    if runtime.last_profile_id.as_deref() != Some(stack_key.as_str()) {
         runtime.last_measured_sizes.clear();
         runtime.last_root_z_order.clear();
-        runtime.last_profile_id = Some(profile.id.clone());
+        runtime.last_profile_id = Some(stack_key);
     }
     if runtime.last_language != Some(lang) {
         runtime.last_measured_sizes.clear();
@@ -148,136 +194,142 @@ pub(crate) fn render_atomic_profile(
         runtime.start_instant.elapsed().as_secs_f64()
     };
 
-    let mut eval_ctx = HudEvalContext::new(snap, time_sec, opts.simulator);
-    eval_ctx.populate_widget_values(profile, &mut runtime.formula_cache);
+    let mut rendered_root_ids: Vec<String> = Vec::new();
+    let mut rendered_layers: Vec<egui::LayerId> = Vec::new();
+    let mut seen_root_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut any_animated = false;
 
-    // Record live sparkline samples for enabled Sparkline nodes, skipping descendants of
-    // disabled groups so hidden subtrees do not burn formula evaluation cycles.
-    {
-        let mut stack: Vec<(Option<&str>, usize)> = vec![(None, 0)];
-        while let Some((parent_id, depth)) = stack.pop() {
-            if depth > overlay_core::hud_schema::MAX_GROUP_DEPTH {
-                continue;
-            }
-            for node in &profile.nodes {
-                if !node.enabled || node.parent_id.as_deref() != parent_id {
+    for &profile in profiles {
+        let mut eval_ctx = HudEvalContext::new(snap, time_sec, opts.simulator);
+        eval_ctx.populate_widget_values(profile, &mut runtime.formula_cache);
+
+        // Record live sparkline samples for enabled Sparkline nodes, skipping descendants of
+        // disabled groups so hidden subtrees do not burn formula evaluation cycles.
+        {
+            let mut stack: Vec<(Option<&str>, usize)> = vec![(None, 0)];
+            while let Some((parent_id, depth)) = stack.pop() {
+                if depth > overlay_core::hud_schema::MAX_GROUP_DEPTH {
                     continue;
                 }
-                match &node.content {
-                    NodeContent::Group(_) => {
-                        stack.push((Some(node.id.as_str()), depth + 1));
+                for node in &profile.nodes {
+                    if !node.enabled || node.parent_id.as_deref() != parent_id {
+                        continue;
                     }
-                    NodeContent::Widget(WidgetKind::Sparkline {
-                        expr, window_sec, ..
-                    }) => {
-                        if let Some(val) = runtime.formula_cache.eval_strict(expr, &eval_ctx) {
-                            let skey = SparklineStore::series_key(&profile.id, &node.id, expr);
-                            #[allow(clippy::cast_possible_truncation)]
-                            runtime
-                                .sparklines
-                                .push(&skey, time_sec, val as f32, *window_sec);
+                    match &node.content {
+                        NodeContent::Group(_) => {
+                            stack.push((Some(node.id.as_str()), depth + 1));
                         }
+                        NodeContent::Widget(WidgetKind::Sparkline {
+                            expr, window_sec, ..
+                        }) => {
+                            if let Some(val) = runtime.formula_cache.eval_strict(expr, &eval_ctx) {
+                                let skey = SparklineStore::series_key(&profile.id, &node.id, expr);
+                                #[allow(clippy::cast_possible_truncation)]
+                                runtime
+                                    .sparklines
+                                    .push(&skey, time_sec, val as f32, *window_sec);
+                            }
+                        }
+                        NodeContent::Widget(_) => {}
                     }
-                    NodeContent::Widget(_) => {}
                 }
             }
         }
-    }
 
-    let root_style = ResolvedStyle {
-        master_alpha: profile.master_opacity.clamp(0.05, 1.0),
-        ..ResolvedStyle::default()
-    };
+        let root_style = ResolvedStyle {
+            master_alpha: profile.master_opacity.clamp(0.05, 1.0),
+            ..ResolvedStyle::default()
+        };
 
-    let root_indices = profile.root_indices();
-    let mut rendered_root_ids: Vec<String> = Vec::with_capacity(root_indices.len());
-    let mut rendered_layers: Vec<egui::LayerId> = Vec::with_capacity(root_indices.len());
+        let root_indices = profile.root_indices();
+        for &idx in &root_indices {
+            let node = &profile.nodes[idx];
+            if !node.enabled || seen_root_ids.contains(&node.id) {
+                continue;
+            }
+            let self_val = eval_ctx.get_widget_val(&node.id);
+            let vis_ok = eval_visibility(
+                &node.visibility,
+                snap,
+                opts.studio_mode && opts.studio_show_hidden,
+                &mut eval_ctx,
+                self_val,
+                &mut runtime.formula_cache,
+            );
+            if !vis_ok {
+                continue;
+            }
+            if !node_has_visible_content(
+                profile,
+                node,
+                snap,
+                config,
+                &mut eval_ctx,
+                runtime,
+                lang,
+                opts,
+            ) {
+                continue;
+            }
 
-    for &idx in &root_indices {
-        let node = &profile.nodes[idx];
-        if !node.enabled {
-            continue;
-        }
-        let self_val = eval_ctx.get_widget_val(&node.id);
-        let vis_ok = eval_visibility(
-            &node.visibility,
-            snap,
-            opts.studio_mode && opts.studio_show_hidden,
-            &mut eval_ctx,
-            self_val,
-            &mut runtime.formula_cache,
-        );
-        if !vis_ok {
-            continue;
-        }
-        if !node_has_visible_content(
-            profile,
-            node,
-            snap,
-            config,
-            &mut eval_ctx,
-            runtime,
-            lang,
-            opts,
-        ) {
-            continue;
-        }
+            let est_size = estimated_node_size(node, runtime);
+            let top_left = node
+                .anchor
+                .resolve_top_left(viewport, node.offset, est_size);
+            let clamped_pos = Pos2::new(
+                top_left[0].clamp(-viewport[0] * 0.5, viewport[0] * 1.25),
+                top_left[1].clamp(-viewport[1] * 0.5, viewport[1] * 1.25),
+            );
 
-        let est_size = estimated_node_size(node, runtime);
-        let top_left = node
-            .anchor
-            .resolve_top_left(viewport, node.offset, est_size);
-        let clamped_pos = Pos2::new(
-            top_left[0].clamp(-viewport[0] * 0.5, viewport[0] * 1.25),
-            top_left[1].clamp(-viewport[1] * 0.5, viewport[1] * 1.25),
-        );
+            let prev_measured = runtime.last_measured_sizes.get(&node.id).copied();
+            let area_id = egui::Id::new(("atomic_root", profile.id.as_str(), node.id.as_str()));
+            let area = egui::Area::new(area_id)
+                .current_pos(clamped_pos)
+                .movable(false)
+                .interactable(opts.interactive_widgets && !opts.studio_mode)
+                .constrain(false)
+                .order(egui::Order::Background)
+                .show(ctx, |ui| {
+                    with_auto_size_hud_width(node.size[0].is_none(), || {
+                        render_node_in_ui(
+                            ui,
+                            profile,
+                            node,
+                            &root_style,
+                            snap,
+                            config,
+                            minimap,
+                            &mut eval_ctx,
+                            runtime,
+                            lang,
+                            opts,
+                            actions,
+                            &mut hit_map,
+                        )
+                    })
+                });
 
-        let prev_measured = runtime.last_measured_sizes.get(&node.id).copied();
-        let area_id = egui::Id::new(("atomic_root", node.id.as_str()));
-        let area = egui::Area::new(area_id)
-            .current_pos(clamped_pos)
-            .movable(false)
-            .interactable(opts.interactive_widgets && !opts.studio_mode)
-            .constrain(false)
-            .order(egui::Order::Background)
-            .show(ctx, |ui| {
-                with_auto_size_hud_width(node.size[0].is_none(), || {
-                    render_node_in_ui(
-                        ui,
-                        profile,
-                        node,
-                        &root_style,
-                        snap,
-                        config,
-                        minimap,
-                        &mut eval_ctx,
-                        runtime,
-                        lang,
-                        opts,
-                        actions,
-                        &mut hit_map,
-                    )
-                })
-            });
+            seen_root_ids.insert(node.id.clone());
+            rendered_root_ids.push(format!("{}::{}", profile.id, node.id));
+            rendered_layers.push(area.response.layer_id);
 
-        rendered_root_ids.push(node.id.clone());
-        rendered_layers.push(area.response.layer_id);
-
-        if let Some(actual_rect) = area.inner {
-            let new_sz = [actual_rect.width(), actual_rect.height()];
-            // `TopLeft` anchors do not depend on `est_size`, so only trigger a settle frame when
-            // non-TopLeft anchored nodes initialize or materially change dimensions (>4px).
-            if node.anchor != Anchor9::TopLeft {
-                if let Some(prev) = prev_measured {
-                    if (prev[0] - new_sz[0]).abs() > 4.0 || (prev[1] - new_sz[1]).abs() > 4.0 {
+            if let Some(actual_rect) = area.inner {
+                let new_sz = [actual_rect.width(), actual_rect.height()];
+                // `TopLeft` anchors do not depend on `est_size`, so only trigger a settle frame when
+                // non-TopLeft anchored nodes initialize or materially change dimensions (>4px).
+                if node.anchor != Anchor9::TopLeft {
+                    if let Some(prev) = prev_measured {
+                        if (prev[0] - new_sz[0]).abs() > 4.0 || (prev[1] - new_sz[1]).abs() > 4.0 {
+                            hit_map.needs_layout_settle = true;
+                        }
+                    } else {
                         hit_map.needs_layout_settle = true;
                     }
-                } else {
-                    hit_map.needs_layout_settle = true;
                 }
+                runtime.last_measured_sizes.insert(node.id.clone(), new_sz);
             }
-            runtime.last_measured_sizes.insert(node.id.clone(), new_sz);
         }
+        any_animated |= eval_ctx.any_animated;
     }
 
     // Sync egui's cached Area Z-stack whenever root `z_index` order changes so `"Bring Front"` /
@@ -289,7 +341,7 @@ pub(crate) fn render_atomic_profile(
         runtime.last_root_z_order = rendered_root_ids;
     }
 
-    hit_map.any_animated = eval_ctx.any_animated;
+    hit_map.any_animated = any_animated;
     hit_map
 }
 
@@ -375,6 +427,9 @@ fn node_has_visible_content(
 }
 
 fn is_squadron_or_scouted_battle(snap: &AppSnapshot) -> bool {
+    if !snap.is_squadron_battle() {
+        return false;
+    }
     snap.scout_view.is_some()
         || snap
             .battle_state
@@ -386,10 +441,16 @@ fn filtered_ally_indices(
     snap: &AppSnapshot,
     acfg: &overlay_core::hud_schema::AllyRosterConfig,
 ) -> Vec<usize> {
+    let sre = snap.is_squadron_battle();
     let mut ordered: Vec<usize> = (0..snap.allies.len())
         .filter(|&idx| {
             let ally = &snap.allies[idx];
             if !acfg.show_self && is_ally_self(snap, ally) {
+                return false;
+            }
+            // Outside Squadron Battles, keep premade squad coop (2-4 squadmates) while excluding
+            // unrelated guild members who are in separate random battles or hangar.
+            if !sre && !ally.is_squadmate {
                 return false;
             }
             match acfg.filter {
@@ -402,7 +463,7 @@ fn filtered_ally_indices(
         .collect();
     ordered.sort_by_key(|&idx| {
         let a = &snap.allies[idx];
-        (!a.is_squadmate, !a.in_battle, idx)
+        (!a.is_squadmate, !a.has_overlay, !a.in_battle, idx)
     });
     ordered
 }
@@ -419,7 +480,15 @@ fn hud_expr_enabled_by_config(expr: &str, snap: &AppSnapshot, config: &ClientCon
     if !config.hud.show_speed
         && expr_uses_any_ident(
             expr,
-            &["ias", "tas", "mach", "spd", "spd_kmh", "ground_speed"],
+            &[
+                "ias",
+                "tas",
+                "mach",
+                "spd",
+                "speed",
+                "spd_kmh",
+                "ground_speed",
+            ],
         )
     {
         return false;
@@ -433,7 +502,16 @@ fn hud_expr_enabled_by_config(expr: &str, snap: &AppSnapshot, config: &ClientCon
         return false;
     }
     if !config.hud.show_engine_temps
-        && expr_uses_any_ident(expr, &["water_temp", "oil_temp", "temp_water", "temp_oil"])
+        && expr_uses_any_ident(
+            expr,
+            &[
+                "water_temp",
+                "oil_temp",
+                "temp_water",
+                "temp_oil",
+                "max_temp",
+            ],
+        )
     {
         return false;
     }
@@ -494,6 +572,16 @@ fn widget_enabled_by_config(kind: &WidgetKind, snap: &AppSnapshot, config: &Clie
             config.squadron.show_hangar_panel
         }
         WidgetKind::KillFeedLog { .. }
+        | WidgetKind::MissionObjectives { .. }
+        | WidgetKind::BattleChatFeed { .. }
+        | WidgetKind::VehicleAlertsLog { .. }
+        | WidgetKind::FlightKinematics { .. }
+        | WidgetKind::ControlSurfaces { .. }
+        | WidgetKind::EnginePowerplant { .. }
+        | WidgetKind::CockpitSystems { .. }
+        | WidgetKind::TacticalMapSummary { .. }
+        | WidgetKind::ProtectionAnalysisLog { .. }
+        | WidgetKind::LocalApiDashboard { .. }
         | WidgetKind::ConnectionStatusBadge { .. }
         | WidgetKind::CustomText { .. }
         | WidgetKind::DividerLine { .. }
@@ -597,7 +685,8 @@ fn widget_has_live_data(
                     .is_some_and(|s| !s.positions_summary.is_empty())
         }
         WidgetKind::ScoutStatusHint => {
-            snap.in_battle
+            snap.is_squadron_battle()
+                && snap.in_battle
                 && snap.member.is_some()
                 && perms.contains(Capability::ViewScout)
                 && snap.scout_view.is_none()
@@ -608,8 +697,12 @@ fn widget_has_live_data(
                 }
         }
         WidgetKind::SquadHeader { .. } => {
+            let sre = snap.is_squadron_battle();
             perms.contains(Capability::ViewAllies)
-                && snap.allies.iter().any(|a| !is_ally_self(snap, a))
+                && snap
+                    .allies
+                    .iter()
+                    .any(|a| !is_ally_self(snap, a) && (sre || a.is_squadmate))
         }
         WidgetKind::AllyRoster(acfg) => {
             perms.contains(Capability::ViewAllies) && !filtered_ally_indices(snap, acfg).is_empty()
@@ -634,7 +727,56 @@ fn widget_has_live_data(
                             .any(|r| is_active_ttl(r.expires_at_ms, now))
                 })
         }
-        WidgetKind::KillFeedLog { .. } => !snap.recent_hud_lines.is_empty(),
+        WidgetKind::KillFeedLog { .. } => {
+            !snap.recent_hud_damage.is_empty() || !snap.recent_hud_lines.is_empty()
+        }
+        WidgetKind::MissionObjectives { .. } => {
+            snap.in_battle && (snap.mission_summary.is_some() || snap.mission_objective.is_some())
+        }
+        WidgetKind::BattleChatFeed { squad_only, .. } => snap
+            .recent_chat_messages
+            .iter()
+            .any(|m| !*squad_only || m.channel() == GameChatChannel::Squad),
+        WidgetKind::VehicleAlertsLog { .. } => !snap.recent_hud_events.is_empty(),
+        WidgetKind::FlightKinematics { .. } => {
+            t.valid
+                && (t.ias_kmh.is_some()
+                    || t.tas_kmh.is_some()
+                    || t.altitude_m.is_some()
+                    || t.g_load.is_some())
+        }
+        WidgetKind::ControlSurfaces { .. } => {
+            t.valid
+                && (t.aileron_pct.is_some()
+                    || t.elevator_pct.is_some()
+                    || t.rudder_pct.is_some()
+                    || t.flaps_pct.is_some()
+                    || t.airbrake_pct.is_some()
+                    || t.gear_pct.is_some()
+                    || t.wing_sweep_pct.is_some())
+        }
+        WidgetKind::EnginePowerplant { .. } => {
+            t.valid
+                && (!t.engines.is_empty()
+                    || t.throttle_pct.is_some()
+                    || t.radiator_pct.is_some()
+                    || t.mixture_pct.is_some()
+                    || t.nozzle_pct.is_some())
+        }
+        WidgetKind::CockpitSystems { .. } => t.valid,
+        WidgetKind::TacticalMapSummary { .. } => {
+            snap.in_battle
+                && (snap.map_info.is_some() || snap.map_objects_summary.total_objects > 0)
+        }
+        WidgetKind::ProtectionAnalysisLog {
+            show_dm_log,
+            show_weblog,
+            ..
+        } => {
+            (*show_weblog && !snap.weblog.entries.is_empty())
+                || (*show_dm_log
+                    && (!snap.dm_log.entries.is_empty() || snap.is_replay_or_test_drive))
+        }
         WidgetKind::HangarChecklist { .. } => snap.hangar_checklist.is_some(),
         WidgetKind::HangarQueueRadar { .. } => snap.hangar_checklist.as_ref().is_some_and(|h| {
             h.queue_density
@@ -652,7 +794,8 @@ fn widget_has_live_data(
             show_server,
             show_update,
         } => *show_wt || *show_server || (*show_update && snap.available_update_version.is_some()),
-        WidgetKind::CustomText { .. }
+        WidgetKind::LocalApiDashboard { .. }
+        | WidgetKind::CustomText { .. }
         | WidgetKind::DividerLine { .. }
         | WidgetKind::ShapeBox { .. } => true,
     }
@@ -3003,6 +3146,7 @@ fn render_atomic_widget(
                 HudVehiclePreset::Air => VehicleClass::Fighter,
                 HudVehiclePreset::Heli => VehicleClass::Helicopter,
                 HudVehiclePreset::Ground => VehicleClass::Tank,
+                HudVehiclePreset::Naval => VehicleClass::Unknown,
             };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
@@ -3944,7 +4088,37 @@ fn render_atomic_widget(
             let wrap_cap = inner_size_w.unwrap_or(420.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 1.5;
-                if snap.recent_hud_lines.is_empty() {
+                if !snap.recent_hud_damage.is_empty() {
+                    let start = snap.recent_hud_damage.len().saturating_sub(max_n);
+                    for entry in &snap.recent_hud_damage[start..] {
+                        let kind = classify_hud_message(entry);
+                        let base_col = match kind {
+                            HudMsgKind::Kill => {
+                                if entry.enemy {
+                                    COLOR_ENEMY
+                                } else {
+                                    COLOR_TEXT_BRIGHT
+                                }
+                            }
+                            HudMsgKind::Fire => COLOR_WARN,
+                            HudMsgKind::Crit | HudMsgKind::Award => COLOR_GOLD,
+                            HudMsgKind::Crash | HudMsgKind::Disconnect => COLOR_MUTED,
+                            HudMsgKind::VehicleAlert => COLOR_DANGER,
+                            HudMsgKind::Other => val_col,
+                        };
+                        let col = with_alpha(base_col, style.master_alpha);
+                        let prefix = entry.time_sec.map_or_else(String::new, |ts| {
+                            format!("[{}] ", format_duration_mmss(ts))
+                        });
+                        let badge = match kind {
+                            HudMsgKind::Award => "★ ",
+                            HudMsgKind::Fire => "🔥 ",
+                            _ => "",
+                        };
+                        let line = format!("{prefix}{badge}{}", entry.msg);
+                        styled_wrapped_label(ui, &line, lbl_font.clone(), col, wrap_cap, style);
+                    }
+                } else if snap.recent_hud_lines.is_empty() {
                     if opts.studio_mode {
                         let studio_t = &lang.text().studio;
                         styled_wrapped_label(
@@ -3969,6 +4143,1394 @@ fn render_atomic_widget(
                     for line in &snap.recent_hud_lines[start..] {
                         styled_wrapped_label(ui, line, lbl_font.clone(), val_col, wrap_cap, style);
                     }
+                }
+            });
+        }
+
+        WidgetKind::MissionObjectives {
+            show_secondary,
+            show_status_badge,
+        } => {
+            let wrap_cap = inner_size_w.unwrap_or(320.0);
+            let is_ru = lang == UiLanguage::Ru;
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if *show_status_badge {
+                    let raw_st = snap
+                        .mission_summary
+                        .as_ref()
+                        .map_or("running", |m| m.status.as_str());
+                    let (st_lbl, st_col) = match raw_st.to_ascii_lowercase().as_str() {
+                        "success" => (if is_ru { "ПОБЕДА" } else { "VICTORY" }, COLOR_OK),
+                        "fail" => (
+                            if is_ru {
+                                "ПОРАЖЕНИЕ"
+                            } else {
+                                "DEFEAT"
+                            },
+                            COLOR_DANGER,
+                        ),
+                        _ => (if is_ru { "В БОЮ" } else { "ACTIVE" }, COLOR_ACCENT),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        styled_label(
+                            ui,
+                            if is_ru { "МИССИЯ" } else { "MISSION" },
+                            lbl_font.clone(),
+                            lbl_col,
+                            style,
+                        );
+                        styled_label(
+                            ui,
+                            st_lbl,
+                            val_font.clone(),
+                            with_alpha(st_col, style.master_alpha),
+                            style,
+                        );
+                    });
+                }
+                if let Some(ms) = &snap.mission_summary
+                    && !ms.objectives.is_empty()
+                {
+                    for obj in ms
+                        .objectives
+                        .iter()
+                        .filter(|o| o.primary || *show_secondary)
+                        .take(8)
+                    {
+                        let (mark, col) = match obj.status.to_ascii_lowercase().as_str() {
+                            "completed" | "success" => ("✓", COLOR_OK),
+                            "failed" | "fail" => ("✕", COLOR_DANGER),
+                            _ => (
+                                if obj.primary { "★" } else { "•" },
+                                if obj.primary {
+                                    COLOR_TEXT_BRIGHT
+                                } else {
+                                    COLOR_MUTED
+                                },
+                            ),
+                        };
+                        let text = format!("{mark} {}", obj.text);
+                        styled_wrapped_label(
+                            ui,
+                            &text,
+                            lbl_font.clone(),
+                            with_alpha(col, style.master_alpha),
+                            wrap_cap,
+                            style,
+                        );
+                    }
+                } else if let Some(obj) = &snap.mission_objective {
+                    styled_wrapped_label(
+                        ui,
+                        &format!("★ {obj}"),
+                        lbl_font,
+                        val_col,
+                        wrap_cap,
+                        style,
+                    );
+                } else if opts.studio_mode {
+                    let sample = if is_ru {
+                        "★ Захватить и удержать точки [A], [B], [C]"
+                    } else {
+                        "★ Capture and hold zones [A], [B], [C]"
+                    };
+                    styled_wrapped_label(ui, sample, lbl_font, val_col, wrap_cap, style);
+                }
+            });
+        }
+
+        WidgetKind::BattleChatFeed {
+            max_lines,
+            squad_only,
+            show_timestamps,
+        } => {
+            let max_n = usize::from((*max_lines).clamp(1, 20));
+            let wrap_cap = inner_size_w.unwrap_or(360.0);
+            let is_ru = lang == UiLanguage::Ru;
+            let filtered: Vec<_> = snap
+                .recent_chat_messages
+                .iter()
+                .filter(|m| !*squad_only || m.channel() == GameChatChannel::Squad)
+                .collect();
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if filtered.is_empty() {
+                    if opts.studio_mode {
+                        let sample = if is_ru {
+                            "[ОТРЯД] AcePilot: Заходим на точку B"
+                        } else {
+                            "[SQUAD] AcePilot: Pushing point B now"
+                        };
+                        styled_wrapped_label(
+                            ui,
+                            sample,
+                            lbl_font,
+                            with_alpha(COLOR_SQUAD, style.master_alpha),
+                            wrap_cap,
+                            style,
+                        );
+                    }
+                } else {
+                    let start = filtered.len().saturating_sub(max_n);
+                    for msg in &filtered[start..] {
+                        let (tag, ch_col) = match msg.channel() {
+                            GameChatChannel::Squad => {
+                                (if is_ru { "[ОТР]" } else { "[SQD]" }, COLOR_SQUAD)
+                            }
+                            GameChatChannel::Team => {
+                                (if is_ru { "[КОМ]" } else { "[TEAM]" }, COLOR_FRIENDLY)
+                            }
+                            GameChatChannel::All => {
+                                (if is_ru { "[ВСЕМ]" } else { "[ALL]" }, COLOR_TEXT)
+                            }
+                            GameChatChannel::Other => ("[CHAT]", COLOR_MUTED),
+                        };
+                        let line_col = if msg.enemy { COLOR_ENEMY } else { ch_col };
+                        let ts_prefix = if *show_timestamps {
+                            msg.time_sec.map_or_else(String::new, |s| {
+                                format!("[{}] ", format_duration_mmss(s))
+                            })
+                        } else {
+                            String::new()
+                        };
+                        let line = format!("{ts_prefix}{tag} {}: {}", msg.sender, msg.msg);
+                        styled_wrapped_label(
+                            ui,
+                            &line,
+                            lbl_font.clone(),
+                            with_alpha(line_col, style.master_alpha),
+                            wrap_cap,
+                            style,
+                        );
+                    }
+                }
+            });
+        }
+
+        WidgetKind::VehicleAlertsLog {
+            max_lines,
+            show_timestamps,
+        } => {
+            let max_n = usize::from((*max_lines).clamp(1, 16));
+            let wrap_cap = inner_size_w.unwrap_or(280.0);
+            let is_ru = lang == UiLanguage::Ru;
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if snap.recent_hud_events.is_empty() {
+                    if opts.studio_mode {
+                        let sample = if is_ru {
+                            "! [02:14] Перегрев масла — снизьте тягу"
+                        } else {
+                            "! [02:14] Oil overheated — reduce throttle"
+                        };
+                        styled_wrapped_label(
+                            ui,
+                            sample,
+                            lbl_font,
+                            with_alpha(COLOR_WARN, style.master_alpha),
+                            wrap_cap,
+                            style,
+                        );
+                    }
+                } else {
+                    let start = snap.recent_hud_events.len().saturating_sub(max_n);
+                    for ev in &snap.recent_hud_events[start..] {
+                        let low = ev.msg.to_lowercase();
+                        let col = if low.contains("fire")
+                            || low.contains("пожар")
+                            || low.contains("overload")
+                            || low.contains("перегруз")
+                            || low.contains("overspeed")
+                        {
+                            COLOR_DANGER
+                        } else {
+                            COLOR_WARN
+                        };
+                        let ts_prefix = if *show_timestamps {
+                            ev.time_sec.map_or_else(String::new, |s| {
+                                format!("[{}] ", format_duration_mmss(s))
+                            })
+                        } else {
+                            String::new()
+                        };
+                        let line = format!("! {ts_prefix}{}", ev.msg);
+                        styled_wrapped_label(
+                            ui,
+                            &line,
+                            lbl_font.clone(),
+                            with_alpha(col, style.master_alpha),
+                            wrap_cap,
+                            style,
+                        );
+                    }
+                }
+            });
+        }
+
+        WidgetKind::FlightKinematics {
+            show_energy,
+            show_aero,
+            show_fuel,
+            show_peaks,
+        } => {
+            let t = &snap.telemetry;
+            let is_ru = lang == UiLanguage::Ru;
+            let wrap_cap = inner_size_w.unwrap_or(320.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                // Row 1: Speeds & Altitude / AGL
+                let mut spd_parts: Vec<String> = Vec::new();
+                if let Some(ias) = t.ias_kmh {
+                    spd_parts.push(format!("IAS {ias:.0}"));
+                }
+                if let Some(tas) = t.tas_kmh {
+                    spd_parts.push(format!("TAS {tas:.0}"));
+                }
+                if let Some(m) = t.mach {
+                    spd_parts.push(format!("M{m:.2}"));
+                }
+                if let Some(alt) = t.altitude_m {
+                    spd_parts.push(format!("H {alt:.0}m"));
+                }
+                if let Some(agl) = t.radio_altitude_m {
+                    spd_parts.push(format!("AGL {agl:.0}m"));
+                }
+                if !spd_parts.is_empty() {
+                    let c = if t.has_speed_warning == Some(true) {
+                        with_alpha(COLOR_DANGER, style.master_alpha)
+                    } else {
+                        val_col
+                    };
+                    styled_wrapped_label(
+                        ui,
+                        &spd_parts.join(" · "),
+                        val_font.clone(),
+                        c,
+                        wrap_cap,
+                        style,
+                    );
+                }
+
+                // Row 2: Energy state (Vy, SEP, He, Accel, GPWS)
+                if *show_energy {
+                    let mut en_parts: Vec<String> = Vec::new();
+                    if let Some(vy) = t.climb_ms {
+                        en_parts.push(format!("Vy {vy:+.1}"));
+                    }
+                    if let Some(sep) = t.specific_excess_power_ms {
+                        en_parts.push(format!("SEP {sep:+.0}m/s"));
+                    }
+                    if let Some(he) = t.specific_energy_m {
+                        en_parts.push(format!("He {he:.0}m"));
+                    }
+                    if let Some(acc) = t.accel_ms2 {
+                        en_parts.push(format!("a {acc:+.1}m/s²"));
+                    }
+                    if let Some(ttg) = t.time_to_ground_sec() {
+                        en_parts.push(format!(
+                            "{} {ttg:.1}s",
+                            if is_ru { "ЗЕМЛЯ" } else { "GPWS" }
+                        ));
+                    }
+                    if !en_parts.is_empty() {
+                        let c = if t.time_to_ground_sec().is_some_and(|s| s < 8.0) {
+                            COLOR_DANGER
+                        } else if t.specific_excess_power_ms.is_some_and(|s| s >= 12.0) {
+                            COLOR_OK
+                        } else if t.specific_excess_power_ms.is_some_and(|s| s <= -15.0) {
+                            COLOR_WARN
+                        } else {
+                            COLOR_TEXT
+                        };
+                        styled_wrapped_label(
+                            ui,
+                            &en_parts.join(" · "),
+                            lbl_font.clone(),
+                            with_alpha(c, style.master_alpha),
+                            wrap_cap,
+                            style,
+                        );
+                    }
+                }
+
+                // Row 3: Aerodynamics (G, AoA, AoS, Wx, Turn rate & radius)
+                if *show_aero {
+                    let mut aero_parts: Vec<String> = Vec::new();
+                    if let Some(g) = t.g_load {
+                        aero_parts.push(format!("G {g:+.1}"));
+                    }
+                    if let Some(aoa) = t.aoa_deg {
+                        aero_parts.push(format!("{} {aoa:+.1}°", if is_ru { "УА" } else { "AoA" }));
+                    }
+                    if let Some(aos) = t.aos_deg {
+                        aero_parts.push(format!("{} {aos:+.1}°", if is_ru { "УС" } else { "AoS" }));
+                    }
+                    if let Some(wx) = t.roll_rate_deg_s {
+                        aero_parts.push(format!("Wx {wx:+.0}°/s"));
+                    }
+                    if let Some(tr) = t.turn_rate_deg_s {
+                        aero_parts.push(format!(
+                            "{} {tr:+.1}°/s",
+                            if is_ru { "Вир." } else { "Turn" }
+                        ));
+                    }
+                    if let Some(rad) = t.turn_radius_m {
+                        aero_parts.push(format!("R {rad:.0}m"));
+                    }
+                    if !aero_parts.is_empty() {
+                        let c = if t.g_load.is_some_and(|g| g.abs() >= 8.0) {
+                            COLOR_DANGER
+                        } else if t.g_load.is_some_and(|g| g.abs() >= 5.5) {
+                            COLOR_WARN
+                        } else {
+                            COLOR_ACCENT
+                        };
+                        styled_wrapped_label(
+                            ui,
+                            &aero_parts.join(" · "),
+                            lbl_font.clone(),
+                            with_alpha(c, style.master_alpha),
+                            wrap_cap,
+                            style,
+                        );
+                    }
+                }
+
+                // Row 4: Fuel, Burn, RTB, Aux Tank & Live TWR
+                if *show_fuel {
+                    let mut fuel_parts: Vec<String> = Vec::new();
+                    if let Some(pct) = t.fuel_pct() {
+                        let kg_txt = t.fuel_kg.map_or_else(String::new, |k| format!(" {k:.0}kg"));
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let rtb_txt = t.fuel_remaining_sec.map_or_else(String::new, |s| {
+                            format!(" {}", format_duration_mmss(s.round() as u32))
+                        });
+                        fuel_parts.push(format!(
+                            "{} {pct}%{kg_txt}{rtb_txt}",
+                            if is_ru { "Топл." } else { "Fuel" }
+                        ));
+                    }
+                    if let Some(burn) = t.fuel_burn_kg_per_sec {
+                        fuel_parts.push(format!("{burn:.2}kg/s"));
+                    }
+                    if let Some(aux) = t.fuel_aux_kg.filter(|v| *v > 0.5) {
+                        fuel_parts
+                            .push(format!("{} {aux:.0}kg", if is_ru { "ПТБ" } else { "Aux" }));
+                    }
+                    if let Some(twr) = t.twr {
+                        fuel_parts.push(format!("TWR {twr:.2}"));
+                    } else if let Some(hpt) = t.hp_per_ton {
+                        fuel_parts.push(format!("{hpt:.0} hp/t"));
+                    }
+                    if !fuel_parts.is_empty() {
+                        let c = match t.fuel_pct() {
+                            Some(p) if p <= 12 => COLOR_DANGER,
+                            Some(p) if p <= 25 => COLOR_WARN,
+                            _ => COLOR_OK,
+                        };
+                        styled_wrapped_label(
+                            ui,
+                            &fuel_parts.join(" · "),
+                            lbl_font.clone(),
+                            with_alpha(c, style.master_alpha),
+                            wrap_cap,
+                            style,
+                        );
+                    }
+                }
+
+                // Row 5: Sortie peaks (G min/max, Peak IAS & Alt)
+                if *show_peaks {
+                    let mut pk: Vec<String> = Vec::new();
+                    if let (Some(gmin), Some(gmax)) = (t.g_min, t.g_max) {
+                        pk.push(format!("G [{gmin:+.1}..{gmax:+.1}]"));
+                    }
+                    if let Some(pias) = t.peak_ias_kmh {
+                        pk.push(format!("MaxIAS {pias:.0}"));
+                    }
+                    if let Some(palt) = t.peak_alt_m {
+                        pk.push(format!("MaxH {palt:.0}m"));
+                    }
+                    if !pk.is_empty() {
+                        styled_wrapped_label(
+                            ui,
+                            &pk.join(" · "),
+                            lbl_font,
+                            lbl_col,
+                            wrap_cap,
+                            style,
+                        );
+                    }
+                }
+            });
+        }
+
+        WidgetKind::ControlSurfaces {
+            show_surfaces,
+            show_trim_and_sweep,
+            show_gear_lamps,
+        } => {
+            let t = &snap.telemetry;
+            let is_ru = lang == UiLanguage::Ru;
+            let wrap_cap = inner_size_w.unwrap_or(320.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.5;
+                if *show_surfaces {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
+                        for (lbl, val) in [
+                            (if is_ru { "ЭЛ" } else { "AIL" }, t.aileron_pct),
+                            (if is_ru { "РВ" } else { "ELV" }, t.elevator_pct),
+                            (if is_ru { "РН" } else { "RUD" }, t.rudder_pct),
+                        ] {
+                            if let Some(v) = val {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.5;
+                                    styled_label(ui, lbl, lbl_font.clone(), lbl_col, style);
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(38.0, 6.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    let p = ui.painter();
+                                    p.rect_filled(
+                                        rect,
+                                        CornerRadius::same(1),
+                                        with_alpha(BG_WELL, style.master_alpha),
+                                    );
+                                    let mid = rect.center().x;
+                                    p.line_segment(
+                                        [Pos2::new(mid, rect.min.y), Pos2::new(mid, rect.max.y)],
+                                        Stroke::new(
+                                            1.0_f32,
+                                            with_alpha(COLOR_DIM, style.master_alpha),
+                                        ),
+                                    );
+                                    let frac = (v / 100.0).clamp(-1.0, 1.0);
+                                    let half = rect.width() * 0.5;
+                                    let fill = if frac >= 0.0 {
+                                        Rect::from_min_max(
+                                            Pos2::new(mid, rect.min.y + 1.0),
+                                            Pos2::new(mid + half * frac, rect.max.y - 1.0),
+                                        )
+                                    } else {
+                                        Rect::from_min_max(
+                                            Pos2::new(mid + half * frac, rect.min.y + 1.0),
+                                            Pos2::new(mid, rect.max.y - 1.0),
+                                        )
+                                    };
+                                    if fill.width() >= 1.0 {
+                                        p.rect_filled(
+                                            fill,
+                                            CornerRadius::ZERO,
+                                            with_alpha(COLOR_ACCENT, style.master_alpha),
+                                        );
+                                    }
+                                    styled_label(
+                                        ui,
+                                        &format!("{v:+.0}%"),
+                                        lbl_font.clone(),
+                                        val_col,
+                                        style,
+                                    );
+                                });
+                            }
+                        }
+                    });
+                }
+                if *show_trim_and_sweep {
+                    let mut p2: Vec<String> = Vec::new();
+                    if let Some(tr) = t.trimmer_pct {
+                        p2.push(format!("{} {tr:+.0}%", if is_ru { "Трим" } else { "Trim" }));
+                    }
+                    if let Some(sw) = t.wing_sweep_pct {
+                        p2.push(format!(
+                            "{} {sw:.0}%",
+                            if is_ru { "Крыло" } else { "Sweep" }
+                        ));
+                    }
+                    if let Some(vtol) = t.vtol_nozzle_deg {
+                        p2.push(format!("VTOL {vtol:.0}°"));
+                    }
+                    if t.blister_open.is_some_and(|v| v > 0.05) {
+                        p2.push(if is_ru {
+                            "ФОНАРЬ ОТКРЫТ".to_owned()
+                        } else {
+                            "CANOPY OPEN".to_owned()
+                        });
+                    }
+                    if !p2.is_empty() {
+                        styled_wrapped_label(
+                            ui,
+                            &p2.join(" · "),
+                            lbl_font.clone(),
+                            with_alpha(COLOR_ACCENT, style.master_alpha),
+                            wrap_cap,
+                            style,
+                        );
+                    }
+                }
+                if *show_gear_lamps {
+                    let mut gparts: Vec<String> = Vec::new();
+                    if let Some(f) = t.flaps_pct {
+                        gparts.push(format!("{} {f:.0}%", if is_ru { "Закр." } else { "Flaps" }));
+                    }
+                    if let Some(b) = t.airbrake_pct {
+                        gparts.push(format!(
+                            "{} {b:.0}%",
+                            if is_ru { "Тормоз" } else { "Brake" }
+                        ));
+                    }
+                    if let Some(g) = t.gear_pct {
+                        gparts.push(format!("{} {g:.0}%", if is_ru { "Шасси" } else { "Gear" }));
+                    }
+                    if t.gear_l_down.is_some() || t.gear_c_down.is_some() || t.gear_r_down.is_some()
+                    {
+                        let sym = |o: Option<bool>| match o {
+                            Some(true) => "●",
+                            Some(false) => "○",
+                            None => "-",
+                        };
+                        gparts.push(format!(
+                            "L{}C{}R{}",
+                            sym(t.gear_l_down),
+                            sym(t.gear_c_down),
+                            sym(t.gear_r_down)
+                        ));
+                    }
+                    if !gparts.is_empty() {
+                        let any_out = t.flaps_pct.is_some_and(|v| v > 0.5)
+                            || t.airbrake_pct.is_some_and(|v| v > 0.5)
+                            || t.gear_pct.is_some_and(|v| v > 0.5);
+                        styled_wrapped_label(
+                            ui,
+                            &gparts.join(" · "),
+                            lbl_font,
+                            with_alpha(
+                                if any_out { COLOR_GOLD } else { COLOR_MUTED },
+                                style.master_alpha,
+                            ),
+                            wrap_cap,
+                            style,
+                        );
+                    }
+                }
+            });
+        }
+
+        WidgetKind::EnginePowerplant {
+            show_per_engine,
+            show_mec,
+        } => {
+            let t = &snap.telemetry;
+            let is_ru = lang == UiLanguage::Ru;
+            let temp_color = |c: f32| {
+                if c >= 115.0 {
+                    COLOR_DANGER
+                } else if c >= 100.0 {
+                    COLOR_WARN
+                } else {
+                    COLOR_TEXT_BRIGHT
+                }
+            };
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if *show_per_engine && !t.engines.is_empty() {
+                    for eng in &t.engines {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            styled_label(
+                                ui,
+                                &format!("E{}", eng.index),
+                                lbl_font.clone(),
+                                with_alpha(COLOR_GOLD, style.master_alpha),
+                                style,
+                            );
+                            if let Some(thr) = eng.throttle_pct {
+                                let is_wep = thr > 100.5;
+                                let c = if is_wep {
+                                    COLOR_DANGER
+                                } else if thr >= 95.0 {
+                                    COLOR_GOLD
+                                } else {
+                                    COLOR_TEXT_BRIGHT
+                                };
+                                let txt = if is_wep {
+                                    format!("{thr:.0}% {}", if is_ru { "ФОРС" } else { "WEP" })
+                                } else {
+                                    format!("{thr:.0}%")
+                                };
+                                styled_label(
+                                    ui,
+                                    &txt,
+                                    val_font.clone(),
+                                    with_alpha(c, style.master_alpha),
+                                    style,
+                                );
+                            }
+                            if let Some(kgf) = eng.thrust_kgs {
+                                styled_label(
+                                    ui,
+                                    &format!("{kgf:.0} {}", if is_ru { "кгс" } else { "kgf" }),
+                                    lbl_font.clone(),
+                                    val_col,
+                                    style,
+                                );
+                            } else if let Some(hp) = eng.power_hp {
+                                styled_label(
+                                    ui,
+                                    &format!("{hp:.0} {}", if is_ru { "л.с." } else { "hp" }),
+                                    lbl_font.clone(),
+                                    val_col,
+                                    style,
+                                );
+                            }
+                            if let Some(rpm) = eng.rpm {
+                                styled_label(
+                                    ui,
+                                    &format!("{rpm:.0} rpm"),
+                                    lbl_font.clone(),
+                                    lbl_col,
+                                    style,
+                                );
+                            }
+                            if let Some(w) = eng.water_temp_c {
+                                styled_label(
+                                    ui,
+                                    &format!("{} {w:.0}°", if is_ru { "Вода" } else { "H2O" }),
+                                    lbl_font.clone(),
+                                    with_alpha(temp_color(w), style.master_alpha),
+                                    style,
+                                );
+                            }
+                            if let Some(o) = eng.oil_temp_c {
+                                styled_label(
+                                    ui,
+                                    &format!("{} {o:.0}°", if is_ru { "Масло" } else { "OIL" }),
+                                    lbl_font.clone(),
+                                    with_alpha(temp_color(o), style.master_alpha),
+                                    style,
+                                );
+                            }
+                        });
+                    }
+                }
+                if *show_mec {
+                    let mut parts: Vec<String> = Vec::new();
+                    if let Some(rt) = t.rpm_throttle_pct {
+                        parts.push(format!(
+                            "{} {rt:.0}%",
+                            if is_ru { "ШагРУД" } else { "RPMThr" }
+                        ));
+                    }
+                    if let Some(r) = t.radiator_pct {
+                        parts.push(format!("{} {r:.0}%", if is_ru { "Рад" } else { "RAD" }));
+                    }
+                    if let Some(or) = t.oil_radiator_pct {
+                        parts.push(format!(
+                            "{} {or:.0}%",
+                            if is_ru { "МаслРад" } else { "ORAD" }
+                        ));
+                    }
+                    if let Some(m) = t.mixture_pct {
+                        parts.push(format!("{} {m:.0}%", if is_ru { "Смесь" } else { "MIX" }));
+                    }
+                    if let Some(st) = t.compressor_stage {
+                        parts.push(format!("{} {st}", if is_ru { "Нагн" } else { "STG" }));
+                    }
+                    if let Some(mag) = t.magneto {
+                        parts.push(format!("{} {mag}", if is_ru { "Магн" } else { "MAG" }));
+                    }
+                    if let Some(noz) = t.nozzle_pct {
+                        parts.push(format!("{} {noz:.0}%", if is_ru { "Сопло" } else { "NOZ" }));
+                    }
+                    if let Some(mp) = t.manifold_pressure_atm {
+                        parts.push(format!("{} {mp:.2}a", if is_ru { "Надд" } else { "MAP" }));
+                    }
+                    if let Some(eff) = t.prop_efficiency_pct {
+                        parts.push(format!("{} {eff:.0}%", if is_ru { "КПД" } else { "EFF" }));
+                    }
+                    if let Some(pp) = t.prop_pitch_deg {
+                        parts.push(format!("{} {pp:.0}°", if is_ru { "Шаг" } else { "PP" }));
+                    }
+                    if !parts.is_empty() {
+                        styled_wrapped_label(
+                            ui,
+                            &parts.join(" · "),
+                            lbl_font,
+                            with_alpha(COLOR_ACCENT, style.master_alpha),
+                            inner_size_w.unwrap_or(320.0),
+                            style,
+                        );
+                    } else if opts.studio_mode && t.engines.is_empty() {
+                        let sample = if is_ru {
+                            "E1 108% ФОРС · 14200 кгс · Вода 98° Масло 104°"
+                        } else {
+                            "E1 108% WEP · 14200 kgf · H2O 98° OIL 104°"
+                        };
+                        styled_label(ui, sample, lbl_font, val_col, style);
+                    }
+                }
+            });
+        }
+
+        WidgetKind::CockpitSystems {
+            show_controls,
+            show_weapons,
+            show_tank_systems,
+        } => {
+            let t = &snap.telemetry;
+            let is_ru = lang == UiLanguage::Ru;
+            let wrap_cap = inner_size_w.unwrap_or(320.0);
+            let is_ground = matches!(t.hud_preset(), HudVehiclePreset::Ground);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if is_ground && *show_tank_systems {
+                    // Ground / Naval mobility + gear + CC + 1st-stage ammo + temps
+                    let mut mob: Vec<String> = Vec::new();
+                    if let Some(spd) = t.ground_speed_kmh {
+                        mob.push(format!(
+                            "{spd:.0} {}{}",
+                            cmn.units.kmh,
+                            if t.has_speed_warning == Some(true) {
+                                "!"
+                            } else {
+                                ""
+                            }
+                        ));
+                    }
+                    if let Some(g) = t.gear {
+                        let g_txt = match g.cmp(&0) {
+                            std::cmp::Ordering::Equal => "N".to_owned(),
+                            std::cmp::Ordering::Less => format!("R{}", g.unsigned_abs()),
+                            std::cmp::Ordering::Greater => format!("G{g}"),
+                        };
+                        mob.push(g_txt);
+                    }
+                    if let Some(cc) = t.cruise_control.filter(|&c| c != 0) {
+                        mob.push(cruise_control_label(cc, is_ru));
+                    }
+                    if let Some(dm) = t.driving_direction_mode.filter(|&d| d != 0) {
+                        mob.push(drive_mode_label(dm, is_ru).to_owned());
+                    }
+                    if let Some(rpm) = t.rpm.filter(|&r| r > 0.0) {
+                        mob.push(format!("{rpm:.0} RPM"));
+                    }
+                    if let Some(ammo) = t.first_stage_ammo {
+                        mob.push(format!("{} {ammo}", if is_ru { "БК1" } else { "1ST" }));
+                    }
+                    if !mob.is_empty() {
+                        styled_wrapped_label(
+                            ui,
+                            &mob.join(" · "),
+                            val_font.clone(),
+                            val_col,
+                            wrap_cap,
+                            style,
+                        );
+                    }
+                    // Tristate sensors: STAB / LWS / IRCM (localized)
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if let Some(stab) = t.stabilizer {
+                            styled_label(
+                                ui,
+                                if stab {
+                                    if is_ru { "СТАБ ВКЛ" } else { "STAB ON" }
+                                } else if is_ru {
+                                    "СТАБ ВЫКЛ"
+                                } else {
+                                    "STAB OFF"
+                                },
+                                lbl_font.clone(),
+                                with_alpha(
+                                    if stab { COLOR_OK } else { COLOR_MUTED },
+                                    style.master_alpha,
+                                ),
+                                style,
+                            );
+                        }
+                        if let Some(lws) = t.lws {
+                            styled_label(
+                                ui,
+                                if lws {
+                                    if is_ru {
+                                        "ЛПО ТРЕВОГА!"
+                                    } else {
+                                        "LWS ALERT!"
+                                    }
+                                } else if is_ru {
+                                    "ЛПО ОЖИД."
+                                } else {
+                                    "LWS STBY"
+                                },
+                                lbl_font.clone(),
+                                with_alpha(
+                                    if lws { COLOR_DANGER } else { COLOR_MUTED },
+                                    style.master_alpha,
+                                ),
+                                style,
+                            );
+                        }
+                        if let Some(ircm) = t.ircm {
+                            styled_label(
+                                ui,
+                                if ircm {
+                                    if is_ru { "СОЭП ВКЛ" } else { "IRCM ON" }
+                                } else if is_ru {
+                                    "СОЭП ОЖИД."
+                                } else {
+                                    "IRCM STBY"
+                                },
+                                lbl_font.clone(),
+                                with_alpha(
+                                    if ircm { COLOR_ACCENT } else { COLOR_MUTED },
+                                    style.master_alpha,
+                                ),
+                                style,
+                            );
+                        }
+                    });
+                    // Crew, heal/replace timers, tilt, temps, repair & 3-tier damaged modules
+                    let mut status: Vec<String> = Vec::new();
+                    if let (Some(c), Some(tot)) = (t.crew_current, t.crew_total) {
+                        status.push(format!(
+                            "{} {c}/{tot}",
+                            if is_ru { "Экипаж" } else { "Crew" }
+                        ));
+                    }
+                    if let Some(h) = t.crew_heal_sec {
+                        status.push(format!("{} {h:.1}s", if is_ru { "Леч." } else { "Heal" }));
+                    }
+                    if let Some(d) = t.crew_distance.filter(|&d| d < 0.99) {
+                        status.push(format!(
+                            "{} {:.0}%",
+                            if is_ru { "Пополн." } else { "Replen." },
+                            d * 100.0
+                        ));
+                    }
+                    if t.gunner_down || t.gunner_heal_sec.is_some() {
+                        let ts = t
+                            .gunner_time_sec
+                            .or(t.gunner_heal_sec)
+                            .map_or_else(String::new, |s| format!(" {s:.1}s"));
+                        status.push(format!("{}{ts}", if is_ru { "Наводчик" } else { "Gunner" }));
+                    }
+                    if t.driver_down || t.driver_heal_sec.is_some() {
+                        let ts = t
+                            .driver_time_sec
+                            .or(t.driver_heal_sec)
+                            .map_or_else(String::new, |s| format!(" {s:.1}s"));
+                        status.push(format!("{}{ts}", if is_ru { "Мехвод" } else { "Driver" }));
+                    }
+                    if t.is_repairing {
+                        let mode = if t.is_repairing_auto {
+                            if is_ru { "Авто-рем" } else { "Auto-Rep" }
+                        } else if is_ru {
+                            "Ремонт"
+                        } else {
+                            "Repair"
+                        };
+                        let ts = t
+                            .repair_time_sec
+                            .map_or_else(String::new, |s| format!(" {s:.0}s"));
+                        status.push(format!("{mode}{ts}"));
+                    }
+                    if let Some(ang) = t.roll_indicator_angle.filter(|a| a.abs() >= 10.0) {
+                        status.push(format!(
+                            "{} {ang:.0}°{}",
+                            if is_ru { "Крен" } else { "Tilt" },
+                            if t.roll_indicator_critical { "!" } else { "" }
+                        ));
+                    }
+                    if let Some(w) = t.water_temp_c {
+                        status.push(format!("H2O {w:.0}°"));
+                    }
+                    if let Some(o) = t.oil_temp_c {
+                        status.push(format!("OIL {o:.0}°"));
+                    }
+                    if !status.is_empty() {
+                        let col = if t.burns || t.roll_indicator_critical || t.gunner_down {
+                            COLOR_DANGER
+                        } else if t.is_repairing || !t.damaged_modules.is_empty() {
+                            COLOR_WARN
+                        } else {
+                            COLOR_TEXT
+                        };
+                        styled_wrapped_label(
+                            ui,
+                            &status.join(" · "),
+                            lbl_font.clone(),
+                            with_alpha(col, style.master_alpha),
+                            wrap_cap,
+                            style,
+                        );
+                    }
+                    // Compact 3-tier damaged modules strip
+                    let active_mods: Vec<_> = t
+                        .module_states
+                        .as_array()
+                        .into_iter()
+                        .filter(|&(_, s)| s != ModuleDamageSeverity::Ok)
+                        .collect();
+                    if !active_mods.is_empty() || t.burns {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            if t.burns {
+                                styled_label(
+                                    ui,
+                                    if is_ru { "ПОЖАР!" } else { "FIRE!" },
+                                    val_font.clone(),
+                                    with_alpha(COLOR_DANGER, style.master_alpha),
+                                    style,
+                                );
+                            }
+                            for (code, sev) in active_mods {
+                                let col = match sev {
+                                    ModuleDamageSeverity::Dead | ModuleDamageSeverity::Broken => {
+                                        COLOR_DANGER
+                                    }
+                                    ModuleDamageSeverity::Damaged => COLOR_WARN,
+                                    ModuleDamageSeverity::Ok => COLOR_OK,
+                                };
+                                let tag = match sev {
+                                    ModuleDamageSeverity::Dead => {
+                                        if is_ru {
+                                            "УНИЧТ"
+                                        } else {
+                                            "DEAD"
+                                        }
+                                    }
+                                    ModuleDamageSeverity::Broken => {
+                                        if is_ru {
+                                            "ВЫБИТ"
+                                        } else {
+                                            "BRK"
+                                        }
+                                    }
+                                    ModuleDamageSeverity::Damaged => {
+                                        if is_ru {
+                                            "ПОВР"
+                                        } else {
+                                            "DMG"
+                                        }
+                                    }
+                                    ModuleDamageSeverity::Ok => "",
+                                };
+                                styled_label(
+                                    ui,
+                                    &format!("{}({tag})", lang.damage_module_label(code)),
+                                    lbl_font.clone(),
+                                    with_alpha(col, style.master_alpha),
+                                    style,
+                                );
+                            }
+                        });
+                    }
+                } else {
+                    // Aircraft & Helicopter cockpit fluids, avionics & weapons
+                    if *show_controls {
+                        let mut fluids: Vec<String> = Vec::new();
+                        if let Some(cht) = t.head_temp_c {
+                            fluids.push(format!("CHT {cht:.0}°"));
+                        }
+                        if let Some(carb) = t.carb_temp_c {
+                            fluids.push(format!(
+                                "{} {carb:.0}°",
+                                if is_ru { "Карб" } else { "Carb" }
+                            ));
+                        }
+                        if let Some(op) = t.oil_pressure {
+                            fluids.push(format!("OilP {op:.1}"));
+                        }
+                        if let Some(fp) = t.fuel_pressure {
+                            fluids.push(format!("FuelP {fp:.1}"));
+                        }
+                        if let Some(o2) = t.oxygen_pct {
+                            fluids.push(format!("O2 {o2:.0}%"));
+                        }
+                        if let Some(rr) = t.rotor_rpm {
+                            fluids
+                                .push(format!("{} {rr:.0}", if is_ru { "Винт" } else { "Rotor" }));
+                        }
+                        if let Some((hh, mm, ss)) = t.cockpit_clock_hms {
+                            fluids.push(format!("{hh:02}:{mm:02}:{ss:02}"));
+                        }
+                        if !fluids.is_empty() {
+                            styled_wrapped_label(
+                                ui,
+                                &fluids.join(" · "),
+                                lbl_font.clone(),
+                                val_col,
+                                wrap_cap,
+                                style,
+                            );
+                        }
+                    }
+                    if *show_weapons {
+                        let mut wep: Vec<String> = Vec::new();
+                        for i in 0..8 {
+                            if t.weapons_active[i] || t.ammo_counters[i].is_some() {
+                                let firing = if t.weapons_active[i] { "*" } else { "" };
+                                if let Some(ammo) = t.ammo_counters[i] {
+                                    wep.push(format!("W{}{firing}:{ammo}", i + 1));
+                                } else {
+                                    wep.push(format!("W{}{firing}", i + 1));
+                                }
+                            }
+                        }
+                        if !wep.is_empty() {
+                            styled_wrapped_label(
+                                ui,
+                                &wep.join(" · "),
+                                lbl_font,
+                                with_alpha(COLOR_GOLD, style.master_alpha),
+                                wrap_cap,
+                                style,
+                            );
+                        }
+                    }
+                }
+            });
+        }
+
+        WidgetKind::TacticalMapSummary {
+            show_dimensions,
+            show_airfield_rtb,
+            show_objectives,
+            show_friendly_counts,
+        } => {
+            let sum = &snap.map_objects_summary;
+            let is_ru = lang == UiLanguage::Ru;
+            let wrap_cap = inner_size_w.unwrap_or(320.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if *show_dimensions && let Some(info) = &snap.map_info {
+                    let (w_m, h_m) = info.world_size_m();
+                    let (cell_m, _) = info.cell_size_m();
+                    let grid_txt =
+                        own_grid_sector(snap).map_or_else(String::new, |g| format!(" · {g}"));
+                    let hud_lbl = snap
+                        .local_api_health
+                        .hud_type
+                        .map_or_else(String::new, |ht| {
+                            format!(" · {}", hud_type_label(ht, is_ru))
+                        });
+                    let line = format!(
+                        "{:.1}×{:.1}{} ({:.1}×{:.1}) · {:.0}{}/{}{grid_txt}{hud_lbl}",
+                        w_m / 1000.0,
+                        h_m / 1000.0,
+                        if is_ru { "км" } else { "km" },
+                        info.grid_size.0 / 1000.0,
+                        info.grid_size.1 / 1000.0,
+                        cell_m,
+                        if is_ru { "м" } else { "m" },
+                        if is_ru { "кв" } else { "sq" },
+                    );
+                    styled_wrapped_label(ui, &line, lbl_font.clone(), lbl_col, wrap_cap, style);
+                }
+                if *show_airfield_rtb && let Some(af) = &sum.nearest_friendly_airfield {
+                    let rwy = af
+                        .runway_heading_deg
+                        .map_or_else(String::new, |h| format!(" · RWY {h:03}°"));
+                    let eta = snap
+                        .telemetry
+                        .tas_kmh
+                        .or(snap.telemetry.ias_kmh)
+                        .filter(|&v| v > 60.0)
+                        .map_or_else(String::new, |kmh| {
+                            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                            let sec = ((af.distance_m / (kmh / 3.6)).round() as u32).min(3599);
+                            format!(" · ETA {}", format_duration_mmss(sec))
+                        });
+                    let line = format!(
+                        "{} {:.1} {} · {}{rwy}{eta}",
+                        if is_ru {
+                            "Аэродром"
+                        } else {
+                            "Friendly AF"
+                        },
+                        af.distance_m / 1000.0,
+                        if is_ru { "км" } else { "km" },
+                        lang.format_compass(f32::from(af.bearing_deg)),
+                    );
+                    styled_wrapped_label(
+                        ui,
+                        &line,
+                        val_font.clone(),
+                        with_alpha(COLOR_OK, style.master_alpha),
+                        wrap_cap,
+                        style,
+                    );
+                }
+                if *show_objectives {
+                    let mut obj_parts: Vec<String> = Vec::new();
+                    for (idx, z) in snap.capture_zones.iter().take(4).enumerate() {
+                        if let Some(d) = z.distance_m {
+                            let zlbl = z.label.clone().unwrap_or_else(|| {
+                                format!("{}", (b'A' + u8::try_from(idx).unwrap_or(0)) as char)
+                            });
+                            let d_txt = if d >= 1000.0 {
+                                format!("{:.1}km", d / 1000.0)
+                            } else {
+                                format!("{d:.0}m")
+                            };
+                            obj_parts.push(format!("[{zlbl}] {d_txt}"));
+                        }
+                    }
+                    if let Some(bp) = &sum.nearest_bombing_point {
+                        obj_parts.push(format!(
+                            "{} {:.1}km {}",
+                            if is_ru { "База" } else { "Base" },
+                            bp.distance_m / 1000.0,
+                            lang.format_compass(f32::from(bp.bearing_deg)),
+                        ));
+                    } else if sum.bombing_point_count > 0 {
+                        obj_parts.push(format!(
+                            "{}: {}",
+                            if is_ru { "Базы" } else { "Bases" },
+                            sum.bombing_point_count
+                        ));
+                    }
+                    if sum.defending_point_count > 0 {
+                        obj_parts.push(format!(
+                            "{}: {}",
+                            if is_ru { "Оборона" } else { "Defend" },
+                            sum.defending_point_count
+                        ));
+                    }
+                    if !obj_parts.is_empty() {
+                        styled_wrapped_label(
+                            ui,
+                            &obj_parts.join(" · "),
+                            lbl_font.clone(),
+                            with_alpha(COLOR_GOLD, style.master_alpha),
+                            wrap_cap,
+                            style,
+                        );
+                    }
+                }
+                if *show_friendly_counts && sum.total_objects > 0 {
+                    let line = if is_ru {
+                        format!(
+                            "Союзн. на карте: {} авиа · {} наземн. · {} аэр. · {} отряд",
+                            sum.friendly_air_count,
+                            sum.friendly_ground_count,
+                            sum.friendly_airfield_count,
+                            snap.squadmate_dots.len(),
+                        )
+                    } else {
+                        format!(
+                            "Friendly map: {} air · {} ground · {} AF · {} squad",
+                            sum.friendly_air_count,
+                            sum.friendly_ground_count,
+                            sum.friendly_airfield_count,
+                            snap.squadmate_dots.len(),
+                        )
+                    };
+                    styled_wrapped_label(ui, &line, lbl_font, val_col, wrap_cap, style);
+                }
+            });
+        }
+
+        WidgetKind::ProtectionAnalysisLog {
+            max_lines,
+            show_dm_log,
+            show_weblog,
+        } => {
+            let max_n = usize::from((*max_lines).clamp(1, 20));
+            let wrap_cap = inner_size_w.unwrap_or(340.0);
+            let is_ru = lang == UiLanguage::Ru;
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let mut shown = false;
+                if *show_weblog && !snap.weblog.entries.is_empty() {
+                    shown = true;
+                    styled_label(
+                        ui,
+                        if is_ru {
+                            "АНАЛИЗ ЗАЩИЩЁННОСТИ (/weblog)"
+                        } else {
+                            "PROTECTION ANALYSIS (/weblog)"
+                        },
+                        lbl_font.clone(),
+                        with_alpha(COLOR_ACCENT, style.master_alpha),
+                        style,
+                    );
+                    let start = snap.weblog.entries.len().saturating_sub(max_n);
+                    for entry in &snap.weblog.entries[start..] {
+                        let clean = entry
+                            .msg
+                            .strip_prefix("dm: hangar shot ")
+                            .unwrap_or(&entry.msg);
+                        styled_wrapped_label(
+                            ui,
+                            &format!("• {clean}"),
+                            lbl_font.clone(),
+                            val_col,
+                            wrap_cap,
+                            style,
+                        );
+                    }
+                }
+                if *show_dm_log && !snap.dm_log.entries.is_empty() {
+                    shown = true;
+                    styled_label(
+                        ui,
+                        if is_ru {
+                            "ЛОГ ПОВРЕЖДЕНИЙ (/dm_log)"
+                        } else {
+                            "LOCAL DAMAGE LOG (/dm_log)"
+                        },
+                        lbl_font.clone(),
+                        with_alpha(COLOR_WARN, style.master_alpha),
+                        style,
+                    );
+                    let start = snap.dm_log.entries.len().saturating_sub(max_n);
+                    for entry in &snap.dm_log.entries[start..] {
+                        let ts = entry.time_sec.map_or_else(String::new, |s| {
+                            format!("[{}] ", format_duration_mmss(s))
+                        });
+                        styled_wrapped_label(
+                            ui,
+                            &format!("{ts}{}", entry.msg),
+                            lbl_font.clone(),
+                            val_col,
+                            wrap_cap,
+                            style,
+                        );
+                    }
+                }
+                if !shown && (opts.studio_mode || snap.is_replay_or_test_drive) {
+                    let hint = if is_ru {
+                        "Ангар: обстрел брони (/weblog) · Пробный выезд: /dm_log"
+                    } else {
+                        "Hangar: Protection Analysis (/weblog) · Test Drive: /dm_log"
+                    };
+                    styled_wrapped_label(ui, hint, lbl_font, lbl_col, wrap_cap, style);
+                }
+            });
+        }
+
+        WidgetKind::LocalApiDashboard {
+            show_endpoints,
+            show_replay_and_loc,
+            show_fm_mass,
+        } => {
+            let h = &snap.local_api_health;
+            let is_ru = lang == UiLanguage::Ru;
+            let wrap_cap = inner_size_w.unwrap_or(320.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let url_lbl = snap.wt_active_url.as_deref().unwrap_or("127.0.0.1:8111");
+                    let (mode_lbl, mode_col) = if !snap.wt_connected {
+                        (if is_ru { "ОЖИДАНИЕ" } else { "WAITING" }, COLOR_WARN)
+                    } else if snap.webui_hud_degraded {
+                        (
+                            if is_ru {
+                                "HUD ДЕГРАД."
+                            } else {
+                                "HUD DEGRADED"
+                            },
+                            COLOR_DANGER,
+                        )
+                    } else if snap.is_replay_or_test_drive {
+                        (
+                            if is_ru {
+                                "ПОВТОР / ТЕСТ"
+                            } else {
+                                "REPLAY / TEST"
+                            },
+                            COLOR_GOLD,
+                        )
+                    } else if snap.in_battle {
+                        (if is_ru { "В БОЮ" } else { "BATTLE" }, COLOR_OK)
+                    } else {
+                        (if is_ru { "АНГАР" } else { "HANGAR" }, COLOR_ACCENT)
+                    };
+                    styled_label(ui, url_lbl, lbl_font.clone(), lbl_col, style);
+                    styled_label(
+                        ui,
+                        mode_lbl,
+                        val_font.clone(),
+                        with_alpha(mode_col, style.master_alpha),
+                        style,
+                    );
+                });
+                if *show_replay_and_loc {
+                    let mut meta: Vec<String> = Vec::new();
+                    if let Some(rs) = &snap.replay_status {
+                        let ver = rs.version.map_or_else(String::new, |v| format!(" v{v}"));
+                        meta.push(format!("Replay: {}{ver}", rs.status));
+                    }
+                    if let Some(loc_name) = &snap.telemetry.localized_vehicle_name {
+                        meta.push(format!("/loc: {loc_name}"));
+                    } else if let Some(lbl) = &h.client_loc_primary_label {
+                        meta.push(format!("/loc: {lbl}"));
+                    }
+                    if !meta.is_empty() {
+                        styled_wrapped_label(
+                            ui,
+                            &meta.join(" · "),
+                            lbl_font.clone(),
+                            val_col,
+                            wrap_cap,
+                            style,
+                        );
+                    }
+                }
+                if *show_fm_mass
+                    && let Some(fm) = &snap.fm_properties
+                    && fm.available
+                {
+                    let line = format!(
+                        "FM: {} · {:.0}/{:.0} kg",
+                        fm.fm_type.as_deref().unwrap_or("active"),
+                        fm.mass_no_fuel_kg.unwrap_or(0.0),
+                        fm.mass_total_kg.unwrap_or(0.0),
+                    );
+                    styled_wrapped_label(
+                        ui,
+                        &line,
+                        lbl_font.clone(),
+                        with_alpha(COLOR_ACCENT, style.master_alpha),
+                        wrap_cap,
+                        style,
+                    );
+                }
+                if *show_endpoints {
+                    let endpoints: [(&str, bool); 14] = [
+                        ("state", h.state_ok),
+                        ("ind", h.indicators_ok),
+                        ("map", h.map_info_ok),
+                        ("obj", h.map_obj_ok),
+                        ("img", h.map_img_ok),
+                        ("mis", h.mission_ok),
+                        ("hud", h.hudmsg_ok),
+                        ("chat", h.gamechat_ok),
+                        ("rpl", h.replay_status_ok),
+                        ("uid", h.replay_oracle_ok),
+                        ("loc", h.loc_ok),
+                        ("web", h.weblog_ok),
+                        ("dm", h.dm_log_enabled),
+                        ("fm/rpc", h.fm_commands_ok || h.fm_log_ok || h.rpc_ok),
+                    ];
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 1.0);
+                        for (name, ok) in endpoints {
+                            let col = if ok { COLOR_OK } else { COLOR_DIM };
+                            styled_label(
+                                ui,
+                                name,
+                                lbl_font.clone(),
+                                with_alpha(col, style.master_alpha),
+                                style,
+                            );
+                        }
+                    });
                 }
             });
         }
@@ -5449,8 +7011,13 @@ fn render_atomic_ally_roster(
             };
             let swatch_col = with_alpha(
                 route_col,
-                if is_kia || is_hangar { 0.45 } else { 1.0 } * style.master_alpha,
+                if is_kia || is_hangar || !ally.has_overlay {
+                    0.45
+                } else {
+                    1.0
+                } * style.master_alpha,
             );
+            let display_label = super::squad_panel::format_ally_display_label(ally);
             let sector = if acfg.show_sector && ally.in_battle && !is_kia && !is_reserve {
                 ally_grid_sector(snap, ally.map_pos)
             } else {
@@ -5463,7 +7030,7 @@ fn render_atomic_ally_roster(
                     None
                 };
             let kia_time = if is_kia {
-                minimap.death_time_for(&ally.display_name)
+                minimap.death_time_for_ally(ally)
             } else {
                 None
             };
@@ -5540,6 +7107,8 @@ fn render_atomic_ally_roster(
                         COLOR_DIM
                     } else if is_self {
                         COLOR_GOLD
+                    } else if !ally.has_overlay {
+                        COLOR_MUTED
                     } else if ally.is_squadmate {
                         COLOR_SQUAD
                     } else {
@@ -5549,16 +7118,23 @@ fn render_atomic_ally_roster(
                         ui,
                         acfg.nick_width.clamp(48.0, 220.0),
                         15.0,
-                        &ally.display_name,
+                        &display_label,
                         style.label_font(),
                         with_alpha(nc, style.master_alpha),
                         style,
                     );
+                    if ally.has_overlay && !is_self {
+                        paint_hud_micro_pill(ui, sq.overlay_tag, COLOR_ACCENT, style.master_alpha);
+                    }
                 }
                 if acfg.show_vehicle {
                     let veh_owned;
                     let veh = if is_hangar {
-                        cmn.hangar
+                        if ally.has_overlay {
+                            cmn.hangar
+                        } else {
+                            sq.in_squad_label
+                        }
                     } else if is_kia {
                         if let Some(sec) = kia_time {
                             veh_owned = format!("{} {}", cmn.kia, format_duration_mmss(sec));
@@ -5568,12 +7144,14 @@ fn render_atomic_ally_roster(
                         }
                     } else if is_reserve {
                         cmn.reserve
+                    } else if !ally.has_overlay && ally.vehicle_name.is_none() {
+                        sq.no_overlay_label
                     } else {
                         ally.vehicle_name
                             .as_deref()
                             .unwrap_or(ally.vehicle_type.as_str())
                     };
-                    let vc = if is_hangar {
+                    let vc = if is_hangar || (!ally.has_overlay && ally.vehicle_name.is_none()) {
                         COLOR_MUTED
                     } else if is_kia {
                         COLOR_DIM
@@ -6599,24 +8177,7 @@ fn infer_ally_class(vehicle_type: &str) -> VehicleClass {
 }
 
 fn is_ally_self(snap: &AppSnapshot, ally: &AllyStatus) -> bool {
-    if let Some(own_uid) = snap.effective_wt_user_id()
-        && ally.wt_user_id.as_deref() == Some(own_uid)
-    {
-        return true;
-    }
-    let own_display = snap.member.as_ref().map(|m| m.display_name.as_str());
-    let own_wt_nick = snap
-        .member
-        .as_ref()
-        .and_then(|m| m.wt_account.as_ref())
-        .map(|a| a.nick.as_str())
-        .or_else(|| {
-            snap.local_wt_identity
-                .as_ref()
-                .and_then(|id| id.nick.as_deref())
-        });
-    own_display.is_some_and(|n| n.eq_ignore_ascii_case(&ally.display_name))
-        || own_wt_nick.is_some_and(|n| n.eq_ignore_ascii_case(&ally.display_name))
+    super::squad_panel::is_ally_self(snap, ally)
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {

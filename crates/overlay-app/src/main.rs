@@ -60,7 +60,7 @@ use overlay_core::permissions::Capability;
 use overlay_core::protocol::ScoutState;
 use overlay_core::protocol::{
     CommanderActionRequest, ConfirmLoadoutEntry, ConfirmLoadoutVehicle,
-    ConfirmSetupLoadoutsRequest, RecordSetupHoldRequest,
+    ConfirmSetupLoadoutsRequest, RecordSetupHoldRequest, SquadSyncRequest,
 };
 use overlay_core::state::{AppSnapshot, ConnectionState, StateStore};
 use overlay_core::storage::{
@@ -72,10 +72,10 @@ use overlay_core::storage::{
 };
 use overlay_net::auth::{login_via_discord_oauth, poll_discord_link_code, start_discord_link_code};
 use overlay_net::client::{OpenAuthRequest, OverlayApiClient, submit_anonymous_crash_report};
-use overlay_net::sse::{SseAudioCue, run_sse_loop_with_wakeup};
+use overlay_net::sse::{SseAudioCue, run_sse_loop_with_channels};
 use overlay_net::sync::{
-    InitialBattleContext, TabUploadJob, TabUploadKind, run_sync_loop_with_wakeup,
-    should_attempt_flags_refresh, should_attempt_tab_capture,
+    InitialBattleContext, TabUploadJob, TabUploadKind, in_squadron_room_hint,
+    run_sync_loop_with_channels, should_attempt_flags_refresh, should_attempt_tab_capture_for_mode,
 };
 use overlay_net::updater::{
     CURRENT_VERSION, DEFAULT_RELEASE_PUBKEY_HEX, UpdateDecision, cleanup_old_binary,
@@ -83,9 +83,14 @@ use overlay_net::updater::{
     fetch_signed_manifest, github_releases_page_url, is_flatpak_sandbox, is_install_dir_writable,
     is_updater_disabled_by_env, parse_ed25519_pubkey_hex, resolve_replaceable_binary_path,
 };
-use overlay_net::wt_identity::{probe_local_wt_identity_once, run_wt_identity_watcher};
+use overlay_net::wt_identity::{
+    probe_local_wt_identity_once, run_wt_identity_watcher_with_provider,
+};
 use overlay_net::wt8111_poller::{
-    Wt8111Event, probe_once, run_wt8111_poller, trigger_local_replay_jump,
+    Wt8111Event, call_local_web_rpc, clear_local_dm_log, clear_local_weblog,
+    fetch_local_dm_log_once, fetch_local_fm_log_once, fetch_local_fm_properties_once,
+    fetch_local_loc_key_with_fmt, fetch_local_replay_status_once, fetch_local_weblog_once,
+    probe_once, run_wt8111_poller, trigger_local_replay_jump,
 };
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 
@@ -1019,12 +1024,43 @@ struct ActiveSession {
     server_url: String,
     client: OverlayApiClient,
     shutdown_tx: watch::Sender<bool>,
+    sse_handle: tokio::task::JoinHandle<()>,
+    sync_handle: tokio::task::JoinHandle<()>,
     wt_forward_tx: mpsc::Sender<Wt8111Event>,
     upload_tx: mpsc::Sender<TabUploadJob>,
     bound_wt_user_id: Option<String>,
     is_open_session: bool,
 }
 
+impl ActiveSession {
+    /// Signals both background tasks to stop, awaits their full exit (aborting after a short
+    /// grace timeout so UI never stalls), and only AFTER they cannot mutate `StateStore` retires
+    /// the server session via `/logout` when requested.
+    async fn shutdown_and_retire(self, logout_server: bool) {
+        let _ = self.shutdown_tx.send(true);
+        let mut sse_handle = self.sse_handle;
+        let mut sync_handle = self.sync_handle;
+        let join_res = tokio::time::timeout(Duration::from_millis(400), async {
+            let _ = (&mut sse_handle).await;
+            let _ = (&mut sync_handle).await;
+        })
+        .await;
+        if join_res.is_err() {
+            sse_handle.abort();
+            sync_handle.abort();
+            let _ = sse_handle.await;
+            let _ = sync_handle.await;
+        }
+        if logout_server {
+            let client = self.client;
+            tokio::spawn(async move {
+                let _ = client.logout().await;
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_session_tasks(
     config_store: Arc<ConfigStore>,
     store: Arc<StateStore>,
@@ -1032,6 +1068,7 @@ fn spawn_session_tasks(
     on_audio: Arc<dyn Fn(SseAudioCue) + Send + Sync>,
     initial_battle: InitialBattleContext,
     bound_wt_user_id: Option<String>,
+    sync_wakeup: Arc<Notify>,
 ) -> Option<ActiveSession> {
     let cfg = config_store.load();
     let server_url = normalize_server_url(cfg.server_url()?).ok()?;
@@ -1047,15 +1084,16 @@ fn spawn_session_tasks(
     let (upload_tx, upload_rx) = mpsc::channel(8);
     let session_wakeup = Arc::new(Notify::new());
 
-    tokio::spawn(run_sse_loop_with_wakeup(
+    let sse_handle = tokio::spawn(run_sse_loop_with_channels(
         client.clone(),
         store.clone(),
         on_repaint.clone(),
         on_audio,
         Some(session_wakeup.clone()),
+        Some(sync_wakeup.clone()),
         shutdown_rx.clone(),
     ));
-    tokio::spawn(run_sync_loop_with_wakeup(
+    let sync_handle = tokio::spawn(run_sync_loop_with_channels(
         config_store,
         client.clone(),
         store,
@@ -1064,6 +1102,7 @@ fn spawn_session_tasks(
         wt_forward_rx,
         upload_rx,
         Some(session_wakeup),
+        Some(sync_wakeup),
         shutdown_rx,
     ));
 
@@ -1071,6 +1110,8 @@ fn spawn_session_tasks(
         server_url,
         client,
         shutdown_tx,
+        sse_handle,
+        sync_handle,
         wt_forward_tx,
         upload_tx,
         bound_wt_user_id,
@@ -1085,6 +1126,7 @@ fn is_recoverable_revocation(reason: &str) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn establish_open_session(
     config_store: &Arc<ConfigStore>,
     config_path: &Path,
@@ -1093,6 +1135,7 @@ async fn establish_open_session(
     battle_ctx: &Arc<Mutex<InitialBattleContext>>,
     on_repaint: &Arc<dyn Fn() + Send + Sync>,
     on_audio: &Arc<dyn Fn(SseAudioCue) + Send + Sync>,
+    sync_wakeup: &Arc<Notify>,
 ) -> Result<(), String> {
     let cfg = config_store.load();
     let Some(raw_url) = cfg.server_url() else {
@@ -1129,13 +1172,20 @@ async fn establish_open_session(
         PersistScope::LOCAL_AND_SECRETS,
     );
 
+    let prev_session = session_slot.lock().await.take();
+    if let Some(prev) = prev_session {
+        // Stop old stream/sync tasks completely BEFORE retiring the old open session and
+        // installing the new one so `session_revoked("logout")` can never clobber the new session.
+        let retire_open = prev.is_open_session;
+        prev.shutdown_and_retire(retire_open).await;
+    }
     let seed = battle_ctx.lock().await.clone();
-    let prev_session = {
+    store.clear_server_session_state();
+    store.update(|s| {
+        s.connection = ConnectionState::Connecting;
+    });
+    {
         let mut guard = session_slot.lock().await;
-        let prev = guard.take();
-        if let Some(p) = prev.as_ref() {
-            let _ = p.shutdown_tx.send(true);
-        }
         *guard = spawn_session_tasks(
             config_store.clone(),
             store.clone(),
@@ -1143,17 +1193,8 @@ async fn establish_open_session(
             on_audio.clone(),
             seed,
             bound_uid,
+            sync_wakeup.clone(),
         );
-        prev
-    };
-    if let Some(prev) = prev_session
-        && prev.is_open_session
-    {
-        // Cleanly retire the replaced open-access session on the server so stale
-        // `guest:...` / prior-UID entries do not linger in server memory.
-        tokio::spawn(async move {
-            let _ = prev.client.logout().await;
-        });
     }
     store.update(|s| {
         if s.status_banner
@@ -1211,16 +1252,33 @@ async fn attempt_capture_and_queue(
     let snap = store.load();
     let perms = snap.permissions();
     let now_ms = now_unix_ms();
-    let effective_in_battle = snap.in_battle && !snap.is_replay_or_test_drive;
+    let effective_in_battle =
+        snap.in_battle && !snap.is_replay_or_test_drive && !snap.battle_start_pending;
+    let sre_hint = in_squadron_room_hint(&snap);
+    let mode_allows_auto_scout = snap.effective_mode().allows_auto_scout()
+        || (matches!(
+            snap.effective_mode(),
+            overlay_core::game_mode::GameModeCategory::Unknown
+        ) && sre_hint);
+    let flags_refresh_mode_ok = mode_allows_auto_scout
+        || (snap.wants_flags_refresh
+            && snap
+                .manual_mode_override
+                .is_none_or(overlay_core::game_mode::GameModeCategory::allows_auto_scout)
+            && !snap.local_battle_signals.disproves_squadron_battle()
+            && snap.resolved_mode.confidence < overlay_core::game_mode::ModeConfidence::High);
 
-    let upload_kind = if should_attempt_tab_capture(
+    let upload_kind = if should_attempt_tab_capture_for_mode(
         effective_in_battle,
         snap.scout_state,
         perms,
         force_refresh,
+        snap.effective_mode(),
+        sre_hint,
     ) {
         TabUploadKind::FullScout
     } else if !force_refresh
+        && flags_refresh_mode_ok
         && should_attempt_flags_refresh(
             effective_in_battle,
             snap.scout_state,
@@ -1298,10 +1356,6 @@ async fn attempt_capture_and_queue(
                 return;
             }
 
-            if matches!(upload_kind, TabUploadKind::FlagsRefresh) {
-                last_flags_refresh_ms.store(now_unix_ms(), Ordering::Release);
-            }
-
             let upload_tx = {
                 let guard = session_slot.lock().await;
                 guard.as_ref().map(|s| s.upload_tx.clone())
@@ -1315,6 +1369,9 @@ async fn attempt_capture_and_queue(
                     manual: !require_wt_focus,
                 }) {
                     Ok(()) => {
+                        if matches!(upload_kind, TabUploadKind::FlagsRefresh) {
+                            last_flags_refresh_ms.store(now_unix_ms(), Ordering::Release);
+                        }
                         if matches!(upload_kind, TabUploadKind::FullScout) {
                             store.update(|s| {
                                 s.status_banner = Some(StatusBanner::UploadingScoreboard {
@@ -1691,6 +1748,8 @@ async fn run_coordinator(
     mut wt_rx: mpsc::Receiver<Wt8111Event>,
     mut action_rx: mpsc::Receiver<UiAction>,
     mut tab_rx: mpsc::Receiver<()>,
+    sync_wakeup: Arc<Notify>,
+    identity_wakeup: Arc<Notify>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let battle_ctx: Arc<Mutex<InitialBattleContext>> =
@@ -1703,6 +1762,7 @@ async fn run_coordinator(
             on_audio.clone(),
             InitialBattleContext::default(),
             None,
+            sync_wakeup.clone(),
         )));
     let capture_in_flight = Arc::new(AtomicBool::new(false));
     let last_flags_refresh_ms = Arc::new(AtomicU64::new(0));
@@ -1723,6 +1783,8 @@ async fn run_coordinator(
         let ac_repaint = on_repaint.clone();
         let ac_audio = on_audio.clone();
         let ac_notify = reconnect_notify.clone();
+        let ac_identity_wake = identity_wakeup.clone();
+        let ac_sync_wake = sync_wakeup.clone();
         let mut ac_shutdown = shutdown.clone();
         tokio::spawn(async move {
             // Brief head start so initial local Saves/ scan populates `local_wt_identity` first.
@@ -1738,15 +1800,19 @@ async fn run_coordinator(
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
-                let manual_trigger = tokio::select! {
+                let (manual_trigger, identity_trigger) = tokio::select! {
                     _ = ac_shutdown.changed() => return,
-                    () = ac_notify.notified() => true,
-                    _ = tick.tick() => false,
+                    () = ac_notify.notified() => (true, false),
+                    () = ac_identity_wake.notified() => (false, true),
+                    _ = tick.tick() => (false, false),
                 };
                 if manual_trigger {
                     fail_streak = 0;
                     last_attempt = None;
                     open_auth_blocked = false;
+                } else if identity_trigger {
+                    // Instant open-session upgrade on WT account switch without resetting server blocks.
+                    last_attempt = None;
                 }
 
                 // Pure local WTRTI mode when no server URL is configured.
@@ -1759,11 +1825,19 @@ async fn run_coordinator(
                 if snap.auth_in_progress {
                     continue;
                 }
-                let current_uid = snap
-                    .local_wt_identity
-                    .as_ref()
-                    .filter(|id| !id.not_logged_in)
-                    .map(|id| id.wt_user_id.clone());
+                let current_uid = if snap.wt_identity_unknown_live {
+                    None
+                } else {
+                    snap.local_wt_identity
+                        .as_ref()
+                        .filter(|id| !id.not_logged_in)
+                        .map(|id| id.wt_user_id.clone())
+                };
+                let explicitly_unidentified_live = snap.wt_identity_unknown_live
+                    || snap
+                        .local_wt_identity
+                        .as_ref()
+                        .is_some_and(|id| id.not_logged_in);
 
                 let server_bound_uid = snap
                     .member
@@ -1785,11 +1859,18 @@ async fn run_coordinator(
                             {
                                 active.bound_wt_user_id = Some(srv_uid.to_owned());
                             }
+                            // Wait until `hello` / `/me` has populated `snap.member` so we adopt
+                            // the server-bound WT UID before deciding whether an upgrade or
+                            // login-screen guest downgrade is needed.
+                            let uid_changed = (current_uid.is_some()
+                                && active.bound_wt_user_id != current_uid)
+                                || (explicitly_unidentified_live
+                                    && active.bound_wt_user_id.is_some());
                             let upgrade = active.is_open_session
                                 && !snap.in_battle
+                                && snap.member.is_some()
                                 && matches!(snap.connection, ConnectionState::Connected)
-                                && current_uid.is_some()
-                                && active.bound_wt_user_id != current_uid;
+                                && uid_changed;
                             (true, active.is_open_session, upgrade)
                         }
                     }
@@ -1847,6 +1928,7 @@ async fn run_coordinator(
                     &ac_battle,
                     &ac_repaint,
                     &ac_audio,
+                    &ac_sync_wake,
                 )
                 .await
                 {
@@ -1866,7 +1948,7 @@ async fn run_coordinator(
                         if lower_err.contains("banned") {
                             open_auth_blocked = true;
                             if let Some(prev) = ac_slot.lock().await.take() {
-                                let _ = prev.shutdown_tx.send(true);
+                                prev.shutdown_and_retire(false).await;
                             }
                             ac_store.update(|s| {
                                 s.connection = ConnectionState::Revoked {
@@ -1881,7 +1963,7 @@ async fn run_coordinator(
                             // Server requires Discord login — stop hammering `/auth/open`.
                             open_auth_blocked = true;
                             if let Some(prev) = ac_slot.lock().await.take() {
-                                let _ = prev.shutdown_tx.send(true);
+                                prev.shutdown_and_retire(false).await;
                             }
                             ac_store.update(|s| {
                                 s.connection = ConnectionState::Revoked {
@@ -2478,7 +2560,8 @@ async fn run_coordinator(
                             handle.abort();
                         }
                         if let Some(prev) = session_slot.lock().await.take() {
-                            let _ = prev.shutdown_tx.send(true);
+                            let retire_open = prev.is_open_session;
+                            prev.shutdown_and_retire(retire_open).await;
                         }
                         let existing_tok = config_store.load().session_token().map(str::to_owned);
                         let is_discord_token = existing_tok
@@ -2503,6 +2586,7 @@ async fn run_coordinator(
                                 on_audio.clone(),
                                 seed,
                                 None,
+                                sync_wakeup.clone(),
                             );
                         } else {
                             reconnect_notify.notify_one();
@@ -2539,6 +2623,7 @@ async fn run_coordinator(
                         let t_battle = battle_ctx.clone();
                         let t_repaint = on_repaint.clone();
                         let t_audio = on_audio.clone();
+                        let t_sync_wake = sync_wakeup.clone();
                         let device_lbl = resolved_device_label(&config_store.load());
                         active_auth_task = Some(tokio::spawn(async move {
                             let res = login_via_discord_oauth(
@@ -2561,20 +2646,27 @@ async fn run_coordinator(
                                         false,
                                         PersistScope::LOCAL_AND_SECRETS,
                                     );
-                                    let seed = t_battle.lock().await.clone();
-                                    let mut guard = t_slot.lock().await;
-                                    if let Some(prev) = guard.take() {
-                                        let _ = prev.shutdown_tx.send(true);
+                                    let prev_session = t_slot.lock().await.take();
+                                    if let Some(prev) = prev_session {
+                                        let retire_open = prev.is_open_session;
+                                        prev.shutdown_and_retire(retire_open).await;
                                     }
-                                    *guard = spawn_session_tasks(
-                                        t_cfg,
-                                        t_store.clone(),
-                                        t_repaint.clone(),
-                                        t_audio,
-                                        seed,
-                                        None,
-                                    );
+                                    let seed = t_battle.lock().await.clone();
+                                    t_store.clear_server_session_state();
+                                    {
+                                        let mut guard = t_slot.lock().await;
+                                        *guard = spawn_session_tasks(
+                                            t_cfg,
+                                            t_store.clone(),
+                                            t_repaint.clone(),
+                                            t_audio,
+                                            seed,
+                                            None,
+                                            t_sync_wake,
+                                        );
+                                    }
                                     t_store.update(|s| {
+                                        s.connection = ConnectionState::Connecting;
                                         s.auth_in_progress = false;
                                         s.status_banner = Some(StatusBanner::ConnectedToServer);
                                     });
@@ -2621,6 +2713,7 @@ async fn run_coordinator(
                         let t_battle = battle_ctx.clone();
                         let t_repaint = on_repaint.clone();
                         let t_audio = on_audio.clone();
+                        let t_sync_wake = sync_wakeup.clone();
                         let device_lbl = resolved_device_label(&config_store.load());
                         active_auth_task = Some(tokio::spawn(async move {
                             match start_discord_link_code(&server_url, &device_lbl).await {
@@ -2654,20 +2747,27 @@ async fn run_coordinator(
                                                 false,
                                                 PersistScope::LOCAL_AND_SECRETS,
                                             );
-                                            let seed = t_battle.lock().await.clone();
-                                            let mut guard = t_slot.lock().await;
-                                            if let Some(prev) = guard.take() {
-                                                let _ = prev.shutdown_tx.send(true);
+                                            let prev_session = t_slot.lock().await.take();
+                                            if let Some(prev) = prev_session {
+                                                let retire_open = prev.is_open_session;
+                                                prev.shutdown_and_retire(retire_open).await;
                                             }
-                                            *guard = spawn_session_tasks(
-                                                t_cfg,
-                                                t_store.clone(),
-                                                t_repaint.clone(),
-                                                t_audio,
-                                                seed,
-                                                None,
-                                            );
+                                            let seed = t_battle.lock().await.clone();
+                                            t_store.clear_server_session_state();
+                                            {
+                                                let mut guard = t_slot.lock().await;
+                                                *guard = spawn_session_tasks(
+                                                    t_cfg,
+                                                    t_store.clone(),
+                                                    t_repaint.clone(),
+                                                    t_audio,
+                                                    seed,
+                                                    None,
+                                                    t_sync_wake,
+                                                );
+                                            }
                                             t_store.update(|s| {
+                                                s.connection = ConnectionState::Connecting;
                                                 s.auth_in_progress = false;
                                                 s.active_link_code = None;
                                                 s.status_banner =
@@ -2736,7 +2836,9 @@ async fn run_coordinator(
                         if let Some(handle) = active_auth_task.take() {
                             handle.abort();
                         }
-                        let prev = session_slot.lock().await.take();
+                        if let Some(active) = session_slot.lock().await.take() {
+                            active.shutdown_and_retire(true).await;
+                        }
                         let _ = config_store.update(|c| c.server.session_token.clear());
                         let _ = persist_v2_storage(
                             &config_path,
@@ -2754,12 +2856,6 @@ async fn run_coordinator(
                             s.status_banner = None;
                         });
                         on_repaint();
-                        if let Some(active) = prev {
-                            let _ = active.shutdown_tx.send(true);
-                            tokio::spawn(async move {
-                                let _ = active.client.logout().await;
-                            });
-                        }
                     }
                     UiAction::ManualTabCapture { force_refresh } => {
                         tokio::spawn(attempt_capture_and_queue(
@@ -2774,22 +2870,44 @@ async fn run_coordinator(
                             force_refresh,
                         ));
                     }
-                    UiAction::CommanderAction { action, sector, note } => {
+                    UiAction::CommanderAction {
+                        action,
+                        sector,
+                        note,
+                        map_pos,
+                    } => {
                         let client = {
                             let guard = session_slot.lock().await;
                             guard.as_ref().map(|s| s.client.clone())
                         };
                         if let Some(client) = client {
-                            let fp = store.load().match_fingerprint.clone();
+                            let snap = store.load();
+                            let fp = snap
+                                .match_fingerprint
+                                .as_deref()
+                                .filter(|f| !f.is_empty() && *f != "primary")
+                                .map(str::to_owned);
+                            let decision_id = matches!(
+                                action,
+                                overlay_core::protocol::CommanderActionKind::AcceptPlan
+                                    | overlay_core::protocol::CommanderActionKind::OwnPlan
+                            )
+                            .then(|| {
+                                snap.setup_hints
+                                    .as_ref()
+                                    .and_then(|h| h.decision_id.clone())
+                            })
+                            .flatten();
                             let task_store = store.clone();
                             let task_repaint = on_repaint.clone();
                             tokio::spawn(async move {
                                 let req = CommanderActionRequest {
                                     action,
                                     match_fingerprint: fp,
-                                    decision_id: None,
+                                    decision_id,
                                     sector,
                                     note,
+                                    map_pos,
                                 };
                                 match client.send_commander_action(&req).await {
                                     Ok(resp) => {
@@ -2802,6 +2920,38 @@ async fn run_coordinator(
                                         task_store.update(|s| {
                                             s.status_banner =
                                                 Some(StatusBanner::CommanderActionFailed(err));
+                                        });
+                                    }
+                                }
+                                task_repaint();
+                            });
+                        } else {
+                            store.update(|s| {
+                                s.status_banner = Some(StatusBanner::NotConnectedYet);
+                            });
+                            on_repaint();
+                        }
+                    }
+                    UiAction::SquadSync { action, code } => {
+                        let client = {
+                            let guard = session_slot.lock().await;
+                            guard.as_ref().map(|s| s.client.clone())
+                        };
+                        if let Some(client) = client {
+                            let task_store = store.clone();
+                            let task_repaint = on_repaint.clone();
+                            tokio::spawn(async move {
+                                let req = SquadSyncRequest { action, code };
+                                match client.send_squad_sync(&req).await {
+                                    Ok(resp) => {
+                                        task_store.update(|s| {
+                                            s.active_squad_code = resp.code;
+                                            s.recompute_resolved_mode();
+                                        });
+                                    }
+                                    Err(err) => {
+                                        task_store.update(|s| {
+                                            s.status_banner = Some(StatusBanner::CustomError(err));
                                         });
                                     }
                                 }
@@ -2840,6 +2990,168 @@ async fn run_coordinator(
                                     });
                                 }
                             }
+                            task_repaint();
+                        });
+                    }
+                    UiAction::QueryLocalLoc { key, fmt_js } => {
+                        let api_url = config_store.load().war_thunder.local_api_url.clone();
+                        let active_url = store.load().wt_active_url.clone();
+                        let task_store = store.clone();
+                        let task_repaint = on_repaint.clone();
+                        tokio::spawn(async move {
+                            let res = fetch_local_loc_key_with_fmt(
+                                &api_url,
+                                active_url.as_deref(),
+                                &key,
+                                fmt_js,
+                            )
+                            .await;
+                            task_store.update(|s| {
+                                if res.value.is_some() {
+                                    s.local_api_health.loc_ok = true;
+                                }
+                                s.last_loc_lookup = Some(res);
+                            });
+                            task_repaint();
+                        });
+                    }
+                    UiAction::RefreshLocalReplayStatus => {
+                        let api_url = config_store.load().war_thunder.local_api_url.clone();
+                        let active_url = store.load().wt_active_url.clone();
+                        let task_store = store.clone();
+                        let task_repaint = on_repaint.clone();
+                        tokio::spawn(async move {
+                            if let Ok(rs) =
+                                fetch_local_replay_status_once(&api_url, active_url.as_deref())
+                                    .await
+                            {
+                                task_store.update(|s| {
+                                    s.local_api_health.replay_status_ok = true;
+                                    s.replay_status = Some(rs);
+                                });
+                                task_repaint();
+                            }
+                        });
+                    }
+                    UiAction::RefreshLocalDmLog => {
+                        let api_url = config_store.load().war_thunder.local_api_url.clone();
+                        let active_url = store.load().wt_active_url.clone();
+                        let task_store = store.clone();
+                        let task_repaint = on_repaint.clone();
+                        tokio::spawn(async move {
+                            if let Ok((enabled, entries)) =
+                                fetch_local_dm_log_once(&api_url, active_url.as_deref()).await
+                            {
+                                task_store.update(|s| {
+                                    s.dm_log.enabled = enabled;
+                                    s.dm_log.total_seen = entries.len() as u64;
+                                    s.dm_log.entries = entries;
+                                    s.dm_log.last_polled_ms = now_unix_ms();
+                                    s.local_api_health.dm_log_enabled = enabled;
+                                });
+                                task_repaint();
+                            }
+                        });
+                    }
+                    UiAction::ClearLocalDmLog => {
+                        let api_url = config_store.load().war_thunder.local_api_url.clone();
+                        let active_url = store.load().wt_active_url.clone();
+                        let task_store = store.clone();
+                        let task_repaint = on_repaint.clone();
+                        tokio::spawn(async move {
+                            let _ = clear_local_dm_log(&api_url, active_url.as_deref()).await;
+                            task_store.update(|s| {
+                                s.dm_log.entries.clear();
+                                s.dm_log.total_seen = 0;
+                            });
+                            task_repaint();
+                        });
+                    }
+                    UiAction::RefreshLocalWebLog => {
+                        let api_url = config_store.load().war_thunder.local_api_url.clone();
+                        let active_url = store.load().wt_active_url.clone();
+                        let task_store = store.clone();
+                        let task_repaint = on_repaint.clone();
+                        tokio::spawn(async move {
+                            if let Ok(entries) =
+                                fetch_local_weblog_once(&api_url, active_url.as_deref()).await
+                            {
+                                task_store.update(|s| {
+                                    s.weblog.total_seen = entries.len() as u64;
+                                    s.weblog.entries = entries;
+                                    s.weblog.last_polled_ms = now_unix_ms();
+                                    s.local_api_health.weblog_ok = true;
+                                });
+                                task_repaint();
+                            }
+                        });
+                    }
+                    UiAction::ClearLocalWebLog => {
+                        let api_url = config_store.load().war_thunder.local_api_url.clone();
+                        let active_url = store.load().wt_active_url.clone();
+                        let task_store = store.clone();
+                        let task_repaint = on_repaint.clone();
+                        tokio::spawn(async move {
+                            let _ = clear_local_weblog(&api_url, active_url.as_deref()).await;
+                            task_store.update(|s| {
+                                s.weblog.entries.clear();
+                                s.weblog.total_seen = 0;
+                            });
+                            task_repaint();
+                        });
+                    }
+                    UiAction::RefreshLocalFmProperties => {
+                        let api_url = config_store.load().war_thunder.local_api_url.clone();
+                        let active_url = store.load().wt_active_url.clone();
+                        let task_store = store.clone();
+                        let task_repaint = on_repaint.clone();
+                        tokio::spawn(async move {
+                            if let Ok(props) =
+                                fetch_local_fm_properties_once(&api_url, active_url.as_deref())
+                                    .await
+                            {
+                                task_store.update(|s| {
+                                    s.local_api_health.fm_commands_ok = props.available;
+                                    s.fm_properties = Some(props);
+                                });
+                                task_repaint();
+                            }
+                        });
+                    }
+                    UiAction::RefreshLocalFmLog => {
+                        let api_url = config_store.load().war_thunder.local_api_url.clone();
+                        let active_url = store.load().wt_active_url.clone();
+                        let task_store = store.clone();
+                        let task_repaint = on_repaint.clone();
+                        tokio::spawn(async move {
+                            if let Ok(log_state) =
+                                fetch_local_fm_log_once(&api_url, active_url.as_deref()).await
+                            {
+                                task_store.update(|s| {
+                                    s.local_api_health.fm_log_ok = log_state.available;
+                                    s.fm_log = log_state;
+                                });
+                                task_repaint();
+                            }
+                        });
+                    }
+                    UiAction::InvokeLocalRpc { func, params_json } => {
+                        let api_url = config_store.load().war_thunder.local_api_url.clone();
+                        let active_url = store.load().wt_active_url.clone();
+                        let task_store = store.clone();
+                        let task_repaint = on_repaint.clone();
+                        tokio::spawn(async move {
+                            let params: serde_json::Value = serde_json::from_str(&params_json)
+                                .unwrap_or_else(|_| serde_json::json!({}));
+                            let res =
+                                call_local_web_rpc(&api_url, active_url.as_deref(), &func, params)
+                                    .await;
+                            task_store.update(|s| {
+                                if res.ok {
+                                    s.local_api_health.rpc_ok = true;
+                                }
+                                s.last_rpc_result = Some(res);
+                            });
                             task_repaint();
                         });
                     }
@@ -3080,10 +3392,16 @@ async fn run_coordinator(
                             guard.as_ref().map(|s| s.client.clone())
                         };
                         if let Some(client) = client {
+                            let fp = store
+                                .load()
+                                .match_fingerprint
+                                .as_deref()
+                                .filter(|f| !f.is_empty() && *f != "primary")
+                                .map(str::to_owned);
                             let task_store = store.clone();
                             let task_repaint = on_repaint.clone();
                             tokio::spawn(async move {
-                                match client.reset_room().await {
+                                match client.reset_room_for_match(fp.as_deref()).await {
                                     Ok(()) => {
                                         task_store.update(|s| {
                                             s.status_banner = Some(StatusBanner::RoomReset);
@@ -3130,10 +3448,11 @@ async fn run_coordinator(
                             if let Some(handle) = active_auth_task.take() {
                                 handle.abort();
                             }
-                            if let Some(prev) = guard.take() {
-                                let _ = prev.shutdown_tx.send(true);
-                            }
+                            let prev = guard.take();
                             drop(guard);
+                            if let Some(prev) = prev {
+                                prev.shutdown_and_retire(false).await;
+                            }
                             // Clear stale session token BEFORE persisting so an old server's
                             // Bearer token is never written alongside or sent to a new server URL.
                             let _ = config_store.update(|c| c.server.session_token.clear());
@@ -3423,7 +3742,7 @@ async fn run_coordinator(
                             match outcome {
                                 Ok(_) => {
                                     if let Some(active) = t_slot.lock().await.take() {
-                                        let _ = active.shutdown_tx.send(true);
+                                        active.shutdown_and_retire(false).await;
                                     }
                                     let _ = t_cfg.update(|c| c.server.session_token.clear());
                                     let codec = platform::secrets::platform_secret_codec();
@@ -3516,10 +3835,21 @@ async fn run_coordinator(
                                 overlay_core::wt8111::HudVehiclePreset::Ground => {
                                     ws.bindings.ground_profile_id = None;
                                 }
+                                overlay_core::wt8111::HudVehiclePreset::Naval => {
+                                    ws.bindings.naval_profile_id = None;
+                                }
                             }
                             ws.sanitize();
                         });
                         hud_save_notify.notify_one();
+                        on_repaint();
+                    }
+                    UiAction::SetManualGameMode(mode) => {
+                        store.update(|s| {
+                            s.manual_mode_override = mode;
+                            s.recompute_resolved_mode();
+                        });
+                        sync_wakeup.notify_one();
                         on_repaint();
                     }
                     UiAction::CloseEditMode => {
@@ -4528,6 +4858,8 @@ fn main() -> ExitCode {
     let (wt_tx, wt_rx) = mpsc::channel(128);
     let (action_tx, action_rx) = mpsc::channel(32);
     let (tab_tx, tab_rx) = mpsc::channel(8);
+    let sync_wakeup = Arc::new(Notify::new());
+    let identity_wakeup = Arc::new(Notify::new());
 
     rt.spawn(run_wt8111_poller(
         config_store.clone(),
@@ -4537,11 +4869,13 @@ fn main() -> ExitCode {
         shutdown_rx.clone(),
     ));
 
-    rt.spawn(run_wt_identity_watcher(
+    rt.spawn(run_wt_identity_watcher_with_provider(
         store.clone(),
         config_store.load().war_thunder.local_api_url.clone(),
-        platform::collect_local_wt_path_hints(),
+        Arc::new(platform::collect_local_wt_path_hints),
         on_repaint.clone(),
+        Some(sync_wakeup.clone()),
+        Some(identity_wakeup.clone()),
         shutdown_rx.clone(),
     ));
 
@@ -4607,6 +4941,8 @@ fn main() -> ExitCode {
         wt_rx,
         action_rx,
         tab_rx,
+        sync_wakeup,
+        identity_wakeup,
         shutdown_rx.clone(),
     ));
 

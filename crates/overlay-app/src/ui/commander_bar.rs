@@ -29,9 +29,12 @@ impl CommanderBarState {
         actions: &mut Vec<UiAction>,
     ) {
         let perms = snap.permissions();
-        let can_cmd =
+        let can_plan =
             perms.contains(Capability::ManageRoom) || perms.contains(Capability::ViewSetupHints);
-        if !can_cmd {
+        let can_refresh =
+            perms.contains(Capability::ManageRoom) || perms.contains(Capability::ForceRescout);
+        let can_ping = can_plan || perms.contains(Capability::SubmitTelemetry);
+        if !can_ping {
             return;
         }
         let t = &lang.text().commander;
@@ -53,41 +56,46 @@ impl CommanderBarState {
                 );
             }
             ui.add(egui::Label::new(rt_accent(t.title, 12.5, COLOR_GOLD)).truncate());
-            if wt_small_button_icon(
-                ui,
-                t.accept_plan,
-                WtButtonTone::PrimaryBlue,
-                Some(WtAtlasIcon::Check),
-                Some(WtFontGlyph::Checkmark),
-            )
-            .clicked()
+            if can_plan
+                && wt_small_button_icon(
+                    ui,
+                    t.accept_plan,
+                    WtButtonTone::PrimaryBlue,
+                    Some(WtAtlasIcon::Check),
+                    Some(WtFontGlyph::Checkmark),
+                )
+                .clicked()
             {
                 actions.push(UiAction::CommanderAction {
                     action: CommanderActionKind::AcceptPlan,
                     sector: None,
                     note: None,
+                    map_pos: None,
                 });
             }
-            if wt_small_button(ui, t.own_plan, WtButtonTone::Standard).clicked() {
+            if can_plan && wt_small_button(ui, t.own_plan, WtButtonTone::Standard).clicked() {
                 actions.push(UiAction::CommanderAction {
                     action: CommanderActionKind::OwnPlan,
                     sector: None,
                     note: None,
+                    map_pos: None,
                 });
             }
-            if wt_small_button_icon(
-                ui,
-                t.refresh_scout,
-                WtButtonTone::Standard,
-                Some(WtAtlasIcon::Scouting),
-                Some(WtFontGlyph::Binoculars),
-            )
-            .clicked()
+            if can_refresh
+                && wt_small_button_icon(
+                    ui,
+                    t.refresh_scout,
+                    WtButtonTone::Standard,
+                    Some(WtAtlasIcon::Scouting),
+                    Some(WtFontGlyph::Binoculars),
+                )
+                .clicked()
             {
                 actions.push(UiAction::CommanderAction {
                     action: CommanderActionKind::RefreshScout,
                     sector: None,
                     note: None,
+                    map_pos: None,
                 });
             }
             let sector_w = (wt_measure_text_width(ui, t.sector_placeholder, font_ui(12.0)) + 26.0)
@@ -113,6 +121,7 @@ impl CommanderBarState {
                     action: CommanderActionKind::Ping,
                     sector: (!sector.is_empty()).then_some(sector),
                     note: (!note.is_empty()).then_some(note),
+                    map_pos: None,
                 });
                 self.note.clear();
             }
@@ -123,6 +132,7 @@ impl CommanderBarState {
                     action: CommanderActionKind::ResetMatch,
                     sector: None,
                     note: None,
+                    map_pos: None,
                 });
             }
         });

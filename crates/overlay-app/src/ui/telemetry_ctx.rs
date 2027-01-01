@@ -9,6 +9,7 @@ use overlay_core::color_engine::{
     ColorSource, FillStyle, FontChoice, OpacitySource, OutlineMode, RgbaColor, StyleSpec, TextAlign,
 };
 use overlay_core::formula::{CompiledExpr, FormulaError, FormulaVars};
+use overlay_core::game_mode::{BattleDifficulty, BattleDomain, GameModeCategory};
 use overlay_core::hud_schema::{HudProfile, MAX_GROUP_DEPTH, NodeContent, VisibilityRule};
 use overlay_core::permissions::Capability;
 use overlay_core::protocol::{EnemyLiveStatus, TacticalGate, TacticalSeverity, ZoneOwner};
@@ -144,6 +145,7 @@ pub(crate) enum StudioPreviewMode {
     Air,
     Ground,
     Heli,
+    Naval,
     Hangar,
     LiveOnly,
 }
@@ -156,6 +158,7 @@ impl StudioPreviewMode {
             Self::Air => "Air",
             Self::Ground => "Ground",
             Self::Heli => "Heli",
+            Self::Naval => "Naval",
             Self::Hangar => "Hangar",
             Self::LiveOnly => "Live",
         }
@@ -165,11 +168,28 @@ impl StudioPreviewMode {
 /// Live Studio simulator overrides allowing players to scrub any telemetry variable (`aoa`, `g`,
 /// `water_temp`, `oil_temp`, `alt`, `vy`, `fuel_pct`, `lws`, `burns`, `force_diff`, ...) and
 /// watch their formula gradients react in real time.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct StudioSimulator {
     pub(crate) preview_mode: StudioPreviewMode,
+    /// Simulated War Thunder game mode while editing in HUD Studio so users can live-test
+    /// Squadron-only vs Random visibility rules without launching a match.
+    pub(crate) preview_game_mode: GameModeCategory,
+    /// Simulated premade squad membership inside HUD Studio.
+    pub(crate) preview_in_squad: bool,
     pub(crate) overrides_enabled: bool,
     pub(crate) overrides: HashMap<String, f64>,
+}
+
+impl Default for StudioSimulator {
+    fn default() -> Self {
+        Self {
+            preview_mode: StudioPreviewMode::Auto,
+            preview_game_mode: GameModeCategory::SquadronRealistic,
+            preview_in_squad: true,
+            overrides_enabled: false,
+            overrides: HashMap::new(),
+        }
+    }
 }
 
 /// Live variable & cross-widget value resolver for a single rendered frame.
@@ -216,24 +236,31 @@ impl<'a> HudEvalContext<'a> {
                 if !node.enabled || node.parent_id.as_deref() != parent_id {
                     continue;
                 }
-                // Respect structural visibility (battle/hangar/spawn/vehicle class) so hidden
-                // Air/Ground/Hangar widgets do not leak stale values into `@widget_id` references.
+                // Respect structural visibility (battle/hangar/spawn/vehicle class/game mode/squad)
+                // so hidden Air/Ground/Naval/SRE/Hangar widgets do not leak stale values into
+                // `@widget_id` references.
                 let rule = &node.visibility;
-                let structurally_visible = if self.snap.in_battle {
-                    rule.in_battle
-                        && (!self.snap.telemetry.in_spawn_screen || rule.in_spawn_screen)
-                        && if self.snap.telemetry.valid {
-                            match self.snap.telemetry.hud_preset() {
-                                HudVehiclePreset::Air => rule.in_air,
-                                HudVehiclePreset::Heli => rule.in_heli,
-                                HudVehiclePreset::Ground => rule.in_ground,
+                let mode_and_squad_ok = rule.mode_filter.matches(
+                    self.snap.effective_mode(),
+                    self.snap.resolved_mode.difficulty,
+                ) && rule.squad_scope.matches(self.snap.is_in_squad());
+                let structurally_visible = mode_and_squad_ok
+                    && if self.snap.in_battle {
+                        rule.in_battle
+                            && (!self.snap.telemetry.in_spawn_screen || rule.in_spawn_screen)
+                            && if self.snap.telemetry.valid {
+                                match self.snap.telemetry.hud_preset() {
+                                    HudVehiclePreset::Air => rule.in_air,
+                                    HudVehiclePreset::Heli => rule.in_heli,
+                                    HudVehiclePreset::Ground => rule.in_ground,
+                                    HudVehiclePreset::Naval => rule.in_naval,
+                                }
+                            } else {
+                                rule.in_air && rule.in_heli && rule.in_ground && rule.in_naval
                             }
-                        } else {
-                            rule.in_air && rule.in_heli && rule.in_ground
-                        }
-                } else {
-                    rule.in_hangar
-                };
+                    } else {
+                        rule.in_hangar
+                    };
                 if !structurally_visible {
                     continue;
                 }
@@ -284,7 +311,9 @@ impl<'a> HudEvalContext<'a> {
                         .is_some_and(|c| c.eq_ignore_ascii_case(&expected_letter))
                 })
                 .or_else(|| (!any_labeled).then(|| bs.zones.get(idx)).flatten());
-            if let Some(z) = zone {
+            if field != "dist_m"
+                && let Some(z) = zone
+            {
                 return match field {
                     "progress" => Some(f64::from(z.capture_progress)),
                     "owner" => Some(match z.owner {
@@ -330,6 +359,7 @@ impl<'a> HudEvalContext<'a> {
                     CaptureZoneSide::Unknown => 0.0,
                 }),
                 "contested" => Some(if z.blink >= 2 { 1.0 } else { 0.0 }),
+                "dist_m" => z.distance_m.map(f64::from),
                 _ => None,
             };
         }
@@ -438,6 +468,24 @@ impl FormulaVars for HudEvalContext<'_> {
             "speed_warn" => tv
                 .and_then(|t| t.has_speed_warning)
                 .map(|b| if b { 1.0 } else { 0.0 }),
+            "fm_mass_kg" | "fm_mass" => tv
+                .and_then(|t| t.live_mass_kg)
+                .or_else(|| {
+                    self.snap
+                        .fm_properties
+                        .as_ref()
+                        .filter(|f| f.available)
+                        .and_then(|f| f.mass_total_kg)
+                })
+                .map(f64::from),
+            "radio_alt" | "agl" => tv.and_then(|t| t.radio_altitude_m).map(f64::from),
+            "g_min" => tv.and_then(|t| t.g_min).map(f64::from),
+            "g_max" => tv.and_then(|t| t.g_max).map(f64::from),
+            "turn_radius" => tv.and_then(|t| t.turn_radius_m).map(f64::from),
+            "twr" => tv.and_then(|t| t.twr).map(f64::from),
+            "hp_per_ton" => tv.and_then(|t| t.hp_per_ton).map(f64::from),
+            "peak_ias" => tv.and_then(|t| t.peak_ias_kmh).map(f64::from),
+            "peak_alt" => tv.and_then(|t| t.peak_alt_m).map(f64::from),
 
             // Engine & Fuel
             "thr" | "throttle" | "col" => tv.and_then(|t| t.throttle_pct).map(f64::from),
@@ -474,6 +522,27 @@ impl FormulaVars for HudEvalContext<'_> {
             "manifold_atm" | "manifold" => tv.and_then(|t| t.manifold_pressure_atm).map(f64::from),
             "eff_pct" | "prop_eff" => tv.and_then(|t| t.prop_efficiency_pct).map(f64::from),
             "prop_pitch" => tv.and_then(|t| t.prop_pitch_deg).map(f64::from),
+            "radiator" | "water_rad" => tv.and_then(|t| t.radiator_pct).map(f64::from),
+            "oil_radiator" | "oil_rad" => tv.and_then(|t| t.oil_radiator_pct).map(f64::from),
+            "mixture" | "mix" => tv.and_then(|t| t.mixture_pct).map(f64::from),
+            "comp_stage" | "compressor_stage" => tv.and_then(|t| t.compressor_stage).map(f64::from),
+            "magneto" => tv.and_then(|t| t.magneto).map(f64::from),
+            "nozzle" | "nozzle_pct" => tv.and_then(|t| t.nozzle_pct).map(f64::from),
+            "engine_count" => tv.map(|t| {
+                #[allow(clippy::cast_precision_loss)]
+                let n = t.engines.len() as f64;
+                n
+            }),
+            "head_temp" | "cht" => tv.and_then(|t| t.head_temp_c).map(f64::from),
+            "fuel_press" | "fuel_pressure" => tv.and_then(|t| t.fuel_pressure).map(f64::from),
+            "fuel_aux_kg" => tv.and_then(|t| t.fuel_aux_kg).map(f64::from),
+            "rpm_throttle" => tv.and_then(|t| t.rpm_throttle_pct).map(f64::from),
+            "oil_press" | "oil_pressure" => tv.and_then(|t| t.oil_pressure).map(f64::from),
+            "carb_temp" => tv.and_then(|t| t.carb_temp_c).map(f64::from),
+            "fuel_consume" => tv.and_then(|t| t.fuel_consume).map(f64::from),
+            "oxygen" => tv.and_then(|t| t.oxygen_pct).map(f64::from),
+            "rotor_rpm" => tv.and_then(|t| t.rotor_rpm).map(f64::from),
+            "vtol_nozzle" => tv.and_then(|t| t.vtol_nozzle_deg).map(f64::from),
 
             // Controls
             "aileron" => tv.and_then(|t| t.aileron_pct).map(f64::from),
@@ -482,6 +551,12 @@ impl FormulaVars for HudEvalContext<'_> {
             "flaps" => tv.and_then(|t| t.flaps_pct).map(f64::from),
             "gear_pct" => tv.and_then(|t| t.gear_pct).map(f64::from),
             "airbrake" => tv.and_then(|t| t.airbrake_pct).map(f64::from),
+            "wing_sweep" => tv.and_then(|t| t.wing_sweep_pct).map(f64::from),
+            "blister" | "canopy" => tv.and_then(|t| t.blister_open).map(f64::from),
+            "trimmer" | "trim" => tv.and_then(|t| t.trimmer_pct).map(f64::from),
+            "stick_elv" => tv.and_then(|t| t.stick_elevator).map(f64::from),
+            "stick_ail" => tv.and_then(|t| t.stick_ailerons).map(f64::from),
+            "pedals" => tv.and_then(|t| t.pedals).map(f64::from),
 
             // Ground & Alerts
             "gear" => tv.and_then(|t| t.gear).map(f64::from),
@@ -502,6 +577,8 @@ impl FormulaVars for HudEvalContext<'_> {
             "ircm" => tv.and_then(|t| t.ircm).map(|b| if b { 1.0 } else { 0.0 }),
             "burns" | "fire" => tv.map(|t| if t.burns { 1.0 } else { 0.0 }),
             "repairing" | "is_repairing" => tv.map(|t| if t.is_repairing { 1.0 } else { 0.0 }),
+            "repair_auto" => tv.map(|t| if t.is_repairing_auto { 1.0 } else { 0.0 }),
+            "drive_mode" => tv.and_then(|t| t.driving_direction_mode).map(f64::from),
             "repair_sec" | "repair_time" => tv.and_then(|t| t.repair_time_sec).map(f64::from),
             "dmg_count" => tv.map(|t| {
                 #[allow(clippy::cast_precision_loss)]
@@ -518,12 +595,80 @@ impl FormulaVars for HudEvalContext<'_> {
             "dmg_rl" => tv.map(|t| if t.dmg_rocket_launcher { 1.0 } else { 0.0 }),
             "gunner_down" => tv.map(|t| if t.gunner_down { 1.0 } else { 0.0 }),
             "gunner_sec" => tv.and_then(|t| t.gunner_time_sec).map(f64::from),
+            "gunner_heal" => tv.and_then(|t| t.gunner_heal_sec).map(f64::from),
             "driver_down" => tv.map(|t| if t.driver_down { 1.0 } else { 0.0 }),
             "driver_sec" => tv.and_then(|t| t.driver_time_sec).map(f64::from),
+            "driver_heal" => tv.and_then(|t| t.driver_heal_sec).map(f64::from),
+            "crew_dist" | "crew_distance" => tv.and_then(|t| t.crew_distance).map(f64::from),
             "roll_angle" => tv.and_then(|t| t.roll_indicator_angle).map(f64::from),
             "roll_crit" => tv.map(|t| if t.roll_indicator_critical { 1.0 } else { 0.0 }),
             "map_x" => tv.and_then(|t| t.map_pos).map(|p| f64::from(p.x)),
             "map_y" => tv.and_then(|t| t.map_pos).map(|p| f64::from(p.y)),
+            "af_dist_km" => self
+                .snap
+                .map_objects_summary
+                .nearest_friendly_airfield
+                .as_ref()
+                .map(|af| f64::from(af.distance_m) / 1000.0),
+            "af_bearing" => self
+                .snap
+                .map_objects_summary
+                .nearest_friendly_airfield
+                .as_ref()
+                .map(|af| f64::from(af.bearing_deg)),
+            "map_size_km" => self
+                .snap
+                .map_info
+                .as_ref()
+                .map(|info| info.world_size_m().0 / 1000.0),
+            "grid_step_m" => self.snap.map_info.as_ref().map(|info| info.cell_size_m().0),
+            "hud_type" => self.snap.local_api_health.hud_type.map(f64::from),
+            "bomb_dist_km" => self
+                .snap
+                .map_objects_summary
+                .nearest_bombing_point
+                .as_ref()
+                .map(|b| f64::from(b.distance_m) / 1000.0),
+            "mission.done" => self.snap.mission_summary.as_ref().map(|m| {
+                #[allow(clippy::cast_precision_loss)]
+                let n = m
+                    .objectives
+                    .iter()
+                    .filter(|o| {
+                        matches!(
+                            o.status.to_ascii_lowercase().as_str(),
+                            "completed" | "success"
+                        )
+                    })
+                    .count() as f64;
+                n
+            }),
+            "mission.total" => self.snap.mission_summary.as_ref().map(|m| {
+                #[allow(clippy::cast_precision_loss)]
+                let n = m.objectives.len() as f64;
+                n
+            }),
+            "bomb_points" => (self.snap.in_battle
+                || self.snap.map_objects_summary.bombing_point_count > 0)
+                .then_some(f64::from(self.snap.map_objects_summary.bombing_point_count)),
+            "chat_count" =>
+            {
+                #[allow(clippy::cast_precision_loss)]
+                Some(self.snap.recent_chat_messages.len() as f64)
+            }
+            "hud_alerts" => Some(f64::from(self.snap.battle_feed_stats.vehicle_alerts)),
+            "hud_kills" => Some(f64::from(self.snap.battle_feed_stats.kills)),
+            "hud_awards" => Some(f64::from(self.snap.battle_feed_stats.awards)),
+            "replay_ver" => self
+                .snap
+                .replay_status
+                .as_ref()
+                .and_then(|r| r.version)
+                .map(|v| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let f = v as f64;
+                    f
+                }),
 
             // Battle & Forces
             "battle.time" | "battle_time" => bs.map(|b| f64::from(b.battle_elapsed_sec)),
@@ -633,14 +778,17 @@ impl FormulaVars for HudEvalContext<'_> {
             "zone.a.owner" => self.resolve_zone_var(0, "owner"),
             "zone.a.contested" => self.resolve_zone_var(0, "contested"),
             "zone.a.timer" => self.resolve_zone_var(0, "timer"),
+            "zone.a.dist_m" => self.resolve_zone_var(0, "dist_m"),
             "zone.b.progress" => self.resolve_zone_var(1, "progress"),
             "zone.b.owner" => self.resolve_zone_var(1, "owner"),
             "zone.b.contested" => self.resolve_zone_var(1, "contested"),
             "zone.b.timer" => self.resolve_zone_var(1, "timer"),
+            "zone.b.dist_m" => self.resolve_zone_var(1, "dist_m"),
             "zone.c.progress" => self.resolve_zone_var(2, "progress"),
             "zone.c.owner" => self.resolve_zone_var(2, "owner"),
             "zone.c.contested" => self.resolve_zone_var(2, "contested"),
             "zone.c.timer" => self.resolve_zone_var(2, "timer"),
+            "zone.c.dist_m" => self.resolve_zone_var(2, "dist_m"),
             "zone.d.progress" => self.resolve_zone_var(3, "progress"),
             "zone.d.owner" => self.resolve_zone_var(3, "owner"),
             "zone.d.contested" => self.resolve_zone_var(3, "contested"),
@@ -845,6 +993,16 @@ impl FormulaVars for HudEvalContext<'_> {
                     0.0
                 },
             ),
+            "is_ship" | "sys.is_ship" => Some(
+                if t.valid
+                    && (matches!(t.hud_preset(), HudVehiclePreset::Naval)
+                        || t.resolved_vehicle_kind() == "ship")
+                {
+                    1.0
+                } else {
+                    0.0
+                },
+            ),
             "is_alive" | "sys.is_alive" => Some(if t.is_alive() { 1.0 } else { 0.0 }),
             "in_spawn" | "sys.in_spawn" => Some(if t.in_spawn_screen { 1.0 } else { 0.0 }),
             "muted" | "sys.muted" => Some(if self.snap.audio_muted { 1.0 } else { 0.0 }),
@@ -855,6 +1013,110 @@ impl FormulaVars for HudEvalContext<'_> {
                     0.0
                 },
             ),
+
+            // Game Mode & Squad Context
+            "mode.is_sre" => Some(if self.snap.is_squadron_battle() {
+                1.0
+            } else {
+                0.0
+            }),
+            "mode.is_random" => Some(if self.snap.effective_mode().is_random_battle() {
+                1.0
+            } else {
+                0.0
+            }),
+            "mode.is_custom" => Some(
+                if matches!(self.snap.effective_mode(), GameModeCategory::CustomBattle) {
+                    1.0
+                } else {
+                    0.0
+                },
+            ),
+            "mode.is_test_drive" => Some(
+                if matches!(self.snap.effective_mode(), GameModeCategory::TestDrive) {
+                    1.0
+                } else {
+                    0.0
+                },
+            ),
+            "mode.is_replay" => Some(
+                if matches!(self.snap.effective_mode(), GameModeCategory::Replay) {
+                    1.0
+                } else {
+                    0.0
+                },
+            ),
+            "mode.is_ab" => Some(
+                if self.snap.resolved_mode.difficulty == BattleDifficulty::Arcade
+                    || self.snap.effective_mode().difficulty() == BattleDifficulty::Arcade
+                {
+                    1.0
+                } else {
+                    0.0
+                },
+            ),
+            "mode.is_rb" => Some(
+                if self.snap.resolved_mode.difficulty == BattleDifficulty::Realistic
+                    || self.snap.effective_mode().difficulty() == BattleDifficulty::Realistic
+                {
+                    1.0
+                } else {
+                    0.0
+                },
+            ),
+            "mode.is_sb" => Some(
+                if self.snap.resolved_mode.difficulty == BattleDifficulty::Simulator
+                    || self.snap.effective_mode().difficulty() == BattleDifficulty::Simulator
+                {
+                    1.0
+                } else {
+                    0.0
+                },
+            ),
+            "mode.is_ground" => Some(
+                if self.snap.effective_mode().domain() == BattleDomain::Ground {
+                    1.0
+                } else {
+                    0.0
+                },
+            ),
+            "mode.is_air" => Some(
+                if self.snap.effective_mode().domain() == BattleDomain::Air {
+                    1.0
+                } else {
+                    0.0
+                },
+            ),
+            "mode.is_naval" => Some(
+                if self.snap.effective_mode().domain() == BattleDomain::Naval {
+                    1.0
+                } else {
+                    0.0
+                },
+            ),
+            "mode.no_respawn" => Some(if self.snap.resolved_mode.no_respawns {
+                1.0
+            } else {
+                0.0
+            }),
+            "mode.team_size" => Some(f64::from(
+                self.snap
+                    .resolved_mode
+                    .expected_team_size
+                    .or_else(|| self.snap.effective_mode().expected_team_size())
+                    .unwrap_or(0),
+            )),
+            "mode.in_squad" => Some(if self.snap.is_in_squad() { 1.0 } else { 0.0 }),
+            "mode.squad_size" => {
+                #[allow(clippy::cast_precision_loss)]
+                let n = self.snap.squad_member_count() as f64;
+                Some(n)
+            }
+            "mode.is_squad_leader" => Some(if self.snap.is_squad_leader() {
+                1.0
+            } else {
+                0.0
+            }),
             _ => None,
         }
     }
@@ -1100,6 +1362,15 @@ pub(crate) fn eval_visibility(
     if studio_show_all {
         return true;
     }
+    if !rule
+        .mode_filter
+        .matches(snap.effective_mode(), snap.resolved_mode.difficulty)
+    {
+        return false;
+    }
+    if !rule.squad_scope.matches(snap.is_in_squad()) {
+        return false;
+    }
     if snap.in_battle {
         if !rule.in_battle {
             return false;
@@ -1112,12 +1383,13 @@ pub(crate) fn eval_visibility(
                 HudVehiclePreset::Air if !rule.in_air => return false,
                 HudVehiclePreset::Heli if !rule.in_heli => return false,
                 HudVehiclePreset::Ground if !rule.in_ground => return false,
+                HudVehiclePreset::Naval if !rule.in_naval => return false,
                 _ => {}
             }
-        } else if !(rule.in_air && rule.in_heli && rule.in_ground) {
+        } else if !(rule.in_air && rule.in_heli && rule.in_ground && rule.in_naval) {
             // While telemetry is invalid (including `dummy_plane` on the respawn screen, loading
             // screen, spectator, or degraded 8111), hide vehicle-class-specific widgets so Air,
-            // Heli, and Ground widgets never overlap simultaneously.
+            // Heli, Ground, and Naval widgets never overlap simultaneously.
             return false;
         }
     } else if !rule.in_hangar {
@@ -1219,7 +1491,7 @@ mod tests {
         let mut sim = StudioSimulator {
             preview_mode: StudioPreviewMode::Air,
             overrides_enabled: true,
-            overrides: HashMap::new(),
+            ..StudioSimulator::default()
         };
         sim.overrides.insert("oil_temp".to_owned(), 72.0);
         let sim_ctx = HudEvalContext::new(&snap, 0.0, Some(&sim));
@@ -1248,6 +1520,8 @@ mod tests {
                 capturing_side: CaptureZoneSide::Friendly,
                 x: 0.5,
                 y: 0.5,
+                distance_m: None,
+                bearing_deg: None,
             });
         let mut ctx = HudEvalContext::new(&snap, 0.0, None);
         assert!(ctx.get_var("zone.a.owner").is_none());
@@ -1281,6 +1555,112 @@ mod tests {
             &mut ctx,
             None,
             &mut cache,
+        ));
+    }
+
+    #[test]
+    fn mode_visibility_filters_squad_scope_naval_and_mode_formula_variables() {
+        use overlay_core::hud_schema::{GameModeFilter, SquadVisibilityScope};
+        use overlay_core::protocol::AllyStatus;
+
+        let mut snap = AppSnapshot {
+            in_battle: true,
+            manual_mode_override: Some(GameModeCategory::GroundRealistic),
+            ..AppSnapshot::default()
+        };
+        snap.telemetry.valid = true;
+        snap.telemetry.army = Some("ship".to_owned());
+        snap.allies = vec![
+            AllyStatus {
+                display_name: "Leader".to_owned(),
+                is_squadmate: true,
+                is_squad_leader: true,
+                ..AllyStatus::default()
+            },
+            AllyStatus {
+                display_name: "Wingman".to_owned(),
+                is_squadmate: true,
+                ..AllyStatus::default()
+            },
+        ];
+        snap.recompute_resolved_mode();
+
+        let mut ctx = HudEvalContext::new(&snap, 0.0, None);
+        let mut cache = FormulaCache::default();
+
+        assert_eq!(ctx.get_var("mode.is_sre"), Some(0.0));
+        assert_eq!(ctx.get_var("mode.is_random"), Some(1.0));
+        assert_eq!(ctx.get_var("mode.is_rb"), Some(1.0));
+        assert_eq!(ctx.get_var("mode.is_ground"), Some(1.0));
+        assert_eq!(ctx.get_var("mode.no_respawn"), Some(0.0));
+        assert_eq!(ctx.get_var("mode.in_squad"), Some(1.0));
+        assert_eq!(ctx.get_var("mode.squad_size"), Some(2.0));
+        assert_eq!(ctx.get_var("is_ship"), Some(1.0));
+
+        // SquadronOnly widget is hidden in Ground RB.
+        let sre_rule = VisibilityRule {
+            mode_filter: GameModeFilter::SquadronOnly,
+            ..VisibilityRule::always()
+        };
+        assert!(!eval_visibility(
+            &sre_rule, &snap, false, &mut ctx, None, &mut cache
+        ));
+
+        // Naval-only widget shows on ships, ground-only hides on ships.
+        let naval_only = VisibilityRule::naval_only();
+        assert!(eval_visibility(
+            &naval_only,
+            &snap,
+            false,
+            &mut ctx,
+            None,
+            &mut cache
+        ));
+        let ground_only = VisibilityRule::ground_only();
+        assert!(!eval_visibility(
+            &ground_only,
+            &snap,
+            false,
+            &mut ctx,
+            None,
+            &mut cache
+        ));
+
+        // InSquadOnly shows when squadmates exist, SoloOnly hides.
+        let in_squad_rule = VisibilityRule {
+            squad_scope: SquadVisibilityScope::InSquadOnly,
+            ..VisibilityRule::always()
+        };
+        let solo_rule = VisibilityRule {
+            squad_scope: SquadVisibilityScope::SoloOnly,
+            ..VisibilityRule::always()
+        };
+        assert!(eval_visibility(
+            &in_squad_rule,
+            &snap,
+            false,
+            &mut ctx,
+            None,
+            &mut cache
+        ));
+        assert!(!eval_visibility(
+            &solo_rule, &snap, false, &mut ctx, None, &mut cache
+        ));
+
+        // Switch to SquadronRealistic -> mode.is_sre == 1, no_respawn == 1, team_size == 8, sre_rule visible!
+        snap.manual_mode_override = Some(GameModeCategory::SquadronRealistic);
+        snap.recompute_resolved_mode();
+        let mut sre_ctx = HudEvalContext::new(&snap, 0.0, None);
+        assert_eq!(sre_ctx.get_var("mode.is_sre"), Some(1.0));
+        assert_eq!(sre_ctx.get_var("mode.no_respawn"), Some(1.0));
+        assert_eq!(sre_ctx.get_var("mode.team_size"), Some(8.0));
+        assert!(eval_visibility(
+            &sre_rule,
+            &snap,
+            false,
+            &mut sre_ctx,
+            None,
+            &mut cache
         ));
     }
 }

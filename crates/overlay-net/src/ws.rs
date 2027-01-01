@@ -25,11 +25,15 @@ use reqwest::StatusCode;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::client::ApiError;
 
 const WS_MAGIC_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+/// Strict per-frame socket write timeout so a wedged half-open TCP send buffer fails fast.
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(4);
+/// Bounded WebSocket HTTP/1.1 Upgrade handshake timeout.
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 
 pub(crate) const WS_OPCODE_CONT: u8 = 0x0;
 pub(crate) const WS_OPCODE_TEXT: u8 = 0x1;
@@ -181,15 +185,19 @@ pub(crate) async fn write_client_ws_frame<W: AsyncWrite + Unpin>(
     for (i, &b) in payload.iter().enumerate() {
         frame.push(b ^ mask[i & 3]);
     }
-    writer
-        .write_all(&frame)
-        .await
-        .map_err(|err| format!("WS write error: {err}"))?;
-    writer
-        .flush()
-        .await
-        .map_err(|err| format!("WS flush error: {err}"))?;
-    Ok(())
+    tokio::time::timeout(WS_WRITE_TIMEOUT, async {
+        writer
+            .write_all(&frame)
+            .await
+            .map_err(|err| format!("WS write error: {err}"))?;
+        writer
+            .flush()
+            .await
+            .map_err(|err| format!("WS flush error: {err}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| "WS write timed out (4 s)".to_owned())?
 }
 
 /// Writes an outgoing UTF-8 JSON message (compressing large payloads via raw-DEFLATE when negotiated).
@@ -388,6 +396,8 @@ pub(crate) fn inflate_raw_bounded(input: &[u8], max_bytes: usize) -> Result<Vec<
 pub(crate) enum WsConnectError {
     /// Proxy or older server does not support WS upgrade -> silently fall back to SSE.
     UnsupportedByProxy(u16),
+    /// Transient server/gateway error (e.g. 502/503/504 during rolling deploy) -> retry WS directly without proxy ban!
+    ServerTransient(u16),
     Unauthorized,
     Forbidden,
     TooManyStreams,
@@ -432,9 +442,9 @@ pub(crate) async fn connect_overlay_ws(
         req = req.header("last-event-id", id);
     }
 
-    let resp = tokio::time::timeout(Duration::from_secs(8), req.send())
+    let resp = tokio::time::timeout(WS_CONNECT_TIMEOUT, req.send())
         .await
-        .map_err(|_| WsConnectError::Transport("WS upgrade handshake timed out (8 s)".to_owned()))?
+        .map_err(|_| WsConnectError::Transport("WS upgrade handshake timed out (6 s)".to_owned()))?
         .map_err(|err| WsConnectError::Transport(format!("WS connect failed: {err}")))?;
 
     let status = resp.status();
@@ -447,8 +457,12 @@ pub(crate) async fn connect_overlay_ws(
     if status == StatusCode::TOO_MANY_REQUESTS {
         return Err(WsConnectError::TooManyStreams);
     }
+    if matches!(status.as_u16(), 500 | 502 | 503 | 504 | 520..=526) {
+        // Transient upstream restart / deploy blip — do NOT trigger long SSE-only proxy fallback.
+        return Err(WsConnectError::ServerTransient(status.as_u16()));
+    }
     if status != StatusCode::SWITCHING_PROTOCOLS {
-        // Any non-101 status (400/404/405/426/501/502/200) indicates either an older v1.1 server
+        // Permanent non-101 status (200/400/404/405/426/501) indicates an older v1.1 server
         // or a reverse proxy that strips Upgrade headers -> seamlessly fall back to SSE.
         return Err(WsConnectError::UnsupportedByProxy(status.as_u16()));
     }
@@ -490,6 +504,7 @@ pub(crate) struct WsBridge {
     next_req_id: AtomicU64,
     last_notified_lang: AtomicU8,
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, ApiError>>>>,
+    timeout_notify: Arc<Notify>,
 }
 
 /// RAII guard that detaches the WebSocket outbox and fails all in-flight RPCs immediately on drop.
@@ -503,6 +518,24 @@ impl Drop for WsBridgeGuard {
     }
 }
 
+struct PendingReqGuard<'a> {
+    bridge: &'a WsBridge,
+    req_id: u64,
+    armed: bool,
+}
+
+impl Drop for PendingReqGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.bridge
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.req_id);
+        }
+    }
+}
+
 impl WsBridge {
     pub(crate) fn new() -> Self {
         Self {
@@ -511,7 +544,12 @@ impl WsBridge {
             next_req_id: AtomicU64::new(1),
             last_notified_lang: AtomicU8::new(u8::MAX),
             pending: Mutex::new(HashMap::new()),
+            timeout_notify: Arc::new(Notify::new()),
         }
+    }
+
+    pub(crate) fn timeout_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.timeout_notify)
     }
 
     pub(crate) fn is_active(&self) -> bool {
@@ -558,7 +596,8 @@ impl WsBridge {
         if !self.is_active() {
             return false;
         }
-        if self.last_notified_lang.swap(lang.as_u8(), Ordering::AcqRel) == lang.as_u8() {
+        let target = lang.as_u8();
+        if self.last_notified_lang.load(Ordering::Acquire) == target {
             return true;
         }
         let sender = self
@@ -568,7 +607,10 @@ impl WsBridge {
             .clone();
         if let Some(tx) = sender {
             let payload = format!(r#"{{"t":"lang","d":{{"lang":"{}"}}}}"#, lang.code());
-            return tx.try_send(WsOutgoing::JsonText(payload)).is_ok();
+            if tx.try_send(WsOutgoing::JsonText(payload)).is_ok() {
+                self.last_notified_lang.store(target, Ordering::Release);
+                return true;
+            }
         }
         false
     }
@@ -593,6 +635,18 @@ impl WsBridge {
         data: Value,
         timeout: Duration,
     ) -> Option<Result<Value, ApiError>> {
+        self.request_with_seq(msg_type, data, None, timeout).await
+    }
+
+    /// Sends a correlated request over the active WebSocket with an optional monotonic outer
+    /// envelope `seq` (ignored by older servers, used by v1.5+ servers to drop out-of-order frames).
+    pub(crate) async fn request_with_seq(
+        &self,
+        msg_type: &str,
+        data: Value,
+        seq: Option<u64>,
+        timeout: Duration,
+    ) -> Option<Result<Value, ApiError>> {
         if !self.is_active() {
             return None;
         }
@@ -602,11 +656,19 @@ impl WsBridge {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()?;
         let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let envelope = serde_json::json!({
-            "t": msg_type,
-            "id": req_id,
-            "d": data,
-        });
+        let envelope = match seq {
+            Some(s) => serde_json::json!({
+                "t": msg_type,
+                "id": req_id,
+                "seq": s,
+                "d": data,
+            }),
+            None => serde_json::json!({
+                "t": msg_type,
+                "id": req_id,
+                "d": data,
+            }),
+        };
         let text = match serde_json::to_string(&envelope) {
             Ok(s) => s,
             Err(err) => {
@@ -627,28 +689,35 @@ impl WsBridge {
             }
             map.insert(req_id, tx);
         }
+        let mut req_guard = PendingReqGuard {
+            bridge: self,
+            req_id,
+            armed: true,
+        };
 
         if sender.send(WsOutgoing::JsonText(text)).await.is_err() {
-            self.pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&req_id);
             return None;
         }
 
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(res)) => Some(res),
-            Ok(Err(_)) => Some(Err(ApiError::Transport(
-                "WebSocket disconnected before reply".to_owned(),
-            ))),
+            Ok(Ok(res)) => {
+                req_guard.armed = false;
+                Some(res)
+            }
+            Ok(Err(_)) => {
+                req_guard.armed = false;
+                Some(Err(ApiError::Transport(
+                    "WebSocket disconnected before reply".to_owned(),
+                )))
+            }
             Err(_) => {
-                self.pending
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&req_id);
+                // Guard drop removes `req_id` from `pending` even if cancelled mid-await.
+                drop(req_guard);
+                // Immediately alert the WS session loop to probe/evict a potentially black-holed socket.
+                self.timeout_notify.notify_one();
                 Some(Err(ApiError::Transport(format!(
-                    "WS {msg_type} request timed out ({} s)",
-                    timeout.as_secs()
+                    "WS {msg_type} request timed out ({} ms)",
+                    timeout.as_millis()
                 ))))
             }
         }
@@ -725,5 +794,40 @@ mod tests {
         assert!(bomb.len() < 512);
         let err = inflate_raw_bounded(&bomb, 4096).unwrap_err();
         assert!(err.contains("cap"));
+    }
+
+    #[tokio::test]
+    async fn ws_bridge_retries_language_when_outbox_full_and_cleans_aborted_requests() {
+        let bridge = Arc::new(WsBridge::new());
+        let (tx, mut rx) = mpsc::channel::<WsOutgoing>(1);
+        let _guard = bridge.attach(tx.clone(), UiLanguage::En);
+
+        // Fill the 1-slot outbox so `notify_language(Ru)` cannot send yet.
+        tx.try_send(WsOutgoing::JsonText("{}".to_owned())).unwrap();
+        assert!(!bridge.notify_language(UiLanguage::Ru));
+        // Drain the slot -> next `notify_language(Ru)` must retry and succeed!
+        let _ = rx.recv().await;
+        assert!(bridge.notify_language(UiLanguage::Ru));
+        let sent = rx.recv().await.expect("lang frame");
+        assert!(matches!(sent, WsOutgoing::JsonText(ref s) if s.contains(r#""lang":"ru""#)));
+
+        // Spawning and immediately aborting a `request` must remove its pending entry via RAII drop guard.
+        let b2 = Arc::clone(&bridge);
+        let handle = tokio::spawn(async move {
+            let _ = b2
+                .request(
+                    "hb",
+                    serde_json::json!({ "inBattle": true }),
+                    Duration::from_secs(5),
+                )
+                .await;
+        });
+        let _ = rx.recv().await.expect("hb frame sent");
+        handle.abort();
+        let _ = handle.await;
+        assert!(
+            bridge.pending.lock().unwrap().is_empty(),
+            "aborted WS request must clean up its pending map entry"
+        );
     }
 }

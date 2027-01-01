@@ -114,11 +114,18 @@ pub(crate) fn render_hangar_panel_contents(
                 }
 
                 if !cl.clanmates_online.is_empty() {
-                    let names: Vec<&str> = cl
+                    let ovl_tag = lang.text().squad.overlay_tag;
+                    let names: Vec<String> = cl
                         .clanmates_online
                         .iter()
                         .take(6)
-                        .map(|m| m.nick.as_str())
+                        .map(|m| {
+                            if m.has_overlay {
+                                format!("{} [{ovl_tag}]", m.nick)
+                            } else {
+                                m.nick.clone()
+                            }
+                        })
                         .collect();
                     let extra = cl.clanmates_online.len().saturating_sub(names.len());
                     let suffix = if extra > 0 {
@@ -188,7 +195,9 @@ pub(crate) fn render_hangar_panel_contents(
                     ui.add_space(3.0);
                 }
 
+                let active_wt_id = snap.active_game_wt_user_id();
                 let own_wt_id = snap.effective_wt_user_id();
+                let ovl_tag = lang.text().squad.overlay_tag;
                 let mut own_seat = None;
 
                 wt_table_header_bar(ui, opacity, |ui| {
@@ -203,8 +212,9 @@ pub(crate) fn render_hangar_panel_contents(
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for (idx, seat) in hints.seats.iter().take(8).enumerate() {
-                        let is_self =
-                            own_wt_id.is_some() && seat.wt_user_id.as_deref() == own_wt_id;
+                        let is_self = (active_wt_id.is_some()
+                            && seat.wt_user_id.as_deref() == active_wt_id)
+                            || (own_wt_id.is_some() && seat.wt_user_id.as_deref() == own_wt_id);
                         if is_self {
                             own_seat = Some(seat);
                         }
@@ -235,6 +245,9 @@ pub(crate) fn render_hangar_panel_contents(
                                         15.0,
                                         rt_body(&seat.nick, 12.0, name_col),
                                     );
+                                    if seat.has_overlay {
+                                        wt_micro_tag(ui, ovl_tag, COLOR_ACCENT);
+                                    }
                                     if seat.is_reserve {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),

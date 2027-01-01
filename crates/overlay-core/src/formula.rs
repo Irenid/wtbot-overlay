@@ -1337,14 +1337,16 @@ pub fn rewrite_widget_refs<S: BuildHasher>(
             i += 1;
             while i < bytes.len() {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
+                    let step = expr[i + 1..].chars().next().map_or(0, char::len_utf8);
+                    i += 1 + step;
                     continue;
                 }
                 if bytes[i] == quote {
                     i += 1;
                     break;
                 }
-                i += 1;
+                let step = expr[i..].chars().next().map_or(1, char::len_utf8);
+                i += step;
             }
             out.push_str(&expr[start..i]);
             continue;
@@ -1403,10 +1405,12 @@ pub fn rewrite_widget_refs<S: BuildHasher>(
                         let mut k = str_start;
                         while k < bytes.len() && bytes[k] != quote {
                             if bytes[k] == b'\\' && k + 1 < bytes.len() {
-                                k += 2;
+                                let step = expr[k + 1..].chars().next().map_or(0, char::len_utf8);
+                                k += 1 + step;
                                 continue;
                             }
-                            k += 1;
+                            let step = expr[k..].chars().next().map_or(1, char::len_utf8);
+                            k += step;
                         }
                         if k < bytes.len() && bytes[k] == quote {
                             let raw_id = &expr[str_start..k];
@@ -1531,32 +1535,22 @@ pub fn format_template(template: &str, vars: &dyn FormulaVars) -> String {
     )
 }
 
+fn is_known_template_format_spec(spec: &str) -> bool {
+    if matches!(spec, "mmss" | "compass" | "hdg" | "gear" | "pct") {
+        return true;
+    }
+    let rest = spec.strip_prefix('+').unwrap_or(spec);
+    let digits = rest.strip_prefix('.').unwrap_or(rest);
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && digits.parse::<usize>().is_ok_and(|prec| prec <= 6)
+}
+
 fn split_template_format(inner: &str) -> (&str, &str) {
     let trimmed = inner.trim();
     if let Some((lhs, rhs)) = trimmed.rsplit_once(':') {
         let spec = rhs.trim();
-        let is_known_spec = matches!(
-            spec,
-            ".0" | ".1"
-                | ".2"
-                | ".3"
-                | "0"
-                | "1"
-                | "2"
-                | "3"
-                | "+.0"
-                | "+.1"
-                | "+.2"
-                | "+0"
-                | "+1"
-                | "+2"
-                | "mmss"
-                | "compass"
-                | "hdg"
-                | "gear"
-                | "pct"
-        );
-        if is_known_spec && ternary_delimiters_balanced(lhs) {
+        if is_known_template_format_spec(spec) && ternary_delimiters_balanced(lhs) {
             return (lhs.trim(), spec);
         }
     }
@@ -1784,6 +1778,87 @@ pub const VARIABLE_CATALOG: &[VariableDescriptor] = &[
         sim_max: 1.0,
         sim_default: 0.0,
     },
+    VariableDescriptor {
+        name: "fm_mass_kg",
+        label: "FM Total Mass (Test Flight)",
+        unit: "kg",
+        category: VarCategory::Flight,
+        sim_min: 500.0,
+        sim_max: 50000.0,
+        sim_default: 18400.0,
+    },
+    VariableDescriptor {
+        name: "radio_alt",
+        label: "Radar Altitude (AGL)",
+        unit: "m",
+        category: VarCategory::Flight,
+        sim_min: 0.0,
+        sim_max: 5000.0,
+        sim_default: 310.0,
+    },
+    VariableDescriptor {
+        name: "g_min",
+        label: "Min G-Load Recorded",
+        unit: "G",
+        category: VarCategory::Flight,
+        sim_min: -6.0,
+        sim_max: 2.0,
+        sim_default: -1.4,
+    },
+    VariableDescriptor {
+        name: "g_max",
+        label: "Max G-Load Recorded",
+        unit: "G",
+        category: VarCategory::Flight,
+        sim_min: 1.0,
+        sim_max: 15.0,
+        sim_default: 9.2,
+    },
+    VariableDescriptor {
+        name: "turn_radius",
+        label: "Instantaneous Turn Radius",
+        unit: "m",
+        category: VarCategory::Flight,
+        sim_min: 50.0,
+        sim_max: 4000.0,
+        sim_default: 420.0,
+    },
+    VariableDescriptor {
+        name: "twr",
+        label: "Thrust-to-Weight Ratio (TWR)",
+        unit: "",
+        category: VarCategory::Flight,
+        sim_min: 0.0,
+        sim_max: 2.5,
+        sim_default: 0.88,
+    },
+    VariableDescriptor {
+        name: "hp_per_ton",
+        label: "Power-to-Weight (hp/t)",
+        unit: "hp/t",
+        category: VarCategory::Flight,
+        sim_min: 0.0,
+        sim_max: 800.0,
+        sim_default: 420.0,
+    },
+    VariableDescriptor {
+        name: "peak_ias",
+        label: "Peak IAS (Sortie)",
+        unit: "km/h",
+        category: VarCategory::Flight,
+        sim_min: 0.0,
+        sim_max: 1600.0,
+        sim_default: 1020.0,
+    },
+    VariableDescriptor {
+        name: "peak_alt",
+        label: "Peak Altitude (Sortie)",
+        unit: "m",
+        category: VarCategory::Flight,
+        sim_min: 0.0,
+        sim_max: 15000.0,
+        sim_default: 4800.0,
+    },
     // Engine & Fuel
     VariableDescriptor {
         name: "thr",
@@ -1911,6 +1986,159 @@ pub const VARIABLE_CATALOG: &[VariableDescriptor] = &[
         sim_max: 100.0,
         sim_default: 75.0,
     },
+    VariableDescriptor {
+        name: "radiator",
+        label: "Water Radiator (MEC)",
+        unit: "%",
+        category: VarCategory::Engine,
+        sim_min: 0.0,
+        sim_max: 100.0,
+        sim_default: 35.0,
+    },
+    VariableDescriptor {
+        name: "oil_radiator",
+        label: "Oil Radiator (MEC)",
+        unit: "%",
+        category: VarCategory::Engine,
+        sim_min: 0.0,
+        sim_max: 100.0,
+        sim_default: 40.0,
+    },
+    VariableDescriptor {
+        name: "mixture",
+        label: "Fuel Mixture (MEC)",
+        unit: "%",
+        category: VarCategory::Engine,
+        sim_min: 0.0,
+        sim_max: 120.0,
+        sim_default: 60.0,
+    },
+    VariableDescriptor {
+        name: "comp_stage",
+        label: "Compressor Stage",
+        unit: "",
+        category: VarCategory::Engine,
+        sim_min: 1.0,
+        sim_max: 3.0,
+        sim_default: 1.0,
+    },
+    VariableDescriptor {
+        name: "magneto",
+        label: "Ignition Magneto",
+        unit: "",
+        category: VarCategory::Engine,
+        sim_min: 0.0,
+        sim_max: 3.0,
+        sim_default: 3.0,
+    },
+    VariableDescriptor {
+        name: "nozzle",
+        label: "Exhaust Nozzle",
+        unit: "%",
+        category: VarCategory::Engine,
+        sim_min: 0.0,
+        sim_max: 100.0,
+        sim_default: 65.0,
+    },
+    VariableDescriptor {
+        name: "engine_count",
+        label: "Active Engines Count",
+        unit: "",
+        category: VarCategory::Engine,
+        sim_min: 1.0,
+        sim_max: 4.0,
+        sim_default: 2.0,
+    },
+    VariableDescriptor {
+        name: "head_temp",
+        label: "Cylinder Head Temp",
+        unit: "°C",
+        category: VarCategory::Engine,
+        sim_min: 40.0,
+        sim_max: 280.0,
+        sim_default: 185.0,
+    },
+    VariableDescriptor {
+        name: "fuel_press",
+        label: "Fuel Pressure",
+        unit: "",
+        category: VarCategory::Engine,
+        sim_min: 0.0,
+        sim_max: 5.0,
+        sim_default: 1.4,
+    },
+    VariableDescriptor {
+        name: "fuel_aux_kg",
+        label: "Aux / External Fuel Tank",
+        unit: "kg",
+        category: VarCategory::Engine,
+        sim_min: 0.0,
+        sim_max: 4000.0,
+        sim_default: 650.0,
+    },
+    VariableDescriptor {
+        name: "rpm_throttle",
+        label: "RPM Throttle / Governor (MEC)",
+        unit: "%",
+        category: VarCategory::Engine,
+        sim_min: 0.0,
+        sim_max: 100.0,
+        sim_default: 92.0,
+    },
+    VariableDescriptor {
+        name: "oil_press",
+        label: "Oil Pressure",
+        unit: "",
+        category: VarCategory::Engine,
+        sim_min: 0.0,
+        sim_max: 12.0,
+        sim_default: 5.2,
+    },
+    VariableDescriptor {
+        name: "carb_temp",
+        label: "Carburetor Temperature",
+        unit: "°C",
+        category: VarCategory::Engine,
+        sim_min: -30.0,
+        sim_max: 120.0,
+        sim_default: 28.0,
+    },
+    VariableDescriptor {
+        name: "fuel_consume",
+        label: "Fuel Flow (Cockpit)",
+        unit: "",
+        category: VarCategory::Engine,
+        sim_min: 0.0,
+        sim_max: 25.0,
+        sim_default: 2.4,
+    },
+    VariableDescriptor {
+        name: "oxygen",
+        label: "Cockpit Oxygen",
+        unit: "%",
+        category: VarCategory::Engine,
+        sim_min: 0.0,
+        sim_max: 100.0,
+        sim_default: 96.0,
+    },
+    VariableDescriptor {
+        name: "rotor_rpm",
+        label: "Helicopter Rotor RPM",
+        unit: "RPM",
+        category: VarCategory::Engine,
+        sim_min: 0.0,
+        sim_max: 1000.0,
+        sim_default: 310.0,
+    },
+    VariableDescriptor {
+        name: "vtol_nozzle",
+        label: "VTOL Nozzle Angle",
+        unit: "°",
+        category: VarCategory::Engine,
+        sim_min: 0.0,
+        sim_max: 100.0,
+        sim_default: 0.0,
+    },
     // Controls & Attitude
     VariableDescriptor {
         name: "hdg",
@@ -1991,6 +2219,60 @@ pub const VARIABLE_CATALOG: &[VariableDescriptor] = &[
         category: VarCategory::Controls,
         sim_min: -100.0,
         sim_max: 100.0,
+        sim_default: 0.0,
+    },
+    VariableDescriptor {
+        name: "wing_sweep",
+        label: "Variable Wing Sweep",
+        unit: "%",
+        category: VarCategory::Controls,
+        sim_min: 0.0,
+        sim_max: 100.0,
+        sim_default: 45.0,
+    },
+    VariableDescriptor {
+        name: "blister",
+        label: "Canopy / Blister Open",
+        unit: "0..1",
+        category: VarCategory::Controls,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 0.0,
+    },
+    VariableDescriptor {
+        name: "trimmer",
+        label: "Elevator Trim",
+        unit: "%",
+        category: VarCategory::Controls,
+        sim_min: -100.0,
+        sim_max: 100.0,
+        sim_default: 2.0,
+    },
+    VariableDescriptor {
+        name: "stick_elv",
+        label: "Cockpit Stick Pitch",
+        unit: "",
+        category: VarCategory::Controls,
+        sim_min: -1.0,
+        sim_max: 1.0,
+        sim_default: 0.12,
+    },
+    VariableDescriptor {
+        name: "stick_ail",
+        label: "Cockpit Stick Roll",
+        unit: "",
+        category: VarCategory::Controls,
+        sim_min: -1.0,
+        sim_max: 1.0,
+        sim_default: 0.05,
+    },
+    VariableDescriptor {
+        name: "pedals",
+        label: "Cockpit Rudder Pedals",
+        unit: "",
+        category: VarCategory::Controls,
+        sim_min: -1.0,
+        sim_max: 1.0,
         sim_default: 0.0,
     },
     // Ground & Alerts
@@ -2183,6 +2465,123 @@ pub const VARIABLE_CATALOG: &[VariableDescriptor] = &[
         sim_max: 1.0,
         sim_default: 0.0,
     },
+    VariableDescriptor {
+        name: "crew_dist",
+        label: "Crew Replenish Factor",
+        unit: "0..1",
+        category: VarCategory::Ground,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 1.0,
+    },
+    VariableDescriptor {
+        name: "gunner_heal",
+        label: "Gunner Heal Timer",
+        unit: "s",
+        category: VarCategory::Ground,
+        sim_min: 0.0,
+        sim_max: 30.0,
+        sim_default: 0.0,
+    },
+    VariableDescriptor {
+        name: "driver_heal",
+        label: "Driver Heal Timer",
+        unit: "s",
+        category: VarCategory::Ground,
+        sim_min: 0.0,
+        sim_max: 30.0,
+        sim_default: 0.0,
+    },
+    VariableDescriptor {
+        name: "crew_heal_sec",
+        label: "Crew Heal Timer",
+        unit: "s",
+        category: VarCategory::Ground,
+        sim_min: 0.0,
+        sim_max: 30.0,
+        sim_default: 0.0,
+    },
+    VariableDescriptor {
+        name: "gunner_sec",
+        label: "Gunner Replace Timer",
+        unit: "s",
+        category: VarCategory::Ground,
+        sim_min: 0.0,
+        sim_max: 20.0,
+        sim_default: 0.0,
+    },
+    VariableDescriptor {
+        name: "driver_sec",
+        label: "Driver Replace Timer",
+        unit: "s",
+        category: VarCategory::Ground,
+        sim_min: 0.0,
+        sim_max: 20.0,
+        sim_default: 0.0,
+    },
+    VariableDescriptor {
+        name: "repair_auto",
+        label: "Auto-Repair Active",
+        unit: "0/1",
+        category: VarCategory::Ground,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 0.0,
+    },
+    VariableDescriptor {
+        name: "drive_mode",
+        label: "Tank Drive Mode",
+        unit: "",
+        category: VarCategory::Ground,
+        sim_min: 0.0,
+        sim_max: 2.0,
+        sim_default: 0.0,
+    },
+    VariableDescriptor {
+        name: "dmg_hdrive",
+        label: "Horizontal Drive Damaged",
+        unit: "0/1",
+        category: VarCategory::Ground,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 0.0,
+    },
+    VariableDescriptor {
+        name: "dmg_vdrive",
+        label: "Vertical Drive Damaged",
+        unit: "0/1",
+        category: VarCategory::Ground,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 0.0,
+    },
+    VariableDescriptor {
+        name: "dmg_rl",
+        label: "Rocket Launcher Damaged",
+        unit: "0/1",
+        category: VarCategory::Ground,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 0.0,
+    },
+    VariableDescriptor {
+        name: "roll_angle",
+        label: "Hull Tilt Angle",
+        unit: "°",
+        category: VarCategory::Ground,
+        sim_min: -45.0,
+        sim_max: 45.0,
+        sim_default: 4.0,
+    },
+    VariableDescriptor {
+        name: "roll_crit",
+        label: "Hull Tilt Critical",
+        unit: "0/1",
+        category: VarCategory::Ground,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 0.0,
+    },
     // Battle & Forces
     VariableDescriptor {
         name: "battle.time",
@@ -2301,6 +2700,285 @@ pub const VARIABLE_CATALOG: &[VariableDescriptor] = &[
         sim_max: 1.0,
         sim_default: 0.72,
     },
+    VariableDescriptor {
+        name: "af_dist_km",
+        label: "Nearest Friendly Airfield",
+        unit: "km",
+        category: VarCategory::Battle,
+        sim_min: 0.0,
+        sim_max: 60.0,
+        sim_default: 6.4,
+    },
+    VariableDescriptor {
+        name: "af_bearing",
+        label: "Airfield RTB Bearing",
+        unit: "°",
+        category: VarCategory::Battle,
+        sim_min: 0.0,
+        sim_max: 360.0,
+        sim_default: 245.0,
+    },
+    VariableDescriptor {
+        name: "map_size_km",
+        label: "Map World Width",
+        unit: "km",
+        category: VarCategory::Battle,
+        sim_min: 1.0,
+        sim_max: 128.0,
+        sim_default: 4.0,
+    },
+    VariableDescriptor {
+        name: "grid_step_m",
+        label: "Map Grid Cell Size",
+        unit: "m",
+        category: VarCategory::Battle,
+        sim_min: 50.0,
+        sim_max: 5000.0,
+        sim_default: 400.0,
+    },
+    VariableDescriptor {
+        name: "map_x",
+        label: "Player Map X (0..1)",
+        unit: "",
+        category: VarCategory::Battle,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 0.48,
+    },
+    VariableDescriptor {
+        name: "map_y",
+        label: "Player Map Y (0..1)",
+        unit: "",
+        category: VarCategory::Battle,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 0.56,
+    },
+    VariableDescriptor {
+        name: "hud_type",
+        label: "Map HUD Type (0/1/2)",
+        unit: "",
+        category: VarCategory::Battle,
+        sim_min: 0.0,
+        sim_max: 2.0,
+        sim_default: 1.0,
+    },
+    VariableDescriptor {
+        name: "mode.is_sre",
+        label: "Squadron Battle Mode (0/1)",
+        unit: "",
+        category: VarCategory::System,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 1.0,
+    },
+    VariableDescriptor {
+        name: "mode.is_random",
+        label: "Random Battle Mode (0/1)",
+        unit: "",
+        category: VarCategory::System,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 0.0,
+    },
+    VariableDescriptor {
+        name: "mode.is_custom",
+        label: "Custom / Event Mode (0/1)",
+        unit: "",
+        category: VarCategory::System,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 0.0,
+    },
+    VariableDescriptor {
+        name: "mode.is_test_drive",
+        label: "Test Drive / Flight (0/1)",
+        unit: "",
+        category: VarCategory::System,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 0.0,
+    },
+    VariableDescriptor {
+        name: "mode.is_replay",
+        label: "Replay Playback (0/1)",
+        unit: "",
+        category: VarCategory::System,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 0.0,
+    },
+    VariableDescriptor {
+        name: "mode.is_ab",
+        label: "Arcade Difficulty (0/1)",
+        unit: "",
+        category: VarCategory::System,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 0.0,
+    },
+    VariableDescriptor {
+        name: "mode.is_rb",
+        label: "Realistic Difficulty (0/1)",
+        unit: "",
+        category: VarCategory::System,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 1.0,
+    },
+    VariableDescriptor {
+        name: "mode.is_sb",
+        label: "Simulator Difficulty (0/1)",
+        unit: "",
+        category: VarCategory::System,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 0.0,
+    },
+    VariableDescriptor {
+        name: "mode.is_ground",
+        label: "Ground Mode Domain (0/1)",
+        unit: "",
+        category: VarCategory::System,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 1.0,
+    },
+    VariableDescriptor {
+        name: "mode.is_air",
+        label: "Air Mode Domain (0/1)",
+        unit: "",
+        category: VarCategory::System,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 0.0,
+    },
+    VariableDescriptor {
+        name: "mode.is_naval",
+        label: "Naval Mode Domain (0/1)",
+        unit: "",
+        category: VarCategory::System,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 0.0,
+    },
+    VariableDescriptor {
+        name: "mode.no_respawn",
+        label: "No-Respawn Ruleset (0/1)",
+        unit: "",
+        category: VarCategory::System,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 1.0,
+    },
+    VariableDescriptor {
+        name: "mode.team_size",
+        label: "Expected Team Size (8 / 16)",
+        unit: "",
+        category: VarCategory::System,
+        sim_min: 1.0,
+        sim_max: 16.0,
+        sim_default: 8.0,
+    },
+    VariableDescriptor {
+        name: "mode.in_squad",
+        label: "In Premade Squad (0/1)",
+        unit: "",
+        category: VarCategory::System,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 1.0,
+    },
+    VariableDescriptor {
+        name: "mode.squad_size",
+        label: "Squad Member Count",
+        unit: "",
+        category: VarCategory::System,
+        sim_min: 0.0,
+        sim_max: 8.0,
+        sim_default: 8.0,
+    },
+    VariableDescriptor {
+        name: "mode.is_squad_leader",
+        label: "Is Squad Leader (0/1)",
+        unit: "",
+        category: VarCategory::System,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 0.0,
+    },
+    VariableDescriptor {
+        name: "bomb_dist_km",
+        label: "Nearest Bombing Base",
+        unit: "km",
+        category: VarCategory::Battle,
+        sim_min: 0.0,
+        sim_max: 60.0,
+        sim_default: 9.2,
+    },
+    VariableDescriptor {
+        name: "mission.done",
+        label: "Mission Objectives Done",
+        unit: "",
+        category: VarCategory::Battle,
+        sim_min: 0.0,
+        sim_max: 8.0,
+        sim_default: 1.0,
+    },
+    VariableDescriptor {
+        name: "mission.total",
+        label: "Mission Objectives Total",
+        unit: "",
+        category: VarCategory::Battle,
+        sim_min: 0.0,
+        sim_max: 8.0,
+        sim_default: 2.0,
+    },
+    VariableDescriptor {
+        name: "chat_count",
+        label: "Battle Chat Messages",
+        unit: "",
+        category: VarCategory::Battle,
+        sim_min: 0.0,
+        sim_max: 50.0,
+        sim_default: 3.0,
+    },
+    VariableDescriptor {
+        name: "hud_alerts",
+        label: "Personal Vehicle Alerts",
+        unit: "",
+        category: VarCategory::Battle,
+        sim_min: 0.0,
+        sim_max: 20.0,
+        sim_default: 1.0,
+    },
+    VariableDescriptor {
+        name: "hud_kills",
+        label: "Battle Kills Logged (/hudmsg)",
+        unit: "",
+        category: VarCategory::Battle,
+        sim_min: 0.0,
+        sim_max: 40.0,
+        sim_default: 5.0,
+    },
+    VariableDescriptor {
+        name: "hud_awards",
+        label: "Battle Awards Logged (/hudmsg)",
+        unit: "",
+        category: VarCategory::Battle,
+        sim_min: 0.0,
+        sim_max: 40.0,
+        sim_default: 4.0,
+    },
+    VariableDescriptor {
+        name: "replay_ver",
+        label: "Client Replay Version",
+        unit: "",
+        category: VarCategory::Battle,
+        sim_min: 0.0,
+        sim_max: 200_000.0,
+        sim_default: 101_431.0,
+    },
     // Zones
     VariableDescriptor {
         name: "zone.a.progress",
@@ -2391,6 +3069,42 @@ pub const VARIABLE_CATALOG: &[VariableDescriptor] = &[
         sim_min: 0.0,
         sim_max: 4.0,
         sim_default: 1.0,
+    },
+    VariableDescriptor {
+        name: "bomb_points",
+        label: "Bombing Targets Count",
+        unit: "",
+        category: VarCategory::Zones,
+        sim_min: 0.0,
+        sim_max: 8.0,
+        sim_default: 3.0,
+    },
+    VariableDescriptor {
+        name: "zone.a.dist_m",
+        label: "Distance to Zone A",
+        unit: "m",
+        category: VarCategory::Zones,
+        sim_min: 0.0,
+        sim_max: 8000.0,
+        sim_default: 620.0,
+    },
+    VariableDescriptor {
+        name: "zone.b.dist_m",
+        label: "Distance to Zone B",
+        unit: "m",
+        category: VarCategory::Zones,
+        sim_min: 0.0,
+        sim_max: 8000.0,
+        sim_default: 410.0,
+    },
+    VariableDescriptor {
+        name: "zone.c.dist_m",
+        label: "Distance to Zone C",
+        unit: "m",
+        category: VarCategory::Zones,
+        sim_min: 0.0,
+        sim_max: 8000.0,
+        sim_default: 980.0,
     },
     // Scout & Advice
     VariableDescriptor {
@@ -2515,6 +3229,15 @@ pub const VARIABLE_CATALOG: &[VariableDescriptor] = &[
     VariableDescriptor {
         name: "is_ground",
         label: "In Ground Vehicle",
+        unit: "0/1",
+        category: VarCategory::System,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 0.0,
+    },
+    VariableDescriptor {
+        name: "is_ship",
+        label: "In Naval Vessel",
         unit: "0/1",
         category: VarCategory::System,
         sim_min: 0.0,
@@ -2664,11 +3387,20 @@ mod tests {
         vars.vars.insert("fuel_sec".to_owned(), 492.0);
         vars.vars.insert("hdg".to_owned(), 284.0);
         vars.vars.insert("gear".to_owned(), -2.0);
+        vars.vars.insert("climb".to_owned(), 18.42);
 
         let txt = format_template(
-            "W{water_temp:.0}° O{oil_temp:.0}° · {fuel_sec:mmss} · {hdg:compass} · G{gear:gear}",
+            "W{water_temp:.0}° O{oil_temp:.0}° · {fuel_sec:mmss} · {hdg:compass} · G{gear:gear} · {climb:+.1} · {climb:+.3}",
             &vars,
         );
-        assert_eq!(txt, "W98° O107° · 8:12 · 284° W · GR2");
+        assert_eq!(txt, "W98° O107° · 8:12 · 284° W · GR2 · +18.4 · +18.420");
+
+        // Regression: multi-byte UTF-8 escape inside string literals must not panic in rewrite_widget_refs.
+        let mut id_map = HashMap::new();
+        id_map.insert("old_id".to_owned(), "new_id".to_owned());
+        let rewritten = rewrite_widget_refs("w(\"old_id\") + \"\\Ж\"", &id_map);
+        assert_eq!(rewritten, "w(\"new_id\") + \"\\Ж\"");
+        let rewritten_unterminated = rewrite_widget_refs("\"\\Ж", &id_map);
+        assert_eq!(rewritten_unterminated, "\"\\Ж");
     }
 }

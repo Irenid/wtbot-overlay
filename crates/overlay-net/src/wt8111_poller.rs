@@ -4,24 +4,34 @@
 //! in hangar, 2.5 Hz pre-warmer while waiting for War Thunder startup. Updates
 //! `StateStore` BEFORE emitting lifecycle events so `sync.rs` never sees stale state.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use overlay_core::config::{ConfigStore, DisplayMode, OverlayBackend};
+use overlay_core::game_mode::{
+    BattleModeSignals, GameModeCategory, LocalGameModeHint, RespawnTracker,
+    classify_local_battle_signals,
+};
 use overlay_core::hud_schema::{NodeContent, WidgetKind};
 use overlay_core::i18n::StatusBanner;
 use overlay_core::protocol::ScoutState;
-use overlay_core::state::StateStore;
+use overlay_core::state::{SettingsTab, StateStore};
 use overlay_core::wt_identity::SquadPaletteHues;
 use overlay_core::wt8111::{
-    LocalAirfield, LocalCaptureZone, LocalHudMessage, LocalMapInfo, LocalSquadmateDot,
-    LocalVehicleTelemetry, MatchDetector, MatchTransition, ScoutLocalMapEvidence,
+    HudMsgStream, LocalAirfield, LocalApiHealth, LocalBattleFeedStats, LocalCaptureZone,
+    LocalDmLogState, LocalFmLogState, LocalFmProperties, LocalGameChatMessage, LocalHudMessage,
+    LocalLocLookupResult, LocalLogEntry, LocalMapInfo, LocalMapObjectsSummary, LocalMissionSummary,
+    LocalReplayStatus, LocalRpcCallResult, LocalSquadmateDot, LocalVehicleTelemetry,
+    LocalWebLogState, MatchDetector, MatchTransition, ScoutLocalMapEvidence,
     build_local_map_evidence, build_local_map_evidence_with_hues, compute_specific_excess_power_ms,
-    extract_airfields_with_hues, extract_capture_zones, extract_capture_zones_with_hues,
-    extract_player_map_pos, extract_squadmate_dots, is_noise_hudmsg, is_squad_chat_mode,
-    parse_gamechat_json, parse_hudmsg_json, parse_map_info_json, parse_map_objects_json,
-    parse_mission_json, parse_vehicle_telemetry_json, refine_capture_zones_with_history,
+    enrich_capture_zones_with_nav, extract_airfields_with_hues, extract_capture_zones,
+    extract_capture_zones_with_hues, extract_player_map_pos, extract_player_map_pos_and_heading,
+    extract_squadmate_dots, is_noise_hudmsg, is_squad_chat_mode, parse_fm_log_response,
+    parse_fm_properties_json, parse_gamechat_json, parse_hudmsg_json, parse_map_info_hud_type,
+    parse_map_info_json, parse_map_objects_json, parse_mission_json, parse_replay_status_json,
+    parse_vehicle_telemetry_json, parse_webui_log_json, refine_capture_zones_with_history,
+    summarize_map_objects,
 };
 use reqwest::{Client, Url};
 use tokio::sync::mpsc;
@@ -37,6 +47,11 @@ const DEGRADED_HUD_POLL_THRESHOLD: u8 = 8;
 /// Maximum `/map.img` payload size cached for `windowed` `TacticalMiniMap` (8 MiB).
 const MAX_MAP_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RECENT_HUD_LINES: usize = 6;
+const MAX_RECENT_HUD_EVENTS: usize = 20;
+const MAX_RECENT_HUD_DAMAGE: usize = 40;
+const MAX_RECENT_CHAT_MESSAGES: usize = 30;
+const MAX_LOCAL_LOG_ENTRIES: usize = 40;
+const MAX_LOC_VEHICLE_CACHE: usize = 128;
 
 /// Event emitted from the local War Thunder poller to the squadron room sync task.
 #[derive(Debug, Clone)]
@@ -295,6 +310,390 @@ pub async fn probe_once(local_api_url: &str) -> Result<Wt8111ProbeSnapshot, Stri
     })
 }
 
+fn validate_loc_key(raw: &str) -> Result<String, String> {
+    let clean = raw.trim().trim_start_matches('/');
+    if clean.is_empty()
+        || clean.len() > 180
+        || clean.contains("..")
+        || !clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+    {
+        return Err(format!("invalid /loc/ key: {raw}"));
+    }
+    Ok(clean.to_owned())
+}
+
+fn build_local_http_client(timeout_ms: u64) -> Result<Client, String> {
+    Client::builder()
+        .timeout(Duration::from_millis(timeout_ms))
+        .tcp_nodelay(true)
+        .no_proxy()
+        .build()
+        .map_err(|err| format!("failed to build local HTTP client: {err}"))
+}
+
+async fn resolve_active_base(
+    client: &Client,
+    local_api_url: &str,
+    active_url: Option<&str>,
+) -> Result<String, String> {
+    if let Some(u) = active_url
+        && let Ok(valid) = validate_loopback_wt_url(u)
+    {
+        return Ok(valid);
+    }
+    let candidates = fallback_wt_urls(local_api_url)?;
+    for candidate in &candidates {
+        if let Some(raw) = fetch_text(client, &format!("{candidate}/map_info.json")).await
+            && is_valid_wt_map_info_json(&raw)
+        {
+            return Ok(candidate.clone());
+        }
+    }
+    Ok(candidates[0].clone())
+}
+
+/// Resolves a localization key from the running client's `lang.vromfs.bin` via `GET /loc/<key>?fmt=text|js`.
+pub async fn fetch_local_loc_key(
+    local_api_url: &str,
+    active_url: Option<&str>,
+    key: &str,
+) -> LocalLocLookupResult {
+    fetch_local_loc_key_with_fmt(local_api_url, active_url, key, false).await
+}
+
+/// Resolves a localization key with selectable format (`fmt=text` or `fmt=js`).
+pub async fn fetch_local_loc_key_with_fmt(
+    local_api_url: &str,
+    active_url: Option<&str>,
+    key: &str,
+    fmt_js: bool,
+) -> LocalLocLookupResult {
+    let now = now_unix_ms();
+    let clean_key = match validate_loc_key(key) {
+        Ok(k) => k,
+        Err(err) => {
+            return LocalLocLookupResult {
+                key: key.trim().to_owned(),
+                value: None,
+                error: Some(err),
+                fetched_at_ms: now,
+            };
+        }
+    };
+    let http = match build_local_http_client(1_500) {
+        Ok(c) => c,
+        Err(err) => {
+            return LocalLocLookupResult {
+                key: clean_key,
+                value: None,
+                error: Some(err),
+                fetched_at_ms: now,
+            };
+        }
+    };
+    let base = match resolve_active_base(&http, local_api_url, active_url).await {
+        Ok(b) => b,
+        Err(err) => {
+            return LocalLocLookupResult {
+                key: clean_key,
+                value: None,
+                error: Some(err),
+                fetched_at_ms: now,
+            };
+        }
+    };
+    let fmt = if fmt_js { "js" } else { "text" };
+    match http
+        .get(format!("{base}/loc/{clean_key}?fmt={fmt}"))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            let text = resp.text().await.unwrap_or_default();
+            let trimmed = text.trim();
+            let value = (!trimmed.is_empty() && trimmed != clean_key).then(|| trimmed.to_owned());
+            LocalLocLookupResult {
+                key: clean_key,
+                value,
+                error: None,
+                fetched_at_ms: now,
+            }
+        }
+        Ok(resp) => LocalLocLookupResult {
+            key: clean_key,
+            value: None,
+            error: Some(format!("HTTP {}", resp.status())),
+            fetched_at_ms: now,
+        },
+        Err(err) => LocalLocLookupResult {
+            key: clean_key,
+            value: None,
+            error: Some(err.to_string()),
+            fetched_at_ms: now,
+        },
+    }
+}
+
+/// Resolves an official localized vehicle display name from `GET /loc/<unit_id>_short?fmt=text`
+/// (with fallback to `<unit_id>_shop` and `<unit_id>_0`).
+async fn fetch_localized_vehicle_name(
+    client: &Client,
+    base: &str,
+    unit_id: &str,
+) -> Option<String> {
+    let clean = validate_loc_key(unit_id).ok()?;
+    for suffix in ["_short", "_shop", "_0"] {
+        let key = format!("{clean}{suffix}");
+        if let Some(raw) = fetch_text(client, &format!("{base}/loc/{key}?fmt=text")).await {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 80
+                && !trimmed.eq_ignore_ascii_case(&key)
+                && !trimmed.eq_ignore_ascii_case(&clean)
+                && !trimmed.starts_with("<!")
+                && !trimmed.starts_with('<')
+            {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Queries `GET /replay/status` on the local War Thunder client.
+pub async fn fetch_local_replay_status_once(
+    local_api_url: &str,
+    active_url: Option<&str>,
+) -> Result<LocalReplayStatus, String> {
+    let http = build_local_http_client(1_500)?;
+    let base = resolve_active_base(&http, local_api_url, active_url).await?;
+    let raw = fetch_text(&http, &format!("{base}/replay/status"))
+        .await
+        .ok_or_else(|| "War Thunder /replay/status unreachable".to_owned())?;
+    parse_replay_status_json(&raw, now_unix_ms())
+        .ok_or_else(|| "Invalid /replay/status JSON payload".to_owned())
+}
+
+/// Queries `GET /dm_log?lastId=0` on the local War Thunder client.
+pub async fn fetch_local_dm_log_once(
+    local_api_url: &str,
+    active_url: Option<&str>,
+) -> Result<(bool, Vec<LocalLogEntry>), String> {
+    let http = build_local_http_client(1_500)?;
+    let base = resolve_active_base(&http, local_api_url, active_url).await?;
+    let raw = fetch_text(&http, &format!("{base}/dm_log?lastId=0"))
+        .await
+        .ok_or_else(|| "War Thunder /dm_log unreachable".to_owned())?;
+    let mut cursor = None;
+    Ok(parse_webui_log_json(&raw, &mut cursor))
+}
+
+/// Clears `POST /dm_log/clear` on the local War Thunder client (`WebUIDM`).
+pub async fn clear_local_dm_log(
+    local_api_url: &str,
+    active_url: Option<&str>,
+) -> Result<(), String> {
+    let http = build_local_http_client(1_500)?;
+    let base = resolve_active_base(&http, local_api_url, active_url).await?;
+    let resp = http
+        .post(format!("{base}/dm_log/clear"))
+        .send()
+        .await
+        .map_err(|err| format!("/dm_log/clear failed: {err}"))?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("/dm_log/clear returned HTTP {}", resp.status()))
+    }
+}
+
+/// Queries `GET /weblog?lastId=0` on the local War Thunder client (`WebUIDM`).
+pub async fn fetch_local_weblog_once(
+    local_api_url: &str,
+    active_url: Option<&str>,
+) -> Result<Vec<LocalLogEntry>, String> {
+    let http = build_local_http_client(1_500)?;
+    let base = resolve_active_base(&http, local_api_url, active_url).await?;
+    let raw = fetch_text(&http, &format!("{base}/weblog?lastId=0"))
+        .await
+        .ok_or_else(|| "War Thunder /weblog unreachable".to_owned())?;
+    let mut cursor = None;
+    Ok(parse_webui_log_json(&raw, &mut cursor).1)
+}
+
+/// Clears `POST /weblog/clear` on the local War Thunder client (`WebUIDM`).
+pub async fn clear_local_weblog(
+    local_api_url: &str,
+    active_url: Option<&str>,
+) -> Result<(), String> {
+    let http = build_local_http_client(1_500)?;
+    let base = resolve_active_base(&http, local_api_url, active_url).await?;
+    let resp = http
+        .post(format!("{base}/weblog/clear"))
+        .send()
+        .await
+        .map_err(|err| format!("/weblog/clear failed: {err}"))?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("/weblog/clear returned HTTP {}", resp.status()))
+    }
+}
+
+/// Queries `GET /editor/fm_commands?cmd=getFmProperties` (`WebUIFM`, Test Flight with `enableFMCommands:b=yes`).
+pub async fn fetch_local_fm_properties_once(
+    local_api_url: &str,
+    active_url: Option<&str>,
+) -> Result<LocalFmProperties, String> {
+    let http = build_local_http_client(1_500)?;
+    let base = resolve_active_base(&http, local_api_url, active_url).await?;
+    let now = now_unix_ms();
+    match http
+        .get(format!("{base}/editor/fm_commands?cmd=getFmProperties"))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            let raw = resp.text().await.unwrap_or_default();
+            Ok(
+                parse_fm_properties_json(&raw, now).unwrap_or(LocalFmProperties {
+                    available: false,
+                    checked_at_ms: now,
+                    ..LocalFmProperties::default()
+                }),
+            )
+        }
+        Ok(_) => Ok(LocalFmProperties {
+            available: false,
+            checked_at_ms: now,
+            ..LocalFmProperties::default()
+        }),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+/// Queries `GET /editor/fm_log?cmd=getLogs` (`WebUIFM`, Test Flight with `enableFMEditor:b=yes`).
+pub async fn fetch_local_fm_log_once(
+    local_api_url: &str,
+    active_url: Option<&str>,
+) -> Result<LocalFmLogState, String> {
+    let http = build_local_http_client(1_500)?;
+    let base = resolve_active_base(&http, local_api_url, active_url).await?;
+    let now = now_unix_ms();
+    match http
+        .get(format!("{base}/editor/fm_log?cmd=getLogs"))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            let raw = resp.text().await.unwrap_or_default();
+            Ok(parse_fm_log_response(&raw, now))
+        }
+        Ok(_) => Ok(LocalFmLogState {
+            available: false,
+            entries: Vec::new(),
+            checked_at_ms: now,
+        }),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+/// Invokes a loopback-only Squirrel handler via `POST /rpc` (`WebUIRPC`).
+pub async fn call_local_web_rpc(
+    local_api_url: &str,
+    active_url: Option<&str>,
+    func: &str,
+    params: serde_json::Value,
+) -> LocalRpcCallResult {
+    let now = now_unix_ms();
+    let method = func.trim();
+    if method.is_empty()
+        || method.len() > 64
+        || !method
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return LocalRpcCallResult {
+            func: method.to_owned(),
+            ok: false,
+            http_status: 0,
+            summary: "Invalid /rpc handler name".to_owned(),
+            fetched_at_ms: now,
+        };
+    }
+    let http = match build_local_http_client(3_000) {
+        Ok(c) => c,
+        Err(err) => {
+            return LocalRpcCallResult {
+                func: method.to_owned(),
+                ok: false,
+                http_status: 0,
+                summary: err,
+                fetched_at_ms: now,
+            };
+        }
+    };
+    let base = match resolve_active_base(&http, local_api_url, active_url).await {
+        Ok(b) => b,
+        Err(err) => {
+            return LocalRpcCallResult {
+                func: method.to_owned(),
+                ok: false,
+                http_status: 0,
+                summary: err,
+                fetched_at_ms: now,
+            };
+        }
+    };
+    let payload = serde_json::json!({ "func": method, "params": params });
+    match http.post(format!("{base}/rpc")).json(&payload).send().await {
+        Ok(resp) => {
+            let status_code = resp.status().as_u16();
+            let is_http_ok = resp.status().is_success();
+            let body = resp.text().await.unwrap_or_default();
+            let clean_body = body.trim();
+            let mut denied = false;
+            let summary: String =
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(clean_body) {
+                    if let Some(st) = val.get("status").and_then(serde_json::Value::as_str) {
+                        let low = st.to_ascii_lowercase();
+                        if low.starts_with("access denied")
+                            || low.starts_with("bad request")
+                            || low.starts_with("empty request")
+                            || low.starts_with("error")
+                            || low.starts_with("rpc method not found")
+                        {
+                            denied = true;
+                        }
+                    }
+                    val.to_string().chars().take(240).collect()
+                } else {
+                    clean_body.chars().take(240).collect()
+                };
+            LocalRpcCallResult {
+                func: method.to_owned(),
+                ok: is_http_ok && !denied,
+                http_status: status_code,
+                summary: if summary.is_empty() {
+                    format!("HTTP {status_code}")
+                } else {
+                    summary
+                },
+                fetched_at_ms: now,
+            }
+        }
+        Err(err) => LocalRpcCallResult {
+            func: method.to_owned(),
+            ok: false,
+            http_status: 0,
+            summary: err.to_string(),
+            fetched_at_ms: now,
+        },
+    }
+}
+
 fn is_valid_wt_map_info_json(raw: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(raw)
         .ok()
@@ -306,35 +705,26 @@ fn is_valid_map_image_bytes(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
 }
 
-async fn fetch_replay_active(client: &Client, base: &str) -> bool {
-    let Some(raw) = fetch_text(client, &format!("{base}/replay/status")).await else {
-        return false;
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return false;
-    };
-    let Some(obj) = val.as_object() else {
-        return false;
-    };
-    if obj
-        .get("isPlaying")
-        .or_else(|| obj.get("playing"))
-        .or_else(|| obj.get("active"))
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
+async fn fetch_replay_status(client: &Client, base: &str) -> Option<LocalReplayStatus> {
+    let raw = fetch_text(client, &format!("{base}/replay/status")).await?;
+    let mut parsed = parse_replay_status_json(&raw, now_unix_ms())?;
+    if !parsed.replay_active
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(obj) = val.as_object()
+        && (obj
+            .get("isPlaying")
+            .or_else(|| obj.get("playing"))
+            .or_else(|| obj.get("active"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+            || matches!(
+                parsed.status.trim().to_ascii_lowercase().as_str(),
+                "playing" | "paused" | "loading" | "running" | "replay"
+            ))
     {
-        return true;
+        parsed.replay_active = true;
     }
-    if let Some(status) = obj.get("status").and_then(serde_json::Value::as_str) {
-        let low = status.trim().to_ascii_lowercase();
-        if matches!(
-            low.as_str(),
-            "playing" | "paused" | "loading" | "running" | "replay"
-        ) {
-            return true;
-        }
-    }
-    false
+    Some(parsed)
 }
 
 fn is_test_drive_objective(objective: Option<&str>) -> bool {
@@ -439,6 +829,10 @@ struct KinematicsTracker {
     prev_ammo_drop_at: Option<Instant>,
     last_shot_at: Option<Instant>,
     shot_seq: u32,
+    session_g_min: Option<f32>,
+    session_g_max: Option<f32>,
+    session_peak_ias_kmh: Option<f32>,
+    session_peak_alt_m: Option<f32>,
 }
 
 impl KinematicsTracker {
@@ -640,6 +1034,36 @@ impl KinematicsTracker {
             t.last_shot_age_ms = None;
             t.shot_seq = None;
         }
+
+        // Track per-sortie flight extremes (G min/max, peak IAS, peak altitude) and turn radius.
+        if let Some(g) = t.g_load.filter(|v| v.is_finite()) {
+            self.session_g_min = Some(self.session_g_min.map_or(g, |m| m.min(g)));
+            self.session_g_max = Some(self.session_g_max.map_or(g, |m| m.max(g)));
+        }
+        if t.g_min.is_none() {
+            t.g_min = self.session_g_min;
+        }
+        if t.g_max.is_none() {
+            t.g_max = self.session_g_max;
+        }
+        if let Some(ias) = t.ias_kmh.filter(|v| v.is_finite() && *v > 0.0) {
+            self.session_peak_ias_kmh = Some(self.session_peak_ias_kmh.map_or(ias, |p| p.max(ias)));
+        }
+        t.peak_ias_kmh = self.session_peak_ias_kmh;
+        if let Some(alt) = t.altitude_m.filter(|v| v.is_finite()) {
+            self.session_peak_alt_m = Some(self.session_peak_alt_m.map_or(alt, |p| p.max(alt)));
+        }
+        t.peak_alt_m = self.session_peak_alt_m;
+
+        if let (Some(spd_kmh), Some(omega_deg_s)) = (t.tas_kmh.or(t.ias_kmh), t.turn_rate_deg_s) {
+            let omega_rad = omega_deg_s.abs().to_radians();
+            if spd_kmh > 40.0 && omega_rad > 0.03 {
+                let r = (spd_kmh / 3.6) / omega_rad;
+                if r.is_finite() && r <= 25_000.0 {
+                    t.turn_radius_m = Some(r);
+                }
+            }
+        }
     }
 }
 
@@ -726,14 +1150,32 @@ pub async fn run_wt8111_poller(
     let mut pending_hud_backlog: VecDeque<Wt8111Event> = VecDeque::new();
     let mut pending_urgent_retry = false;
     let mut cached_map_pos = None;
+    let mut cached_map_heading_deg: Option<u16> = None;
+    let mut battle_ticks: u64 = 0;
     let mut cached_objective: Option<String> = None;
+    let mut cached_mission_summary: Option<LocalMissionSummary> = None;
     let mut cached_map_info: Option<LocalMapInfo> = None;
+    let mut cached_map_objects_summary = LocalMapObjectsSummary::default();
     let mut cached_capture_zones: Vec<LocalCaptureZone> = Vec::new();
     let mut cached_squadmate_dots: Vec<LocalSquadmateDot> = Vec::new();
     let mut cached_squad_chat_senders: Vec<String> = Vec::new();
+    let mut recent_chat_messages: Vec<LocalGameChatMessage> = Vec::new();
     let mut cached_airfields: Vec<LocalAirfield> = Vec::new();
     let mut cached_local_map: Option<ScoutLocalMapEvidence> = None;
     let mut recent_hud_lines: Vec<String> = Vec::new();
+    let mut recent_hud_events: Vec<LocalHudMessage> = Vec::new();
+    let mut recent_hud_damage: Vec<LocalHudMessage> = Vec::new();
+    let mut battle_feed_stats = LocalBattleFeedStats::default();
+    let mut cached_replay_status: Option<LocalReplayStatus> = None;
+    let mut cached_dm_log = LocalDmLogState::default();
+    let mut last_dm_log_id: Option<u64> = None;
+    let mut cached_weblog = LocalWebLogState::default();
+    let mut last_weblog_id: Option<u64> = None;
+    let mut cached_fm_properties: Option<LocalFmProperties> = None;
+    let mut fm_probed_unit: Option<String> = None;
+    let mut loc_vehicle_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut loc_primary_probed = false;
+    let mut api_health = LocalApiHealth::default();
     let mut invalid_telemetry_streak: u8 = 0;
     let mut partial_telemetry_streak: u8 = 0;
     let mut degraded_hud_streak: u8 = 0;
@@ -741,6 +1183,9 @@ pub async fn run_wt8111_poller(
     let mut cached_replay_active = false;
     let mut live_battle_announced = false;
     let mut kinematics = KinematicsTracker::default();
+    let mut respawn_tracker = RespawnTracker::default();
+    let mut pre_battle_mode_hint: Option<GameModeCategory> = None;
+    let mut battle_started_at_ms: u64 = 0;
 
     loop {
         if *shutdown.borrow() {
@@ -760,10 +1205,12 @@ pub async fn run_wt8111_poller(
             && looks_like_map_image_bytes(&bytes)
         {
             fetched_map_img_gen = Some(img_gen);
+            api_health.map_img_ok = true;
             store.update(|s| {
                 if s.map_generation == Some(img_gen) {
                     s.map_image_generation = Some(img_gen);
                     s.map_image_bytes = Some(Arc::new(bytes));
+                    s.local_api_health.map_img_ok = true;
                 }
             });
             on_repaint();
@@ -830,6 +1277,27 @@ pub async fn run_wt8111_poller(
 
             if let Some(raw) = map_info_raw {
                 wt_connected = true;
+                api_health.map_info_ok = true;
+                if let Some(ht) = parse_map_info_hud_type(&raw) {
+                    api_health.hud_type = Some(ht);
+                }
+                // Resolve client primary-objective localization label once per War Thunder session.
+                if !loc_primary_probed {
+                    loc_primary_probed = true;
+                    if let Some(loc_raw) = fetch_text(
+                        &http,
+                        &format!("{active_base}/loc/map/primary_objectives?fmt=text"),
+                    )
+                    .await
+                    {
+                        let trimmed = loc_raw.trim();
+                        if !trimmed.is_empty() && !trimmed.starts_with('<') {
+                            api_health.loc_ok = true;
+                            api_health.client_loc_primary_label =
+                                Some(trimmed.chars().take(64).collect());
+                        }
+                    }
+                }
                 let map_info = parse_map_info_json(&raw);
                 let transition = detector.observe(
                     map_info.is_some(),
@@ -852,23 +1320,58 @@ pub async fn run_wt8111_poller(
                             handle.abort();
                         }
                         cached_map_pos = None;
+                        cached_map_heading_deg = None;
+                        battle_ticks = 0;
                         cached_objective = None;
+                        cached_mission_summary = None;
                         cached_map_info = None;
+                        cached_map_objects_summary = LocalMapObjectsSummary::default();
                         cached_local_map = None;
                         cached_capture_zones.clear();
                         cached_squadmate_dots.clear();
                         cached_squad_chat_senders.clear();
+                        recent_chat_messages.clear();
                         cached_airfields.clear();
                         recent_hud_lines.clear();
+                        recent_hud_events.clear();
+                        recent_hud_damage.clear();
+                        battle_feed_stats = LocalBattleFeedStats::default();
+                        cached_dm_log = LocalDmLogState::default();
+                        last_dm_log_id = None;
+                        cached_fm_properties = None;
+                        fm_probed_unit = None;
+                        api_health.map_img_ok = false;
+                        api_health.state_ok = false;
+                        api_health.indicators_ok = false;
+                        api_health.map_obj_ok = false;
+                        api_health.mission_ok = false;
+                        api_health.hudmsg_ok = false;
+                        api_health.gamechat_ok = false;
+                        api_health.dm_log_enabled = false;
+                        api_health.fm_commands_ok = false;
                         invalid_telemetry_streak = 0;
                         partial_telemetry_streak = 0;
                         degraded_hud_streak = 0;
                         last_map_obj_empty = false;
-                        cached_replay_active = fetch_replay_active(&http, &active_base).await;
+                        cached_replay_status = fetch_replay_status(&http, &active_base).await;
+                        api_health.replay_status_ok = cached_replay_status.is_some();
+                        cached_replay_active = cached_replay_status
+                            .as_ref()
+                            .is_some_and(|rs| rs.replay_active);
                         kinematics.reset_battle();
+                        respawn_tracker.reset();
+                        let started_at_ms = now_unix_ms();
+                        battle_started_at_ms = started_at_ms;
+                        let snap_before = store.load();
+                        pre_battle_mode_hint = match snap_before.effective_mode() {
+                            GameModeCategory::Unknown
+                            | GameModeCategory::Replay
+                            | GameModeCategory::TestDrive => None,
+                            m => Some(m),
+                        };
                         pending_transition_ev = Some(Wt8111Event::BattleStarted {
                             map_generation,
-                            started_at_ms: now_unix_ms(),
+                            started_at_ms,
                         });
                     }
                     MatchTransition::BattleSwitched { current, .. } => {
@@ -884,19 +1387,44 @@ pub async fn run_wt8111_poller(
                             handle.abort();
                         }
                         cached_map_pos = None;
+                        cached_map_heading_deg = None;
+                        battle_ticks = 0;
                         cached_objective = None;
+                        cached_mission_summary = None;
                         cached_map_info = None;
+                        cached_map_objects_summary = LocalMapObjectsSummary::default();
                         cached_local_map = None;
                         cached_capture_zones.clear();
                         cached_squadmate_dots.clear();
                         cached_squad_chat_senders.clear();
+                        recent_chat_messages.clear();
                         cached_airfields.clear();
                         recent_hud_lines.clear();
+                        recent_hud_events.clear();
+                        recent_hud_damage.clear();
+                        battle_feed_stats = LocalBattleFeedStats::default();
+                        cached_dm_log = LocalDmLogState::default();
+                        last_dm_log_id = None;
+                        cached_fm_properties = None;
+                        fm_probed_unit = None;
+                        api_health.map_img_ok = false;
+                        api_health.state_ok = false;
+                        api_health.indicators_ok = false;
+                        api_health.map_obj_ok = false;
+                        api_health.mission_ok = false;
+                        api_health.hudmsg_ok = false;
+                        api_health.gamechat_ok = false;
+                        api_health.dm_log_enabled = false;
+                        api_health.fm_commands_ok = false;
                         invalid_telemetry_streak = 0;
                         partial_telemetry_streak = 0;
                         degraded_hud_streak = 0;
                         last_map_obj_empty = false;
-                        cached_replay_active = fetch_replay_active(&http, &active_base).await;
+                        cached_replay_status = fetch_replay_status(&http, &active_base).await;
+                        api_health.replay_status_ok = cached_replay_status.is_some();
+                        cached_replay_active = cached_replay_status
+                            .as_ref()
+                            .is_some_and(|rs| rs.replay_active);
                         kinematics.reset_battle();
                         store.update(|s| {
                             s.map_image_bytes = None;
@@ -912,9 +1440,13 @@ pub async fn run_wt8111_poller(
                             s.tactical_advice = None;
                             s.last_commander_ping = None;
                         });
+                        respawn_tracker.reset();
+                        pre_battle_mode_hint = None;
+                        let started_at_ms = now_unix_ms();
+                        battle_started_at_ms = started_at_ms;
                         pending_transition_ev = Some(Wt8111Event::BattleSwitched {
                             map_generation: current,
-                            started_at_ms: now_unix_ms(),
+                            started_at_ms,
                         });
                     }
                     MatchTransition::BattleEnded { .. } => {
@@ -929,25 +1461,53 @@ pub async fn run_wt8111_poller(
                             handle.abort();
                         }
                         cached_map_pos = None;
+                        cached_map_heading_deg = None;
+                        battle_ticks = 0;
                         cached_objective = None;
+                        cached_mission_summary = None;
                         cached_map_info = None;
+                        cached_map_objects_summary = LocalMapObjectsSummary::default();
                         cached_local_map = None;
                         cached_capture_zones.clear();
                         cached_squadmate_dots.clear();
                         cached_squad_chat_senders.clear();
+                        recent_chat_messages.clear();
                         cached_airfields.clear();
                         recent_hud_lines.clear();
+                        recent_hud_events.clear();
+                        recent_hud_damage.clear();
+                        battle_feed_stats = LocalBattleFeedStats::default();
+                        cached_dm_log = LocalDmLogState::default();
+                        last_dm_log_id = None;
+                        cached_fm_properties = None;
+                        fm_probed_unit = None;
+                        api_health.map_img_ok = false;
+                        api_health.state_ok = false;
+                        api_health.indicators_ok = false;
+                        api_health.map_obj_ok = false;
+                        api_health.mission_ok = false;
+                        api_health.hudmsg_ok = false;
+                        api_health.gamechat_ok = false;
+                        api_health.dm_log_enabled = false;
+                        api_health.fm_commands_ok = false;
                         invalid_telemetry_streak = 0;
                         partial_telemetry_streak = 0;
                         degraded_hud_streak = 0;
                         last_map_obj_empty = false;
+                        respawn_tracker.reset();
+                        pre_battle_mode_hint = None;
+                        battle_started_at_ms = 0;
                         cached_replay_active = false;
                         kinematics.reset_battle();
                         pending_transition_ev = Some(Wt8111Event::BattleEnded);
                     }
                     MatchTransition::None => {
                         if detector.in_battle() && slow_tick.is_multiple_of(40) {
-                            cached_replay_active = fetch_replay_active(&http, &active_base).await;
+                            cached_replay_status = fetch_replay_status(&http, &active_base).await;
+                            api_health.replay_status_ok = cached_replay_status.is_some();
+                            cached_replay_active = cached_replay_status
+                                .as_ref()
+                                .is_some_and(|rs| rs.replay_active);
                         }
                     }
                 }
@@ -956,9 +1516,12 @@ pub async fn run_wt8111_poller(
                     cached_map_info = Some(info.clone());
                     let obj_url = format!("{active_base}/map_obj.json");
                     let mission_url = format!("{active_base}/mission.json");
-                    let need_objective = cached_objective.is_none();
+                    // Refresh `/mission.json` immediately on battle start and every ~2 s thereafter
+                    // so primary/secondary objective statuses stay current.
+                    let need_mission =
+                        cached_mission_summary.is_none() || slow_tick.is_multiple_of(40);
                     let (obj_raw, mission_raw) = tokio::join!(fetch_text(&http, &obj_url), async {
-                        if need_objective {
+                        if need_mission {
                             fetch_text(&http, &mission_url).await
                         } else {
                             None
@@ -969,6 +1532,7 @@ pub async fn run_wt8111_poller(
                         let objects = parse_map_objects_json(&obj_raw);
                         if !objects.is_empty() {
                             degraded_hud_streak = 0;
+                            api_health.map_obj_ok = true;
                         }
                         let squad_hues = store
                             .load()
@@ -977,10 +1541,15 @@ pub async fn run_wt8111_poller(
                             .map_or_else(SquadPaletteHues::default, |id| id.squad_hues);
                         let mut next_zones = extract_capture_zones_with_hues(&objects, squad_hues);
                         refine_capture_zones_with_history(&mut next_zones, &cached_capture_zones);
-                        cached_capture_zones = next_zones;
                         cached_squadmate_dots = extract_squadmate_dots(&objects, squad_hues);
                         cached_airfields = extract_airfields_with_hues(&objects, squad_hues);
-                        cached_map_pos = extract_player_map_pos(&objects);
+                        let (next_pos, next_heading) = extract_player_map_pos_and_heading(&objects);
+                        enrich_capture_zones_with_nav(&mut next_zones, Some(&info), next_pos);
+                        cached_capture_zones = next_zones;
+                        cached_map_pos = next_pos;
+                        cached_map_heading_deg = next_heading;
+                        cached_map_objects_summary =
+                            summarize_map_objects(&objects, Some(&info), next_pos, squad_hues);
                         if !objects.is_empty()
                             && let Some(ev) = build_local_map_evidence_with_hues(
                                 &info,
@@ -1005,9 +1574,12 @@ pub async fn run_wt8111_poller(
                             }
                         }
                     }
-                    if let Some(m_raw) = mission_raw {
-                        cached_objective =
-                            parse_mission_json(&m_raw).and_then(|m| m.primary_objective);
+                    if let Some(m_raw) = mission_raw
+                        && let Some(parsed_mission) = parse_mission_json(&m_raw)
+                    {
+                        api_health.mission_ok = true;
+                        cached_objective.clone_from(&parsed_mission.primary_objective);
+                        cached_mission_summary = Some(parsed_mission);
                     }
                     // Fetch local `/map.img` asynchronously off the 20 Hz loop so large minimaps
                     // never stall `BattleStarted`, `/state`, `/indicators`, or `/hudmsg` polling.
@@ -1023,12 +1595,18 @@ pub async fn run_wt8111_poller(
                                     n.enabled
                                         && matches!(
                                             n.content,
-                                            NodeContent::Widget(WidgetKind::TacticalMap(_))
+                                            NodeContent::Widget(
+                                                WidgetKind::TacticalMap(_)
+                                                    | WidgetKind::TacticalMapSummary { .. }
+                                                    | WidgetKind::LocalApiDashboard { .. }
+                                            )
                                         )
                                 })
                             });
+                    let local_api_tab_open = store.load().ui_settings_tab == SettingsTab::LocalApi;
                     let wants_map_img = cfg_now.squadron.show_minimap
                         || hud_has_map
+                        || local_api_tab_open
                         || matches!(cfg_now.overlay.display_mode, DisplayMode::Windowed)
                         || matches!(cfg_now.overlay.backend, OverlayBackend::Windowed);
                     let map_img_retry_ready =
@@ -1054,6 +1632,12 @@ pub async fn run_wt8111_poller(
                 wt_connected = false;
                 degraded_hud_streak = 0;
                 last_map_obj_empty = false;
+                loc_primary_probed = false;
+                loc_vehicle_cache.clear();
+                cached_replay_status = None;
+                cached_fm_properties = None;
+                fm_probed_unit = None;
+                api_health = LocalApiHealth::default();
                 // When War Thunder disconnects (even while in Hangar), reset monotonic
                 // `/hudmsg` & `/gamechat` cursors so a restarted game client's 0-based IDs
                 // are never filtered out by the previous process's high-water cursors.
@@ -1061,11 +1645,17 @@ pub async fn run_wt8111_poller(
                     last_evt = None;
                     last_dmg = None;
                     last_chat_id = None;
+                    last_dm_log_id = None;
+                    last_weblog_id = None;
+                    cached_dm_log = LocalDmLogState::default();
+                    cached_weblog = LocalWebLogState::default();
                 }
                 if let MatchTransition::BattleEnded { .. } = detector.observe(false, None) {
                     last_evt = None;
                     last_dmg = None;
                     last_chat_id = None;
+                    last_dm_log_id = None;
+                    last_weblog_id = None;
                     sent_map_gen = None;
                     sent_map_richness = (0, 0);
                     deferred_battle_start = None;
@@ -1073,17 +1663,36 @@ pub async fn run_wt8111_poller(
                     pending_hud_backlog.clear();
                     pending_urgent_retry = false;
                     fetched_map_img_gen = None;
+                    if let Some((_, handle)) = map_img_task.take() {
+                        handle.abort();
+                    }
                     cached_map_pos = None;
+                    cached_map_heading_deg = None;
+                    battle_ticks = 0;
                     cached_objective = None;
+                    cached_mission_summary = None;
                     cached_map_info = None;
+                    cached_map_objects_summary = LocalMapObjectsSummary::default();
                     cached_local_map = None;
                     cached_capture_zones.clear();
                     cached_squadmate_dots.clear();
                     cached_squad_chat_senders.clear();
+                    recent_chat_messages.clear();
                     cached_airfields.clear();
                     recent_hud_lines.clear();
+                    recent_hud_events.clear();
+                    recent_hud_damage.clear();
+                    battle_feed_stats = LocalBattleFeedStats::default();
+                    cached_dm_log = LocalDmLogState::default();
+                    cached_weblog = LocalWebLogState::default();
                     invalid_telemetry_streak = 0;
                     partial_telemetry_streak = 0;
+                    degraded_hud_streak = 0;
+                    last_map_obj_empty = false;
+                    respawn_tracker.reset();
+                    pre_battle_mode_hint = None;
+                    battle_started_at_ms = 0;
+                    cached_replay_active = false;
                     kinematics.reset_battle();
                     pending_transition_ev = Some(Wt8111Event::BattleEnded);
                 }
@@ -1094,9 +1703,15 @@ pub async fn run_wt8111_poller(
         let mut pending_urgent_ev = false;
 
         if detector.in_battle() {
+            battle_ticks = battle_ticks.saturating_add(1);
             // Poll `/hudmsg` at 10 Hz (every 2nd tick) so kill-feed confirmations reach the squad ~100 ms sooner.
             let poll_hud = slow_tick.is_multiple_of(2);
-            let poll_chat = slow_tick.is_multiple_of(10);
+            // Poll `/gamechat` at 4 Hz during the first 60 s of battle so squad chat links immediately, then 2 Hz.
+            let poll_chat = if battle_ticks <= 1_200 {
+                slow_tick.is_multiple_of(5)
+            } else {
+                slow_tick.is_multiple_of(10)
+            };
             let state_url = format!("{active_base}/state");
             let indicators_url = format!("{active_base}/indicators");
             let hud_url = format!(
@@ -1128,6 +1743,7 @@ pub async fn run_wt8111_poller(
             );
 
             if let Some(raw) = chat_raw {
+                api_health.gamechat_ok = true;
                 let chat_msgs = parse_gamechat_json(&raw, &mut last_chat_id);
                 for msg in chat_msgs {
                     if !msg.enemy
@@ -1137,17 +1753,49 @@ pub async fn run_wt8111_poller(
                             .any(|existing| existing.eq_ignore_ascii_case(&msg.sender))
                         && cached_squad_chat_senders.len() < 8
                     {
-                        cached_squad_chat_senders.push(msg.sender);
+                        cached_squad_chat_senders.push(msg.sender.clone());
+                    }
+                    // Retain full in-battle chat messages strictly locally (never uploaded).
+                    if !msg.msg.is_empty() {
+                        battle_feed_stats.record_chat(&msg);
+                        recent_chat_messages.push(msg);
+                        if recent_chat_messages.len() > MAX_RECENT_CHAT_MESSAGES {
+                            recent_chat_messages.remove(0);
+                        }
                     }
                 }
             }
 
             if let Some(raw) = hud_raw {
-                let messages: Vec<LocalHudMessage> =
-                    parse_hudmsg_json(&raw, &mut last_evt, &mut last_dmg)
-                        .into_iter()
-                        .filter(|m| !is_noise_hudmsg(&m.msg))
-                        .collect();
+                api_health.hudmsg_ok = true;
+                let all_messages = parse_hudmsg_json(&raw, &mut last_evt, &mut last_dmg);
+                // Keep structured local streams (including awards in `damage[]`, excluding broken
+                // `NET_PLAYER_DISCONNECT` raw keys) while forwarding only combat lines to server.
+                for m in &all_messages {
+                    if m.msg.contains("NET_PLAYER_") || m.msg.contains("kd?NET_") {
+                        continue;
+                    }
+                    battle_feed_stats.record_hud(m);
+                    match m.stream {
+                        HudMsgStream::Event => {
+                            recent_hud_events.push(m.clone());
+                            if recent_hud_events.len() > MAX_RECENT_HUD_EVENTS {
+                                recent_hud_events.remove(0);
+                            }
+                        }
+                        HudMsgStream::Damage => {
+                            respawn_tracker.observe_messages(std::slice::from_ref(m));
+                            recent_hud_damage.push(m.clone());
+                            if recent_hud_damage.len() > MAX_RECENT_HUD_DAMAGE {
+                                recent_hud_damage.remove(0);
+                            }
+                        }
+                    }
+                }
+                let messages: Vec<LocalHudMessage> = all_messages
+                    .into_iter()
+                    .filter(|m| !is_noise_hudmsg(&m.msg))
+                    .collect();
                 if !messages.is_empty() {
                     for msg in &messages {
                         recent_hud_lines.push(msg.msg.clone());
@@ -1164,11 +1812,47 @@ pub async fn run_wt8111_poller(
                 }
             }
 
-            let parsed_telemetry = parse_vehicle_telemetry_json(
+            let mut parsed_telemetry = parse_vehicle_telemetry_json(
                 state_raw.as_deref(),
                 ind_raw.as_deref(),
                 cached_map_pos,
             );
+            api_health.state_ok = state_raw
+                .as_deref()
+                .and_then(|r| serde_json::from_str::<serde_json::Value>(r.trim()).ok())
+                .and_then(|v| v.as_object()?.get("valid")?.as_bool())
+                == Some(true);
+            api_health.indicators_ok = ind_raw
+                .as_deref()
+                .and_then(|r| serde_json::from_str::<serde_json::Value>(r.trim()).ok())
+                .and_then(|v| v.as_object()?.get("valid")?.as_bool())
+                == Some(true);
+
+            // Resolve official localized vehicle display name ONCE per unique unit ID via `/loc`.
+            if let Some(unit_id) = parsed_telemetry.raw_unit_id().map(str::to_owned) {
+                if let Some(cached) = loc_vehicle_cache.get(&unit_id) {
+                    parsed_telemetry.localized_vehicle_name.clone_from(cached);
+                } else {
+                    let resolved =
+                        fetch_localized_vehicle_name(&http, &active_base, &unit_id).await;
+                    if resolved.is_some() {
+                        api_health.loc_ok = true;
+                    }
+                    if loc_vehicle_cache.len() >= MAX_LOC_VEHICLE_CACHE {
+                        loc_vehicle_cache.clear();
+                    }
+                    loc_vehicle_cache.insert(unit_id, resolved.clone());
+                    parsed_telemetry.localized_vehicle_name = resolved;
+                }
+            }
+
+            parsed_telemetry.map_heading_deg = cached_map_heading_deg.or_else(|| {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                parsed_telemetry
+                    .compass_deg
+                    .filter(|c| c.is_finite())
+                    .map(|c| (c.rem_euclid(360.0).round() as u16) % 360)
+            });
             if parsed_telemetry.valid {
                 degraded_hud_streak = 0;
             } else if should_poll_map && last_map_obj_empty {
@@ -1177,6 +1861,36 @@ pub async fn run_wt8111_poller(
             let webui_hud_degraded = degraded_hud_streak >= DEGRADED_HUD_POLL_THRESHOLD;
 
             let prev = store.load();
+            if prev.dm_log.total_seen == 0
+                && (!cached_dm_log.entries.is_empty() || last_dm_log_id.is_some())
+            {
+                cached_dm_log.entries.clear();
+                cached_dm_log.total_seen = 0;
+                last_dm_log_id = None;
+            } else if prev.dm_log.last_polled_ms > cached_dm_log.last_polled_ms {
+                // Honor on-demand UI `RefreshLocalDmLog` results instead of overwriting them.
+                cached_dm_log.clone_from(&prev.dm_log);
+                last_dm_log_id = cached_dm_log.entries.iter().map(|e| e.id).max();
+                api_health.dm_log_enabled = cached_dm_log.enabled;
+            }
+            if let Some(prev_fm) = prev.fm_properties.as_ref()
+                && cached_fm_properties
+                    .as_ref()
+                    .is_none_or(|c| prev_fm.checked_at_ms > c.checked_at_ms)
+            {
+                // Honor on-demand UI `RefreshLocalFmProperties` results instead of wiping them.
+                api_health.fm_commands_ok = prev_fm.available;
+                cached_fm_properties = Some(prev_fm.clone());
+            }
+            if let Some(prev_rs) = prev.replay_status.as_ref()
+                && cached_replay_status
+                    .as_ref()
+                    .is_none_or(|c| prev_rs.checked_at_ms > c.checked_at_ms)
+            {
+                api_health.replay_status_ok = true;
+                cached_replay_active = prev_rs.replay_active;
+                cached_replay_status = Some(prev_rs.clone());
+            }
             let (mut telemetry, should_enrich_kinematics) = stabilize_telemetry(
                 parsed_telemetry,
                 state_raw.is_some(),
@@ -1188,6 +1902,112 @@ pub async fn run_wt8111_poller(
             if should_enrich_kinematics {
                 kinematics.enrich(&mut telemetry, Instant::now(), ind_raw.is_some());
             }
+            // Compute live fuel-adjusted mass, TWR, and HP/t whenever `/editor/fm_commands` is present.
+            if let Some(fm) = cached_fm_properties.as_ref().filter(|f| f.available) {
+                let mass_kg = match (fm.mass_no_fuel_kg, telemetry.fuel_kg) {
+                    (Some(dry), Some(fuel)) => {
+                        Some(dry + fuel + telemetry.fuel_aux_kg.unwrap_or(0.0))
+                    }
+                    _ => fm.mass_total_kg,
+                };
+                if let Some(m) = mass_kg.filter(|m| *m > 100.0) {
+                    telemetry.live_mass_kg = Some(m);
+                    if let Some(thrust) = telemetry.thrust_kgs {
+                        telemetry.twr = Some(thrust / m);
+                    }
+                    if let Some(hp) = telemetry.power_hp {
+                        telemetry.hp_per_ton = Some(hp / (m / 1000.0));
+                    }
+                }
+            }
+
+            let is_replay_or_test =
+                cached_replay_active || is_test_drive_objective(cached_objective.as_deref());
+            let is_test_drive =
+                !cached_replay_active && is_test_drive_objective(cached_objective.as_deref());
+            let active_wrpl_header = prev
+                .local_wt_identity
+                .as_ref()
+                .and_then(|id| id.active_wrpl_header.as_ref())
+                .filter(|h| h.modified_ms >= battle_started_at_ms.saturating_sub(15_000));
+            let live_battle_signals = BattleModeSignals::collect(
+                api_health.hud_type,
+                cached_map_info.as_ref(),
+                &cached_map_objects_summary,
+                cached_squadmate_dots.len(),
+                &telemetry,
+                respawn_tracker.observed_respawn(),
+                active_wrpl_header,
+            );
+            let live_mode_hint: Option<LocalGameModeHint> = Some(classify_local_battle_signals(
+                &live_battle_signals,
+                pre_battle_mode_hint,
+                cached_replay_active,
+                is_test_drive,
+            ));
+            // Poll `/dm_log` gently ONLY in Test Drive / Replay (zero traffic in live online RB).
+            if is_replay_or_test && slow_tick.is_multiple_of(50) {
+                let dm_url = format!(
+                    "{active_base}/dm_log?lastId={}",
+                    last_dm_log_id.unwrap_or(0)
+                );
+                if let Some(dm_raw) = fetch_text(&http, &dm_url).await {
+                    let (enabled, entries) = parse_webui_log_json(&dm_raw, &mut last_dm_log_id);
+                    cached_dm_log.enabled = enabled;
+                    cached_dm_log.last_polled_ms = now_unix_ms();
+                    api_health.dm_log_enabled = enabled;
+                    for entry in entries {
+                        cached_dm_log.total_seen = cached_dm_log.total_seen.saturating_add(1);
+                        cached_dm_log.entries.push(entry);
+                        if cached_dm_log.entries.len() > MAX_LOCAL_LOG_ENTRIES {
+                            cached_dm_log.entries.remove(0);
+                        }
+                    }
+                }
+            }
+            // Probe `/editor/fm_commands?cmd=getFmProperties` ONCE per air/heli spawn in Test Flight.
+            if is_replay_or_test
+                && telemetry.valid
+                && matches!(
+                    telemetry.hud_preset(),
+                    overlay_core::wt8111::HudVehiclePreset::Air
+                        | overlay_core::wt8111::HudVehiclePreset::Heli
+                )
+                && let Some(unit_id) = telemetry.raw_unit_id().map(str::to_owned)
+                && fm_probed_unit.as_deref() != Some(unit_id.as_str())
+            {
+                fm_probed_unit = Some(unit_id);
+                let now = now_unix_ms();
+                if let Some(fm_raw) = fetch_text(
+                    &http,
+                    &format!("{active_base}/editor/fm_commands?cmd=getFmProperties"),
+                )
+                .await
+                    && let Some(props) = parse_fm_properties_json(&fm_raw, now)
+                {
+                    api_health.fm_commands_ok = true;
+                    cached_fm_properties = Some(props);
+                } else {
+                    api_health.fm_commands_ok = false;
+                    cached_fm_properties = Some(LocalFmProperties {
+                        available: false,
+                        checked_at_ms: now,
+                        ..LocalFmProperties::default()
+                    });
+                }
+            }
+
+            let capture_zone_state_changed = prev.capture_zones.len() != cached_capture_zones.len()
+                || prev
+                    .capture_zones
+                    .iter()
+                    .zip(cached_capture_zones.iter())
+                    .any(|(a, b)| a.side != b.side || a.capturing_side != b.capturing_side);
+            let squad_signal_appeared = (prev.squadmate_dots.is_empty()
+                && !cached_squadmate_dots.is_empty())
+                || cached_squadmate_dots.len() > prev.squadmate_dots.len()
+                || cached_squad_chat_senders.len() > prev.squad_chat_senders.len()
+                || (prev.telemetry.map_pos.is_none() && telemetry.map_pos.is_some());
 
             if prev.in_battle
                 && (telemetry.shot_seq != prev.telemetry.shot_seq
@@ -1199,27 +2019,62 @@ pub async fn run_wt8111_poller(
                     || telemetry.damaged_modules != prev.telemetry.damaged_modules
                     || telemetry.critical_modules != prev.telemetry.critical_modules
                     || telemetry.lws != prev.telemetry.lws
-                    || telemetry.is_alive() != prev.telemetry.is_alive())
+                    || telemetry.is_alive() != prev.telemetry.is_alive()
+                    || prev.local_mode_hint != live_mode_hint
+                    || prev.local_battle_signals.observed_respawn
+                        != live_battle_signals.observed_respawn
+                    || squad_signal_appeared
+                    || capture_zone_state_changed)
             {
                 pending_urgent_ev = true;
             }
 
+            // Preserve sticky on-demand probe flags (RPC, FM log, `/loc`, UID oracle) across ticks.
+            api_health.rpc_ok |= prev.local_api_health.rpc_ok;
+            api_health.fm_log_ok |= prev.local_api_health.fm_log_ok;
+            api_health.loc_ok |= prev.local_api_health.loc_ok;
+            api_health.replay_oracle_ok = prev
+                .local_wt_identity
+                .as_ref()
+                .is_some_and(|id| id.verified_live)
+                || prev.wt_identity_unknown_live
+                || prev.local_api_health.replay_oracle_ok;
+
+            let battle_start_pending = !is_replay_or_test
+                && (deferred_battle_start.is_some()
+                    || (matches!(
+                        pending_transition_ev,
+                        Some(
+                            Wt8111Event::BattleStarted { .. } | Wt8111Event::BattleSwitched { .. }
+                        )
+                    ) && cached_objective.is_none()));
             let active_url_opt = wt_connected.then(|| active_base.clone());
-            let is_replay_or_test =
-                cached_replay_active || is_test_drive_objective(cached_objective.as_deref());
             let changed = prev.wt_connected != wt_connected
                 || prev.wt_active_url != active_url_opt
                 || prev.webui_hud_degraded != webui_hud_degraded
                 || !prev.in_battle
+                || prev.battle_start_pending != battle_start_pending
                 || prev.is_replay_or_test_drive != is_replay_or_test
+                || prev.local_battle_signals != live_battle_signals
+                || prev.local_mode_hint != live_mode_hint
                 || prev.map_generation != detector.active_generation()
                 || prev.map_info != cached_map_info
                 || prev.local_map != cached_local_map
+                || prev.map_objects_summary != cached_map_objects_summary
                 || prev.airfields != cached_airfields
                 || prev.capture_zones != cached_capture_zones
                 || prev.squadmate_dots != cached_squadmate_dots
                 || prev.squad_chat_senders != cached_squad_chat_senders
+                || prev.recent_chat_messages != recent_chat_messages
                 || prev.recent_hud_lines != recent_hud_lines
+                || prev.recent_hud_events != recent_hud_events
+                || prev.recent_hud_damage != recent_hud_damage
+                || prev.battle_feed_stats != battle_feed_stats
+                || prev.mission_summary != cached_mission_summary
+                || prev.replay_status != cached_replay_status
+                || prev.dm_log != cached_dm_log
+                || prev.fm_properties != cached_fm_properties
+                || prev.local_api_health != api_health
                 || telemetry_materially_changed(&prev.telemetry, &telemetry)
                 || prev.mission_objective != cached_objective;
             if changed {
@@ -1228,37 +2083,122 @@ pub async fn run_wt8111_poller(
                     s.wt_active_url.clone_from(&active_url_opt);
                     s.webui_hud_degraded = webui_hud_degraded;
                     s.in_battle = true;
+                    s.battle_start_pending = battle_start_pending;
                     s.is_replay_or_test_drive = is_replay_or_test;
+                    s.local_battle_signals = live_battle_signals.clone();
+                    s.local_mode_hint = live_mode_hint.clone();
                     s.map_generation = detector.active_generation();
                     s.mission_objective.clone_from(&cached_objective);
+                    s.mission_summary.clone_from(&cached_mission_summary);
                     s.map_info.clone_from(&cached_map_info);
                     s.local_map.clone_from(&cached_local_map);
+                    s.map_objects_summary
+                        .clone_from(&cached_map_objects_summary);
                     s.airfields.clone_from(&cached_airfields);
                     s.capture_zones.clone_from(&cached_capture_zones);
                     s.squadmate_dots.clone_from(&cached_squadmate_dots);
                     s.squad_chat_senders.clone_from(&cached_squad_chat_senders);
+                    s.recent_chat_messages.clone_from(&recent_chat_messages);
                     s.recent_hud_lines.clone_from(&recent_hud_lines);
+                    s.recent_hud_events.clone_from(&recent_hud_events);
+                    s.recent_hud_damage.clone_from(&recent_hud_damage);
+                    s.battle_feed_stats.clone_from(&battle_feed_stats);
+                    s.replay_status.clone_from(&cached_replay_status);
+                    s.dm_log.clone_from(&cached_dm_log);
+                    s.fm_properties.clone_from(&cached_fm_properties);
+                    s.local_api_health.clone_from(&api_health);
                     s.telemetry = telemetry;
+                    s.recompute_resolved_mode();
                 });
                 on_repaint();
             }
         } else {
             cached_replay_active = false;
+            if wt_connected {
+                // In Hangar, gently check `/replay/status` every ~15 s and `/weblog` (Protection
+                // Analysis) every ~3 s without waking GPU repaints unless new entries arrive.
+                if cached_replay_status.is_none() || slow_tick.is_multiple_of(15) {
+                    cached_replay_status = fetch_replay_status(&http, &active_base).await;
+                    api_health.replay_status_ok = cached_replay_status.is_some();
+                }
+                let prev_snap = store.load();
+                if let Some(prev_rs) = prev_snap.replay_status.as_ref()
+                    && cached_replay_status
+                        .as_ref()
+                        .is_none_or(|c| prev_rs.checked_at_ms > c.checked_at_ms)
+                {
+                    api_health.replay_status_ok = true;
+                    cached_replay_status = Some(prev_rs.clone());
+                }
+                if prev_snap.weblog.total_seen == 0
+                    && (!cached_weblog.entries.is_empty() || last_weblog_id.is_some())
+                {
+                    cached_weblog.entries.clear();
+                    cached_weblog.total_seen = 0;
+                    last_weblog_id = None;
+                } else if prev_snap.weblog.last_polled_ms > cached_weblog.last_polled_ms {
+                    cached_weblog.clone_from(&prev_snap.weblog);
+                    last_weblog_id = cached_weblog.entries.iter().map(|e| e.id).max();
+                    api_health.weblog_ok = true;
+                }
+                if slow_tick.is_multiple_of(3) {
+                    let wl_url = format!(
+                        "{active_base}/weblog?lastId={}",
+                        last_weblog_id.unwrap_or(0)
+                    );
+                    if let Some(wl_raw) = fetch_text(&http, &wl_url).await {
+                        let (_, entries) = parse_webui_log_json(&wl_raw, &mut last_weblog_id);
+                        api_health.weblog_ok = true;
+                        if !entries.is_empty() {
+                            cached_weblog.last_polled_ms = now_unix_ms();
+                            for entry in entries {
+                                cached_weblog.total_seen =
+                                    cached_weblog.total_seen.saturating_add(1);
+                                cached_weblog.entries.push(entry);
+                                if cached_weblog.entries.len() > MAX_LOCAL_LOG_ENTRIES {
+                                    cached_weblog.entries.remove(0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let active_url_opt = wt_connected.then(|| active_base.clone());
             let prev = store.load();
+            if wt_connected {
+                api_health.rpc_ok |= prev.local_api_health.rpc_ok;
+                api_health.fm_log_ok |= prev.local_api_health.fm_log_ok;
+                api_health.loc_ok |= prev.local_api_health.loc_ok;
+                api_health.replay_oracle_ok = prev
+                    .local_wt_identity
+                    .as_ref()
+                    .is_some_and(|id| id.verified_live)
+                    || prev.wt_identity_unknown_live
+                    || prev.local_api_health.replay_oracle_ok;
+            }
             if prev.wt_connected != wt_connected
                 || prev.wt_active_url != active_url_opt
                 || prev.webui_hud_degraded
                 || prev.in_battle
+                || prev.battle_start_pending
                 || prev.is_replay_or_test_drive
                 || !prev.capture_zones.is_empty()
                 || !prev.squadmate_dots.is_empty()
                 || !prev.squad_chat_senders.is_empty()
+                || !prev.recent_chat_messages.is_empty()
                 || !prev.airfields.is_empty()
                 || !prev.recent_hud_lines.is_empty()
+                || !prev.recent_hud_events.is_empty()
+                || !prev.recent_hud_damage.is_empty()
+                || prev.mission_summary.is_some()
                 || prev.map_info.is_some()
                 || prev.local_map.is_some()
+                || prev.map_objects_summary.total_objects > 0
                 || prev.map_image_bytes.is_some()
+                || prev.replay_status != cached_replay_status
+                || prev.weblog.total_seen != cached_weblog.total_seen
+                || prev.weblog.entries.len() != cached_weblog.entries.len()
+                || prev.local_api_health != api_health
                 || prev.telemetry.valid
             {
                 let leaving_battle = prev.in_battle;
@@ -1267,18 +2207,33 @@ pub async fn run_wt8111_poller(
                     s.wt_active_url = active_url_opt;
                     s.webui_hud_degraded = false;
                     s.in_battle = false;
+                    s.battle_start_pending = false;
                     s.is_replay_or_test_drive = false;
+                    s.local_battle_signals = BattleModeSignals::default();
+                    s.local_mode_hint = None;
                     s.map_generation = None;
                     s.mission_objective = None;
+                    s.mission_summary = None;
                     s.map_info = None;
                     s.local_map = None;
+                    s.map_objects_summary = LocalMapObjectsSummary::default();
                     s.airfields.clear();
                     s.map_image_generation = None;
                     s.map_image_bytes = None;
                     s.capture_zones.clear();
                     s.squadmate_dots.clear();
                     s.squad_chat_senders.clear();
+                    s.recent_chat_messages.clear();
                     s.recent_hud_lines.clear();
+                    s.recent_hud_events.clear();
+                    s.recent_hud_damage.clear();
+                    s.battle_feed_stats = LocalBattleFeedStats::default();
+                    s.dm_log = LocalDmLogState::default();
+                    s.fm_properties = None;
+                    s.fm_log = LocalFmLogState::default();
+                    s.replay_status.clone_from(&cached_replay_status);
+                    s.weblog.clone_from(&cached_weblog);
+                    s.local_api_health.clone_from(&api_health);
                     s.telemetry = LocalVehicleTelemetry::default();
                     if leaving_battle {
                         s.match_fingerprint = None;
@@ -1288,9 +2243,23 @@ pub async fn run_wt8111_poller(
                         s.wants_flags_refresh_reason = None;
                         s.scout_view = None;
                         s.battle_state = None;
+                        s.battle_state_updated_at = None;
                         s.tactical_advice = None;
                         s.last_commander_ping = None;
+                        if s.server_game_mode.as_ref().is_some_and(|m| {
+                            matches!(
+                                m.source,
+                                overlay_core::game_mode::ModeDetectionSource::BattleScoreboardOcr
+                                    | overlay_core::game_mode::ModeDetectionSource::BattleWrplHeader
+                                    | overlay_core::game_mode::ModeDetectionSource::BattleMapAndHudMsg
+                                    | overlay_core::game_mode::ModeDetectionSource::BattleReplayStatus
+                                    | overlay_core::game_mode::ModeDetectionSource::BattleTestDrive
+                            )
+                        }) {
+                            s.server_game_mode = None;
+                        }
                     }
+                    s.recompute_resolved_mode();
                 });
                 on_repaint();
             }
@@ -1332,6 +2301,9 @@ pub async fn run_wt8111_poller(
             } else if let Some((ev, waited)) = deferred_battle_start.take() {
                 if cached_objective.is_some() || waited >= 3 {
                     live_battle_announced = true;
+                    store.update(|s| {
+                        s.battle_start_pending = false;
+                    });
                     if !send_reliable_event(&event_tx, ev, &mut shutdown).await {
                         return;
                     }
@@ -1537,6 +2509,60 @@ fn stabilize_telemetry(
                 if parsed.rudder_pct.is_none() {
                     parsed.rudder_pct = prev.rudder_pct;
                 }
+                if parsed.radiator_pct.is_none() {
+                    parsed.radiator_pct = prev.radiator_pct;
+                }
+                if parsed.oil_radiator_pct.is_none() {
+                    parsed.oil_radiator_pct = prev.oil_radiator_pct;
+                }
+                if parsed.mixture_pct.is_none() {
+                    parsed.mixture_pct = prev.mixture_pct;
+                }
+                if parsed.compressor_stage.is_none() {
+                    parsed.compressor_stage = prev.compressor_stage;
+                }
+                if parsed.magneto.is_none() {
+                    parsed.magneto = prev.magneto;
+                }
+                if parsed.nozzle_pct.is_none() {
+                    parsed.nozzle_pct = prev.nozzle_pct;
+                }
+                if parsed.rpm_throttle_pct.is_none() {
+                    parsed.rpm_throttle_pct = prev.rpm_throttle_pct;
+                }
+                if parsed.fuel_aux_kg.is_none() {
+                    parsed.fuel_aux_kg = prev.fuel_aux_kg;
+                }
+                if parsed.turn_radius_m.is_none() {
+                    parsed.turn_radius_m = prev.turn_radius_m;
+                }
+                if parsed.g_min.is_none() {
+                    parsed.g_min = prev.g_min;
+                }
+                if parsed.g_max.is_none() {
+                    parsed.g_max = prev.g_max;
+                }
+                if parsed.peak_ias_kmh.is_none() {
+                    parsed.peak_ias_kmh = prev.peak_ias_kmh;
+                }
+                if parsed.peak_alt_m.is_none() {
+                    parsed.peak_alt_m = prev.peak_alt_m;
+                }
+                if parsed.live_mass_kg.is_none() {
+                    parsed.live_mass_kg = prev.live_mass_kg;
+                }
+                if parsed.twr.is_none() {
+                    parsed.twr = prev.twr;
+                }
+                if parsed.hp_per_ton.is_none() {
+                    parsed.hp_per_ton = prev.hp_per_ton;
+                }
+                if parsed.engines.is_empty() && !prev.engines.is_empty() {
+                    parsed.engines.clone_from(&prev.engines);
+                }
+                if parsed.raw_state.is_empty() && !prev.raw_state.is_empty() {
+                    parsed.raw_state.clone_from(&prev.raw_state);
+                }
                 if parsed.last_shot_age_ms.is_none() {
                     parsed.last_shot_age_ms = prev.last_shot_age_ms;
                     parsed.shot_seq = prev.shot_seq;
@@ -1551,6 +2577,11 @@ fn stabilize_telemetry(
             }
             if parsed.vehicle_name.is_none() {
                 parsed.vehicle_name.clone_from(&prev.vehicle_name);
+            }
+            if parsed.localized_vehicle_name.is_none() {
+                parsed
+                    .localized_vehicle_name
+                    .clone_from(&prev.localized_vehicle_name);
             }
             if parsed.vehicle_type.is_none() {
                 parsed.vehicle_type.clone_from(&prev.vehicle_type);
@@ -1658,11 +2689,140 @@ fn stabilize_telemetry(
             if parsed.cruise_control.is_none() {
                 parsed.cruise_control = prev.cruise_control;
             }
+            if parsed.driving_direction_mode.is_none() {
+                parsed.driving_direction_mode = prev.driving_direction_mode;
+            }
+            if parsed.gear_raw.is_none() {
+                parsed.gear_raw = prev.gear_raw;
+            }
+            if parsed.gear_neutral.is_none() {
+                parsed.gear_neutral = prev.gear_neutral;
+            }
+            if parsed.crew_distance.is_none() {
+                parsed.crew_distance = prev.crew_distance;
+            }
+            if parsed.gunner_heal_sec.is_none() {
+                parsed.gunner_heal_sec = prev.gunner_heal_sec;
+            }
+            if parsed.driver_heal_sec.is_none() {
+                parsed.driver_heal_sec = prev.driver_heal_sec;
+            }
+            if prev.is_repairing_auto {
+                parsed.is_repairing_auto = true;
+            }
+            if parsed.roll_indicator_available.is_none() {
+                parsed.roll_indicator_available = prev.roll_indicator_available;
+            }
+            if parsed.roll_indicator_visible.is_none() {
+                parsed.roll_indicator_visible = prev.roll_indicator_visible;
+            }
             if parsed.roll_indicator_angle.is_none() {
                 parsed.roll_indicator_angle = prev.roll_indicator_angle;
             }
             if prev.roll_indicator_critical {
                 parsed.roll_indicator_critical = true;
+            }
+            if parsed.bank_deg.is_none() {
+                parsed.bank_deg = prev.bank_deg;
+            }
+            if parsed.turn_deg.is_none() {
+                parsed.turn_deg = prev.turn_deg;
+            }
+            if parsed.cockpit_clock_hms.is_none() {
+                parsed.cockpit_clock_hms = prev.cockpit_clock_hms;
+            }
+            if parsed.blister_open.is_none() {
+                parsed.blister_open = prev.blister_open;
+            }
+            if parsed.wing_sweep_pct.is_none() {
+                parsed.wing_sweep_pct = prev.wing_sweep_pct;
+            }
+            if parsed.head_temp_c.is_none() {
+                parsed.head_temp_c = prev.head_temp_c;
+            }
+            if parsed.fuel_pressure.is_none() {
+                parsed.fuel_pressure = prev.fuel_pressure;
+            }
+            if parsed.trimmer_pct.is_none() {
+                parsed.trimmer_pct = prev.trimmer_pct;
+            }
+            if parsed.stick_elevator.is_none() {
+                parsed.stick_elevator = prev.stick_elevator;
+            }
+            if parsed.stick_ailerons.is_none() {
+                parsed.stick_ailerons = prev.stick_ailerons;
+            }
+            if parsed.pedals.is_none() {
+                parsed.pedals = prev.pedals;
+            }
+            if parsed.gears_lamp.is_none() {
+                parsed.gears_lamp = prev.gears_lamp;
+            }
+            if parsed.gear_l_down.is_none() {
+                parsed.gear_l_down = prev.gear_l_down;
+            }
+            if parsed.gear_c_down.is_none() {
+                parsed.gear_c_down = prev.gear_c_down;
+            }
+            if parsed.gear_r_down.is_none() {
+                parsed.gear_r_down = prev.gear_r_down;
+            }
+            if parsed.radio_altitude_m.is_none() {
+                parsed.radio_altitude_m = prev.radio_altitude_m;
+            }
+            if parsed.vtol_nozzle_deg.is_none() {
+                parsed.vtol_nozzle_deg = prev.vtol_nozzle_deg;
+            }
+            if parsed.rotor_rpm.is_none() {
+                parsed.rotor_rpm = prev.rotor_rpm;
+            }
+            if parsed.carb_temp_c.is_none() {
+                parsed.carb_temp_c = prev.carb_temp_c;
+            }
+            if parsed.oil_pressure.is_none() {
+                parsed.oil_pressure = prev.oil_pressure;
+            }
+            if parsed.fuel_consume.is_none() {
+                parsed.fuel_consume = prev.fuel_consume;
+            }
+            if parsed.cockpit_fuel_kg.is_none() {
+                parsed.cockpit_fuel_kg = prev.cockpit_fuel_kg;
+            }
+            if parsed.oxygen_pct.is_none() {
+                parsed.oxygen_pct = prev.oxygen_pct;
+            }
+            if parsed.gunner_time_to_available_sec.is_none() {
+                parsed.gunner_time_to_available_sec = prev.gunner_time_to_available_sec;
+            }
+            parsed.module_states.barrel =
+                parsed.module_states.barrel.max(prev.module_states.barrel);
+            parsed.module_states.breech =
+                parsed.module_states.breech.max(prev.module_states.breech);
+            parsed.module_states.h_drive =
+                parsed.module_states.h_drive.max(prev.module_states.h_drive);
+            parsed.module_states.v_drive =
+                parsed.module_states.v_drive.max(prev.module_states.v_drive);
+            parsed.module_states.engine =
+                parsed.module_states.engine.max(prev.module_states.engine);
+            parsed.module_states.transmission = parsed
+                .module_states
+                .transmission
+                .max(prev.module_states.transmission);
+            parsed.module_states.track = parsed.module_states.track.max(prev.module_states.track);
+            parsed.module_states.rocket_launcher = parsed
+                .module_states
+                .rocket_launcher
+                .max(prev.module_states.rocket_launcher);
+            if parsed.raw_indicators.is_empty() && !prev.raw_indicators.is_empty() {
+                parsed.raw_indicators.clone_from(&prev.raw_indicators);
+            }
+            for i in 0..8 {
+                if !parsed.weapons_active[i] && prev.weapons_active[i] {
+                    parsed.weapons_active[i] = true;
+                }
+                if parsed.ammo_counters[i].is_none() {
+                    parsed.ammo_counters[i] = prev.ammo_counters[i];
+                }
             }
             return (parsed, true);
         }
@@ -1977,10 +3137,108 @@ mod tests {
 
         // Broken breech clears any active shot timer cleanly.
         let mut s4 = make_tank(19, false);
-        tracker.enrich(&mut s4, t0 + Duration::from_millis(7_000), true);
+        tracker.enrich(&mut s4, t0 + Duration::from_secs(7), true);
         assert_eq!(s4.shot_seq, Some(3));
         let mut s5 = make_tank(19, true);
         tracker.enrich(&mut s5, t0 + Duration::from_millis(7_500), true);
         assert_eq!(s5.shot_seq, None);
+    }
+
+    #[tokio::test]
+    async fn local_api_helpers_query_loc_replay_logs_fm_and_rpc_over_loopback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let base = format!("http://127.0.0.1:{}", addr.port());
+
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0_u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.contains("/loc/ussr_t_90m_2020_short") {
+                    ("200 OK", "T-90M")
+                } else if first_line.contains("/replay/status") {
+                    ("200 OK", r#"{"status":"ok","version":101431}"#)
+                } else if first_line.contains("/dm_log/clear") {
+                    ("200 OK", r#"{"status":"ok"}"#)
+                } else if first_line.contains("/dm_log") {
+                    ("200 OK", r#"{"clear":true}"#)
+                } else if first_line.contains("/weblog/clear") {
+                    ("200 OK", r#"{"status":"ok"}"#)
+                } else if first_line.contains("/weblog") {
+                    (
+                        "200 OK",
+                        r#"{"events":[{"id":7,"msg":"dm: hangar shot 500mm"}]}"#,
+                    )
+                } else if first_line.contains("/editor/fm_commands") {
+                    (
+                        "200 OK",
+                        r#"{"type":"fa_18e","file":"fm/fa_18e.blk","mass":{"noFuel":14500,"maxFuel":6500,"total":18000}}"#,
+                    )
+                } else if first_line.starts_with("POST /rpc") {
+                    ("200 OK", r#"{"status":"ok","version":101431}"#)
+                } else {
+                    ("404 Not Found", "")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // Path traversal in /loc/ key must be rejected client-side.
+        let bad_loc = fetch_local_loc_key(&base, Some(&base), "../secret").await;
+        assert!(bad_loc.error.is_some());
+        assert!(bad_loc.value.is_none());
+
+        let loc = fetch_local_loc_key(&base, Some(&base), "ussr_t_90m_2020_short").await;
+        assert_eq!(loc.value.as_deref(), Some("T-90M"));
+        assert!(loc.error.is_none());
+
+        let rs = fetch_local_replay_status_once(&base, Some(&base))
+            .await
+            .expect("replay status");
+        assert_eq!(rs.version, Some(101_431));
+
+        let (dm_enabled, dm_entries) = fetch_local_dm_log_once(&base, Some(&base))
+            .await
+            .expect("dm log");
+        assert!(!dm_enabled);
+        assert_eq!(dm_entries, Vec::new());
+        clear_local_dm_log(&base, Some(&base))
+            .await
+            .expect("clear dm");
+
+        let wl = fetch_local_weblog_once(&base, Some(&base))
+            .await
+            .expect("weblog");
+        assert_eq!(wl.len(), 1);
+        assert!(wl[0].msg.contains("hangar shot"));
+        clear_local_weblog(&base, Some(&base))
+            .await
+            .expect("clear weblog");
+
+        let fm = fetch_local_fm_properties_once(&base, Some(&base))
+            .await
+            .expect("fm props");
+        assert!(fm.available);
+        assert_eq!(fm.fm_type.as_deref(), Some("fa_18e"));
+
+        let rpc =
+            call_local_web_rpc(&base, Some(&base), "replay_status", serde_json::json!({})).await;
+        assert!(rpc.ok);
+        assert_eq!(rpc.http_status, 200);
+        assert!(rpc.summary.contains("101431"));
+
+        server.abort();
     }
 }

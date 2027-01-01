@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.20.0"
+version = "0.21.0"
 edition = "2024"
 rust-version = "1.88"
 license = "AGPL-3.0-or-later"
@@ -24,7 +24,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 zeroize = "1"
 arc-swap = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync", "io-util", "process", "fs", "signal"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json", "stream"] }
 futures-util = "0.3"
 sha2 = "0.10"
 base64 = "0.22"

@@ -242,11 +242,18 @@ async fn spawn_mock_overlay_server(recorded: Arc<Mutex<MockServerState>>) -> u16
                     let _ = stream.flush().await;
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 } else if path == "/api/overlay/v1/heartbeat" {
-                    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) {
-                        recorded.lock().expect("lock").heartbeats.push(json);
-                    }
-                    let resp = br#"{"ok":true,"matchFingerprint":"fp-42","wantsFlagsRefresh":true,"scoutState":"ready","detectedWtAccount":{"wtUserId":"999","nick":"player1","clanTag":"TEST","inRoster":true}}"#;
-                    write_http_response(&mut stream, "200 OK", "application/json", resp).await;
+                    let wants_flags = {
+                        let mut rec = recorded.lock().expect("lock");
+                        if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) {
+                            rec.heartbeats.push(json);
+                        }
+                        rec.flags_refresh_count == 0
+                    };
+                    let resp = format!(
+                        "{{\"ok\":true,\"matchFingerprint\":\"fp-42\",\"wantsFlagsRefresh\":{wants_flags},\"scoutState\":\"ready\",\"detectedWtAccount\":{{\"wtUserId\":\"999\",\"nick\":\"player1\",\"clanTag\":\"TEST\",\"inRoster\":true}}}}"
+                    );
+                    write_http_response(&mut stream, "200 OK", "application/json", resp.as_bytes())
+                        .await;
                 } else if path == "/api/overlay/v1/hudmsg" {
                     if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) {
                         recorded.lock().expect("lock").hudmsg_batches.push(json);
@@ -309,6 +316,10 @@ async fn end_to_end_protocol_v1_1_poller_sse_sync_and_actions() {
             candidate_count: 1,
             squad_hues: SquadPaletteHues::default(),
             recent_premade_squad: None,
+            hangar_game_mode: None,
+            hangar_game_mode_raw: None,
+            recent_battle_mode: None,
+            active_wrpl_header: None,
         }),
         ..AppSnapshot::default()
     };
@@ -426,6 +437,7 @@ async fn end_to_end_protocol_v1_1_poller_sse_sync_and_actions() {
             decision_id: None,
             sector: Some("B".to_owned()),
             note: Some("Cover mid".to_owned()),
+            map_pos: None,
         })
         .await
         .expect("commander action");

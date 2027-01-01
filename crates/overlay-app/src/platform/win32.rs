@@ -1146,11 +1146,15 @@ pub(crate) fn run_win32_overlay(
     Ok(())
 }
 
-fn read_hkcu_string(subkey: &str, value_name: &str) -> Option<String> {
+fn read_registry_string(
+    root: windows::Win32::System::Registry::HKEY,
+    subkey: &str,
+    value_name: &str,
+) -> Option<String> {
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
-        RegOpenKeyExW, RegQueryValueExW,
+        HKEY, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
+        RegQueryValueExW,
     };
     use windows::core::PCWSTR;
 
@@ -1159,16 +1163,11 @@ fn read_hkcu_string(subkey: &str, value_name: &str) -> Option<String> {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    // SAFETY: Read-only HKCU registry query with bounded UTF-16 buffer and guaranteed `RegCloseKey`.
+    // SAFETY: Read-only Windows Registry query with bounded UTF-16 buffer and guaranteed `RegCloseKey`.
     unsafe {
         let mut hkey = HKEY::default();
-        if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey_w.as_ptr()),
-            0,
-            KEY_READ,
-            &raw mut hkey,
-        ) != ERROR_SUCCESS
+        if RegOpenKeyExW(root, PCWSTR(subkey_w.as_ptr()), 0, KEY_READ, &raw mut hkey)
+            != ERROR_SUCCESS
         {
             return None;
         }
@@ -1247,17 +1246,19 @@ fn expand_basic_win_env(raw: &str) -> String {
     out
 }
 
-/// Resolves Windows Registry `Documents` (handling `OneDrive` / custom redirection) and `SteamPath`
-/// for War Thunder local `Saves/` and `Replays/` discovery.
+/// Resolves Windows Registry `Documents` (handling `OneDrive` / custom redirection), `SteamPath`,
+/// and custom War Thunder install directories (strictly via read-only Registry queries; zero
+/// `OpenProcess` calls against BattlEye-protected processes).
 pub(crate) fn resolve_windows_wt_path_hints() -> overlay_net::wt_identity::LocalWtPathHints {
     use std::path::PathBuf;
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
     let mut hints = overlay_net::wt_identity::LocalWtPathHints::default();
     for subkey in [
         r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders",
         r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
     ] {
-        if let Some(raw_docs) = read_hkcu_string(subkey, "Personal") {
+        if let Some(raw_docs) = read_registry_string(HKEY_CURRENT_USER, subkey, "Personal") {
             let docs = expand_basic_win_env(&raw_docs);
             hints.extra_saves_roots.push(
                 PathBuf::from(docs)
@@ -1267,10 +1268,50 @@ pub(crate) fn resolve_windows_wt_path_hints() -> overlay_net::wt_identity::Local
             );
         }
     }
-    if let Some(steam_path) = read_hkcu_string(r"Software\Valve\Steam", "SteamPath") {
+    if let Some(steam_path) =
+        read_registry_string(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath")
+    {
         hints.extra_steam_roots.push(PathBuf::from(steam_path));
     }
+    for (root, subkey, value) in [
+        (
+            HKEY_CURRENT_USER,
+            r"Software\Gaijin\WarThunder",
+            "install_dir",
+        ),
+        (HKEY_CURRENT_USER, r"Software\Gaijin\WarThunder", "dir"),
+        (
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\War Thunder_is1",
+            "InstallLocation",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Steam App 236390",
+            "InstallLocation",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Steam App 236390",
+            "InstallLocation",
+        ),
+    ] {
+        if let Some(raw_dir) = read_registry_string(root, subkey, value) {
+            let expanded = expand_basic_win_env(&raw_dir);
+            if !expanded.trim().is_empty() {
+                hints.extra_game_dirs.push(PathBuf::from(expanded));
+            }
+        }
+    }
     hints
+}
+
+fn read_hkcu_string(subkey: &str, value_name: &str) -> Option<String> {
+    read_registry_string(
+        windows::Win32::System::Registry::HKEY_CURRENT_USER,
+        subkey,
+        value_name,
+    )
 }
 
 /// Detects the current Windows user's UI language from `HKCU\Control Panel\International`.

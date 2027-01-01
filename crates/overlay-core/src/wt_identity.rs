@@ -9,12 +9,18 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::game_mode::{BattleDifficulty, GameModeCategory, WrplLiveHeaderInfo};
+
 /// WRPL binary file magic (`e5 ac 00 10`).
 const WRPL_MAGIC: [u8; 4] = [0xe5, 0xac, 0x00, 0x10];
 /// Byte offset of `resultsBlkOffset` (`i32` LE) inside the 1,226-byte WRPL header.
 const WRPL_RESULTS_OFFSET_POS: usize = 684;
 /// Minimum valid offset for `resultsBLK` (past the fixed 1,226-byte WRPL header).
 const WRPL_MIN_RESULTS_OFFSET: i32 = 1_226;
+/// Fixed header + stream header size preceding `settingsBlk` in a `.wrpl` file.
+pub const WRPL_STREAM_HEADER_SIZE: usize = 1_234;
+/// Safety cap on client `.wrpl` `settingsBlk` bytes parsed at battle start (64 KiB).
+pub const MAX_WRPL_SETTINGS_BLK_BYTES: usize = 64 * 1024;
 /// Safety cap on client `.wrpl` `resultsBLK` bytes parsed locally (4 MiB).
 pub const MAX_WRPL_RESULTS_BLK_BYTES: usize = 4 * 1024 * 1024;
 /// Safety cap on FAT-BLK name table entries.
@@ -133,6 +139,18 @@ pub struct LocalWtIdentity {
     /// Optional premade squad (`autoSquad == false`) extracted from the newest client `.wrpl`.
     #[serde(default)]
     pub recent_premade_squad: Option<RecentPremadeSquad>,
+    /// Optional hangar game mode detected from `Saves/<uid>/production/{global,machine,storage}.blk`.
+    #[serde(default)]
+    pub hangar_game_mode: Option<GameModeCategory>,
+    /// Raw mode string matched in local `Saves/*.blk` (diagnostics & server hint).
+    #[serde(default)]
+    pub hangar_game_mode_raw: Option<String>,
+    /// Game mode inferred from the most recent completed client `.wrpl` replay.
+    #[serde(default)]
+    pub recent_battle_mode: Option<GameModeCategory>,
+    /// Live header + `settingsBlk` of the newest active client `.wrpl` file (written at battle load).
+    #[serde(default)]
+    pub active_wrpl_header: Option<WrplLiveHeaderInfo>,
 }
 
 impl LocalWtIdentity {
@@ -163,6 +181,8 @@ pub struct WtIdentityCandidate {
     pub modified_ms: u64,
     pub streamer_mode: Option<bool>,
     pub squad_hues: SquadPaletteHues,
+    pub hangar_game_mode: Option<GameModeCategory>,
+    pub hangar_game_mode_raw: Option<String>,
 }
 
 /// Author metadata extracted from a local client replay (`Replays/#*.wrpl`) `resultsBLK`.
@@ -174,11 +194,12 @@ pub struct WrplAuthorInfo {
     pub nick: Option<String>,
 }
 
-/// Author metadata plus optional premade squad roster extracted from a client `.wrpl` `resultsBLK`.
+/// Author metadata plus optional premade squad roster and battle mode extracted from a client `.wrpl`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrplReplaySummary {
     pub author: WrplAuthorInfo,
     pub premade_squad: Option<RecentPremadeSquad>,
+    pub battle_mode: Option<GameModeCategory>,
 }
 
 /// Outcome of probing `GET http://127.0.0.1:<port>/replay/start?uid=<UID>&position=99999`.
@@ -370,6 +391,223 @@ fn looks_like_decorated_clan_tag(token: &str) -> bool {
         return false;
     }
     !first.is_alphanumeric() && !last.is_alphanumeric()
+}
+
+/// Reads fixed header + optional uncompressed FAT-BLK `settingsBlk` from the start of a live or
+/// completed client `.wrpl` file (at least 1,234 bytes).
+///
+/// War Thunder writes this header right at battle load, giving immediate local `difficulty`,
+/// `battleClass`, `levelSettings`, and `allowedUnitTypes` before the battle ends.
+#[must_use]
+pub fn parse_client_wrpl_live_header(buf: &[u8], modified_ms: u64) -> Option<WrplLiveHeaderInfo> {
+    if buf.len() < 1_096 || buf[..4] != WRPL_MAGIC {
+        return None;
+    }
+    let cstr = |off: usize, len: usize| -> String {
+        let Some(slice) = buf.get(off..off + len) else {
+            return String::new();
+        };
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        String::from_utf8_lossy(&slice[..end]).trim().to_owned()
+    };
+    let level_settings = cstr(136, 260);
+    let battle_type = cstr(396, 128);
+    let difficulty_byte = buf[688];
+    let mut difficulty = BattleDifficulty::from_wrpl_byte(difficulty_byte);
+    let settings_blk_size = usize::from(u16::from_le_bytes([buf[748], buf[749]]));
+    let battle_class = cstr(968, 128);
+
+    let mut info = WrplLiveHeaderInfo {
+        modified_ms,
+        difficulty_byte,
+        difficulty,
+        battle_class,
+        battle_type,
+        level_settings,
+        restore_type: None,
+        tanks_allowed: None,
+        air_allowed: None,
+        helis_allowed: None,
+        ships_allowed: None,
+    };
+
+    if settings_blk_size > 0
+        && settings_blk_size <= MAX_WRPL_SETTINGS_BLK_BYTES
+        && buf.len() >= WRPL_STREAM_HEADER_SIZE + settings_blk_size
+    {
+        let blk = &buf[WRPL_STREAM_HEADER_SIZE..WRPL_STREAM_HEADER_SIZE + settings_blk_size];
+        parse_wrpl_settings_blk_into(blk, &mut info, &mut difficulty);
+        info.difficulty = difficulty;
+    }
+
+    Some(info)
+}
+
+fn parse_wrpl_settings_blk_into(
+    blk: &[u8],
+    info: &mut WrplLiveHeaderInfo,
+    difficulty: &mut BattleDifficulty,
+) {
+    if blk.is_empty() || blk[0] != 0x01 {
+        return;
+    }
+    let body = &blk[1..];
+    let mut pos: usize = 0;
+    let Some(own_count) = read_uleb128(body, &mut pos) else {
+        return;
+    };
+    if own_count > MAX_BLK_NAMES {
+        return;
+    }
+    let mut names: Vec<&str> = Vec::with_capacity(own_count.min(256));
+    if own_count > 0 {
+        let Some(names_size) = read_uleb128(body, &mut pos) else {
+            return;
+        };
+        let Some(end) = pos.checked_add(names_size) else {
+            return;
+        };
+        let Some(names_buf) = body.get(pos..end) else {
+            return;
+        };
+        pos = end;
+        let mut start = 0usize;
+        for (idx, &b) in names_buf.iter().enumerate() {
+            if b == 0 {
+                let Ok(s) = std::str::from_utf8(&names_buf[start..idx]) else {
+                    return;
+                };
+                names.push(s);
+                start = idx + 1;
+                if names.len() == own_count {
+                    break;
+                }
+            }
+        }
+        if names.len() != own_count {
+            return;
+        }
+    }
+    let Some(total_blocks) = read_uleb128(body, &mut pos) else {
+        return;
+    };
+    let Some(params_count) = read_uleb128(body, &mut pos) else {
+        return;
+    };
+    let Some(params_data_size) = read_uleb128(body, &mut pos) else {
+        return;
+    };
+    if total_blocks == 0 || total_blocks > MAX_BLK_BLOCKS {
+        return;
+    }
+    let Some(pd_end) = pos.checked_add(params_data_size) else {
+        return;
+    };
+    let Some(params_data) = body.get(pos..pd_end) else {
+        return;
+    };
+    pos = pd_end;
+    let Some(info_bytes) = params_count.checked_mul(8) else {
+        return;
+    };
+    let Some(info_end) = pos.checked_add(info_bytes) else {
+        return;
+    };
+    let Some(params_info) = body.get(pos..info_end) else {
+        return;
+    };
+    pos = info_end;
+
+    let mut param_ptr: usize = 0;
+    let mut single_mission_diff: Option<BattleDifficulty> = None;
+    let mut mission_diff_count: usize = 0;
+
+    for block_idx in 0..total_blocks {
+        let Some(name_id) = read_uleb128(body, &mut pos) else {
+            break;
+        };
+        let Some(field_count) = read_uleb128(body, &mut pos) else {
+            break;
+        };
+        let Some(child_count) = read_uleb128(body, &mut pos) else {
+            break;
+        };
+        if child_count > 0 && read_uleb128(body, &mut pos).is_none() {
+            break;
+        }
+        if field_count > params_count.saturating_sub(param_ptr) {
+            break;
+        }
+        let block_name = if block_idx == 0 {
+            Some("root")
+        } else if name_id > 0 {
+            names.get(name_id - 1).copied()
+        } else {
+            None
+        };
+
+        for offset in 0..field_count {
+            let base = (param_ptr + offset) * 8;
+            let p_name_id = usize::from(params_info[base])
+                | (usize::from(params_info[base + 1]) << 8)
+                | (usize::from(params_info[base + 2]) << 16);
+            let type_id = params_info[base + 3];
+            let val = u32::from_le_bytes([
+                params_info[base + 4],
+                params_info[base + 5],
+                params_info[base + 6],
+                params_info[base + 7],
+            ]);
+            let Some(&key) = names.get(p_name_id) else {
+                continue;
+            };
+            match (block_name, key) {
+                (Some("root"), "restoreType") if type_id == 0x01 => {
+                    if let Some(s) = read_fat_blk_string(val, &names, params_data) {
+                        info.restore_type = Some(s.trim().to_owned());
+                    }
+                }
+                (Some("root"), "difficulty") if type_id == 0x01 => {
+                    if let Some(s) = read_fat_blk_string(val, &names, params_data) {
+                        let d = BattleDifficulty::from_wt_str(s);
+                        if d != BattleDifficulty::Unknown {
+                            *difficulty = d;
+                        }
+                    }
+                }
+                (Some("mission"), "difficulty") if type_id == 0x01 => {
+                    if let Some(s) = read_fat_blk_string(val, &names, params_data) {
+                        let d = BattleDifficulty::from_wt_str(s);
+                        if d != BattleDifficulty::Unknown {
+                            mission_diff_count += 1;
+                            single_mission_diff = Some(d);
+                        }
+                    }
+                }
+                (Some("allowedUnitTypes"), "isTanksAllowed") if type_id == 0x09 => {
+                    info.tanks_allowed = Some(val != 0);
+                }
+                (Some("allowedUnitTypes"), "isAirplanesAllowed") if type_id == 0x09 => {
+                    info.air_allowed = Some(val != 0);
+                }
+                (Some("allowedUnitTypes"), "isHelicoptersAllowed") if type_id == 0x09 => {
+                    info.helis_allowed = Some(val != 0);
+                }
+                (Some("allowedUnitTypes"), "isShipsAllowed") if type_id == 0x09 => {
+                    info.ships_allowed = Some(val != 0);
+                }
+                _ => {}
+            }
+        }
+        param_ptr += field_count;
+    }
+
+    if *difficulty == BattleDifficulty::Unknown
+        && mission_diff_count == 1
+        && let Some(d) = single_mission_diff
+    {
+        *difficulty = d;
+    }
 }
 
 /// Reads `resultsBlkOffset` from a `.wrpl` file header (at least 688 bytes).
@@ -628,6 +866,7 @@ pub fn parse_wrpl_results_blk(blk: &[u8], battle_ended_at_ms: u64) -> Option<Wrp
     };
 
     let premade_squad = extract_premade_squad_for_author(&wt_user_id, &players, battle_ended_at_ms);
+    let battle_mode = infer_replay_mode_from_players(&players, premade_squad.as_ref());
 
     Some(WrplReplaySummary {
         author: WrplAuthorInfo {
@@ -637,7 +876,57 @@ pub fn parse_wrpl_results_blk(blk: &[u8], battle_ended_at_ms: u64) -> Option<Wrp
             nick,
         },
         premade_squad,
+        battle_mode,
     })
+}
+
+fn infer_replay_mode_from_players(
+    players: &[RawWrplPlayer],
+    premade_squad: Option<&RecentPremadeSquad>,
+) -> Option<GameModeCategory> {
+    let mut team1 = 0usize;
+    let mut team2 = 0usize;
+    let mut team1_clans: HashMap<String, usize> = HashMap::new();
+    let mut team2_clans: HashMap<String, usize> = HashMap::new();
+    for p in players {
+        match p.team {
+            Some(1) => {
+                team1 += 1;
+                if let Some(tag) = p
+                    .clan_tag
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                {
+                    *team1_clans.entry(tag.to_ascii_lowercase()).or_insert(0) += 1;
+                }
+            }
+            Some(2) => {
+                team2 += 1;
+                if let Some(tag) = p
+                    .clan_tag
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                {
+                    *team2_clans.entry(tag.to_ascii_lowercase()).or_insert(0) += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    let t1_max_clan = team1_clans.values().copied().max().unwrap_or(0);
+    let t2_max_clan = team2_clans.values().copied().max().unwrap_or(0);
+    // 8v8 Squadron Battle signature: <= 8 players per team, >= 5 premade squadmates OR
+    // >= 6 players sharing one clan tag on each side.
+    if (2..=8).contains(&team1)
+        && (2..=8).contains(&team2)
+        && (premade_squad.is_some_and(|sq| sq.members.len() >= 5)
+            || (t1_max_clan >= 6 && t2_max_clan >= 6))
+    {
+        return Some(GameModeCategory::SquadronRealistic);
+    }
+    None
 }
 
 fn extract_premade_squad_for_author(
@@ -764,6 +1053,11 @@ pub fn rank_candidates(candidates: Vec<WtIdentityCandidate>) -> Vec<WtIdentityCa
                         && normalized.modified_ms > existing.modified_ms);
                 if incoming_better {
                     let preserved_streamer = normalized.streamer_mode.or(existing.streamer_mode);
+                    let preserved_mode = normalized.hangar_game_mode.or(existing.hangar_game_mode);
+                    let preserved_mode_raw = normalized
+                        .hangar_game_mode_raw
+                        .clone()
+                        .or_else(|| existing.hangar_game_mode_raw.clone());
                     let merged_hues = SquadPaletteHues {
                         squad_hue_deg: normalized
                             .squad_hues
@@ -782,10 +1076,16 @@ pub fn rank_candidates(candidates: Vec<WtIdentityCandidate>) -> Vec<WtIdentityCa
                     *existing = normalized;
                     existing.streamer_mode = preserved_streamer;
                     existing.squad_hues = merged_hues;
+                    existing.hangar_game_mode = preserved_mode;
+                    existing.hangar_game_mode_raw = preserved_mode_raw;
                     existing.modified_ms = max_mtime;
                 } else {
                     if existing.streamer_mode.is_none() {
                         existing.streamer_mode = normalized.streamer_mode;
+                    }
+                    if existing.hangar_game_mode.is_none() {
+                        existing.hangar_game_mode = normalized.hangar_game_mode;
+                        existing.hangar_game_mode_raw = normalized.hangar_game_mode_raw;
                     }
                     if existing.squad_hues.squad_hue_deg.is_none() {
                         existing.squad_hues.squad_hue_deg = normalized.squad_hues.squad_hue_deg;
@@ -1023,6 +1323,8 @@ mod tests {
                 modified_ms: 9_000,
                 streamer_mode: Some(false),
                 squad_hues: SquadPaletteHues::default(),
+                hangar_game_mode: None,
+                hangar_game_mode_raw: None,
             },
             WtIdentityCandidate {
                 wt_user_id: "158058688".to_owned(),
@@ -1031,6 +1333,8 @@ mod tests {
                 modified_ms: 5_000,
                 streamer_mode: None,
                 squad_hues: SquadPaletteHues::default(),
+                hangar_game_mode: None,
+                hangar_game_mode_raw: None,
             },
             WtIdentityCandidate {
                 wt_user_id: "158058688".to_owned(),
@@ -1043,6 +1347,8 @@ mod tests {
                     ally_hue_deg: None,
                     enemy_hue_deg: None,
                 },
+                hangar_game_mode: Some(GameModeCategory::SquadronRealistic),
+                hangar_game_mode_raw: Some("clan_battles_realistic".to_owned()),
             },
         ]);
         assert_eq!(ranked.len(), 2);

@@ -8,16 +8,21 @@ use egui::{Color32, CornerRadius, Pos2, Rect};
 use overlay_core::config::ClientConfig;
 use overlay_core::i18n::UiLanguage;
 use overlay_core::permissions::Capability;
+use overlay_core::protocol::{OverlaySquadEvent, SquadEventKind};
 use overlay_core::state::AppSnapshot;
 
+use super::squad_panel::format_squad_event_line;
 use super::theme::{
-    COLOR_GOLD, COLOR_TEXT, COLOR_TEXT_BRIGHT, battle_toast_fill, font_accent, hud_frame,
-    rt_accent, rt_body, severity_color, with_alpha,
+    COLOR_ACCENT, COLOR_GOLD, COLOR_SQUAD, COLOR_TEXT, COLOR_TEXT_BRIGHT, COLOR_WARN,
+    battle_toast_fill, font_accent, hud_frame, rt_accent, rt_body, severity_color, with_alpha,
 };
 use super::wt_widgets::{paint_panel_chrome, wt_clip_ui_x, wt_hud_label};
 
 /// How long a commander ping stays on the transparent HUD overlay before auto-hiding.
 const OVERLAY_PING_TTL_MS: u64 = 30_000;
+
+/// How long a squad lifecycle toast (join, leave, leader transfer, mode change) stays visible.
+const SQUAD_EVENT_TOAST_TTL_MS: u64 = 10_000;
 
 /// Fallback visual duration window for recommendations lacking explicit creation timestamps.
 const FALLBACK_TTL_WINDOW_MS: u64 = 20_000;
@@ -37,6 +42,24 @@ fn ping_visible_now(at_ms: u64, now_ms: u64, keep_ping_visible: bool) -> bool {
         return true;
     }
     now_ms.saturating_sub(at_ms) < OVERLAY_PING_TTL_MS
+}
+
+fn squad_event_toast_visible(ev: &OverlaySquadEvent, now_ms: u64) -> bool {
+    if ev.at_ms == 0 || now_ms == 0 {
+        return false;
+    }
+    if !matches!(
+        ev.kind,
+        SquadEventKind::SquadFormed
+            | SquadEventKind::SquadDisbanded
+            | SquadEventKind::MemberJoined
+            | SquadEventKind::MemberLeft
+            | SquadEventKind::LeaderChanged
+            | SquadEventKind::ModeChanged
+    ) {
+        return false;
+    }
+    now_ms.saturating_sub(ev.at_ms) < SQUAD_EVENT_TOAST_TTL_MS
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -202,6 +225,34 @@ pub(crate) fn render_tactical_toast_contents(
         }
     }
 
+    if let Some(sq_state) = &snap.squad_state {
+        for ev in sq_state
+            .recent_events
+            .iter()
+            .rev()
+            .filter(|ev| squad_event_toast_visible(ev, now_ms))
+            .take(2)
+        {
+            let exp_ms = ev.at_ms.saturating_add(SQUAD_EVENT_TOAST_TTL_MS);
+            track_expiry(exp_ms);
+            rendered_any = true;
+            let col = match ev.kind {
+                SquadEventKind::SquadFormed | SquadEventKind::MemberJoined => COLOR_SQUAD,
+                SquadEventKind::MemberLeft | SquadEventKind::SquadDisbanded => COLOR_WARN,
+                SquadEventKind::LeaderChanged => COLOR_GOLD,
+                SquadEventKind::ModeChanged => COLOR_ACCENT,
+                SquadEventKind::MemberBattleStarted
+                | SquadEventKind::MemberBattleEnded
+                | SquadEventKind::Unknown => COLOR_TEXT,
+            };
+            let ttl = ttl_fraction(ev.at_ms, exp_ms, now_ms);
+            let line = format_squad_event_line(ev, lang);
+            render_wt_toast_card(ui, opacity, col, ttl, |ui| {
+                ui.add(egui::Label::new(rt_accent(line, 12.0, COLOR_TEXT_BRIGHT)).wrap());
+            });
+        }
+    }
+
     if let Some(rem_ms) = next_expiry_ms {
         let wait = rem_ms.clamp(100, 250);
         ui.ctx().request_repaint_after(Duration::from_millis(wait));
@@ -251,7 +302,12 @@ pub(crate) fn render_tactical_toasts(
                     .iter()
                     .any(|r| is_active_ttl(r.expires_at_ms, now_ms))
         });
-    if !has_ping && !has_advice && !snap.edit_mode {
+    let has_squad_events = snap.squad_state.as_ref().is_some_and(|sq| {
+        sq.recent_events
+            .iter()
+            .any(|ev| squad_event_toast_visible(ev, now_ms))
+    });
+    if !has_ping && !has_advice && !has_squad_events && !snap.edit_mode {
         return None;
     }
 
@@ -264,7 +320,7 @@ pub(crate) fn render_tactical_toasts(
         area_builder = area_builder.current_pos(config.overlay.toast_pos);
     }
 
-    let has_active_cards = has_ping || has_advice;
+    let has_active_cards = has_ping || has_advice || has_squad_events;
     let area = area_builder.show(ctx, |ui| {
         ui.set_max_width(330.0);
         let stack_resp = ui.vertical(|ui| {

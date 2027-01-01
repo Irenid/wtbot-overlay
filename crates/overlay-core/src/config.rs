@@ -292,7 +292,7 @@ impl OverlaySection {
         let selected = match preset {
             Some(HudVehiclePreset::Air) => self.air_preset.as_ref(),
             Some(HudVehiclePreset::Heli) => self.heli_preset.as_ref(),
-            Some(HudVehiclePreset::Ground) => self.ground_preset.as_ref(),
+            Some(HudVehiclePreset::Ground | HudVehiclePreset::Naval) => self.ground_preset.as_ref(),
             None => None,
         };
         selected.cloned().unwrap_or_else(|| self.default_layout())
@@ -303,7 +303,9 @@ impl OverlaySection {
         match preset {
             Some(HudVehiclePreset::Air) => self.air_preset = Some(layout),
             Some(HudVehiclePreset::Heli) => self.heli_preset = Some(layout),
-            Some(HudVehiclePreset::Ground) => self.ground_preset = Some(layout),
+            Some(HudVehiclePreset::Ground | HudVehiclePreset::Naval) => {
+                self.ground_preset = Some(layout);
+            }
             None => {
                 self.hud_pos = layout.hud_pos;
                 self.force_bar_pos = layout.force_bar_pos;
@@ -320,7 +322,7 @@ impl OverlaySection {
         match preset {
             HudVehiclePreset::Air => self.air_preset = None,
             HudVehiclePreset::Heli => self.heli_preset = None,
-            HudVehiclePreset::Ground => self.ground_preset = None,
+            HudVehiclePreset::Ground | HudVehiclePreset::Naval => self.ground_preset = None,
         }
     }
 }

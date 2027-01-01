@@ -10,11 +10,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
 use overlay_core::config::{ClientConfig, DEFAULT_SERVER_URL, DisplayMode, GameLocale};
 use overlay_core::crash::{CURRENT_PRIVACY_NOTICE_VERSION, CrashReportMode, UpdatePolicy};
+use overlay_core::game_mode::{BattleDifficulty, GameModeCategory};
 use overlay_core::hud_presets::builtin_templates;
-use overlay_core::hud_schema::HudWorkspace;
+use overlay_core::hud_schema::{
+    GameModeFilter, HudResolutionContext, HudWorkspace, MAX_ROUTING_RULES, ProfileRole,
+    ProfileRoutingRule, RulePhase, SquadVisibilityScope,
+};
 use overlay_core::i18n::{UiLanguage, UiLanguageSetting};
 use overlay_core::permissions::Capability;
-use overlay_core::protocol::{CommanderActionKind, ScoutState};
+use overlay_core::protocol::{CommanderActionKind, NormalizedMapPos, ScoutState, SquadSyncAction};
 use overlay_core::state::{
     AppSnapshot, ConnectionState, ConnectionTransport, SettingsTab, WorkspaceTab,
 };
@@ -24,6 +28,7 @@ use overlay_net::updater::current_target_key;
 
 use super::backup_tab::{BackupTabState, render_backup_share_tab};
 use super::hotkeys_tab::{HotkeysTabState, render_hotkeys_tab};
+use super::local_api_panel::{LocalApiPanelState, render_local_api_panel};
 use super::theme::{
     BG_BADGE_SUBTLE, BG_FOOTER, BG_MODAL_CANVAS, BG_MODAL_HEADER_BOT, BG_MODAL_HEADER_TOP,
     BG_SIDEBAR, BG_STATUS_BAY, BG_WELL, BORDER_CARD, BORDER_MODAL_RIM, BORDER_RULE,
@@ -54,6 +59,7 @@ pub(crate) struct EditModeState {
     pub(crate) new_profile_name: String,
     pub(crate) hotkeys: HotkeysTabState,
     pub(crate) backup: BackupTabState,
+    pub(crate) local_api: LocalApiPanelState,
     pub(crate) settings_undo: Vec<PortableSettings>,
     pub(crate) settings_redo: Vec<PortableSettings>,
     pub(crate) last_committed_settings: Option<PortableSettings>,
@@ -63,6 +69,7 @@ pub(crate) struct EditModeState {
     pub(crate) first_run_initialized: bool,
     pub(crate) first_run_update_policy: UpdatePolicy,
     pub(crate) first_run_crash_mode: CrashReportMode,
+    pub(crate) squad_code_input: String,
 }
 
 impl EditModeState {
@@ -176,10 +183,30 @@ pub(crate) enum UiAction {
         action: CommanderActionKind,
         sector: Option<String>,
         note: Option<String>,
+        map_pos: Option<NormalizedMapPos>,
+    },
+    SquadSync {
+        action: SquadSyncAction,
+        code: Option<String>,
     },
     JumpReplay {
         session_id: String,
         timestamp_sec: Option<u32>,
+    },
+    QueryLocalLoc {
+        key: String,
+        fmt_js: bool,
+    },
+    RefreshLocalReplayStatus,
+    RefreshLocalDmLog,
+    ClearLocalDmLog,
+    RefreshLocalWebLog,
+    ClearLocalWebLog,
+    RefreshLocalFmProperties,
+    RefreshLocalFmLog,
+    InvokeLocalRpc {
+        func: String,
+        params_json: String,
     },
     ConfirmOwnLoadout {
         decision_id: String,
@@ -198,6 +225,7 @@ pub(crate) enum UiAction {
     ToggleAudioMute,
     ToggleOverlayVisibility,
     ToggleEditMode,
+    SetManualGameMode(Option<overlay_core::game_mode::GameModeCategory>),
     SetAutoLaunchWithGame(bool),
     StopBackgroundWatcher,
     ResetRoom,
@@ -702,6 +730,19 @@ pub(crate) fn render_edit_mode(
                                 }
                                 if wt_nav_tab_styled(
                                     ui,
+                                    *active_tab == SettingsTab::LocalApi,
+                                    st.tab_local_api,
+                                    snap.webui_hud_degraded
+                                        .then_some(COLOR_DANGER)
+                                        .or_else(|| snap.wt_connected.then_some(COLOR_OK)),
+                                    None,
+                                    Some(WtFontGlyph::Pulse),
+                                    Some(WtUiIcon::SimPulse),
+                                ) {
+                                    *active_tab = SettingsTab::LocalApi;
+                                }
+                                if wt_nav_tab_styled(
+                                    ui,
                                     *active_tab == SettingsTab::BackupShare,
                                     st.tab_backup_share,
                                     None,
@@ -880,6 +921,7 @@ pub(crate) fn render_edit_mode(
                                                     SettingsTab::HudLayout => {
                                                         render_hud_layout_tab(
                                                             ui,
+                                                            snap,
                                                             config,
                                                             workspace,
                                                             lang,
@@ -913,6 +955,15 @@ pub(crate) fn render_edit_mode(
                                                             lang,
                                                             actions,
                                                             &mut output.interactive_rects,
+                                                        );
+                                                    }
+                                                    SettingsTab::LocalApi => {
+                                                        render_local_api_panel(
+                                                            ui,
+                                                            snap,
+                                                            lang,
+                                                            &mut state.local_api,
+                                                            actions,
                                                         );
                                                     }
                                                     SettingsTab::BackupShare => {
@@ -1410,6 +1461,13 @@ fn render_general_tab(
         } else {
             ""
         };
+        let linked_uid = snap
+            .member
+            .as_ref()
+            .and_then(|m| m.wt_account.as_ref())
+            .map(|a| a.wt_user_id.as_str());
+        let is_alt = local_id.mismatches_linked(linked_uid);
+        let alt_tag = if is_alt { id_t.alt_synced_badge } else { "" };
         let src_lbl = lang.identity_source_label(local_id.source);
         let (val_text, val_col, tip) = if local_id.not_logged_in {
             (
@@ -1423,13 +1481,18 @@ fn render_general_tab(
             } else {
                 src_lbl
             };
-            let col = if local_id.verified_live {
+            let col = if is_alt {
+                COLOR_WARN
+            } else if local_id.verified_live {
                 COLOR_OK
             } else {
                 COLOR_TEXT
             };
             (
-                format!("{} ({badge}){streamer_tag}", local_id.display_label()),
+                format!(
+                    "{} ({badge}){alt_tag}{streamer_tag}",
+                    local_id.display_label()
+                ),
                 col,
                 format!(
                     "{} ({src_lbl}, {}: {}, {}: {}).",
@@ -1590,6 +1653,7 @@ fn render_general_tab(
 #[allow(clippy::too_many_arguments)]
 fn render_hud_layout_tab(
     ui: &mut egui::Ui,
+    snap: &AppSnapshot,
     config: &mut ClientConfig,
     workspace: &mut HudWorkspace,
     lang: UiLanguage,
@@ -1598,11 +1662,79 @@ fn render_hud_layout_tab(
     interactive_rects: &mut Vec<Rect>,
 ) {
     let st = &lang.text().settings;
+    let gm = &lang.text().modes;
     let cmn = &lang.text().common;
     let avail_w = ui.available_width().max(260.0);
 
+    // ── Active Game Mode & Squadron Separation ──
+    wt_group_header(ui, gm.grp_game_mode, 0.0);
+    let detected_mode = snap.effective_mode();
+    let mode_src = lang.mode_source_label(snap.resolved_mode.source);
+    let cur_mode_lbl = match snap.manual_mode_override {
+        Some(m) => format!("{}: {}", gm.manual_override_prefix, lang.game_mode_label(m)),
+        None => format!(
+            "{}: {} ({mode_src})",
+            gm.auto_detected_prefix,
+            lang.game_mode_label(detected_mode)
+        ),
+    };
+    let mut mode_opts: Vec<(Option<GameModeCategory>, String)> =
+        Vec::with_capacity(GameModeCategory::ALL_SELECTABLE.len() + 1);
+    mode_opts.push((
+        None,
+        format!(
+            "{} ({})",
+            gm.auto_detected_prefix,
+            lang.game_mode_label(detected_mode)
+        ),
+    ));
+    for &cat in GameModeCategory::ALL_SELECTABLE {
+        mode_opts.push((Some(cat), lang.game_mode_label(cat).to_owned()));
+    }
+    let mut sel_mode = snap.manual_mode_override;
+    wt_flat_row(
+        ui,
+        gm.active_mode_label,
+        Some(gm.active_mode_tip),
+        320.0,
+        |ui| {
+            let w = ui.available_width();
+            let (ch, pr) = wt_dropdown(
+                ui,
+                "settings_active_game_mode",
+                &cur_mode_lbl,
+                w,
+                &mut sel_mode,
+                &mode_opts,
+            );
+            if let Some(r) = pr {
+                interactive_rects.push(r);
+            }
+            if ch {
+                actions.push(UiAction::SetManualGameMode(sel_mode));
+            }
+        },
+    );
+    if let Some(leader) = &snap.resolved_mode.leader_mode {
+        let lname = leader
+            .leader_nick
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Squad Leader");
+        ui.label(rt_mono(
+            format!(
+                "{}: {} — {}",
+                gm.leader_mode_prefix,
+                lname,
+                lang.game_mode_label(leader.mode)
+            ),
+            10.5,
+            COLOR_GOLD,
+        ));
+    }
+
     // ── Active Profile & Appearance (no duplicate HUD Studio CTA; header CTA is always visible) ──
-    wt_group_header(ui, st.grp_atomic_hud, 0.0);
+    wt_group_header(ui, st.grp_atomic_hud, 16.0);
 
     let profile_options: Vec<(String, String)> = workspace
         .profiles
@@ -1611,9 +1743,17 @@ fn render_hud_layout_tab(
             let display_name = lang
                 .template_meta(&p.id)
                 .map_or(p.name.as_str(), |(n, _)| n);
+            let role_tag = if p.role == ProfileRole::Layer {
+                " [Layer]"
+            } else {
+                ""
+            };
             (
                 p.id.clone(),
-                format!("{display_name} ({})", lang.format_items(p.nodes.len())),
+                format!(
+                    "{display_name}{role_tag} ({})",
+                    lang.format_items(p.nodes.len())
+                ),
             )
         })
         .collect();
@@ -1727,6 +1867,23 @@ fn render_hud_layout_tab(
 
     wt_flat_row(
         ui,
+        gm.profile_role_label,
+        Some(gm.profile_role_tip),
+        270.0,
+        |ui| {
+            let prof = workspace.active_profile_mut();
+            let role_opts = [
+                (ProfileRole::Full, gm.profile_role_full, false),
+                (ProfileRole::Layer, gm.profile_role_layer, false),
+            ];
+            if wt_segmented_control(ui, &mut prof.role, &role_opts) {
+                actions.push(UiAction::SaveHudWorkspaceQuiet);
+            }
+        },
+    );
+
+    wt_flat_row(
+        ui,
         st.master_hud_opacity,
         Some(st.master_hud_opacity_tip),
         236.0,
@@ -1797,6 +1954,7 @@ fn render_hud_layout_tab(
     let air_lbl = resolve_name(&workspace.bindings.air_profile_id, &workspace.profiles);
     let heli_lbl = resolve_name(&workspace.bindings.heli_profile_id, &workspace.profiles);
     let gnd_lbl = resolve_name(&workspace.bindings.ground_profile_id, &workspace.profiles);
+    let nav_lbl = resolve_name(&workspace.bindings.naval_profile_id, &workspace.profiles);
     let hng_lbl = resolve_name(&workspace.bindings.hangar_profile_id, &workspace.profiles);
 
     for (id_salt, row_lbl, slot, cur_lbl) in [
@@ -1819,6 +1977,12 @@ fn render_hud_layout_tab(
             gnd_lbl,
         ),
         (
+            "bind_naval",
+            gm.naval_profile,
+            &mut workspace.bindings.naval_profile_id,
+            nav_lbl,
+        ),
+        (
             "bind_hangar",
             st.hangar_profile,
             &mut workspace.bindings.hangar_profile_id,
@@ -1835,6 +1999,422 @@ fn render_hud_layout_tab(
                 actions.push(UiAction::SaveHudWorkspaceQuiet);
             }
         });
+    }
+
+    // Optional Squadron Battles Add-on Layer (stacks automatically on top of vehicle profile in SRE).
+    let mut layer_opts: Vec<(Option<String>, String)> =
+        Vec::with_capacity(workspace.profiles.len() + 1);
+    layer_opts.push((None, gm.sre_layer_none.to_owned()));
+    for p in &workspace.profiles {
+        let display_name = lang
+            .template_meta(&p.id)
+            .map_or_else(|| p.name.clone(), |(n, _)| n.to_owned());
+        let suffix = if p.role == ProfileRole::Layer {
+            " [Layer]"
+        } else {
+            ""
+        };
+        layer_opts.push((Some(p.id.clone()), format!("{display_name}{suffix}")));
+    }
+    let sre_layer_lbl = match &workspace.bindings.sre_layer_profile_id {
+        None => gm.sre_layer_none.to_owned(),
+        Some(id) => workspace.profiles.iter().find(|p| &p.id == id).map_or_else(
+            || id.clone(),
+            |p| {
+                lang.template_meta(&p.id)
+                    .map_or_else(|| p.name.clone(), |(n, _)| n.to_owned())
+            },
+        ),
+    };
+    wt_flat_row_enabled(
+        ui,
+        auto_enabled,
+        gm.sre_layer_profile,
+        Some(gm.sre_layer_profile_tip),
+        236.0,
+        |ui| {
+            let w = ui.available_width();
+            let (ch, pr) = wt_dropdown(
+                ui,
+                "bind_sre_layer",
+                &sre_layer_lbl,
+                w,
+                &mut workspace.bindings.sre_layer_profile_id,
+                &layer_opts,
+            );
+            if let Some(r) = pr {
+                interactive_rects.push(r);
+            }
+            if ch {
+                actions.push(UiAction::SaveHudWorkspaceQuiet);
+            }
+        },
+    );
+
+    // ── Advanced Mode & Vehicle Routing Rules ──
+    wt_group_header(ui, gm.grp_routing_rules, 16.0);
+    wt_flat_row(
+        ui,
+        gm.enable_routing_rules,
+        Some(gm.enable_routing_rules_tip),
+        160.0,
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let can_add = workspace.routing.rules.len() < MAX_ROUTING_RULES;
+            if wt_small_button_enabled(ui, can_add, gm.add_rule_btn, WtButtonTone::PrimaryBlue)
+                .clicked()
+            {
+                let id = workspace.next_unique_rule_id("rule");
+                let default_layer = workspace
+                    .profiles
+                    .iter()
+                    .find(|p| p.role == ProfileRole::Layer)
+                    .map(|p| p.id.clone());
+                workspace.routing.rules.push(ProfileRoutingRule {
+                    id,
+                    name: format!("Rule {}", workspace.routing.rules.len() + 1),
+                    enabled: true,
+                    phase: RulePhase::Any,
+                    mode_filter: GameModeFilter::SquadronOnly,
+                    vehicles: Vec::new(),
+                    squad_scope: SquadVisibilityScope::Any,
+                    profile_id: None,
+                    overlay_profile_ids: default_layer.into_iter().collect(),
+                });
+                workspace.routing.enabled = true;
+                actions.push(UiAction::SaveHudWorkspaceQuiet);
+            }
+            if wt_toggle_switch(ui, &mut workspace.routing.enabled).changed() {
+                actions.push(UiAction::SaveHudWorkspaceQuiet);
+            }
+        },
+    );
+
+    let live_ctx = HudResolutionContext {
+        in_battle: snap.in_battle,
+        vehicle: (snap.in_battle && snap.telemetry.valid).then(|| snap.telemetry.hud_preset()),
+        mode: snap.effective_mode(),
+        difficulty: snap.resolved_mode.difficulty,
+        in_squad: snap.is_in_squad(),
+    };
+    let active_stack = workspace.resolve_stack(&live_ctx);
+    let routing_on = workspace.routing.enabled;
+
+    let mut rule_base_opts: Vec<(Option<String>, String)> =
+        Vec::with_capacity(workspace.profiles.len() + 1);
+    rule_base_opts.push((None, gm.rule_keep_base.to_owned()));
+    for p in &workspace.profiles {
+        let dn = lang
+            .template_meta(&p.id)
+            .map_or_else(|| p.name.clone(), |(n, _)| n.to_owned());
+        rule_base_opts.push((Some(p.id.clone()), dn));
+    }
+    let mut rule_layer_opts: Vec<(Option<String>, String)> =
+        Vec::with_capacity(workspace.profiles.len() + 1);
+    rule_layer_opts.push((None, gm.rule_no_layer.to_owned()));
+    for p in &workspace.profiles {
+        let dn = lang
+            .template_meta(&p.id)
+            .map_or_else(|| p.name.clone(), |(n, _)| n.to_owned());
+        let suffix = if p.role == ProfileRole::Layer {
+            " [Layer]"
+        } else {
+            ""
+        };
+        rule_layer_opts.push((Some(p.id.clone()), format!("{dn}{suffix}")));
+    }
+
+    if workspace.routing.rules.is_empty() {
+        ui.label(rt_ui(gm.rule_empty_hint, 11.0, COLOR_MUTED));
+    } else {
+        let mut move_up: Option<usize> = None;
+        let mut move_down: Option<usize> = None;
+        let mut delete_idx: Option<usize> = None;
+        let mut rules_changed = false;
+        let rule_count = workspace.routing.rules.len();
+        let st_vis = &lang.text().studio;
+        let profile_names: Vec<(String, String)> = workspace
+            .profiles
+            .iter()
+            .map(|p| {
+                let dn = lang
+                    .template_meta(&p.id)
+                    .map_or_else(|| p.name.clone(), |(n, _)| n.to_owned());
+                (p.id.clone(), dn)
+            })
+            .collect();
+
+        ui.add_enabled_ui(routing_on, |ui| {
+            for (idx, rule) in workspace.routing.rules.iter_mut().enumerate() {
+                let is_matched = active_stack.matched_rule_id.as_deref() == Some(rule.id.as_str())
+                    || (rule.profile_id.is_none()
+                        && !rule.overlay_profile_ids.is_empty()
+                        && rule.matches(&live_ctx));
+                let border_col = if is_matched && routing_on {
+                    COLOR_OK
+                } else {
+                    BORDER_CARD
+                };
+                egui::Frame::new()
+                    .fill(BG_WELL)
+                    .stroke(Stroke::new(1.0_f32, border_col))
+                    .corner_radius(CornerRadius::same(2))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        // Header line: enable toggle, name, ACTIVE badge, reorder/delete
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            if wt_toggle_switch(ui, &mut rule.enabled).changed() {
+                                rules_changed = true;
+                            }
+                            let name_w = (avail_w - 200.0).clamp(90.0, 220.0);
+                            if wt_text_input(ui, &mut rule.name, "Rule", name_w).changed() {
+                                rules_changed = true;
+                            }
+                            if is_matched && routing_on {
+                                ui.label(rt_mono(gm.rule_active_badge, 10.0, COLOR_OK));
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if wt_small_button_fixed(
+                                        ui,
+                                        22.0,
+                                        true,
+                                        "X",
+                                        WtButtonTone::GhostDanger,
+                                    )
+                                    .clicked()
+                                    {
+                                        delete_idx = Some(idx);
+                                    }
+                                    if wt_small_button_fixed(
+                                        ui,
+                                        22.0,
+                                        idx + 1 < rule_count,
+                                        "v",
+                                        WtButtonTone::Standard,
+                                    )
+                                    .clicked()
+                                    {
+                                        move_down = Some(idx);
+                                    }
+                                    if wt_small_button_fixed(
+                                        ui,
+                                        22.0,
+                                        idx > 0,
+                                        "^",
+                                        WtButtonTone::Standard,
+                                    )
+                                    .clicked()
+                                    {
+                                        move_up = Some(idx);
+                                    }
+                                },
+                            );
+                        });
+
+                        // Row A: Phase + Mode Filter + Squad Scope
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                            let phase_opts = [
+                                (RulePhase::Any, gm.rule_phase_any, false),
+                                (RulePhase::InBattle, gm.rule_phase_battle, false),
+                                (RulePhase::Hangar, gm.rule_phase_hangar, false),
+                            ];
+                            if wt_segmented_control(ui, &mut rule.phase, &phase_opts) {
+                                rules_changed = true;
+                            }
+                            let mut fkind = match &rule.mode_filter {
+                                GameModeFilter::Any => 0_u8,
+                                GameModeFilter::SquadronOnly => 1,
+                                GameModeFilter::NonSquadronOnly => 2,
+                                GameModeFilter::Custom { .. } => 3,
+                            };
+                            let fopts = [
+                                (0_u8, gm.filter_all, false),
+                                (1_u8, gm.filter_sre_only, false),
+                                (2_u8, gm.filter_non_sre, false),
+                                (3_u8, gm.filter_custom, false),
+                            ];
+                            if wt_segmented_control(ui, &mut fkind, &fopts) {
+                                rule.mode_filter = match fkind {
+                                    0 => GameModeFilter::Any,
+                                    1 => GameModeFilter::SquadronOnly,
+                                    2 => GameModeFilter::NonSquadronOnly,
+                                    _ => GameModeFilter::Custom {
+                                        modes: vec![GameModeCategory::GroundRealistic],
+                                        difficulties: Vec::new(),
+                                        exclude_replay: true,
+                                        exclude_test_drive: false,
+                                    },
+                                };
+                                rules_changed = true;
+                            }
+                        });
+
+                        // Custom mode chips when filter == Custom
+                        if let GameModeFilter::Custom {
+                            modes,
+                            difficulties,
+                            exclude_replay,
+                            exclude_test_drive,
+                        } = &mut rule.mode_filter
+                        {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                for &cat in GameModeCategory::ALL_SELECTABLE {
+                                    let mut on = modes.contains(&cat);
+                                    if wt_toggle_chip(ui, &mut on, lang.game_mode_short_label(cat))
+                                    {
+                                        if on {
+                                            if !modes.contains(&cat) {
+                                                modes.push(cat);
+                                            }
+                                        } else {
+                                            modes.retain(|&c| c != cat);
+                                        }
+                                        rules_changed = true;
+                                    }
+                                }
+                                for (diff, lbl) in [
+                                    (BattleDifficulty::Arcade, "AB"),
+                                    (BattleDifficulty::Realistic, "RB"),
+                                    (BattleDifficulty::Simulator, "SB"),
+                                ] {
+                                    let mut on = difficulties.contains(&diff);
+                                    if wt_toggle_chip(ui, &mut on, lbl) {
+                                        if on {
+                                            if !difficulties.contains(&diff) {
+                                                difficulties.push(diff);
+                                            }
+                                        } else {
+                                            difficulties.retain(|&d| d != diff);
+                                        }
+                                        rules_changed = true;
+                                    }
+                                }
+                                rules_changed |=
+                                    wt_toggle_chip(ui, exclude_replay, gm.filter_exclude_replay);
+                                rules_changed |= wt_toggle_chip(
+                                    ui,
+                                    exclude_test_drive,
+                                    gm.filter_exclude_test_drive,
+                                );
+                            });
+                        }
+
+                        // Row B: Vehicle multi-toggle (empty = all) + Squad Scope
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                            for (veh, lbl) in [
+                                (HudVehiclePreset::Air, st_vis.vis_air),
+                                (HudVehiclePreset::Heli, st_vis.vis_heli),
+                                (HudVehiclePreset::Ground, st_vis.vis_ground),
+                                (HudVehiclePreset::Naval, st_vis.vis_naval),
+                            ] {
+                                let mut on = rule.vehicles.contains(&veh);
+                                if wt_toggle_chip(ui, &mut on, lbl) {
+                                    if on {
+                                        if !rule.vehicles.contains(&veh) {
+                                            rule.vehicles.push(veh);
+                                        }
+                                    } else {
+                                        rule.vehicles.retain(|&v| v != veh);
+                                    }
+                                    rules_changed = true;
+                                }
+                            }
+                            let sq_opts = [
+                                (SquadVisibilityScope::Any, gm.squad_any, false),
+                                (SquadVisibilityScope::InSquadOnly, gm.squad_in_squad, false),
+                                (SquadVisibilityScope::SoloOnly, gm.squad_solo, false),
+                            ];
+                            if wt_segmented_control(ui, &mut rule.squad_scope, &sq_opts) {
+                                rules_changed = true;
+                            }
+                        });
+
+                        // Row C: Base profile & Add-on layer dropdowns
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                            let base_lbl = match &rule.profile_id {
+                                None => gm.rule_keep_base.to_owned(),
+                                Some(id) => profile_names
+                                    .iter()
+                                    .find(|(pid, _)| pid == id)
+                                    .map_or_else(|| id.clone(), |(_, n)| n.clone()),
+                            };
+                            ui.label(rt_ui(gm.rule_base_prefix, 11.0, COLOR_LABEL));
+                            let dd_w = ((avail_w - 130.0) * 0.5).clamp(110.0, 200.0);
+                            let (b_ch, b_pr) = wt_dropdown(
+                                ui,
+                                ("rule_base", idx),
+                                &base_lbl,
+                                dd_w,
+                                &mut rule.profile_id,
+                                &rule_base_opts,
+                            );
+                            if let Some(r) = b_pr {
+                                interactive_rects.push(r);
+                            }
+                            if b_ch {
+                                rules_changed = true;
+                            }
+
+                            let mut primary_layer = rule.overlay_profile_ids.first().cloned();
+                            let layer_lbl = match &primary_layer {
+                                None => gm.rule_no_layer.to_owned(),
+                                Some(id) => profile_names
+                                    .iter()
+                                    .find(|(pid, _)| pid == id)
+                                    .map_or_else(|| id.clone(), |(_, n)| n.clone()),
+                            };
+                            ui.label(rt_ui(gm.rule_layer_prefix, 11.0, COLOR_LABEL));
+                            let (l_ch, l_pr) = wt_dropdown(
+                                ui,
+                                ("rule_layer", idx),
+                                &layer_lbl,
+                                dd_w,
+                                &mut primary_layer,
+                                &rule_layer_opts,
+                            );
+                            if let Some(r) = l_pr {
+                                interactive_rects.push(r);
+                            }
+                            if l_ch {
+                                rule.overlay_profile_ids.clear();
+                                if let Some(lid) = primary_layer {
+                                    rule.overlay_profile_ids.push(lid);
+                                }
+                                rules_changed = true;
+                            }
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+        });
+        if let Some(i) = move_up
+            && i > 0
+        {
+            workspace.routing.rules.swap(i - 1, i);
+            rules_changed = true;
+        } else if let Some(i) = move_down
+            && i + 1 < workspace.routing.rules.len()
+        {
+            workspace.routing.rules.swap(i, i + 1);
+            rules_changed = true;
+        } else if let Some(i) = delete_idx
+            && i < workspace.routing.rules.len()
+        {
+            workspace.routing.rules.remove(i);
+            rules_changed = true;
+        }
+        if rules_changed {
+            workspace.sanitize();
+            actions.push(UiAction::SaveHudWorkspaceQuiet);
+        }
     }
 
     // ── Templates (fixed 2-column grid strictly within `avail_w` — never overflows modal!) ──

@@ -11,13 +11,15 @@ use flate2::read::{GzDecoder, ZlibDecoder};
 use futures_util::{StreamExt as _, stream};
 use overlay_core::config::normalize_server_url;
 use overlay_core::crash::{CrashReportV1, MAX_CRASH_REPORT_BYTES};
+use overlay_core::game_mode::OverlayGameModeView;
 use overlay_core::i18n::UiLanguage;
 use overlay_core::protocol::{
     CommanderActionRequest, ConfirmSetupLoadoutsRequest, CrashUploadResponse,
-    DEFAULT_PROXY_CHUNK_BYTES, DeleteMyDataResponse, DetectedWtAccountWire, HeartbeatPayload,
-    HudMsgBatch, MAX_SCOUT_IMAGE_BYTES, MeResponse, OverlayCommanderPingView, OverlayFontsManifest,
-    OverlayIconsManifest, OverlayScoutView, RecordSetupHoldRequest, SCOUT_CHUNK_HEADER, ScoutState,
-    ScoutUploadMeta,
+    DEFAULT_PROXY_CHUNK_BYTES, DeleteMyDataResponse, DetectedWtAccountWire, HEARTBEAT_SEQ_HEADER,
+    HeartbeatPayload, HudMsgBatch, INSTANCE_ID_HEADER, MAX_SCOUT_IMAGE_BYTES, MeResponse,
+    OverlayCommanderPingView, OverlayFontsManifest, OverlayIconsManifest, OverlayScoutView,
+    RecordSetupHoldRequest, SCOUT_CHUNK_HEADER, ScoutState, ScoutUploadMeta, SquadSyncRequest,
+    SquadSyncResponse,
 };
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -119,6 +121,10 @@ impl ApiEndpoints {
 
     pub fn commander_action(&self) -> String {
         format!("{}/api/overlay/v1/commander/action", self.base)
+    }
+
+    pub fn squad_sync(&self) -> String {
+        format!("{}/api/overlay/v1/squad/sync", self.base)
     }
 
     pub fn auth_open(&self) -> String {
@@ -244,6 +250,8 @@ pub struct HeartbeatResponse {
     pub wants_flags_refresh: bool,
     #[serde(default)]
     pub detected_wt_account: Option<DetectedWtAccountWire>,
+    #[serde(default)]
+    pub game_mode: Option<OverlayGameModeView>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -302,6 +310,8 @@ pub struct OverlayApiClient {
     /// Learned per-request body limit for chunked lossless image uploads (`0` = unknown/single-shot).
     chunk_limit: Arc<AtomicUsize>,
     upload_seq: Arc<AtomicU64>,
+    /// Strictly increasing per-client heartbeat sequence shared across WS and HTTP fallback.
+    heartbeat_seq: Arc<AtomicU64>,
     /// Stable per-session client instance ID so rapid reconnects evict stale streams cleanly.
     instance_id: Arc<String>,
     /// Active full-duplex WebSocket multiplex bridge shared across all clones of this client.
@@ -318,7 +328,13 @@ impl OverlayApiClient {
             .connect_timeout(Duration::from_secs(6))
             .timeout(Duration::from_secs(15))
             .tcp_nodelay(true)
-            .tcp_keepalive(Duration::from_secs(15))
+            .tcp_keepalive(Duration::from_secs(10))
+            .tcp_keepalive_interval(Duration::from_secs(5))
+            .tcp_keepalive_retries(3)
+            .http2_keep_alive_interval(Duration::from_secs(10))
+            .http2_keep_alive_timeout(Duration::from_secs(5))
+            .http2_keep_alive_while_idle(true)
+            .http2_adaptive_window(true)
             .pool_idle_timeout(Duration::from_secs(50))
             .pool_max_idle_per_host(8)
             .user_agent(ua)
@@ -329,7 +345,13 @@ impl OverlayApiClient {
         let sse_http = Client::builder()
             .connect_timeout(Duration::from_secs(6))
             .tcp_nodelay(true)
-            .tcp_keepalive(Duration::from_secs(15))
+            .tcp_keepalive(Duration::from_secs(10))
+            .tcp_keepalive_interval(Duration::from_secs(5))
+            .tcp_keepalive_retries(3)
+            .http2_keep_alive_interval(Duration::from_secs(10))
+            .http2_keep_alive_timeout(Duration::from_secs(5))
+            .http2_keep_alive_while_idle(true)
+            .http2_adaptive_window(true)
             .pool_idle_timeout(Duration::from_secs(50))
             .user_agent(ua)
             .build()
@@ -337,17 +359,26 @@ impl OverlayApiClient {
         // HTTP/1.1-only upgrade client for RFC 6455 WebSocket handshakes (broadest proxy compatibility).
         let ws_http = Client::builder()
             .http1_only()
-            .connect_timeout(Duration::from_secs(6))
+            .connect_timeout(Duration::from_secs(5))
             .tcp_nodelay(true)
-            .tcp_keepalive(Duration::from_secs(15))
+            .tcp_keepalive(Duration::from_secs(10))
+            .tcp_keepalive_interval(Duration::from_secs(5))
+            .tcp_keepalive_retries(3)
             .user_agent(ua)
             .build()
             .map_err(|err| format!("failed to build WebSocket HTTPS client: {err}"))?;
         // Out-of-band parallel upload pool for lossless scoreboard PNGs (never blocks real-time WS/SSE).
+        // HTTP/2 multiplexing pipelines all 4 concurrent upload chunks over one warm TLS connection.
         let upload_http = Client::builder()
             .connect_timeout(Duration::from_secs(8))
             .tcp_nodelay(true)
-            .tcp_keepalive(Duration::from_secs(15))
+            .tcp_keepalive(Duration::from_secs(10))
+            .tcp_keepalive_interval(Duration::from_secs(5))
+            .tcp_keepalive_retries(3)
+            .http2_keep_alive_interval(Duration::from_secs(10))
+            .http2_keep_alive_timeout(Duration::from_secs(5))
+            .http2_keep_alive_while_idle(true)
+            .http2_adaptive_window(true)
             .pool_idle_timeout(Duration::from_secs(50))
             .pool_max_idle_per_host(6)
             .user_agent(ua)
@@ -369,6 +400,7 @@ impl OverlayApiClient {
             accept_language: Arc::new(AtomicU8::new(UiLanguage::En.as_u8())),
             chunk_limit: Arc::new(AtomicUsize::new(0)),
             upload_seq: Arc::new(AtomicU64::new(1)),
+            heartbeat_seq: Arc::new(AtomicU64::new(1)),
             instance_id: Arc::new(instance_hex),
             ws_bridge: Arc::new(WsBridge::new()),
         })
@@ -592,16 +624,25 @@ impl OverlayApiClient {
         &self,
         payload: &HeartbeatPayload,
     ) -> Result<HeartbeatResponse, ApiError> {
+        let seq = self.heartbeat_seq.fetch_add(1, Ordering::Relaxed);
         if self.ws_bridge.is_active()
             && let Ok(val) = serde_json::to_value(payload)
             && let Some(ws_res) = self
                 .ws_bridge
-                .request("hb", val, Duration::from_secs(6))
+                .request_with_seq("hb", val, Some(seq), Duration::from_millis(3_500))
                 .await
         {
-            let body = ws_res?;
-            return serde_json::from_value(body)
-                .map_err(|err| ApiError::Transport(format!("WS hb_ack decode failed: {err}")));
+            match ws_res {
+                Ok(body) => {
+                    return serde_json::from_value(body).map_err(|err| {
+                        ApiError::Transport(format!("WS hb_ack decode failed: {err}"))
+                    });
+                }
+                Err(ApiError::Transport(_)) => {
+                    // Socket dropped or timed out mid-request -> seamlessly fall through to HTTP POST.
+                }
+                Err(err) => return Err(err),
+            }
         }
         let auth = self.require_bearer().map_err(ApiError::Transport)?;
         let resp = self
@@ -611,6 +652,8 @@ impl OverlayApiClient {
             .header("authorization", auth)
             .header("accept-language", self.language().code())
             .header("accept-encoding", "gzip")
+            .header(INSTANCE_ID_HEADER, self.instance_id())
+            .header(HEARTBEAT_SEQ_HEADER, seq.to_string())
             .json(payload)
             .send()
             .await
@@ -632,12 +675,20 @@ impl OverlayApiClient {
             && let Ok(val) = serde_json::to_value(batch)
             && let Some(ws_res) = self
                 .ws_bridge
-                .request("hud", val, Duration::from_secs(6))
+                .request("hud", val, Duration::from_millis(3_500))
                 .await
         {
-            let body = ws_res?;
-            return serde_json::from_value(body)
-                .map_err(|err| ApiError::Transport(format!("WS hud_ack decode failed: {err}")));
+            match ws_res {
+                Ok(body) => {
+                    return serde_json::from_value(body).map_err(|err| {
+                        ApiError::Transport(format!("WS hud_ack decode failed: {err}"))
+                    });
+                }
+                Err(ApiError::Transport(_)) => {
+                    // Instant failover to HTTP POST so zero kill-feed lines are delayed by a WS blip.
+                }
+                Err(err) => return Err(err),
+            }
         }
         let auth = self.require_bearer().map_err(ApiError::Transport)?;
         let resp = self
@@ -992,12 +1043,19 @@ impl OverlayApiClient {
             && let Ok(val) = serde_json::to_value(req)
             && let Some(ws_res) = self
                 .ws_bridge
-                .request("cmd", val, Duration::from_secs(6))
+                .request("cmd", val, Duration::from_millis(3_500))
                 .await
         {
-            let body = ws_res.map_err(|err| err.display_message())?;
-            return serde_json::from_value(body)
-                .map_err(|err| format!("WS cmd_ack decode failed: {err}"));
+            match ws_res {
+                Ok(body) => {
+                    return serde_json::from_value(body)
+                        .map_err(|err| format!("WS cmd_ack decode failed: {err}"));
+                }
+                Err(ApiError::Transport(_)) => {
+                    // Instant failover to HTTP POST so commander/squad pings never drop mid-reconnect.
+                }
+                Err(err) => return Err(err.display_message()),
+            }
         }
         let auth = self.require_bearer()?;
         let resp = self
@@ -1014,13 +1072,65 @@ impl OverlayApiClient {
         decode_json(resp, "POST /commander/action").await
     }
 
-    pub async fn reset_room(&self) -> Result<(), String> {
+    /// Creates, joins, or leaves an ephemeral guild-scoped squad sync code (WS primary + HTTP failover).
+    pub async fn send_squad_sync(
+        &self,
+        req: &SquadSyncRequest,
+    ) -> Result<SquadSyncResponse, String> {
+        if self.ws_bridge.is_active()
+            && let Ok(val) = serde_json::to_value(req)
+            && let Some(ws_res) = self
+                .ws_bridge
+                .request("squad", val, Duration::from_millis(3_500))
+                .await
+        {
+            match ws_res {
+                Ok(body) => {
+                    return serde_json::from_value(body)
+                        .map_err(|err| format!("WS squad_ack decode failed: {err}"));
+                }
+                Err(ApiError::Transport(_)) => {
+                    // Transparent HTTP fallback if WS disconnected mid-request.
+                }
+                Err(err) => return Err(err.display_message()),
+            }
+        }
         let auth = self.require_bearer()?;
+        let resp = self
+            .http
+            .post(self.endpoints.squad_sync())
+            .timeout(Duration::from_secs(8))
+            .header("authorization", auth)
+            .header("accept-language", self.language().code())
+            .header("accept-encoding", "gzip")
+            .json(req)
+            .send()
+            .await
+            .map_err(|err| format!("POST /squad/sync failed: {err}"))?;
+        decode_json(resp, "POST /squad/sync").await
+    }
+
+    pub async fn reset_room(&self) -> Result<(), String> {
+        self.reset_room_for_match(None).await
+    }
+
+    pub async fn reset_room_for_match(
+        &self,
+        match_fingerprint: Option<&str>,
+    ) -> Result<(), String> {
+        let auth = self.require_bearer()?;
+        let body = match match_fingerprint
+            .map(str::trim)
+            .filter(|fp| !fp.is_empty() && *fp != "primary")
+        {
+            Some(fp) => serde_json::json!({ "matchFingerprint": fp }),
+            None => serde_json::json!({}),
+        };
         let resp = self
             .http
             .post(self.endpoints.room_reset())
             .header("authorization", auth)
-            .json(&serde_json::json!({}))
+            .json(&body)
             .send()
             .await
             .map_err(|err| format!("POST /room/reset failed: {err}"))?;

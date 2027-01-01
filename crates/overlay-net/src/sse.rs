@@ -2,17 +2,17 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use overlay_core::i18n::StatusBanner;
 use overlay_core::permissions::Permissions;
 use overlay_core::protocol::{
-    AlliesUpdateEvent, HangarChecklistView, INSTANCE_ID_HEADER, MeResponse, MemberSessionInfo,
-    OverlayBattleStateView, OverlayCommanderPingView, OverlayPostBattleDebriefView,
-    OverlaySetupHintsView, PermissionsUpdatedEvent, RoomSnapshotEvent, ScoutPayloadEvent,
-    ScoutState, ScoutStateEvent, SessionRevokedEvent, SseEventKind, TacticalAdviceView,
-    TacticalSeverity, WtLinkVerifiedEvent,
+    AlliesUpdateEvent, HangarChecklistView, INSTANCE_ID_HEADER, MatchEndedEvent, MeResponse,
+    MemberSessionInfo, ModeUpdateEvent, OverlayBattleStateView, OverlayCommanderPingView,
+    OverlayPostBattleDebriefView, OverlaySetupHintsView, OverlaySquadView, PermissionsUpdatedEvent,
+    RoomSnapshotEvent, ScoutPayloadEvent, ScoutState, ScoutStateEvent, SessionRevokedEvent,
+    SseEventKind, TacticalAdviceView, TacticalSeverity, WtLinkVerifiedEvent,
 };
 use overlay_core::state::{ConnectionState, ConnectionTransport, StateStore};
 use tokio::sync::mpsc;
@@ -28,10 +28,20 @@ const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 const MAX_SEEN_ALERT_IDS: usize = 128;
 /// Idle watchdog for SSE fallback (matches server's 8 s ping cadence with 2-ping loss margin).
 const SSE_IDLE_WATCHDOG: Duration = Duration::from_secs(22);
+/// Active WebSocket app-ping response deadline: black-holed sockets reconnect within ~3.5 s.
+const WS_PONG_TIMEOUT: Duration = Duration::from_millis(3_500);
+/// Tighter response deadline when a WS RPC just timed out and triggered an immediate probe.
+const WS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Backoff window before re-probing WebSocket after a proxy/older server rejects Upgrade.
-const WS_PROXY_FALLBACK_TTL: Duration = Duration::from_secs(300);
+const WS_PROXY_FALLBACK_TTL: Duration = Duration::from_secs(90);
 /// Reuse recently validated `/me` metadata across transient SSE drops for 1-RTT reconnects.
 const ME_REVALIDATE_TTL: Duration = Duration::from_secs(60);
+
+fn now_unix_ms_u64() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
 
 /// Local audio cue emitted when a fresh server tactical callout or commander ping arrives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +181,11 @@ impl SseParser {
         }
     }
 
+    /// Clears `last_event_id` after revocation so the next connect receives a full `room_snapshot`.
+    pub(crate) fn clear_last_event_id(&mut self) {
+        self.last_event_id = None;
+    }
+
     /// Clears partial frame/line state when opening a fresh SSE stream while preserving `last_event_id`.
     pub fn reset_stream(&mut self) {
         self.line_bytes.clear();
@@ -254,6 +269,29 @@ fn is_permanent_revocation_reason(reason: &str) -> bool {
     )
 }
 
+/// Clears all server-owned room, scout, squad, and battle-advice fields on auth loss / revocation.
+fn clear_server_room_fields(s: &mut overlay_core::state::AppSnapshot) {
+    s.match_fingerprint = None;
+    s.scout_state = ScoutState::Needed;
+    s.scout_submitted_by = None;
+    s.wants_flags_refresh = false;
+    s.wants_flags_refresh_reason = None;
+    s.scout_view = None;
+    s.allies.clear();
+    s.allies_updated_at = None;
+    s.active_squad_code = None;
+    s.squad_state = None;
+    s.battle_state = None;
+    s.battle_state_updated_at = None;
+    s.tactical_advice = None;
+    s.last_commander_ping = None;
+    s.hangar_checklist = None;
+    s.setup_hints = None;
+    s.post_battle_debrief = None;
+    s.server_game_mode = None;
+    s.recompute_resolved_mode();
+}
+
 /// Applies one parsed SSE frame to `StateStore` (and tracks audio cues) and reports whether
 /// the stream should continue, re-poll `/me`, or stop permanently.
 pub fn apply_sse_frame_with_alerts(
@@ -300,9 +338,15 @@ pub fn apply_sse_frame_with_alerts(
                         s.wants_flags_refresh = wants_refresh;
                         s.wants_flags_refresh_reason =
                             if wants_refresh { refresh_reason } else { None };
+                        s.scout_view_updated_at = snap
+                            .scout
+                            .as_ref()
+                            .map(|_| std::time::Instant::now());
                         s.scout_view = snap.scout;
                         s.allies = snap.allies;
                         s.allies_updated_at = Some(std::time::Instant::now());
+                        s.active_squad_code = snap.squad_code;
+                        s.squad_state = snap.squad_state;
                         s.battle_state_updated_at = snap
                             .battle_state
                             .as_ref()
@@ -310,14 +354,38 @@ pub fn apply_sse_frame_with_alerts(
                         s.battle_state = snap.battle_state;
                         s.tactical_advice = snap.tactical_advice;
                         s.last_commander_ping = snap.last_commander_ping;
+                        let prev_clan = s.member.as_ref().map(|m| m.clan_tag.as_str());
+                        let clan_changed =
+                            prev_clan.is_some_and(|c| !c.eq_ignore_ascii_case(&snap.clan_tag));
                         if snap.hangar_checklist.is_some() {
                             s.hangar_checklist = snap.hangar_checklist;
+                        } else if clan_changed {
+                            s.hangar_checklist = None;
                         }
                         s.setup_hints = snap.setup_hints;
+                        if snap.game_mode.is_some() {
+                            s.server_game_mode = snap.game_mode;
+                        } else if !s.is_in_squad()
+                            && let Some(cur_mode) = s.server_game_mode.as_mut()
+                        {
+                            cur_mode.leader_mode = None;
+                            if matches!(
+                                cur_mode.source,
+                                overlay_core::game_mode::ModeDetectionSource::SquadLeaderMsquad
+                                    | overlay_core::game_mode::ModeDetectionSource::SquadLeaderOverlay
+                                    | overlay_core::game_mode::ModeDetectionSource::SquadLeaderPresence
+                            ) {
+                                s.server_game_mode = None;
+                            }
+                        }
                         if let Some(member) = s.member.as_mut() {
+                            if clan_changed && !snap.clan_tag.trim().is_empty() {
+                                member.clan_tag = snap.clan_tag;
+                            }
                             member.permissions = perms;
                             member.access_blocked_reason = None;
                         }
+                        s.recompute_resolved_mode();
                     });
                 }
                 Err(err) => eprintln!("[overlay-sse] failed parsing room_snapshot: {err}"),
@@ -326,6 +394,9 @@ pub fn apply_sse_frame_with_alerts(
         SseEventKind::ScoutState => match serde_json::from_str::<ScoutStateEvent>(&frame.data) {
             Ok(ev) => {
                 store.update(|s| {
+                    if s.is_replay_or_test_drive {
+                        return;
+                    }
                     if let Some(fp) = ev.match_fingerprint.filter(|f| !f.trim().is_empty()) {
                         let downgrade_primary = fp == "primary"
                             && s.match_fingerprint
@@ -345,6 +416,7 @@ pub fn apply_sse_frame_with_alerts(
                     };
                     if matches!(ev.scout_state, ScoutState::Needed) {
                         s.scout_view = None;
+                        s.scout_view_updated_at = None;
                         s.scout_submitted_by = None;
                         let battle_key_mismatch =
                             s.battle_state.as_ref().and_then(|b| b.match_key.as_deref())
@@ -364,6 +436,9 @@ pub fn apply_sse_frame_with_alerts(
             match serde_json::from_str::<ScoutPayloadEvent>(&frame.data) {
                 Ok(ev) => {
                     store.update(|s| {
+                        if s.is_replay_or_test_drive {
+                            return;
+                        }
                         if let Some(fp) = ev.match_fingerprint.filter(|f| !f.trim().is_empty()) {
                             s.match_fingerprint = Some(fp);
                         }
@@ -373,6 +448,7 @@ pub fn apply_sse_frame_with_alerts(
                             s.wants_flags_refresh_reason = None;
                         }
                         s.scout_view = Some(ev.scout);
+                        s.scout_view_updated_at = Some(std::time::Instant::now());
                     });
                 }
                 Err(err) => eprintln!("[overlay-sse] failed parsing {}: {err}", frame.event),
@@ -396,15 +472,64 @@ pub fn apply_sse_frame_with_alerts(
                         }
                         s.allies = ev.allies;
                         s.allies_updated_at = Some(std::time::Instant::now());
+                        s.active_squad_code = ev.squad_code;
+                        if s.allies.iter().filter(|a| a.is_squadmate).count() < 2
+                            && s.squad_state.as_ref().is_none_or(|sq| !sq.in_squad)
+                            && let Some(cur_mode) = s.server_game_mode.as_mut()
+                        {
+                            cur_mode.leader_mode = None;
+                            if matches!(
+                                cur_mode.source,
+                                overlay_core::game_mode::ModeDetectionSource::SquadLeaderMsquad
+                                    | overlay_core::game_mode::ModeDetectionSource::SquadLeaderOverlay
+                                    | overlay_core::game_mode::ModeDetectionSource::SquadLeaderPresence
+                            ) {
+                                s.server_game_mode = None;
+                            }
+                        }
+                        s.recompute_resolved_mode();
                     });
                 }
                 Err(err) => eprintln!("[overlay-sse] failed parsing allies_update: {err}"),
             }
         }
+        SseEventKind::SquadUpdate => match serde_json::from_str::<OverlaySquadView>(&frame.data) {
+            Ok(sq) => {
+                store.update(|s| {
+                    s.active_squad_code.clone_from(&sq.sync_code);
+                    let clear_leader_mode = !sq.in_squad
+                        || (sq.effective_mode.effective_mode
+                            == overlay_core::game_mode::GameModeCategory::Unknown
+                            && sq.effective_mode.leader_mode.is_none());
+                    if clear_leader_mode {
+                        if s.server_game_mode.as_ref().is_some_and(|m| {
+                            matches!(
+                                m.source,
+                                overlay_core::game_mode::ModeDetectionSource::SquadLeaderMsquad
+                                    | overlay_core::game_mode::ModeDetectionSource::SquadLeaderOverlay
+                                    | overlay_core::game_mode::ModeDetectionSource::SquadLeaderPresence
+                            )
+                        }) {
+                            s.server_game_mode = None;
+                        } else if let Some(cur_mode) = s.server_game_mode.as_mut() {
+                            cur_mode.leader_mode = None;
+                        }
+                    } else {
+                        s.server_game_mode = Some(sq.effective_mode.clone());
+                    }
+                    s.squad_state = Some(sq);
+                    s.recompute_resolved_mode();
+                });
+            }
+            Err(err) => eprintln!("[overlay-sse] failed parsing squad_update: {err}"),
+        },
         SseEventKind::BattleState => {
             match serde_json::from_str::<OverlayBattleStateView>(&frame.data) {
                 Ok(bs) => {
                     store.update(|s| {
+                        if s.is_replay_or_test_drive {
+                            return;
+                        }
                         s.wants_flags_refresh = bs.wants_flags_refresh;
                         s.wants_flags_refresh_reason = if bs.wants_flags_refresh {
                             bs.wants_flags_refresh_reason.clone()
@@ -421,10 +546,15 @@ pub fn apply_sse_frame_with_alerts(
         SseEventKind::TacticalAdvice => {
             match serde_json::from_str::<TacticalAdviceView>(&frame.data) {
                 Ok(adv) => {
-                    cue = alerts.inspect_advice(&adv);
-                    store.update(|s| {
-                        s.tactical_advice = Some(adv);
-                    });
+                    if !store.load().is_replay_or_test_drive {
+                        cue = alerts.inspect_advice(&adv);
+                        store.update(|s| {
+                            if s.is_replay_or_test_drive {
+                                return;
+                            }
+                            s.tactical_advice = Some(adv);
+                        });
+                    }
                 }
                 Err(err) => eprintln!("[overlay-sse] failed parsing tactical_advice: {err}"),
             }
@@ -432,10 +562,15 @@ pub fn apply_sse_frame_with_alerts(
         SseEventKind::CommanderPing => {
             match serde_json::from_str::<OverlayCommanderPingView>(&frame.data) {
                 Ok(ping) => {
-                    cue = alerts.inspect_ping(&ping);
-                    store.update(|s| {
-                        s.last_commander_ping = Some(ping);
-                    });
+                    if !store.load().is_replay_or_test_drive {
+                        cue = alerts.inspect_ping(&ping);
+                        store.update(|s| {
+                            if s.is_replay_or_test_drive {
+                                return;
+                            }
+                            s.last_commander_ping = Some(ping);
+                        });
+                    }
                 }
                 Err(err) => eprintln!("[overlay-sse] failed parsing commander_ping: {err}"),
             }
@@ -484,14 +619,44 @@ pub fn apply_sse_frame_with_alerts(
                             member.permissions = perms;
                             member.access_blocked_reason = None;
                         }
+                        let can_view_scout =
+                            perms.contains(overlay_core::permissions::Capability::ViewScout);
+                        let can_view_allies =
+                            perms.contains(overlay_core::permissions::Capability::ViewAllies);
+                        s.scout_view_updated_at =
+                            ev.scout.as_ref().map(|_| std::time::Instant::now());
                         s.scout_view = ev.scout;
-                        s.allies = ev.allies;
+                        if s.scout_view.is_none() && !can_view_scout {
+                            s.scout_state = ScoutState::Needed;
+                            s.wants_flags_refresh = false;
+                            s.wants_flags_refresh_reason = None;
+                        }
+                        s.allies = if can_view_allies { ev.allies } else { Vec::new() };
                         s.allies_updated_at = Some(std::time::Instant::now());
+                        s.active_squad_code = if can_view_allies { ev.squad_code } else { None };
+                        if !can_view_allies {
+                            s.squad_state = None;
+                            if s.server_game_mode.as_ref().is_some_and(|m| {
+                                matches!(
+                                    m.source,
+                                    overlay_core::game_mode::ModeDetectionSource::SquadLeaderMsquad
+                                        | overlay_core::game_mode::ModeDetectionSource::SquadLeaderOverlay
+                                        | overlay_core::game_mode::ModeDetectionSource::SquadLeaderPresence
+                                )
+                            }) {
+                                s.server_game_mode = None;
+                            } else if let Some(cur_mode) = s.server_game_mode.as_mut() {
+                                cur_mode.leader_mode = None;
+                            }
+                        } else if let Some(sq) = ev.squad_state {
+                            s.squad_state = Some(sq);
+                        }
                         s.battle_state_updated_at =
                             ev.battle_state.as_ref().map(|_| std::time::Instant::now());
                         s.battle_state = ev.battle_state;
                         s.tactical_advice = ev.tactical_advice;
                         s.setup_hints = ev.setup_hints;
+                        s.recompute_resolved_mode();
                     });
                 }
                 Err(err) => eprintln!("[overlay-sse] failed parsing permissions_updated: {err}"),
@@ -526,17 +691,7 @@ pub fn apply_sse_frame_with_alerts(
                     member.permissions = Permissions::EMPTY;
                     member.access_blocked_reason = Some(reason.clone());
                 }
-                s.match_fingerprint = None;
-                s.wants_flags_refresh = false;
-                s.wants_flags_refresh_reason = None;
-                s.scout_view = None;
-                s.allies.clear();
-                s.allies_updated_at = None;
-                s.battle_state = None;
-                s.battle_state_updated_at = None;
-                s.tactical_advice = None;
-                s.last_commander_ping = None;
-                s.setup_hints = None;
+                clear_server_room_fields(s);
                 s.status_banner = Some(StatusBanner::AccessRevoked(reason.clone()));
             });
             return (
@@ -548,22 +703,81 @@ pub fn apply_sse_frame_with_alerts(
                 None,
             );
         }
+        SseEventKind::ModeUpdate => match serde_json::from_str::<ModeUpdateEvent>(&frame.data) {
+            Ok(ev) => {
+                store.update(|s| {
+                    s.server_game_mode = Some(ev.game_mode);
+                    s.recompute_resolved_mode();
+                });
+            }
+            Err(err) => eprintln!("[overlay-sse] failed parsing mode_update: {err}"),
+        },
         SseEventKind::MatchEnded => {
-            alerts.clear();
+            let ended_fp = serde_json::from_str::<MatchEndedEvent>(&frame.data)
+                .ok()
+                .and_then(|ev| ev.match_fingerprint)
+                .filter(|fp| !fp.trim().is_empty());
+            let mut applied = false;
             store.update(|s| {
+                // Ignore a delayed `match_ended` from a previous battle if the player has already
+                // loaded into a different active battle room (including before Battle #2's
+                // fingerprint has arrived back from the server).
+                if s.in_battle {
+                    match (ended_fp.as_deref(), s.match_fingerprint.as_deref()) {
+                        (Some(_), None) => return,
+                        (Some(ev_fp), Some(cur_fp)) if ev_fp != cur_fp => return,
+                        _ => {}
+                    }
+                }
+                applied = true;
                 s.match_fingerprint = None;
                 s.scout_state = ScoutState::Needed;
                 s.scout_submitted_by = None;
                 s.wants_flags_refresh = false;
                 s.wants_flags_refresh_reason = None;
                 s.scout_view = None;
-                // Keep hangar squadmates (`!a.in_battle`) and pre-battle `setup_hints` intact across matches.
-                s.allies.retain(|a| !a.in_battle);
+                s.scout_view_updated_at = None;
+                // Keep squadmates intact across match transitions, resetting their stale battle flags.
+                s.allies.retain(|a| !a.in_battle || a.is_squadmate);
+                for ally in &mut s.allies {
+                    ally.in_battle = false;
+                    ally.map_pos = None;
+                }
+                if let Some(sq) = s.squad_state.as_mut() {
+                    let idle_state = if sq.in_queue {
+                        overlay_core::protocol::SquadMemberState::Queue
+                    } else {
+                        overlay_core::protocol::SquadMemberState::Hangar
+                    };
+                    for m in &mut sq.members {
+                        m.in_battle = false;
+                        m.alive = false;
+                        m.state = idle_state;
+                        m.vehicle_name = None;
+                        m.vehicle_type = Some("hangar".to_owned());
+                    }
+                }
                 s.battle_state = None;
                 s.battle_state_updated_at = None;
                 s.tactical_advice = None;
                 s.last_commander_ping = None;
+                if s.server_game_mode.as_ref().is_some_and(|m| {
+                    matches!(
+                        m.source,
+                        overlay_core::game_mode::ModeDetectionSource::BattleScoreboardOcr
+                            | overlay_core::game_mode::ModeDetectionSource::BattleWrplHeader
+                            | overlay_core::game_mode::ModeDetectionSource::BattleMapAndHudMsg
+                            | overlay_core::game_mode::ModeDetectionSource::BattleReplayStatus
+                            | overlay_core::game_mode::ModeDetectionSource::BattleTestDrive
+                    )
+                }) {
+                    s.server_game_mode = None;
+                }
+                s.recompute_resolved_mode();
             });
+            if applied {
+                alerts.clear();
+            }
         }
         SseEventKind::Ping | SseEventKind::Unknown => {}
     }
@@ -603,10 +817,20 @@ fn apply_me_response(
         && blocked
             .as_deref()
             .is_some_and(is_permanent_revocation_reason);
+    let ws_telemetry_interval_ms = me.ws_telemetry_interval_ms;
+    let server_time_ms = me.server_time_ms;
     store.update(|s| {
         s.member = if permanent_block { None } else { Some(member) };
         s.server_min_client_version = Some(me.min_client_version.clone());
         s.update_required = update_required;
+        if ws_telemetry_interval_ms.is_some() {
+            s.connection_metrics.ws_telemetry_interval_ms = ws_telemetry_interval_ms;
+        }
+        if let Some(srv_ms) = server_time_ms {
+            let rtt = s.connection_metrics.rtt_ms.unwrap_or(0);
+            s.connection_metrics
+                .record_server_clock_sample(srv_ms, now_unix_ms_u64(), rtt);
+        }
         if me.fonts_version.is_some() {
             s.server_fonts_version = me.fonts_version;
         }
@@ -622,12 +846,7 @@ fn apply_me_response(
             };
             s.connection_metrics.transport = ConnectionTransport::None;
             s.connection_metrics.degraded = false;
-            s.scout_view = None;
-            s.allies.clear();
-            s.allies_updated_at = None;
-            s.battle_state = None;
-            s.battle_state_updated_at = None;
-            s.tactical_advice = None;
+            clear_server_room_fields(s);
             if permanent_block {
                 s.status_banner = Some(StatusBanner::AccessRevoked(reason));
             }
@@ -667,11 +886,24 @@ enum WsSessionExit {
     Shutdown,
     RevokedPermanent,
     RevokedRecoverable,
+    TooManyStreams,
     ReconnectImmediate,
     Disconnected { was_established: bool },
 }
 
-/// Runs one live full-duplex WebSocket session until close, idle timeout, wakeup, or shutdown.
+/// Consumes any pre-existing stored permit on a `tokio::sync::Notify` without blocking,
+/// preventing a wakeup signaled while connecting from immediately tearing down a fresh stream.
+async fn drain_stale_notify(notify: Option<&Arc<tokio::sync::Notify>>) {
+    if let Some(w) = notify {
+        tokio::select! {
+            biased;
+            () = w.notified() => {}
+            () = std::future::ready(()) => {}
+        }
+    }
+}
+
+/// Runs one live full-duplex WebSocket session until close, active pong/idle timeout, wakeup, or shutdown.
 #[allow(clippy::too_many_arguments)]
 async fn run_ws_session(
     client: &OverlayApiClient,
@@ -684,6 +916,7 @@ async fn run_ws_session(
     on_repaint: &Arc<dyn Fn() + Send + Sync>,
     on_audio: &Arc<dyn Fn(SseAudioCue) + Send + Sync>,
     session_wakeup: Option<&Arc<tokio::sync::Notify>>,
+    sync_wakeup: Option<&Arc<tokio::sync::Notify>>,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
 ) -> WsSessionExit {
     let deflate_enabled = conn.deflate_enabled;
@@ -711,11 +944,11 @@ async fn run_ws_session(
 
     let mut connected_lang = client.language();
     let bridge_guard = client.ws_bridge().attach(out_tx.clone(), connected_lang);
+    let rpc_timeout_notify = client.ws_bridge().timeout_notifier();
     let prev_err = last_conn_error.take();
     let is_reconnect = *ever_connected;
     *ever_connected = true;
     store.update(|s| {
-        s.connection = ConnectionState::Connected;
         s.connection_metrics.transport = ConnectionTransport::WebSocket;
         s.connection_metrics.degraded = false;
         if is_reconnect {
@@ -733,15 +966,25 @@ async fn run_ws_session(
     on_repaint();
 
     let mut reader = WsMessageReader::new();
+    let mut received_server_frame = false;
     let mut ping_seq: u64 = 1;
     let mut pending_ping: Option<(u64, Instant)> = None;
-    let mut next_ping_at = tokio::time::Instant::now() + Duration::from_secs(6);
-    let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(18);
+    let mut pending_ping_deadline: Option<tokio::time::Instant> = None;
+    let mut next_ping_at = tokio::time::Instant::now() + Duration::from_secs(4);
+    let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(14);
     let mut lang_check_tick = tokio::time::interval(Duration::from_secs(1));
     lang_check_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // Clear any `session_wakeup` permit stored while the WebSocket handshake was in flight.
+    drain_stale_notify(session_wakeup).await;
+
     let exit = loop {
+        if *shutdown.borrow() {
+            let _ = out_tx.try_send(WsOutgoing::Close);
+            break WsSessionExit::Shutdown;
+        }
         tokio::select! {
+            biased;
             _ = shutdown.changed() => {
                 let _ = out_tx.try_send(WsOutgoing::Close);
                 break WsSessionExit::Shutdown;
@@ -756,6 +999,20 @@ async fn run_ws_session(
                 let _ = out_tx.try_send(WsOutgoing::Close);
                 break WsSessionExit::ReconnectImmediate;
             }
+            () = rpc_timeout_notify.notified() => {
+                // An in-flight WS RPC timed out: fire an immediate probe with a tight 2 s deadline
+                // so a black-holed TCP link reconnects immediately instead of waiting for idle timeout.
+                let seq = ping_seq;
+                ping_seq = ping_seq.wrapping_add(1).max(1);
+                pending_ping = Some((seq, Instant::now()));
+                let now_i = tokio::time::Instant::now();
+                pending_ping_deadline = Some(now_i + WS_PROBE_TIMEOUT);
+                next_ping_at = now_i + Duration::from_secs(4);
+                let ping_msg = format!(r#"{{"t":"ping","ts":{seq}}}"#);
+                if out_tx.try_send(WsOutgoing::JsonText(ping_msg)).is_err() {
+                    break WsSessionExit::Disconnected { was_established: received_server_frame };
+                }
+            }
             _ = lang_check_tick.tick() => {
                 // Push UI language switches inline over WS with zero reconnect.
                 let latest_lang = client.language();
@@ -764,52 +1021,74 @@ async fn run_ws_session(
                     let _ = client.ws_bridge().notify_language(latest_lang);
                 }
                 if writer_handle.is_finished() {
-                    break WsSessionExit::Disconnected { was_established: true };
+                    break WsSessionExit::Disconnected { was_established: received_server_frame };
                 }
             }
             () = tokio::time::sleep_until(next_ping_at) => {
                 let in_battle = store.load().in_battle;
                 let cadence = if in_battle {
-                    Duration::from_secs(6)
+                    Duration::from_secs(4)
                 } else {
-                    Duration::from_secs(12)
+                    Duration::from_secs(10)
                 };
-                next_ping_at = tokio::time::Instant::now() + cadence;
+                let now_i = tokio::time::Instant::now();
+                next_ping_at = now_i + cadence;
                 let seq = ping_seq;
                 ping_seq = ping_seq.wrapping_add(1).max(1);
                 pending_ping = Some((seq, Instant::now()));
+                if pending_ping_deadline.is_none() {
+                    pending_ping_deadline = Some(now_i + WS_PONG_TIMEOUT);
+                }
                 let ping_msg = format!(r#"{{"t":"ping","ts":{seq}}}"#);
                 if out_tx.try_send(WsOutgoing::JsonText(ping_msg)).is_err() {
-                    break WsSessionExit::Disconnected { was_established: true };
+                    break WsSessionExit::Disconnected { was_established: received_server_frame };
                 }
+            }
+            () = async {
+                if let Some(deadline) = pending_ping_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                eprintln!("[overlay-ws] active pong watchdog expired (3.5 s), reconnecting");
+                let _ = out_tx.try_send(WsOutgoing::Close);
+                break WsSessionExit::Disconnected { was_established: received_server_frame };
             }
             () = tokio::time::sleep_until(idle_deadline) => {
                 eprintln!("[overlay-ws] stream idle timeout, reconnecting");
                 let _ = out_tx.try_send(WsOutgoing::Close);
-                break WsSessionExit::Disconnected { was_established: true };
+                break WsSessionExit::Disconnected { was_established: received_server_frame };
             }
             read_res = reader.read_next(&mut ws_reader) => {
                 let in_battle = store.load().in_battle;
                 let watchdog = if in_battle {
-                    Duration::from_secs(15)
+                    Duration::from_secs(12)
                 } else {
-                    Duration::from_secs(22)
+                    Duration::from_secs(20)
                 };
                 match read_res {
                     Ok(Some(WsIncoming::Ping(payload))) => {
                         idle_deadline = tokio::time::Instant::now() + watchdog;
+                        pending_ping_deadline = None;
                         if out_tx.try_send(WsOutgoing::Pong(payload)).is_err() {
-                            break WsSessionExit::Disconnected { was_established: true };
+                            break WsSessionExit::Disconnected { was_established: received_server_frame };
                         }
                     }
                     Ok(Some(WsIncoming::Pong(_))) => {
                         idle_deadline = tokio::time::Instant::now() + watchdog;
+                        pending_ping_deadline = None;
                     }
                     Ok(Some(WsIncoming::Close) | None) => {
-                        break WsSessionExit::Disconnected { was_established: true };
+                        break WsSessionExit::Disconnected { was_established: received_server_frame };
                     }
                     Ok(Some(WsIncoming::Text(text))) => {
+                        if *shutdown.borrow() {
+                            let _ = out_tx.try_send(WsOutgoing::Close);
+                            break WsSessionExit::Shutdown;
+                        }
                         idle_deadline = tokio::time::Instant::now() + watchdog;
+                        pending_ping_deadline = None;
                         let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
                             continue;
                         };
@@ -821,18 +1100,51 @@ async fn run_ws_session(
                         }
                         match event {
                             "hello" => {
-                                if let Some(d) = val.get("d")
-                                    && let Ok(me) = serde_json::from_value::<MeResponse>(d.clone())
-                                {
-                                    match apply_me_response(client, store, me, on_repaint) {
-                                        MeApplyOutcome::Ready => {}
-                                        MeApplyOutcome::RecoverableBlocked => {
-                                            break WsSessionExit::RevokedRecoverable;
-                                        }
-                                        MeApplyOutcome::PermanentBlocked => {
-                                            break WsSessionExit::RevokedPermanent;
+                                if let Some(d) = val.get("d") {
+                                    match serde_json::from_value::<MeResponse>(d.clone()) {
+                                        Ok(me) => match apply_me_response(client, store, me, on_repaint) {
+                                            MeApplyOutcome::Ready => {
+                                                received_server_frame = true;
+                                                store.update(|s| {
+                                                    s.connection = ConnectionState::Connected;
+                                                });
+                                                if let Some(wake) = sync_wakeup {
+                                                    wake.notify_one();
+                                                }
+                                                on_repaint();
+                                            }
+                                            MeApplyOutcome::RecoverableBlocked => {
+                                                break WsSessionExit::RevokedRecoverable;
+                                            }
+                                            MeApplyOutcome::PermanentBlocked => {
+                                                break WsSessionExit::RevokedPermanent;
+                                            }
+                                        },
+                                        Err(err) => {
+                                            eprintln!("[overlay-ws] failed parsing hello payload: {err}");
                                         }
                                     }
+                                }
+                            }
+                            "error" => {
+                                let code = val
+                                    .get("d")
+                                    .and_then(|d| d.get("code"))
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("");
+                                if code.eq_ignore_ascii_case("TOO_MANY_STREAMS") {
+                                    let banner = StatusBanner::TooManyStreams;
+                                    *last_conn_error = Some(banner.clone());
+                                    store.update(|s| {
+                                        s.connection = ConnectionState::Disconnected;
+                                        s.connection_metrics.transport = ConnectionTransport::None;
+                                        s.status_banner = Some(banner);
+                                    });
+                                    on_repaint();
+                                    break WsSessionExit::TooManyStreams;
+                                }
+                                if code.eq_ignore_ascii_case("FORBIDDEN") {
+                                    break WsSessionExit::RevokedRecoverable;
                                 }
                             }
                             "pong" => {
@@ -846,10 +1158,19 @@ async fn run_ws_session(
                                     pending_ping = None;
                                     let rtt_ms = u32::try_from(sent_at.elapsed().as_millis())
                                         .unwrap_or(u32::MAX);
+                                    let srv_ms = val
+                                        .get("d")
+                                        .and_then(|d| d.get("srv"))
+                                        .and_then(serde_json::Value::as_u64);
+                                    let local_ms = now_unix_ms_u64();
                                     let mut needs_repaint = false;
                                     store.update(|s| {
                                         let prev_degraded = s.connection_metrics.degraded;
                                         s.connection_metrics.record_rtt(rtt_ms);
+                                        if let Some(srv) = srv_ms {
+                                            s.connection_metrics
+                                                .record_server_clock_sample(srv, local_ms, rtt_ms);
+                                        }
                                         needs_repaint =
                                             s.edit_mode || s.connection_metrics.degraded != prev_degraded;
                                     });
@@ -858,7 +1179,7 @@ async fn run_ws_session(
                                     }
                                 }
                             }
-                            "hb_ack" | "hud_ack" | "cmd_ack" => {
+                            "hb_ack" | "hud_ack" | "cmd_ack" | "squad_ack" => {
                                 if let Some(req_id) =
                                     val.get("id").and_then(serde_json::Value::as_u64)
                                 {
@@ -911,8 +1232,24 @@ async fn run_ws_session(
                                     kind: SseEventKind::from_event_name(event),
                                     data: data_str,
                                 };
+                                let had_submit = store
+                                    .load()
+                                    .permissions()
+                                    .contains(overlay_core::permissions::Capability::SubmitTelemetry);
                                 let (action, cue) =
                                     apply_sse_frame_with_alerts(store, &frame, alerts);
+                                if !had_submit
+                                    && store
+                                        .load()
+                                        .permissions()
+                                        .contains(overlay_core::permissions::Capability::SubmitTelemetry)
+                                    && let Some(wake) = sync_wakeup
+                                {
+                                    wake.notify_one();
+                                }
+                                if frame.kind != SseEventKind::Unknown {
+                                    received_server_frame = true;
+                                }
                                 if let Some(c) = cue {
                                     on_audio(c);
                                 }
@@ -933,7 +1270,7 @@ async fn run_ws_session(
                     }
                     Err(err) => {
                         eprintln!("[overlay-ws] stream read error: {err}");
-                        break WsSessionExit::Disconnected { was_established: true };
+                        break WsSessionExit::Disconnected { was_established: received_server_frame };
                     }
                 }
             }
@@ -964,6 +1301,30 @@ pub async fn run_sse_loop_with_wakeup(
     on_repaint: Arc<dyn Fn() + Send + Sync>,
     on_audio: Arc<dyn Fn(SseAudioCue) + Send + Sync>,
     session_wakeup: Option<Arc<tokio::sync::Notify>>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    run_sse_loop_with_channels(
+        client,
+        store,
+        on_repaint,
+        on_audio,
+        session_wakeup,
+        None,
+        shutdown,
+    )
+    .await;
+}
+
+/// Maintains the live adaptive WebSocket-first + SSE-fallback connection with bidirectional wakeups:
+/// `session_wakeup` wakes the stream loop for immediate reconnect, while `sync_wakeup` wakes
+/// `run_sync_loop_with_channels` immediately whenever a stream connects so backoff clears instantly.
+pub async fn run_sse_loop_with_channels(
+    client: OverlayApiClient,
+    store: Arc<StateStore>,
+    on_repaint: Arc<dyn Fn() + Send + Sync>,
+    on_audio: Arc<dyn Fn(SseAudioCue) + Send + Sync>,
+    session_wakeup: Option<Arc<tokio::sync::Notify>>,
+    sync_wakeup: Option<Arc<tokio::sync::Notify>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut failure_streak: u32 = 0;
@@ -1022,18 +1383,31 @@ pub async fn run_sse_loop_with_wakeup(
                         &on_repaint,
                         &on_audio,
                         session_wakeup.as_ref(),
+                        sync_wakeup.as_ref(),
                         &mut shutdown,
                     )
                     .await
                     {
                         WsSessionExit::Shutdown | WsSessionExit::RevokedPermanent => return,
                         WsSessionExit::RevokedRecoverable => {
+                            parser.clear_last_event_id();
+                            last_me_verified_at = None;
                             tokio::select! {
                                 () = tokio::time::sleep(Duration::from_secs(10)) => continue,
                                 _ = shutdown.changed() => return,
                             }
                         }
-                        WsSessionExit::ReconnectImmediate => continue,
+                        WsSessionExit::TooManyStreams => {
+                            tokio::select! {
+                                () = tokio::time::sleep(Duration::from_secs(10)) => continue,
+                                _ = shutdown.changed() => return,
+                            }
+                        }
+                        WsSessionExit::ReconnectImmediate => {
+                            parser.clear_last_event_id();
+                            last_me_verified_at = None;
+                            continue;
+                        }
                         WsSessionExit::Disconnected { was_established } => {
                             store.update(|s| {
                                 s.connection = ConnectionState::Disconnected;
@@ -1067,19 +1441,46 @@ pub async fn run_sse_loop_with_wakeup(
                     // to hardened SSE with zero delay and zero error banner.
                     ws_fallback_until = Some(Instant::now() + WS_PROXY_FALLBACK_TTL);
                 }
+                Err(WsConnectError::ServerTransient(status)) => {
+                    // Rolling server restart / 502/503/504 gateway blip -> do NOT ban WebSocket
+                    // for minutes; retry WS cleanly with jittered backoff!
+                    eprintln!("[overlay-ws] transient HTTP {status} during WS upgrade, retrying");
+                    failure_streak = failure_streak.saturating_add(1);
+                    store.update(|s| {
+                        s.connection = ConnectionState::Disconnected;
+                        s.connection_metrics.transport = ConnectionTransport::None;
+                        if failure_streak >= 2 {
+                            let banner = StatusBanner::ConnectionFailed(format!(
+                                "WS upgrade returned HTTP {status}"
+                            ));
+                            last_conn_error = Some(banner.clone());
+                            s.status_banner = Some(banner);
+                        }
+                    });
+                    on_repaint();
+                    let delay = jittered_reconnect_delay(failure_streak, store.load().in_battle);
+                    tokio::select! {
+                        () = tokio::time::sleep(delay) => {}
+                        () = async {
+                            if let Some(w) = session_wakeup.as_ref() {
+                                w.notified().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {}
+                        _ = shutdown.changed() => return,
+                    }
+                    continue;
+                }
                 Err(WsConnectError::Unauthorized) => {
+                    parser.clear_last_event_id();
                     store.update(|s| {
                         s.connection = ConnectionState::Revoked {
                             reason: "session_expired".to_owned(),
                         };
                         s.connection_metrics.transport = ConnectionTransport::None;
                         s.member = None;
-                        s.scout_view = None;
-                        s.allies.clear();
-                        s.allies_updated_at = None;
-                        s.battle_state = None;
-                        s.battle_state_updated_at = None;
-                        s.tactical_advice = None;
+                        clear_server_room_fields(s);
                         s.status_banner = Some(StatusBanner::SessionExpired);
                     });
                     on_repaint();
@@ -1148,18 +1549,14 @@ pub async fn run_sse_loop_with_wakeup(
                 }
                 Err(err) => {
                     if err.is_unauthorized() {
+                        parser.clear_last_event_id();
                         store.update(|s| {
                             s.connection = ConnectionState::Revoked {
                                 reason: "session_expired".to_owned(),
                             };
                             s.connection_metrics.transport = ConnectionTransport::None;
                             s.member = None;
-                            s.scout_view = None;
-                            s.allies.clear();
-                            s.allies_updated_at = None;
-                            s.battle_state = None;
-                            s.battle_state_updated_at = None;
-                            s.tactical_advice = None;
+                            clear_server_room_fields(s);
                             s.status_banner = Some(StatusBanner::SessionExpired);
                         });
                         on_repaint();
@@ -1234,6 +1631,9 @@ pub async fn run_sse_loop_with_wakeup(
                         s.status_banner = None;
                     }
                 });
+                if let Some(wake) = sync_wakeup.as_ref() {
+                    wake.notify_one();
+                }
                 on_repaint();
 
                 let mut stream = resp.bytes_stream();
@@ -1241,8 +1641,15 @@ pub async fn run_sse_loop_with_wakeup(
                 let mut lang_check_tick = tokio::time::interval(Duration::from_secs(1));
                 lang_check_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut idle_deadline = tokio::time::Instant::now() + SSE_IDLE_WATCHDOG;
+                // Clear any `session_wakeup` permit stored while the SSE request was connecting.
+                drain_stale_notify(session_wakeup.as_ref()).await;
                 loop {
+                    if *shutdown.borrow() {
+                        return;
+                    }
                     tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => return,
                         _ = lang_check_tick.tick() => {
                             if client.language() != connected_lang {
                                 reconnect_immediately = true;
@@ -1257,6 +1664,7 @@ pub async fn run_sse_loop_with_wakeup(
                             }
                         } => {
                             // Sibling sync loop observed HTTP 401 or requested immediate reconnect.
+                            parser.clear_last_event_id();
                             last_me_verified_at = None;
                             reconnect_immediately = true;
                             break;
@@ -1267,12 +1675,31 @@ pub async fn run_sse_loop_with_wakeup(
                             break;
                         }
                         item = stream.next() => {
+                            if *shutdown.borrow() {
+                                return;
+                            }
                             let Some(chunk_res) = item else { break };
                             match chunk_res {
                                 Ok(bytes) => {
                                     idle_deadline = tokio::time::Instant::now() + SSE_IDLE_WATCHDOG;
                                     for frame in parser.push_bytes(&bytes) {
+                                        if *shutdown.borrow() {
+                                            return;
+                                        }
+                                        let had_submit = store
+                                            .load()
+                                            .permissions()
+                                            .contains(overlay_core::permissions::Capability::SubmitTelemetry);
                                         let (action, cue) = apply_sse_frame_with_alerts(&store, &frame, &mut alerts);
+                                        if !had_submit
+                                            && store
+                                                .load()
+                                                .permissions()
+                                                .contains(overlay_core::permissions::Capability::SubmitTelemetry)
+                                            && let Some(wake) = sync_wakeup.as_ref()
+                                        {
+                                            wake.notify_one();
+                                        }
                                         if let Some(c) = cue {
                                             on_audio(c);
                                         }
@@ -1283,6 +1710,7 @@ pub async fn run_sse_loop_with_wakeup(
                                             SseFrameAction::Continue => {}
                                             SseFrameAction::RevokedPermanent => return,
                                             SseFrameAction::RevokedRecoverable => {
+                                                parser.clear_last_event_id();
                                                 last_me_verified_at = None;
                                                 recoverable_revoke = true;
                                                 break;
@@ -1299,7 +1727,6 @@ pub async fn run_sse_loop_with_wakeup(
                                 }
                             }
                         }
-                        _ = shutdown.changed() => return,
                     }
                 }
                 if recoverable_revoke {
@@ -1313,36 +1740,31 @@ pub async fn run_sse_loop_with_wakeup(
                 }
             }
             Ok(Ok(resp)) if resp.status().as_u16() == 401 => {
+                parser.clear_last_event_id();
                 store.update(|s| {
                     s.connection = ConnectionState::Revoked {
                         reason: "session_expired".to_owned(),
                     };
                     s.connection_metrics.transport = ConnectionTransport::None;
                     s.member = None;
-                    s.scout_view = None;
-                    s.allies.clear();
-                    s.allies_updated_at = None;
-                    s.battle_state = None;
-                    s.battle_state_updated_at = None;
-                    s.tactical_advice = None;
+                    clear_server_room_fields(s);
                     s.status_banner = Some(StatusBanner::SessionExpired);
                 });
                 on_repaint();
                 return;
             }
             Ok(Ok(resp)) if resp.status().as_u16() == 403 => {
+                parser.clear_last_event_id();
                 last_me_verified_at = None;
                 store.update(|s| {
                     s.connection = ConnectionState::Revoked {
                         reason: "HTTP 403".to_owned(),
                     };
                     s.connection_metrics.transport = ConnectionTransport::None;
-                    s.scout_view = None;
-                    s.allies.clear();
-                    s.allies_updated_at = None;
-                    s.battle_state = None;
-                    s.battle_state_updated_at = None;
-                    s.tactical_advice = None;
+                    if let Some(member) = s.member.as_mut() {
+                        member.permissions = Permissions::EMPTY;
+                    }
+                    clear_server_room_fields(s);
                 });
                 on_repaint();
                 tokio::select! {
@@ -1640,6 +2062,379 @@ mod tests {
         assert!(
             store.load().status_banner.is_none(),
             "room_snapshot must clear stale connection-scoped SessionExpired banner"
+        );
+    }
+
+    #[test]
+    fn allies_update_clears_stale_leader_mode_and_permissions_updated_resets_revoked_state() {
+        use overlay_core::game_mode::{
+            BattleDifficulty, BattleDomain, GameModeCategory, LeaderModeInfo, ModeConfidence,
+            ModeDetectionSource, OverlayGameModeView,
+        };
+        use overlay_core::permissions::RolePreset;
+
+        let store = StateStore::default();
+        store.update(|s| {
+            s.member = Some(MemberSessionInfo {
+                discord_user_id: "u1".to_owned(),
+                self_member_key: None,
+                display_name: "Pilot".to_owned(),
+                clan_tag: "SQDN".to_owned(),
+                wt_account: None,
+                known_wt_user_ids: Vec::new(),
+                active_wt_account: None,
+                permissions: RolePreset::Member.permissions(),
+                access_blocked_reason: None,
+            });
+            s.scout_state = ScoutState::Ready;
+            s.wants_flags_refresh = true;
+            s.wants_flags_refresh_reason = Some("contested".to_owned());
+            s.active_squad_code = Some("ABCD1234".to_owned());
+            s.server_game_mode = Some(OverlayGameModeView {
+                effective_mode: GameModeCategory::SquadronRealistic,
+                difficulty: BattleDifficulty::Realistic,
+                domain: BattleDomain::Ground,
+                is_squadron_battle: true,
+                no_respawns: true,
+                expected_team_size: Some(8),
+                source: ModeDetectionSource::SquadLeaderMsquad,
+                confidence: ModeConfidence::Authoritative,
+                leader_mode: Some(LeaderModeInfo {
+                    mode: GameModeCategory::SquadronRealistic,
+                    leader_wt_user_id: Some("999".to_owned()),
+                    leader_nick: Some("Leader".to_owned()),
+                    max_members: Some(8),
+                    raw_mode_id: Some("clan_battles_realistic".to_owned()),
+                }),
+                self_hangar_mode: None,
+            });
+            s.recompute_resolved_mode();
+        });
+        assert!(store.load().is_in_squad());
+
+        // 1. AlliesUpdate with empty allies & no squadCode must clear stale leader_mode and squad flag.
+        let allies_empty = SseFrame {
+            id: Some("40".to_owned()),
+            event: "allies_update".to_owned(),
+            kind: SseEventKind::AlliesUpdate,
+            data: r#"{"matchKey":null,"matchFingerprint":null,"allies":[]}"#.to_owned(),
+        };
+        assert_eq!(
+            apply_sse_frame(&store, &allies_empty),
+            SseFrameAction::Continue
+        );
+        let after_allies = store.load();
+        assert!(after_allies.active_squad_code.is_none());
+        assert!(
+            after_allies
+                .server_game_mode
+                .as_ref()
+                .and_then(|m| m.leader_mode.as_ref())
+                .is_none(),
+            "leaving squad must clear stale leader_mode on allies_update"
+        );
+        assert!(!after_allies.is_in_squad());
+
+        // 2. PermissionsUpdated revoking view_scout/view_allies must reset scout_state & wants_flags_refresh.
+        let perm_revoke = SseFrame {
+            id: Some("41".to_owned()),
+            event: "permissions_updated".to_owned(),
+            kind: SseEventKind::PermissionsUpdated,
+            data: r#"{"permissions":["connect"],"scout":null,"allies":[],"battleState":null,"tacticalAdvice":null,"setupHints":null}"#.to_owned(),
+        };
+        assert_eq!(
+            apply_sse_frame(&store, &perm_revoke),
+            SseFrameAction::Continue
+        );
+        let after_perm = store.load();
+        assert_eq!(after_perm.scout_state, ScoutState::Needed);
+        assert!(!after_perm.wants_flags_refresh);
+        assert!(after_perm.wants_flags_refresh_reason.is_none());
+        assert!(after_perm.active_squad_code.is_none());
+
+        // 3. SseParser::clear_last_event_id clears tracked event id on revocation.
+        let mut parser = SseParser::new();
+        parser.record_event_id("42");
+        assert_eq!(parser.last_event_id(), Some("42"));
+        parser.clear_last_event_id();
+        assert_eq!(parser.last_event_id(), None);
+    }
+
+    #[test]
+    fn replay_mode_ignores_live_battle_frames_and_revocation_clears_all_server_state() {
+        let store = StateStore::default();
+        store.update(|s| {
+            s.is_replay_or_test_drive = true;
+            s.hangar_checklist = Some(HangarChecklistView::default());
+            s.post_battle_debrief = Some(OverlayPostBattleDebriefView {
+                session_id: "s1".to_owned(),
+                battle_summary: "WIN".to_owned(),
+                highlights: Vec::new(),
+                replay_timestamp_sec: None,
+                at_ms: 1,
+            });
+            s.active_squad_code = Some("CODE1234".to_owned());
+        });
+
+        let bs_frame = SseFrame {
+            id: Some("50".to_owned()),
+            event: "battle_state".to_owned(),
+            kind: SseEventKind::BattleState,
+            data: r#"{"matchKey":"gen:9","battleElapsedSec":10,"zones":[],"enemies":[],"allySummary":{},"wantsFlagsRefresh":false,"enemyFlagsRead":0,"recentEvents":[]}"#.to_owned(),
+        };
+        assert_eq!(apply_sse_frame(&store, &bs_frame), SseFrameAction::Continue);
+        assert!(
+            store.load().battle_state.is_none(),
+            "replay/test-drive mode must ignore live battle_state pushes"
+        );
+
+        let revoked = SseFrame {
+            id: Some("51".to_owned()),
+            event: "session_revoked".to_owned(),
+            kind: SseEventKind::SessionRevoked,
+            data: r#"{"reason":"logout"}"#.to_owned(),
+        };
+        assert_eq!(
+            apply_sse_frame(&store, &revoked),
+            SseFrameAction::RevokedPermanent
+        );
+        let snap = store.load();
+        assert!(snap.hangar_checklist.is_none());
+        assert!(snap.post_battle_debrief.is_none());
+        assert!(snap.active_squad_code.is_none());
+        assert_eq!(snap.scout_state, ScoutState::Needed);
+    }
+
+    #[test]
+    fn protocol_v15_squad_update_leader_mode_clear_and_match_ended_fingerprint_guard() {
+        let store = StateStore::default();
+        store.update(|s| {
+            s.in_battle = true;
+            s.match_fingerprint = Some("fp_live_2".to_owned());
+            s.battle_state = Some(OverlayBattleStateView {
+                match_key: Some("gen:2".to_owned()),
+                ..OverlayBattleStateView::default()
+            });
+            s.allies = vec![
+                overlay_core::protocol::AllyStatus {
+                    display_name: "Squadmate".to_owned(),
+                    is_squadmate: true,
+                    in_battle: true,
+                    ..overlay_core::protocol::AllyStatus::default()
+                },
+                overlay_core::protocol::AllyStatus {
+                    display_name: "RandomBattleAlly".to_owned(),
+                    is_squadmate: false,
+                    in_battle: true,
+                    ..overlay_core::protocol::AllyStatus::default()
+                },
+            ];
+        });
+
+        // 1. Apply Protocol v1.5 squad_update -> populates canonical squad_state & leader mode.
+        let sq_join = SseFrame {
+            id: Some("60".to_owned()),
+            event: "squad_update".to_owned(),
+            kind: SseEventKind::SquadUpdate,
+            data: r#"{"inSquad":true,"squadId":"msquad:7","source":"msquad","memberCount":3,"maxMembers":4,"inQueue":true,"leaderMemberKey":"u:aaaa11112222","leaderNick":"Alpha","leaderSource":"msquad","effectiveMode":{"effectiveMode":"ground_realistic","difficulty":"realistic","domain":"ground","isSquadronBattle":false,"noRespawns":false,"expectedTeamSize":null,"source":"squad_leader_msquad","confidence":"authoritative","leaderMode":{"mode":"ground_realistic","source":"squad_leader_msquad","leaderNick":"Alpha"}},"members":[],"recentEvents":[{"seq":1,"kind":"member_joined","atMs":1750000001000,"actorNick":"Charlie"}],"updatedAtMs":1750000001000}"#.to_owned(),
+        };
+        assert_eq!(apply_sse_frame(&store, &sq_join), SseFrameAction::Continue);
+        let after_join = store.load();
+        assert!(after_join.is_in_squad());
+        assert_eq!(after_join.squad_member_count(), 3);
+        assert_eq!(
+            after_join
+                .squad_state
+                .as_ref()
+                .and_then(|sq| sq.leader_nick.as_deref()),
+            Some("Alpha")
+        );
+        assert_eq!(
+            after_join.server_game_mode.as_ref().map(|m| m.source),
+            Some(overlay_core::game_mode::ModeDetectionSource::SquadLeaderMsquad)
+        );
+
+        // 2. Leaving squad (`inSquad: false`) must clear stale SquadLeaderMsquad mode!
+        let sq_leave = SseFrame {
+            id: Some("61".to_owned()),
+            event: "squad_update".to_owned(),
+            kind: SseEventKind::SquadUpdate,
+            data: r#"{"inSquad":false,"memberCount":1,"inQueue":false,"effectiveMode":{"effectiveMode":"unknown","difficulty":"unknown","domain":"unknown","isSquadronBattle":false,"noRespawns":false,"expectedTeamSize":null,"source":"fallback","confidence":"low"},"members":[],"recentEvents":[{"seq":2,"kind":"squad_disbanded","atMs":1750000005000}],"updatedAtMs":1750000005000}"#.to_owned(),
+        };
+        assert_eq!(apply_sse_frame(&store, &sq_leave), SseFrameAction::Continue);
+        let after_leave = store.load();
+        assert!(!after_leave.is_in_squad());
+        assert!(
+            after_leave.server_game_mode.is_none(),
+            "leaving squad must clear stale SquadLeader* server_game_mode"
+        );
+
+        // 3. Stale MatchEnded for an older matchFingerprint must NOT wipe active Battle #2!
+        let stale_end = SseFrame {
+            id: Some("62".to_owned()),
+            event: "match_ended".to_owned(),
+            kind: SseEventKind::MatchEnded,
+            data: r#"{"matchFingerprint":"fp_old_1"}"#.to_owned(),
+        };
+        assert_eq!(
+            apply_sse_frame(&store, &stale_end),
+            SseFrameAction::Continue
+        );
+        assert_eq!(store.load().match_fingerprint.as_deref(), Some("fp_live_2"));
+        assert!(store.load().battle_state.is_some());
+
+        // 4. Matching MatchEnded clears battle_state & non-squadmate battle allies while keeping squadmate!
+        let live_end = SseFrame {
+            id: Some("63".to_owned()),
+            event: "match_ended".to_owned(),
+            kind: SseEventKind::MatchEnded,
+            data: r#"{"matchFingerprint":"fp_live_2"}"#.to_owned(),
+        };
+        assert_eq!(apply_sse_frame(&store, &live_end), SseFrameAction::Continue);
+        let after_end = store.load();
+        assert!(after_end.battle_state.is_none());
+        assert!(after_end.match_fingerprint.is_none());
+        assert_eq!(after_end.allies.len(), 1);
+        assert_eq!(after_end.allies[0].display_name, "Squadmate");
+        assert!(!after_end.allies[0].in_battle);
+    }
+
+    #[tokio::test]
+    async fn sync_audit_round3_state_resets_and_stale_notify_drain() {
+        // 1. drain_stale_notify consumes a stored permit without blocking and returns immediately when empty.
+        let notify = Arc::new(tokio::sync::Notify::new());
+        notify.notify_one();
+        drain_stale_notify(Some(&notify)).await;
+        // Confirm no permit remains stored.
+        let still_signaled = tokio::select! {
+            biased;
+            () = notify.notified() => true,
+            () = std::future::ready(()) => false,
+        };
+        assert!(
+            !still_signaled,
+            "drain_stale_notify must consume stored Notify permit"
+        );
+
+        // 2. PermissionsUpdated revoking ViewAllies clears squad_state and stale SquadLeader* mode.
+        let store = StateStore::default();
+        store.update(|s| {
+            s.squad_state = Some(overlay_core::protocol::OverlaySquadView {
+                in_squad: true,
+                member_count: 2,
+                members: vec![overlay_core::protocol::OverlaySquadMemberView {
+                    member_key: "u:1".to_owned(),
+                    display_name: "Mate".to_owned(),
+                    wt_user_id: None,
+                    wt_nick: None,
+                    has_overlay: true,
+                    is_leader: true,
+                    verified_live: Some(false),
+                    state: overlay_core::protocol::SquadMemberState::InBattle,
+                    in_battle: true,
+                    alive: true,
+                    ready: None,
+                    vehicle_type: Some("tank".to_owned()),
+                    vehicle_name: Some("M1A2".to_owned()),
+                    selected_game_mode: None,
+                    source: None,
+                    joined_at_ms: None,
+                }],
+                ..overlay_core::protocol::OverlaySquadView::default()
+            });
+            s.server_game_mode = Some(overlay_core::game_mode::OverlayGameModeView {
+                effective_mode: overlay_core::game_mode::GameModeCategory::GroundRealistic,
+                source: overlay_core::game_mode::ModeDetectionSource::SquadLeaderMsquad,
+                ..overlay_core::game_mode::OverlayGameModeView::default()
+            });
+        });
+        let perm_revoke = SseFrame {
+            id: Some("70".to_owned()),
+            event: "permissions_updated".to_owned(),
+            kind: SseEventKind::PermissionsUpdated,
+            data: r#"{"permissions":["connect","view_scout"],"scout":null,"allies":[],"squadState":null,"battleState":null}"#.to_owned(),
+        };
+        assert_eq!(
+            apply_sse_frame(&store, &perm_revoke),
+            SseFrameAction::Continue
+        );
+        assert!(store.load().squad_state.is_none());
+        assert!(store.load().server_game_mode.is_none());
+
+        // 3. SquadUpdate with inSquad=true and Unknown/None leaderMode clears stale SquadLeader* mode.
+        store.update(|s| {
+            s.server_game_mode = Some(overlay_core::game_mode::OverlayGameModeView {
+                effective_mode: overlay_core::game_mode::GameModeCategory::SquadronRealistic,
+                source: overlay_core::game_mode::ModeDetectionSource::SquadLeaderOverlay,
+                ..overlay_core::game_mode::OverlayGameModeView::default()
+            });
+        });
+        let sq_unknown = SseFrame {
+            id: Some("71".to_owned()),
+            event: "squad_update".to_owned(),
+            kind: SseEventKind::SquadUpdate,
+            data: r#"{"inSquad":true,"memberCount":2,"inQueue":false,"effectiveMode":{"effectiveMode":"unknown","difficulty":"unknown","domain":"unknown","isSquadronBattle":false,"noRespawns":false,"expectedTeamSize":null,"source":"fallback","confidence":"low"},"members":[{"memberKey":"u:1","displayName":"Mate","hasOverlay":true,"isLeader":true,"state":"in_battle","inBattle":true,"alive":true,"vehicleType":"tank","vehicleName":"T-90M"}],"recentEvents":[],"updatedAtMs":1750000010000}"#.to_owned(),
+        };
+        assert_eq!(
+            apply_sse_frame(&store, &sq_unknown),
+            SseFrameAction::Continue
+        );
+        assert!(
+            store.load().server_game_mode.is_none(),
+            "inSquad=true with unknown mode must clear stale SquadLeader* mode"
+        );
+
+        // 4. Delayed MatchEnded from Battle #1 arriving while Battle #2 already started (match_fingerprint == None)
+        //    must be ignored and must NOT clear alerts or Battle #2 state!
+        store.update(|s| {
+            s.in_battle = true;
+            s.match_fingerprint = None;
+            s.battle_state = Some(OverlayBattleStateView {
+                match_key: Some("b2".to_owned()),
+                ..OverlayBattleStateView::default()
+            });
+        });
+        let mut alerts = SseAlertTracker::default();
+        let delayed_end = SseFrame {
+            id: Some("72".to_owned()),
+            event: "match_ended".to_owned(),
+            kind: SseEventKind::MatchEnded,
+            data: r#"{"matchFingerprint":"fp_battle1"}"#.to_owned(),
+        };
+        let _ = apply_sse_frame_with_alerts(&store, &delayed_end, &mut alerts);
+        assert!(
+            store.load().battle_state.is_some(),
+            "delayed Battle #1 match_ended must not wipe Battle #2 when fp is None"
+        );
+
+        // Matching MatchEnded in Hangar resets squad_state.members battle flags cleanly.
+        store.update(|s| s.in_battle = false);
+        let _ = apply_sse_frame_with_alerts(&store, &delayed_end, &mut alerts);
+        let after = store.load();
+        assert!(after.battle_state.is_none());
+        let sq = after.squad_state.as_ref().expect("squad_state");
+        assert!(!sq.members[0].in_battle);
+        assert_eq!(
+            sq.members[0].state,
+            overlay_core::protocol::SquadMemberState::Hangar
+        );
+
+        // 5. CommanderPing is ignored during replay/test drive.
+        store.update(|s| {
+            s.is_replay_or_test_drive = true;
+            s.last_commander_ping = None;
+        });
+        let ping_frame = SseFrame {
+            id: Some("73".to_owned()),
+            event: "commander_ping".to_owned(),
+            kind: SseEventKind::CommanderPing,
+            data: r#"{"action":"ping","actorDiscordUserId":"u1","actorDisplayName":"Cmd","matchKey":"m1","sector":"A2","note":"Go","atMs":1750000020000}"#.to_owned(),
+        };
+        let (_, cue) = apply_sse_frame_with_alerts(&store, &ping_frame, &mut alerts);
+        assert!(cue.is_none());
+        assert!(
+            store.load().last_commander_ping.is_none(),
+            "commander_ping must be ignored during replay/test drive"
         );
     }
 }

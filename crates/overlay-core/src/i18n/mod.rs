@@ -492,6 +492,16 @@ impl UiLanguage {
             WidgetKind::CommanderPingCard { .. } => w.commander_ping,
             WidgetKind::TacticalCalloutsFeed { .. } => w.tactical_callouts,
             WidgetKind::KillFeedLog { .. } => w.kill_feed,
+            WidgetKind::MissionObjectives { .. } => w.mission_objectives,
+            WidgetKind::BattleChatFeed { .. } => w.battle_chat,
+            WidgetKind::VehicleAlertsLog { .. } => w.vehicle_alerts,
+            WidgetKind::FlightKinematics { .. } => w.flight_kinematics,
+            WidgetKind::ControlSurfaces { .. } => w.control_surfaces,
+            WidgetKind::EnginePowerplant { .. } => w.engine_powerplant,
+            WidgetKind::CockpitSystems { .. } => w.cockpit_systems,
+            WidgetKind::TacticalMapSummary { .. } => w.map_summary,
+            WidgetKind::ProtectionAnalysisLog { .. } => w.protection_log,
+            WidgetKind::LocalApiDashboard { .. } => w.local_api_dashboard,
             WidgetKind::HangarChecklist { .. } => w.hangar_checklist,
             WidgetKind::HangarQueueRadar { .. } => w.hangar_queue,
             WidgetKind::PreBattleSetupTable { .. } => w.prebattle_setup,
@@ -1060,6 +1070,7 @@ pub struct TextCatalog {
     pub identity: IdentityText,
     pub status: StatusText,
     pub schema: SchemaText,
+    pub modes: GameModeText,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1134,6 +1145,7 @@ pub struct SettingsText {
     pub tab_hotkeys: &'static str,
     pub tab_battle_audio: &'static str,
     pub tab_display: &'static str,
+    pub tab_local_api: &'static str,
     pub tab_backup_share: &'static str,
     pub tab_updates: &'static str,
     pub quit_overlay: &'static str,
@@ -1555,6 +1567,8 @@ pub struct HotkeysText {
     pub act_cycle_hud_profile_next: &'static str,
     pub act_cycle_hud_profile_prev: &'static str,
     pub act_toggle_auto_switch_profiles: &'static str,
+    pub act_cycle_game_mode_override: &'static str,
+    pub act_set_game_mode_auto: &'static str,
     pub act_adjust_hud_opacity: &'static str,
     pub act_toggle_hide_when_unfocused: &'static str,
     pub act_toggle_atomic_node: &'static str,
@@ -1576,6 +1590,8 @@ pub struct HotkeysText {
     pub osd_audio_muted: &'static str,
     pub osd_audio_unmuted: &'static str,
     pub osd_opacity_prefix: &'static str,
+    pub osd_game_mode_prefix: &'static str,
+    pub osd_game_mode_auto: &'static str,
 }
 
 impl UiLanguage {
@@ -1595,6 +1611,8 @@ impl UiLanguage {
             b"cycle_hud_profile_next" => h.act_cycle_hud_profile_next,
             b"cycle_hud_profile_prev" => h.act_cycle_hud_profile_prev,
             b"toggle_auto_switch_profiles" => h.act_toggle_auto_switch_profiles,
+            b"cycle_game_mode_override" => h.act_cycle_game_mode_override,
+            b"set_game_mode_auto" => h.act_set_game_mode_auto,
             b"adjust_hud_opacity" => h.act_adjust_hud_opacity,
             b"toggle_hide_when_unfocused" => h.act_toggle_hide_when_unfocused,
             b"toggle_atomic_node" => h.act_toggle_atomic_node,
@@ -1765,6 +1783,26 @@ pub struct SquadText {
     pub broken_suffix: &'static str,
     pub damaged_suffix: &'static str,
     pub no_teammates_hint: &'static str,
+    pub sync_create: &'static str,
+    pub sync_join: &'static str,
+    pub sync_leave: &'static str,
+    pub sync_copy: &'static str,
+    pub sync_code_placeholder: &'static str,
+    pub sync_code_label: &'static str,
+    pub overlay_tag: &'static str,
+    pub no_overlay_label: &'static str,
+    pub in_squad_label: &'static str,
+    pub leader_label: &'static str,
+    pub you_tag: &'static str,
+    pub in_queue_tag: &'static str,
+    pub ev_squad_formed: &'static str,
+    pub ev_squad_disbanded: &'static str,
+    pub ev_member_joined: &'static str,
+    pub ev_member_left: &'static str,
+    pub ev_leader_changed: &'static str,
+    pub ev_mode_changed: &'static str,
+    pub ev_battle_started: &'static str,
+    pub ev_battle_ended: &'static str,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2133,6 +2171,7 @@ pub struct StudioText {
     pub vis_air: &'static str,
     pub vis_heli: &'static str,
     pub vis_ground: &'static str,
+    pub vis_naval: &'static str,
     pub vis_spawn: &'static str,
     pub vis_hide_na: &'static str,
     pub visibility_formula_section: &'static str,
@@ -2218,6 +2257,7 @@ pub struct IdentityText {
     pub streamer_tag: &'static str,
     pub login_screen_last: &'static str,
     pub live_badge: &'static str,
+    pub alt_synced_badge: &'static str,
     pub detected_tip_prefix: &'static str,
     pub source_field: &'static str,
     pub verified_live_field: &'static str,
@@ -2338,6 +2378,16 @@ pub struct WidgetKindsText {
     pub commander_ping: &'static str,
     pub tactical_callouts: &'static str,
     pub kill_feed: &'static str,
+    pub mission_objectives: &'static str,
+    pub battle_chat: &'static str,
+    pub vehicle_alerts: &'static str,
+    pub flight_kinematics: &'static str,
+    pub control_surfaces: &'static str,
+    pub engine_powerplant: &'static str,
+    pub cockpit_systems: &'static str,
+    pub map_summary: &'static str,
+    pub protection_log: &'static str,
+    pub local_api_dashboard: &'static str,
     pub hangar_checklist: &'static str,
     pub hangar_queue: &'static str,
     pub prebattle_setup: &'static str,
@@ -2472,6 +2522,85 @@ pub struct VarCategoriesText {
     pub scout: &'static str,
     pub hangar: &'static str,
     pub system: &'static str,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GameModeText {
+    pub grp_game_mode: &'static str,
+    pub active_mode_label: &'static str,
+    pub active_mode_tip: &'static str,
+    pub auto_detected_prefix: &'static str,
+    pub manual_override_prefix: &'static str,
+    pub leader_mode_prefix: &'static str,
+    pub naval_profile: &'static str,
+    pub sre_layer_profile: &'static str,
+    pub sre_layer_profile_tip: &'static str,
+    pub sre_layer_none: &'static str,
+    pub profile_role_label: &'static str,
+    pub profile_role_full: &'static str,
+    pub profile_role_layer: &'static str,
+    pub profile_role_tip: &'static str,
+    pub grp_routing_rules: &'static str,
+    pub enable_routing_rules: &'static str,
+    pub enable_routing_rules_tip: &'static str,
+    pub add_rule_btn: &'static str,
+    pub rule_active_badge: &'static str,
+    pub rule_phase_any: &'static str,
+    pub rule_phase_battle: &'static str,
+    pub rule_phase_hangar: &'static str,
+    pub rule_keep_base: &'static str,
+    pub rule_no_layer: &'static str,
+    pub rule_base_prefix: &'static str,
+    pub rule_layer_prefix: &'static str,
+    pub rule_empty_hint: &'static str,
+    pub filter_label: &'static str,
+    pub filter_all: &'static str,
+    pub filter_sre_only: &'static str,
+    pub filter_non_sre: &'static str,
+    pub filter_custom: &'static str,
+    pub filter_exclude_replay: &'static str,
+    pub filter_exclude_test_drive: &'static str,
+    pub squad_scope_label: &'static str,
+    pub squad_any: &'static str,
+    pub squad_in_squad: &'static str,
+    pub squad_solo: &'static str,
+    pub preview_game_mode_label: &'static str,
+    pub preview_in_squad_chip: &'static str,
+    pub preview_naval_chip: &'static str,
+    pub non_sre_hangar_title: &'static str,
+    pub non_sre_hangar_hint: &'static str,
+    pub switch_to_sre_btn: &'static str,
+    pub src_manual: &'static str,
+    pub src_wrpl: &'static str,
+    pub src_ocr: &'static str,
+    pub src_live_8111: &'static str,
+    pub src_leader: &'static str,
+    pub src_hangar: &'static str,
+    pub src_recent_replay: &'static str,
+    pub src_unknown: &'static str,
+}
+
+impl UiLanguage {
+    /// Localized display name for a [`crate::game_mode::GameModeCategory`].
+    pub const fn game_mode_label(self, mode: crate::game_mode::GameModeCategory) -> &'static str {
+        mode.display_label(matches!(self, Self::Ru))
+    }
+
+    /// Short badge label for a [`crate::game_mode::GameModeCategory`].
+    pub const fn game_mode_short_label(
+        self,
+        mode: crate::game_mode::GameModeCategory,
+    ) -> &'static str {
+        mode.short_label(matches!(self, Self::Ru))
+    }
+
+    /// Localized display name for a [`crate::game_mode::ModeDetectionSource`].
+    pub const fn mode_source_label(
+        self,
+        src: crate::game_mode::ModeDetectionSource,
+    ) -> &'static str {
+        src.short_label(matches!(self, Self::Ru))
+    }
 }
 
 #[cfg(test)]
