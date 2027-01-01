@@ -242,42 +242,49 @@ fn attach_to(mut node: HudNode, parent: &str, order: i32) -> HudNode {
     node
 }
 
-/// Template 1 (Default): Full War Thunder Tactical HUD decomposed into clean atomic widgets & groups.
-#[allow(clippy::vec_init_then_push)]
+/// Template 1 (Default): Non-intrusive War Thunder Tactical HUD decomposed into clean atomic
+/// widgets & resolution-independent auto-layout groups.
+///
+/// Layout discipline (verified across Tank, Sniper Scope, SPAA Radar, SAM GUI, Own Damage,
+/// Enemy Hit Cam, Air RB, and Hangar at 720p..4K / 16:9 / 21:9 / any OS DPI scale):
+/// - Never anchors battle panels in Top-Left (SPAA Radar / Air HUD), Top-Right (Enemy Hit Cam),
+///   Bottom-Left (Tank X-Ray), or Bottom-Center (Action Bar / FPE prompt / Own damage text).
+/// - Groups left-rail & right-rail cards inside `MidLeft` / `MidRight` vertical auto-layout
+///   stacks so changing `ui_scale` or language never causes intra-overlay collisions.
+#[allow(clippy::vec_init_then_push, clippy::too_many_lines)]
 pub fn preset_default_tactical() -> HudProfile {
     let mut nodes = Vec::new();
+    let subtle_card_bg = FillStyle::Solid {
+        color: ColorSource::static_rgba(RgbaColor::rgba(10, 14, 19, 152)),
+    };
+    let subtle_card_border = BorderStyle {
+        width: 1.0,
+        color: ColorSource::static_rgba(RgbaColor::rgba(185, 206, 230, 40)),
+        corner_radius: 2.0,
+        padding: [5.0, 8.0, 5.0, 8.0],
+        ..BorderStyle::default()
+    };
 
-    // ── Group 1: Local Telemetry Stack (Top-Left) ───────────────────────────
+    // ── Root 1: Left Tactical Rail (Mid-Left: below SPAA Radar / Air HUD, above Tank X-Ray) ──
     nodes.push(HudNode {
-        id: "grp_telemetry".to_owned(),
-        name: "Telemetry Stack".to_owned(),
+        id: "grp_left_column".to_owned(),
+        name: "Left Tactical Rail".to_owned(),
         parent_id: None,
         order: 0,
         enabled: true,
         locked: false,
-        anchor: Anchor9::TopLeft,
-        offset: [18.0, 56.0],
+        anchor: Anchor9::MidLeft,
+        offset: [14.0, 44.0],
         size: [None, None],
         z_index: 10,
         style: StyleSpec {
             background: FillStyle::None,
-            outline: TextOutlineStyle {
-                mode: OutlineMode::OutlineAndShadow,
-                color: ColorSource::static_rgba(RgbaColor::HALO),
-                width: 0.85,
-                shadow_color: ColorSource::static_rgba(RgbaColor::SHADOW),
-                shadow_offset: [0.9, 1.1],
-            },
-            border: BorderStyle {
-                padding: [2.0, 4.0, 2.0, 4.0],
-                ..BorderStyle::default()
-            },
             ..StyleSpec::default()
         },
         visibility: VisibilityRule::battle_all(),
         content: NodeContent::Group(GroupConfig {
             layout: GroupLayoutMode::Vertical {
-                gap: 2.0,
+                gap: 8.0,
                 align: StackAlign::Start,
                 collapse_hidden: true,
             },
@@ -285,150 +292,112 @@ pub fn preset_default_tactical() -> HudProfile {
         }),
     });
 
-    // Combat-critical ground alerts (top of telemetry stack so eyes catch immediately)
+    // ── Group 1a: Local Telemetry & Combat Alerts Stack (inside Left Tactical Rail) ─────────
     nodes.push(attach_to(
         HudNode {
-            id: "alert_lws".to_owned(),
-            name: "LWS Laser Lock".to_owned(),
+            id: "grp_telemetry".to_owned(),
+            name: "Telemetry Stack".to_owned(),
+            anchor: Anchor9::MidLeft,
+            offset: [0.0, 0.0],
+            size: [None, None],
+            z_index: 10,
             style: StyleSpec {
-                text_color: ColorSource::gradient(
-                    "0.4 + 0.6 * pulse(4)",
-                    GradientSpace::Oklab,
-                    vec![
-                        GradientStop {
-                            at: 0.4,
-                            color: RgbaColor::WARN,
-                        },
-                        GradientStop {
-                            at: 1.0,
-                            color: RgbaColor::rgb(255, 62, 54),
-                        },
-                    ],
-                ),
-                font_family: FontChoice::Accent,
-                font_size: Some(14.0),
                 background: FillStyle::None,
-                ..StyleSpec::default()
-            },
-            visibility: VisibilityRule {
-                in_heli: true,
-                ..VisibilityRule::ground_only()
-            },
-            content: NodeContent::Widget(WidgetKind::StatusBadge {
-                badge: StatusBadgeKind::Lws,
-                custom_label: String::new(),
-                custom_expr: String::new(),
-                show_icon: true,
-                pulse_when_active: true,
-            }),
-            ..HudNode::default()
-        },
-        "grp_telemetry",
-        0,
-    ));
-
-    nodes.push(attach_to(
-        HudNode {
-            id: "alert_fire".to_owned(),
-            name: "Fire Alert".to_owned(),
-            style: StyleSpec {
-                text_color: ColorSource::static_rgba(RgbaColor::DANGER),
-                font_family: FontChoice::Accent,
-                font_size: Some(13.5),
-                background: FillStyle::None,
+                outline: TextOutlineStyle {
+                    mode: OutlineMode::OutlineAndShadow,
+                    color: ColorSource::static_rgba(RgbaColor::HALO),
+                    width: 0.85,
+                    shadow_color: ColorSource::static_rgba(RgbaColor::SHADOW),
+                    shadow_offset: [0.9, 1.1],
+                },
+                border: BorderStyle {
+                    padding: [2.0, 4.0, 2.0, 4.0],
+                    ..BorderStyle::default()
+                },
                 ..StyleSpec::default()
             },
             visibility: VisibilityRule::battle_all(),
-            content: NodeContent::Widget(WidgetKind::StatusBadge {
-                badge: StatusBadgeKind::Fire,
-                custom_label: String::new(),
-                custom_expr: String::new(),
-                show_icon: true,
-                pulse_when_active: true,
+            content: NodeContent::Group(GroupConfig {
+                layout: GroupLayoutMode::Vertical {
+                    gap: 2.0,
+                    align: StackAlign::Start,
+                    collapse_hidden: true,
+                },
+                hide_when_empty: true,
             }),
             ..HudNode::default()
         },
-        "grp_telemetry",
-        1,
+        "grp_left_column",
+        0,
     ));
 
-    nodes.push(attach_to(
-        HudNode {
-            id: "alert_repair".to_owned(),
-            name: "Repair Timer".to_owned(),
-            style: StyleSpec {
-                text_color: ColorSource::static_rgba(RgbaColor::WARN),
-                font_family: FontChoice::Accent,
-                font_size: Some(13.0),
-                background: FillStyle::None,
-                ..StyleSpec::default()
-            },
-            visibility: VisibilityRule::ground_only(),
-            content: NodeContent::Widget(WidgetKind::StatusBadge {
-                badge: StatusBadgeKind::Repair,
-                custom_label: String::new(),
-                custom_expr: String::new(),
-                show_icon: true,
-                pulse_when_active: false,
-            }),
-            ..HudNode::default()
-        },
-        "grp_telemetry",
-        2,
-    ));
+    // Unique Air / Heli telemetry NOT displayed on War Thunder's native top-left HUD
+    // (WT already renders speed, gear, RPM, STAB, LWS, fire, repair, crew, modules,
+    // IAS, ALT, THR, Water/Oil temp, Fuel timer, Ammo & Flaps/Gear).
+    let sep_node = hud_metric(
+        "m_sep",
+        "Specific Excess Power",
+        "SEP",
+        "sep",
+        "m/s",
+        "+.0",
+        sep_gradient(),
+        VisibilityRule::air_and_heli(),
+    );
+    nodes.push(attach_to(sep_node, "grp_telemetry", 10));
 
-    nodes.push(attach_to(
-        HudNode {
-            id: "tank_damaged_modules".to_owned(),
-            name: "Damaged Modules".to_owned(),
-            style: StyleSpec {
-                text_color: ColorSource::static_rgba(RgbaColor::WARN),
-                font_family: FontChoice::Accent,
-                font_size: Some(12.5),
-                background: FillStyle::None,
-                ..StyleSpec::default()
-            },
-            visibility: VisibilityRule::ground_only(),
-            content: NodeContent::Widget(WidgetKind::DamagedModules {
-                filter_module: None,
-                separator: " · ".to_owned(),
-                show_icon: false,
-            }),
-            ..HudNode::default()
-        },
-        "grp_telemetry",
-        3,
-    ));
+    let vy_node = hud_metric(
+        "m_vy",
+        "Climb Rate (Vy)",
+        "VY",
+        "vy",
+        "m/s",
+        "+.0",
+        sep_gradient(),
+        VisibilityRule::air_and_heli(),
+    );
+    nodes.push(attach_to(vy_node, "grp_telemetry", 11));
 
-    // Air / Heli atomic metrics
-    let ias_node = hud_metric(
-        "m_ias",
-        "IAS Speed",
-        "IAS",
-        "ias",
-        "km/h",
-        ".0",
+    let aoa_node = hud_metric(
+        "m_aoa",
+        "Angle of Attack",
+        "AoA",
+        "aoa",
+        "°",
+        ".1",
         ColorSource::gradient(
-            "speed_warn ? 1 : max(norm(12, 22, aoa), norm(6, 10, abs(g))) * 0.7",
+            "abs(aoa)",
             GradientSpace::Oklab,
             vec![
                 GradientStop {
-                    at: 0.0,
-                    color: RgbaColor::WHITE,
+                    at: 6.0,
+                    color: RgbaColor::TEXT,
                 },
                 GradientStop {
-                    at: 0.55,
-                    color: RgbaColor::GOLD,
+                    at: 14.0,
+                    color: RgbaColor::WARN,
                 },
                 GradientStop {
-                    at: 0.95,
+                    at: 21.0,
                     color: RgbaColor::DANGER,
                 },
             ],
         ),
         VisibilityRule::air_and_heli(),
     );
-    nodes.push(attach_to(ias_node, "grp_telemetry", 10));
+    nodes.push(attach_to(aoa_node, "grp_telemetry", 12));
+
+    let g_node = hud_metric(
+        "m_g",
+        "G-Load",
+        "G",
+        "g",
+        "G",
+        "+.1",
+        g_stress_gradient(),
+        VisibilityRule::air_and_heli(),
+    );
+    nodes.push(attach_to(g_node, "grp_telemetry", 13));
 
     let mach_node = hud_metric(
         "m_mach",
@@ -457,155 +426,9 @@ pub fn preset_default_tactical() -> HudProfile {
         ),
         VisibilityRule::air_and_heli(),
     );
-    nodes.push(attach_to(mach_node, "grp_telemetry", 11));
+    nodes.push(attach_to(mach_node, "grp_telemetry", 14));
 
-    let alt_node = hud_metric(
-        "m_alt",
-        "Altitude",
-        "ALT",
-        "alt",
-        "m",
-        ".0",
-        ColorSource::gradient(
-            "if(vy < -14 && alt < 600, norm(600, 100, alt), 0)",
-            GradientSpace::Oklab,
-            vec![
-                GradientStop {
-                    at: 0.0,
-                    color: RgbaColor::WHITE,
-                },
-                GradientStop {
-                    at: 0.5,
-                    color: RgbaColor::WARN,
-                },
-                GradientStop {
-                    at: 0.9,
-                    color: RgbaColor::DANGER,
-                },
-            ],
-        ),
-        VisibilityRule::air_and_heli(),
-    );
-    nodes.push(attach_to(alt_node, "grp_telemetry", 12));
-
-    let vy_node = hud_metric(
-        "m_vy",
-        "Climb Rate (Vy)",
-        "VY",
-        "vy",
-        "m/s",
-        "+.0",
-        sep_gradient(),
-        VisibilityRule::air_and_heli(),
-    );
-    nodes.push(attach_to(vy_node, "grp_telemetry", 13));
-
-    let sep_node = hud_metric(
-        "m_sep",
-        "Specific Excess Power",
-        "SEP",
-        "sep",
-        "m/s",
-        "+.0",
-        sep_gradient(),
-        VisibilityRule::air_and_heli(),
-    );
-    nodes.push(attach_to(sep_node, "grp_telemetry", 14));
-
-    let g_node = hud_metric(
-        "m_g",
-        "G-Load",
-        "G",
-        "g",
-        "G",
-        "+.1",
-        g_stress_gradient(),
-        VisibilityRule::air_and_heli(),
-    );
-    nodes.push(attach_to(g_node, "grp_telemetry", 15));
-
-    let thr_node = hud_metric(
-        "m_thr",
-        "Throttle / WEP",
-        "THR",
-        "thr",
-        "%",
-        ".0",
-        thr_gradient(),
-        VisibilityRule::air_and_heli(),
-    );
-    nodes.push(attach_to(thr_node, "grp_telemetry", 16));
-
-    let temp_node = hud_metric(
-        "m_temp",
-        "Engine Temp (Max)",
-        "TMP",
-        "max_temp",
-        "°C",
-        ".0",
-        thermal_gradient("max_temp"),
-        VisibilityRule::air_and_heli(),
-    );
-    nodes.push(attach_to(temp_node, "grp_telemetry", 17));
-
-    let fuel_node = hud_metric(
-        "m_fuel",
-        "Fuel %",
-        "FUEL",
-        "fuel_pct",
-        "%",
-        ".0",
-        fuel_gradient(),
-        VisibilityRule::air_and_heli(),
-    );
-    nodes.push(attach_to(fuel_node, "grp_telemetry", 18));
-
-    // Ground combat-critical crew & low-ammo widgets
-    let mut crew_vis = VisibilityRule::ground_only();
-    "crew < crew_total".clone_into(&mut crew_vis.formula);
-    nodes.push(attach_to(
-        HudNode {
-            id: "tank_crew_pips".to_owned(),
-            name: "Crew Indicators (Damaged)".to_owned(),
-            style: StyleSpec {
-                text_color: ColorSource::gradient(
-                    "crew_ratio",
-                    GradientSpace::Oklab,
-                    vec![
-                        GradientStop {
-                            at: 0.34,
-                            color: RgbaColor::DANGER,
-                        },
-                        GradientStop {
-                            at: 0.70,
-                            color: RgbaColor::WARN,
-                        },
-                        GradientStop {
-                            at: 1.0,
-                            color: RgbaColor::OK,
-                        },
-                    ],
-                ),
-                font_family: FontChoice::Accent,
-                font_size: Some(12.5),
-                background: FillStyle::None,
-                ..StyleSpec::default()
-            },
-            visibility: crew_vis,
-            content: NodeContent::Widget(WidgetKind::CrewPips {
-                show_count: true,
-                pip_width: 6.0,
-                pip_height: 7.0,
-                pip_gap: 2.0,
-                alive_color: ColorSource::Inherit,
-                dead_color: ColorSource::static_rgba(RgbaColor::rgba(236, 92, 84, 150)),
-            }),
-            ..HudNode::default()
-        },
-        "grp_telemetry",
-        19,
-    ));
-
+    // Ground 1st-stage ready-rack low alert (not clearly surfaced on WT's main HUD)
     let mut ammo_vis = VisibilityRule::ground_only();
     "ammo_1st <= 3".clone_into(&mut ammo_vis.formula);
     let ammo_node = hud_metric(
@@ -637,18 +460,7 @@ pub fn preset_default_tactical() -> HudProfile {
     );
     nodes.push(attach_to(ammo_node, "grp_telemetry", 20));
 
-    let tank_spd_node = hud_metric(
-        "tank_spd",
-        "Ground Speed",
-        "SPD",
-        "spd_kmh",
-        "km/h",
-        ".0",
-        ColorSource::static_rgba(RgbaColor::WHITE),
-        VisibilityRule::ground_only(),
-    );
-    nodes.push(attach_to(tank_spd_node, "grp_telemetry", 21));
-
+    // Own grid square (`D3`) for instant voice callouts without squinting at the minimap
     nodes.push(attach_to(
         HudNode {
             id: "own_grid".to_owned(),
@@ -672,7 +484,53 @@ pub fn preset_default_tactical() -> HudProfile {
         22,
     ));
 
-    // ── Group 2: Top Force & Capture Cluster (Top-Center) ───────────────────
+    // Air / Heli Manual Engine Control (MEC) & Wing Sweep / Trim (values WT never shows persistently)
+    nodes.push(attach_to(
+        HudNode {
+            id: "w_air_powerplant".to_owned(),
+            name: "MEC Telemetry (/state)".to_owned(),
+            size: [Some(260.0), None],
+            style: StyleSpec {
+                background: subtle_card_bg.clone(),
+                border: subtle_card_border.clone(),
+                font_size: Some(11.0),
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::air_and_heli(),
+            content: NodeContent::Widget(WidgetKind::EnginePowerplant {
+                show_per_engine: false,
+                show_mec: true,
+            }),
+            ..HudNode::default()
+        },
+        "grp_telemetry",
+        24,
+    ));
+
+    nodes.push(attach_to(
+        HudNode {
+            id: "w_air_controls".to_owned(),
+            name: "Trim & Wing Sweep (/state)".to_owned(),
+            size: [Some(260.0), None],
+            style: StyleSpec {
+                background: subtle_card_bg.clone(),
+                border: subtle_card_border.clone(),
+                font_size: Some(10.5),
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::air_and_heli(),
+            content: NodeContent::Widget(WidgetKind::ControlSurfaces {
+                show_surfaces: false,
+                show_trim_and_sweep: true,
+                show_gear_lamps: false,
+            }),
+            ..HudNode::default()
+        },
+        "grp_telemetry",
+        25,
+    ));
+
+    // ── Root 2: Top Force & Capture Bar (Top-Center, single compact row below WT compass/tickets) ──
     nodes.push(HudNode {
         id: "grp_force_bar".to_owned(),
         name: "Force & Capture Bar".to_owned(),
@@ -681,7 +539,7 @@ pub fn preset_default_tactical() -> HudProfile {
         enabled: true,
         locked: false,
         anchor: Anchor9::TopCenter,
-        offset: [0.0, 96.0],
+        offset: [0.0, 92.0],
         size: [None, None],
         z_index: 15,
         style: StyleSpec {
@@ -690,9 +548,10 @@ pub fn preset_default_tactical() -> HudProfile {
         },
         visibility: VisibilityRule::battle_all(),
         content: NodeContent::Group(GroupConfig {
-            layout: GroupLayoutMode::Vertical {
-                gap: 4.0,
+            layout: GroupLayoutMode::Horizontal {
+                gap: 10.0,
                 align: StackAlign::Center,
+                wrap: false,
                 collapse_hidden: true,
             },
             hide_when_empty: true,
@@ -827,17 +686,22 @@ pub fn preset_default_tactical() -> HudProfile {
     nodes.push(attach_to(
         HudNode {
             id: "w_cap_zones".to_owned(),
-            name: "Capture Zone Diamonds".to_owned(),
+            name: "Capture Zone Timers".to_owned(),
             style: StyleSpec {
                 background: FillStyle::None,
                 ..StyleSpec::default()
             },
-            visibility: VisibilityRule::battle_all(),
+            // Only surface capture-zone timers in SRE or while a zone is contested (avoids
+            // duplicating War Thunder's static A/B/C icons in calm solo battles).
+            visibility: VisibilityRule {
+                formula: "mode.is_sre || zones.contested > 0".to_owned(),
+                ..VisibilityRule::battle_all()
+            },
             content: NodeContent::Widget(WidgetKind::CaptureZoneDiamond {
                 zone_index: None,
-                diamond_radius: 10.0,
+                diamond_radius: 8.5,
                 show_timer: true,
-                spacing: 10.0,
+                spacing: 8.0,
                 friendly_color: ColorSource::static_rgba(RgbaColor::FRIENDLY),
                 enemy_color: ColorSource::static_rgba(RgbaColor::ENEMY),
                 neutral_color: ColorSource::static_rgba(RgbaColor::rgb(196, 206, 214)),
@@ -849,47 +713,46 @@ pub fn preset_default_tactical() -> HudProfile {
         1,
     ));
 
-    // ── Group 3: Enemy Intel (Mid-Left) ─────────────────────────────────────
-    nodes.push(HudNode {
-        id: "grp_enemy_intel".to_owned(),
-        name: "Enemy Intel".to_owned(),
-        parent_id: None,
-        order: 2,
-        enabled: true,
-        locked: false,
-        anchor: Anchor9::TopLeft,
-        offset: [18.0, 340.0],
-        size: [None, None],
-        z_index: 10,
-        style: StyleSpec {
-            background: FillStyle::Solid {
-                color: ColorSource::static_rgba(RgbaColor::rgba(10, 14, 19, 152)),
-            },
-            border: BorderStyle {
-                width: 2.5,
-                color: ColorSource::static_rgba(RgbaColor::ENEMY),
-                sides: BorderSides {
-                    top: false,
-                    right: false,
-                    bottom: false,
-                    left: true,
+    // ── Group 3: Enemy Intel (inside Left Tactical Rail — SRE only, clear of SPAA radar & X-ray) ──
+    nodes.push(attach_to(
+        HudNode {
+            id: "grp_enemy_intel".to_owned(),
+            name: "Enemy Intel".to_owned(),
+            anchor: Anchor9::MidLeft,
+            offset: [0.0, 0.0],
+            size: [None, None],
+            z_index: 10,
+            style: StyleSpec {
+                background: subtle_card_bg.clone(),
+                border: BorderStyle {
+                    width: 2.5,
+                    color: ColorSource::static_rgba(RgbaColor::ENEMY),
+                    sides: BorderSides {
+                        top: false,
+                        right: false,
+                        bottom: false,
+                        left: true,
+                    },
+                    corner_radius: 1.0,
+                    padding: [6.0, 9.0, 6.0, 10.0],
+                    drop_shadow: 0.32,
                 },
-                corner_radius: 1.0,
-                padding: [6.0, 9.0, 6.0, 10.0],
-                drop_shadow: 0.32,
+                ..StyleSpec::default()
             },
-            ..StyleSpec::default()
+            visibility: VisibilityRule::battle_all(),
+            content: NodeContent::Group(GroupConfig {
+                layout: GroupLayoutMode::Vertical {
+                    gap: 3.0,
+                    align: StackAlign::Start,
+                    collapse_hidden: true,
+                },
+                hide_when_empty: true,
+            }),
+            ..HudNode::default()
         },
-        visibility: VisibilityRule::battle_all(),
-        content: NodeContent::Group(GroupConfig {
-            layout: GroupLayoutMode::Vertical {
-                gap: 3.0,
-                align: StackAlign::Start,
-                collapse_hidden: true,
-            },
-            hide_when_empty: true,
-        }),
-    });
+        "grp_left_column",
+        1,
+    ));
 
     nodes.push(attach_to(
         HudNode {
@@ -983,98 +846,135 @@ pub fn preset_default_tactical() -> HudProfile {
         4,
     ));
 
-    // ── Group 4: Squadron Roster (Lower-Left) ───────────────────────────────
-    nodes.push(HudNode {
-        id: "w_ally_roster".to_owned(),
-        name: "Squadron Roster".to_owned(),
-        parent_id: None,
-        order: 3,
-        enabled: true,
-        locked: false,
-        anchor: Anchor9::BottomLeft,
-        offset: [18.0, -24.0],
-        size: [None, None],
-        z_index: 10,
-        style: StyleSpec {
-            background: FillStyle::Solid {
-                color: ColorSource::static_rgba(RgbaColor::rgba(10, 14, 19, 152)),
+    // ── Group 3b: Optional Local Feeds (inside Left Tactical Rail — OFF by default) ──
+    nodes.push(attach_to(
+        HudNode {
+            id: "grp_opt_feeds".to_owned(),
+            name: "Optional Battle Feeds (8111)".to_owned(),
+            anchor: Anchor9::MidLeft,
+            offset: [0.0, 0.0],
+            z_index: 10,
+            style: StyleSpec {
+                background: FillStyle::None,
+                ..StyleSpec::default()
             },
-            border: BorderStyle {
-                width: 2.5,
-                color: ColorSource::static_rgba(RgbaColor::SQUAD),
-                sides: BorderSides {
-                    top: false,
-                    right: false,
-                    bottom: false,
-                    left: true,
+            visibility: VisibilityRule::battle_all(),
+            content: NodeContent::Group(GroupConfig {
+                layout: GroupLayoutMode::Vertical {
+                    gap: 4.0,
+                    align: StackAlign::Start,
+                    collapse_hidden: true,
                 },
-                corner_radius: 1.0,
-                padding: [6.0, 9.0, 6.0, 10.0],
-                drop_shadow: 0.32,
-            },
-            ..StyleSpec::default()
+                hide_when_empty: true,
+            }),
+            ..HudNode::default()
         },
-        visibility: VisibilityRule::battle_all(),
-        content: NodeContent::Widget(WidgetKind::AllyRoster(AllyRosterConfig::default())),
-    });
+        "grp_left_column",
+        2,
+    ));
 
-    // ── Group 5: Tactical Map (Bottom-Right) ────────────────────────────────
+    nodes.push(attach_to(
+        HudNode {
+            id: "opt_kill_feed".to_owned(),
+            name: "Battle Log (/hudmsg)".to_owned(),
+            size: [Some(290.0), None],
+            style: StyleSpec {
+                background: subtle_card_bg.clone(),
+                border: subtle_card_border.clone(),
+                font_size: Some(11.0),
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule {
+                formula: "cfg.kill_feed".to_owned(),
+                ..VisibilityRule::battle_all()
+            },
+            content: NodeContent::Widget(WidgetKind::KillFeedLog { max_lines: 5 }),
+            ..HudNode::default()
+        },
+        "grp_opt_feeds",
+        0,
+    ));
+
+    nodes.push(attach_to(
+        HudNode {
+            id: "opt_battle_chat".to_owned(),
+            name: "Battle Chat (/gamechat)".to_owned(),
+            size: [Some(290.0), None],
+            style: StyleSpec {
+                background: subtle_card_bg.clone(),
+                border: subtle_card_border.clone(),
+                font_size: Some(11.0),
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule {
+                formula: "cfg.battle_chat".to_owned(),
+                ..VisibilityRule::battle_all()
+            },
+            content: NodeContent::Widget(WidgetKind::BattleChatFeed {
+                max_lines: 4,
+                squad_only: false,
+                show_timestamps: false,
+            }),
+            ..HudNode::default()
+        },
+        "grp_opt_feeds",
+        1,
+    ));
+
+    // ── Root 3: Right Tactical Rail (Mid-Right: below Enemy Hit Cam, above Native Minimap) ──
     nodes.push(HudNode {
-        id: "w_tactical_map".to_owned(),
-        name: "Tactical Map".to_owned(),
+        id: "grp_right_column".to_owned(),
+        name: "Right Tactical Rail".to_owned(),
         parent_id: None,
-        order: 4,
+        order: 2,
         enabled: true,
         locked: false,
-        anchor: Anchor9::BottomRight,
-        // Placed above War Thunder's native bottom-right minimap so markers/artillery never overlap.
-        offset: [-24.0, -340.0],
-        size: [Some(300.0), Some(300.0)],
-        z_index: 12,
-        style: StyleSpec {
-            background: FillStyle::Solid {
-                color: ColorSource::static_rgba(RgbaColor::rgba(10, 14, 19, 185)),
-            },
-            border: BorderStyle {
-                width: 1.0,
-                color: ColorSource::static_rgba(RgbaColor::rgba(185, 206, 230, 58)),
-                sides: BorderSides::ALL,
-                corner_radius: 0.0,
-                padding: [2.0, 2.0, 2.0, 2.0],
-                drop_shadow: 0.35,
-            },
-            ..StyleSpec::default()
-        },
-        visibility: VisibilityRule::battle_all(),
-        content: NodeContent::Widget(WidgetKind::TacticalMap(TacticalMapWidgetConfig::default())),
-    });
-
-    // ── Group 6: Tactical Callouts & Commander Ping (Top-Right) ─────────────
-    nodes.push(HudNode {
-        id: "grp_callouts".to_owned(),
-        name: "Reports & Designations".to_owned(),
-        parent_id: None,
-        order: 5,
-        enabled: true,
-        locked: false,
-        anchor: Anchor9::TopRight,
-        offset: [-24.0, 56.0],
-        size: [Some(320.0), None],
-        z_index: 20,
+        anchor: Anchor9::MidRight,
+        offset: [-14.0, 0.0],
+        size: [None, None],
+        z_index: 15,
         style: StyleSpec {
             background: FillStyle::None,
             ..StyleSpec::default()
         },
-        visibility: VisibilityRule::battle_all(),
+        visibility: VisibilityRule::always(),
         content: NodeContent::Group(GroupConfig {
             layout: GroupLayoutMode::Vertical {
-                gap: 4.0,
-                align: StackAlign::Stretch,
+                gap: 6.0,
+                align: StackAlign::End,
                 collapse_hidden: true,
             },
             hide_when_empty: true,
         }),
     });
+
+    // ── Group 4: Reports, Mission, Airfield RTB & Optional 8111 Status (inside Right Rail) ──
+    nodes.push(attach_to(
+        HudNode {
+            id: "grp_callouts".to_owned(),
+            name: "Reports & Designations".to_owned(),
+            anchor: Anchor9::MidRight,
+            offset: [0.0, 0.0],
+            size: [Some(280.0), None],
+            z_index: 20,
+            style: StyleSpec {
+                background: FillStyle::None,
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::always(),
+            content: NodeContent::Group(GroupConfig {
+                layout: GroupLayoutMode::Vertical {
+                    gap: 4.0,
+                    align: StackAlign::Stretch,
+                    collapse_hidden: true,
+                },
+                hide_when_empty: true,
+            }),
+            ..HudNode::default()
+        },
+        "grp_right_column",
+        0,
+    ));
 
     nodes.push(attach_to(
         HudNode {
@@ -1106,8 +1006,8 @@ pub fn preset_default_tactical() -> HudProfile {
             },
             visibility: VisibilityRule::battle_all(),
             content: NodeContent::Widget(WidgetKind::TacticalCalloutsFeed {
-                max_callouts: 4,
-                max_recommendations: 3,
+                max_callouts: 2,
+                max_recommendations: 1,
                 show_ttl_bar: true,
             }),
             ..HudNode::default()
@@ -1116,7 +1016,128 @@ pub fn preset_default_tactical() -> HudProfile {
         1,
     ));
 
-    // ── Group 7: Hangar Card (Right side, visible in Hangar only) ───────────
+    nodes.push(attach_to(
+        HudNode {
+            id: "w_map_rtb".to_owned(),
+            name: "Airfield RTB Guidance".to_owned(),
+            style: StyleSpec {
+                background: subtle_card_bg.clone(),
+                border: subtle_card_border.clone(),
+                font_size: Some(11.0),
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::air_and_heli(),
+            content: NodeContent::Widget(WidgetKind::TacticalMapSummary {
+                show_dimensions: false,
+                show_airfield_rtb: true,
+                show_objectives: false,
+                show_friendly_counts: false,
+            }),
+            ..HudNode::default()
+        },
+        "grp_callouts",
+        2,
+    ));
+
+    nodes.push(attach_to(
+        HudNode {
+            id: "opt_local_api_status".to_owned(),
+            name: "Local API Status (8111)".to_owned(),
+            style: StyleSpec {
+                background: subtle_card_bg.clone(),
+                border: subtle_card_border.clone(),
+                font_size: Some(10.5),
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule {
+                formula: "cfg.local_api_status".to_owned(),
+                ..VisibilityRule::always()
+            },
+            content: NodeContent::Widget(WidgetKind::LocalApiDashboard {
+                show_endpoints: true,
+                show_replay_and_loc: false,
+                show_fm_mass: false,
+            }),
+            ..HudNode::default()
+        },
+        "grp_callouts",
+        3,
+    ));
+
+    // ── Group 5: Squadron Roster (inside Right Tactical Rail — clear of Tank X-Ray & Hit Cam) ──
+    nodes.push(attach_to(
+        HudNode {
+            id: "w_ally_roster".to_owned(),
+            name: "Squadron Roster".to_owned(),
+            anchor: Anchor9::MidRight,
+            offset: [0.0, 0.0],
+            size: [None, None],
+            z_index: 10,
+            style: StyleSpec {
+                background: subtle_card_bg.clone(),
+                border: BorderStyle {
+                    width: 2.5,
+                    color: ColorSource::static_rgba(RgbaColor::SQUAD),
+                    sides: BorderSides {
+                        top: false,
+                        right: true,
+                        bottom: false,
+                        left: false,
+                    },
+                    corner_radius: 1.0,
+                    padding: [6.0, 10.0, 6.0, 9.0],
+                    drop_shadow: 0.32,
+                },
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::battle_all(),
+            content: NodeContent::Widget(WidgetKind::AllyRoster(AllyRosterConfig::default())),
+            ..HudNode::default()
+        },
+        "grp_right_column",
+        1,
+    ));
+
+    // ── Group 6: Compact Tactical Map (inside Right Tactical Rail — below Hit Cam, above Minimap) ──
+    nodes.push(attach_to(
+        HudNode {
+            id: "w_tactical_map".to_owned(),
+            name: "Tactical Map".to_owned(),
+            anchor: Anchor9::MidRight,
+            offset: [0.0, 0.0],
+            size: [Some(200.0), Some(200.0)],
+            z_index: 12,
+            style: StyleSpec {
+                background: FillStyle::Solid {
+                    color: ColorSource::static_rgba(RgbaColor::rgba(10, 14, 19, 185)),
+                },
+                border: BorderStyle {
+                    width: 1.0,
+                    color: ColorSource::static_rgba(RgbaColor::rgba(185, 206, 230, 58)),
+                    sides: BorderSides::ALL,
+                    corner_radius: 0.0,
+                    padding: [2.0, 2.0, 2.0, 2.0],
+                    drop_shadow: 0.35,
+                },
+                ..StyleSpec::default()
+            },
+            // Show enhanced Tactical Map only when squad/SRE layers add intel War Thunder's
+            // native minimap lacks (ally trails, SPAA rings, detection zones, SRE openings).
+            visibility: VisibilityRule {
+                formula: "mode.is_sre || mode.in_squad".to_owned(),
+                ..VisibilityRule::battle_all()
+            },
+            content: NodeContent::Widget(WidgetKind::TacticalMap(TacticalMapWidgetConfig {
+                size_px: 200.0,
+                ..TacticalMapWidgetConfig::default()
+            })),
+            ..HudNode::default()
+        },
+        "grp_right_column",
+        2,
+    ));
+
+    // ── Root 4: Hangar Card (Right side, visible in Hangar SRE only) ────────
     nodes.push(HudNode {
         id: "grp_hangar".to_owned(),
         name: "Hangar Readiness".to_owned(),
@@ -1125,7 +1146,7 @@ pub fn preset_default_tactical() -> HudProfile {
         enabled: true,
         locked: false,
         anchor: Anchor9::TopRight,
-        offset: [-28.0, 200.0],
+        offset: [-24.0, 120.0],
         size: [Some(370.0), None],
         z_index: 10,
         style: StyleSpec {
@@ -1227,10 +1248,45 @@ pub fn preset_default_tactical() -> HudProfile {
         3,
     ));
 
+    // ── Root 5: Hangar Protection Analysis (`/weblog`) — auto-appears ONLY after armor shots ──
+    nodes.push(HudNode {
+        id: "w_hangar_protection".to_owned(),
+        name: "Protection Analysis (/weblog)".to_owned(),
+        parent_id: None,
+        order: 7,
+        enabled: true,
+        locked: false,
+        anchor: Anchor9::BottomRight,
+        offset: [-24.0, -170.0],
+        size: [Some(340.0), None],
+        z_index: 10,
+        style: StyleSpec {
+            background: FillStyle::Solid {
+                color: ColorSource::static_rgba(RgbaColor::rgba(13, 18, 25, 224)),
+            },
+            border: BorderStyle {
+                width: 1.0,
+                color: ColorSource::static_rgba(RgbaColor::rgba(185, 206, 230, 48)),
+                sides: BorderSides::ALL,
+                corner_radius: 2.0,
+                padding: [8.0, 10.0, 8.0, 10.0],
+                drop_shadow: 0.45,
+            },
+            font_size: Some(11.0),
+            ..StyleSpec::default()
+        },
+        visibility: VisibilityRule::hangar_only(),
+        content: NodeContent::Widget(WidgetKind::ProtectionAnalysisLog {
+            max_lines: 6,
+            show_dm_log: false,
+            show_weblog: true,
+        }),
+    });
+
     let mut profile = HudProfile {
         id: "default_tactical".to_owned(),
         name: "War Thunder Tactical".to_owned(),
-        description: "Full modular tactical HUD with automatic Squadron Battles mode separation"
+        description: "Zero-duplication tactical HUD clear of WT native UI: unique Air/Ground telemetry (SEP/Vy/AoA/G/Mach/MEC/RTB, low 1st-stage ammo/grid), Squad/SRE intel & Hangar Protection Analysis"
             .to_owned(),
         role: ProfileRole::Full,
         builtin: true,
@@ -1255,50 +1311,28 @@ pub fn preset_default_tactical() -> HudProfile {
 }
 
 /// Template 2: Air RB Pro (WTRTI Full) — cockpit-style crosshair flanks, radial G-meter,
-/// compass tape, SEP sparkline, cross-field thermal & AoA/G gradients, and compact squadron intel.
+/// SEP sparkline, thrust/TWR/MEC, trim/wing sweep, airfield RTB guidance, and safe side rails
+/// (zero duplication of WT's native compass, IAS, ALT, THR, temps or flaps).
+#[allow(clippy::too_many_lines)]
 pub fn preset_air_rb_pro() -> HudProfile {
     let mut nodes = Vec::new();
+    let card_bg = FillStyle::Solid {
+        color: ColorSource::static_rgba(RgbaColor::rgba(10, 14, 19, 152)),
+    };
+    let card_border = BorderStyle {
+        width: 1.0,
+        color: ColorSource::static_rgba(RgbaColor::rgba(185, 206, 230, 40)),
+        corner_radius: 2.0,
+        padding: [5.0, 8.0, 5.0, 8.0],
+        ..BorderStyle::default()
+    };
 
-    // Top-center scrolling compass tape
-    nodes.push(HudNode {
-        id: "air_compass".to_owned(),
-        name: "Compass Tape".to_owned(),
-        anchor: Anchor9::TopCenter,
-        offset: [0.0, 18.0],
-        size: [Some(280.0), Some(30.0)],
-        style: StyleSpec {
-            text_color: ColorSource::static_rgba(RgbaColor::WHITE),
-            background: FillStyle::Solid {
-                color: ColorSource::static_rgba(RgbaColor::rgba(10, 14, 19, 162)),
-            },
-            border: BorderStyle {
-                width: 1.0,
-                color: ColorSource::static_rgba(RgbaColor::rgba(185, 206, 230, 46)),
-                sides: BorderSides {
-                    top: true,
-                    bottom: true,
-                    left: false,
-                    right: false,
-                },
-                ..BorderStyle::default()
-            },
-            ..StyleSpec::default()
-        },
-        visibility: VisibilityRule::air_and_heli(),
-        content: NodeContent::Widget(WidgetKind::CompassTape {
-            span_deg: 120.0,
-            show_heading_readout: true,
-            tick_color: ColorSource::static_rgba(RgbaColor::LABEL),
-        }),
-        ..HudNode::default()
-    });
-
-    // Left-of-crosshair Speed & AoA/G stress column
+    // Left-of-crosshair AoA, Mach & G-Load stress column (unique telemetry WT does not show)
     nodes.push(HudNode {
         id: "grp_air_left".to_owned(),
-        name: "Cockpit Left (Speed/G)".to_owned(),
+        name: "Cockpit Left (AoA/Mach/G)".to_owned(),
         anchor: Anchor9::Center,
-        offset: [-260.0, -20.0],
+        offset: [-240.0, -15.0],
         style: StyleSpec {
             background: FillStyle::None,
             ..StyleSpec::default()
@@ -1315,40 +1349,36 @@ pub fn preset_air_rb_pro() -> HudProfile {
         ..HudNode::default()
     });
 
-    let mut big_ias = hud_metric(
-        "air_ias",
-        "IAS (AoA+G Gradient)",
-        "IAS",
-        "ias",
-        "km/h",
-        ".0",
+    let mut big_aoa = hud_metric(
+        "air_aoa",
+        "Angle of Attack",
+        "AoA",
+        "aoa",
+        "°",
+        ".1",
         ColorSource::gradient(
-            "max(norm(10, 22, aoa), norm(4, 10, abs(g)))",
+            "abs(aoa)",
             GradientSpace::Oklab,
             vec![
                 GradientStop {
-                    at: 0.0,
-                    color: RgbaColor::rgb(138, 224, 255),
+                    at: 6.0,
+                    color: RgbaColor::TEXT,
                 },
                 GradientStop {
-                    at: 0.45,
-                    color: RgbaColor::WHITE,
+                    at: 14.0,
+                    color: RgbaColor::WARN,
                 },
                 GradientStop {
-                    at: 0.75,
-                    color: RgbaColor::GOLD,
-                },
-                GradientStop {
-                    at: 1.0,
+                    at: 21.0,
                     color: RgbaColor::DANGER,
                 },
             ],
         ),
         VisibilityRule::air_and_heli(),
     );
-    big_ias.style.font_family = FontChoice::Mono;
-    big_ias.style.font_size = Some(19.0);
-    nodes.push(attach_to(big_ias, "grp_air_left", 0));
+    big_aoa.style.font_family = FontChoice::Mono;
+    big_aoa.style.font_size = Some(17.0);
+    nodes.push(attach_to(big_aoa, "grp_air_left", 0));
 
     nodes.push(attach_to(
         hud_metric(
@@ -1363,38 +1393,6 @@ pub fn preset_air_rb_pro() -> HudProfile {
         ),
         "grp_air_left",
         1,
-    ));
-
-    nodes.push(attach_to(
-        hud_metric(
-            "air_aoa",
-            "Angle of Attack",
-            "AoA",
-            "aoa",
-            "°",
-            ".1",
-            ColorSource::gradient(
-                "abs(aoa)",
-                GradientSpace::Oklab,
-                vec![
-                    GradientStop {
-                        at: 6.0,
-                        color: RgbaColor::TEXT,
-                    },
-                    GradientStop {
-                        at: 14.0,
-                        color: RgbaColor::WARN,
-                    },
-                    GradientStop {
-                        at: 21.0,
-                        color: RgbaColor::DANGER,
-                    },
-                ],
-            ),
-            VisibilityRule::air_and_heli(),
-        ),
-        "grp_air_left",
-        2,
     ));
 
     nodes.push(attach_to(
@@ -1428,12 +1426,12 @@ pub fn preset_air_rb_pro() -> HudProfile {
         3,
     ));
 
-    // Right-of-crosshair Altitude, Climb Bar, SEP Sparkline
+    // Right-of-crosshair Climb Bar & SEP Energy Sparkline (WT already shows ALT top-left)
     nodes.push(HudNode {
         id: "grp_air_right".to_owned(),
-        name: "Cockpit Right (Alt/Energy)".to_owned(),
+        name: "Cockpit Right (Vy/Energy)".to_owned(),
         anchor: Anchor9::Center,
-        offset: [260.0, -20.0],
+        offset: [240.0, -15.0],
         style: StyleSpec {
             background: FillStyle::None,
             ..StyleSpec::default()
@@ -1449,37 +1447,6 @@ pub fn preset_air_rb_pro() -> HudProfile {
         }),
         ..HudNode::default()
     });
-
-    let mut big_alt = hud_metric(
-        "air_alt",
-        "Altitude (GPWS Gradient)",
-        "ALT",
-        "alt",
-        "m",
-        ".0",
-        ColorSource::gradient(
-            "if(vy < -15 && alt < 650, norm(650, 100, alt) * (0.55 + 0.45 * pulse(4)), 0)",
-            GradientSpace::Oklab,
-            vec![
-                GradientStop {
-                    at: 0.0,
-                    color: RgbaColor::WHITE,
-                },
-                GradientStop {
-                    at: 0.45,
-                    color: RgbaColor::WARN,
-                },
-                GradientStop {
-                    at: 0.9,
-                    color: RgbaColor::DANGER,
-                },
-            ],
-        ),
-        VisibilityRule::air_and_heli(),
-    );
-    big_alt.style.font_family = FontChoice::Mono;
-    big_alt.style.font_size = Some(19.0);
-    nodes.push(attach_to(big_alt, "grp_air_right", 0));
 
     nodes.push(attach_to(
         HudNode {
@@ -1550,47 +1517,21 @@ pub fn preset_air_rb_pro() -> HudProfile {
         2,
     ));
 
-    // Bottom-Left Engine, Thermal & Fuel Grid
+    // Mid-Left Air Rail (below WT native top-left Air HUD/Radar, above bottom-left Damage Diagram)
     nodes.push(HudNode {
-        id: "grp_air_engine".to_owned(),
-        name: "Engine & Fuel Grid".to_owned(),
-        anchor: Anchor9::BottomLeft,
-        offset: [20.0, -24.0],
+        id: "grp_air_left_column".to_owned(),
+        name: "Air Left Rail (Engine/Controls/Intel)".to_owned(),
+        anchor: Anchor9::MidLeft,
+        offset: [14.0, 15.0],
         style: StyleSpec {
-            background: FillStyle::LinearGradient {
-                angle_deg: 90.0,
-                stops: vec![
-                    SpatialGradientStop {
-                        pos: 0.0,
-                        color: ColorSource::static_rgba(RgbaColor::rgba(15, 21, 28, 185)),
-                    },
-                    SpatialGradientStop {
-                        pos: 1.0,
-                        color: ColorSource::static_rgba(RgbaColor::rgba(10, 14, 19, 165)),
-                    },
-                ],
-            },
-            border: BorderStyle {
-                width: 2.0,
-                color: ColorSource::static_rgba(RgbaColor::GOLD),
-                sides: BorderSides {
-                    top: false,
-                    right: false,
-                    bottom: false,
-                    left: true,
-                },
-                corner_radius: 1.0,
-                padding: [6.0, 9.0, 6.0, 10.0],
-                drop_shadow: 0.32,
-            },
+            background: FillStyle::None,
             ..StyleSpec::default()
         },
-        visibility: VisibilityRule::air_and_heli(),
+        visibility: VisibilityRule::battle_all(),
         content: NodeContent::Group(GroupConfig {
-            layout: GroupLayoutMode::Grid {
-                columns: 2,
-                gap_x: 12.0,
-                gap_y: 3.0,
+            layout: GroupLayoutMode::Vertical {
+                gap: 6.0,
+                align: StackAlign::Start,
                 collapse_hidden: true,
             },
             hide_when_empty: true,
@@ -1598,62 +1539,59 @@ pub fn preset_air_rb_pro() -> HudProfile {
         ..HudNode::default()
     });
 
+    // Engine, Thermal & Fuel Grid (inside Air Left Rail)
     nodes.push(attach_to(
-        hud_metric(
-            "eng_thr",
-            "Throttle (Thermal Tint)",
-            "THR",
-            "thr",
-            "%",
-            ".0",
-            thermal_gradient("max_temp"),
-            VisibilityRule::air_and_heli(),
-        ),
-        "grp_air_engine",
+        HudNode {
+            id: "grp_air_engine".to_owned(),
+            name: "Engine & Fuel Grid".to_owned(),
+            anchor: Anchor9::MidLeft,
+            offset: [0.0, 0.0],
+            style: StyleSpec {
+                background: FillStyle::LinearGradient {
+                    angle_deg: 90.0,
+                    stops: vec![
+                        SpatialGradientStop {
+                            pos: 0.0,
+                            color: ColorSource::static_rgba(RgbaColor::rgba(15, 21, 28, 185)),
+                        },
+                        SpatialGradientStop {
+                            pos: 1.0,
+                            color: ColorSource::static_rgba(RgbaColor::rgba(10, 14, 19, 165)),
+                        },
+                    ],
+                },
+                border: BorderStyle {
+                    width: 2.0,
+                    color: ColorSource::static_rgba(RgbaColor::GOLD),
+                    sides: BorderSides {
+                        top: false,
+                        right: false,
+                        bottom: false,
+                        left: true,
+                    },
+                    corner_radius: 1.0,
+                    padding: [6.0, 9.0, 6.0, 10.0],
+                    drop_shadow: 0.32,
+                },
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::air_and_heli(),
+            content: NodeContent::Group(GroupConfig {
+                layout: GroupLayoutMode::Grid {
+                    columns: 2,
+                    gap_x: 12.0,
+                    gap_y: 3.0,
+                    collapse_hidden: true,
+                },
+                hide_when_empty: true,
+            }),
+            ..HudNode::default()
+        },
+        "grp_air_left_column",
         0,
     ));
-    nodes.push(attach_to(
-        hud_metric(
-            "eng_fuel",
-            "Fuel %",
-            "FUEL",
-            "fuel_pct",
-            "%",
-            ".0",
-            fuel_gradient(),
-            VisibilityRule::air_and_heli(),
-        ),
-        "grp_air_engine",
-        1,
-    ));
-    nodes.push(attach_to(
-        hud_metric(
-            "eng_water",
-            "Water Temp",
-            "H2O",
-            "water_temp",
-            "°C",
-            ".0",
-            thermal_gradient("water_temp"),
-            VisibilityRule::air_and_heli(),
-        ),
-        "grp_air_engine",
-        2,
-    ));
-    nodes.push(attach_to(
-        hud_metric(
-            "eng_oil",
-            "Oil Temp",
-            "OIL",
-            "oil_temp",
-            "°C",
-            ".0",
-            thermal_gradient("oil_temp"),
-            VisibilityRule::air_and_heli(),
-        ),
-        "grp_air_engine",
-        3,
-    ));
+
+    // Unique Powerplant Output & Fuel % (WT already shows THR, H2O/OIL temp, Flaps & Airbrake)
     nodes.push(attach_to(
         hud_metric(
             "eng_thrust",
@@ -1666,7 +1604,7 @@ pub fn preset_air_rb_pro() -> HudProfile {
             VisibilityRule::air_and_heli(),
         ),
         "grp_air_engine",
-        4,
+        0,
     ));
     nodes.push(attach_to(
         hud_metric(
@@ -1680,94 +1618,187 @@ pub fn preset_air_rb_pro() -> HudProfile {
             VisibilityRule::air_and_heli(),
         ),
         "grp_air_engine",
-        5,
+        1,
     ));
     nodes.push(attach_to(
         hud_metric(
-            "eng_flaps",
-            "Flaps",
-            "FLAP",
-            "flaps",
+            "eng_fuel",
+            "Fuel %",
+            "FUEL",
+            "fuel_pct",
             "%",
             ".0",
-            ColorSource::static_rgba(RgbaColor::GOLD),
-            VisibilityRule {
-                formula: "flaps > 0.5".to_owned(),
-                ..VisibilityRule::air_and_heli()
-            },
+            fuel_gradient(),
+            VisibilityRule::air_and_heli(),
         ),
         "grp_air_engine",
-        6,
+        2,
     ));
     nodes.push(attach_to(
         hud_metric(
-            "eng_brake",
-            "Airbrake",
-            "BRK",
-            "airbrake",
-            "%",
-            ".0",
-            ColorSource::static_rgba(RgbaColor::WARN),
-            VisibilityRule {
-                formula: "airbrake > 0.5".to_owned(),
-                ..VisibilityRule::air_and_heli()
-            },
+            "eng_twr",
+            "Thrust-to-Weight",
+            "TWR",
+            "twr",
+            "",
+            ".2",
+            ColorSource::static_rgba(RgbaColor::ACCENT),
+            VisibilityRule::air_and_heli(),
         ),
         "grp_air_engine",
-        7,
+        3,
     ));
 
-    // Include compact Top-Left Enemy Intel & Bottom-Right Map
-    nodes.push(HudNode {
-        id: "air_enemy_roster".to_owned(),
-        name: "Enemy Roster".to_owned(),
-        anchor: Anchor9::TopLeft,
-        offset: [18.0, 56.0],
-        style: StyleSpec {
-            background: FillStyle::Solid {
-                color: ColorSource::static_rgba(RgbaColor::rgba(10, 14, 19, 152)),
+    // MEC & Trim/Wing Sweep inside Air Left Rail (values WT never displays persistently)
+    nodes.push(attach_to(
+        HudNode {
+            id: "air_mec".to_owned(),
+            name: "MEC Telemetry (/state)".to_owned(),
+            size: [Some(250.0), None],
+            style: StyleSpec {
+                background: card_bg.clone(),
+                border: card_border.clone(),
+                font_size: Some(10.5),
+                ..StyleSpec::default()
             },
-            border: BorderStyle {
-                width: 2.5,
-                color: ColorSource::static_rgba(RgbaColor::ENEMY),
-                sides: BorderSides {
-                    top: false,
-                    right: false,
-                    bottom: false,
-                    left: true,
+            visibility: VisibilityRule::air_and_heli(),
+            content: NodeContent::Widget(WidgetKind::EnginePowerplant {
+                show_per_engine: false,
+                show_mec: true,
+            }),
+            ..HudNode::default()
+        },
+        "grp_air_left_column",
+        1,
+    ));
+
+    nodes.push(attach_to(
+        HudNode {
+            id: "air_controls".to_owned(),
+            name: "Trim & Wing Sweep (/state)".to_owned(),
+            size: [Some(250.0), None],
+            style: StyleSpec {
+                background: card_bg.clone(),
+                border: card_border.clone(),
+                font_size: Some(10.5),
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::air_and_heli(),
+            content: NodeContent::Widget(WidgetKind::ControlSurfaces {
+                show_surfaces: false,
+                show_trim_and_sweep: true,
+                show_gear_lamps: false,
+            }),
+            ..HudNode::default()
+        },
+        "grp_air_left_column",
+        2,
+    ));
+
+    // SRE Enemy Roster inside Air Left Rail (never covers WT Air HUD or Radar)
+    nodes.push(attach_to(
+        HudNode {
+            id: "air_enemy_roster".to_owned(),
+            name: "Enemy Roster".to_owned(),
+            anchor: Anchor9::MidLeft,
+            offset: [0.0, 0.0],
+            style: StyleSpec {
+                background: card_bg.clone(),
+                border: BorderStyle {
+                    width: 2.5,
+                    color: ColorSource::static_rgba(RgbaColor::ENEMY),
+                    sides: BorderSides {
+                        top: false,
+                        right: false,
+                        bottom: false,
+                        left: true,
+                    },
+                    corner_radius: 1.0,
+                    padding: [6.0, 9.0, 6.0, 10.0],
+                    drop_shadow: 0.32,
                 },
-                corner_radius: 1.0,
-                padding: [6.0, 9.0, 6.0, 10.0],
-                drop_shadow: 0.32,
+                ..StyleSpec::default()
             },
+            visibility: VisibilityRule::battle_all(),
+            content: NodeContent::Widget(WidgetKind::EnemyRoster(EnemyRosterConfig::default())),
+            ..HudNode::default()
+        },
+        "grp_air_left_column",
+        3,
+    ));
+
+    // Mid-Right Air Rail (below Hit Cam, above Native Minimap): Airfield RTB + Squad/SRE Full-Air Map
+    nodes.push(HudNode {
+        id: "grp_air_right_column".to_owned(),
+        name: "Air Right Rail (RTB/Map)".to_owned(),
+        anchor: Anchor9::MidRight,
+        offset: [-14.0, 10.0],
+        style: StyleSpec {
+            background: FillStyle::None,
             ..StyleSpec::default()
         },
         visibility: VisibilityRule::battle_all(),
-        content: NodeContent::Widget(WidgetKind::EnemyRoster(EnemyRosterConfig::default())),
+        content: NodeContent::Group(GroupConfig {
+            layout: GroupLayoutMode::Vertical {
+                gap: 6.0,
+                align: StackAlign::End,
+                collapse_hidden: true,
+            },
+            hide_when_empty: true,
+        }),
         ..HudNode::default()
     });
 
-    nodes.push(HudNode {
-        id: "air_map".to_owned(),
-        name: "Tactical Map (Full Air)".to_owned(),
-        anchor: Anchor9::BottomRight,
-        offset: [-20.0, -20.0],
-        size: [Some(280.0), Some(280.0)],
-        visibility: VisibilityRule::battle_all(),
-        content: NodeContent::Widget(WidgetKind::TacticalMap(TacticalMapWidgetConfig {
-            size_px: 280.0,
-            full_map_zoom: true,
-            ..TacticalMapWidgetConfig::default()
-        })),
-        ..HudNode::default()
-    });
+    nodes.push(attach_to(
+        HudNode {
+            id: "air_rtb_summary".to_owned(),
+            name: "Airfield RTB & Targets".to_owned(),
+            size: [Some(250.0), None],
+            style: StyleSpec {
+                background: card_bg,
+                border: card_border,
+                font_size: Some(11.0),
+                ..StyleSpec::default()
+            },
+            visibility: VisibilityRule::air_and_heli(),
+            content: NodeContent::Widget(WidgetKind::TacticalMapSummary {
+                show_dimensions: false,
+                show_airfield_rtb: true,
+                show_objectives: true,
+                show_friendly_counts: false,
+            }),
+            ..HudNode::default()
+        },
+        "grp_air_right_column",
+        0,
+    ));
+
+    nodes.push(attach_to(
+        HudNode {
+            id: "air_map".to_owned(),
+            name: "Tactical Map (Full Air)".to_owned(),
+            anchor: Anchor9::MidRight,
+            offset: [0.0, 0.0],
+            size: [Some(200.0), Some(200.0)],
+            visibility: VisibilityRule {
+                formula: "mode.is_sre || mode.in_squad".to_owned(),
+                ..VisibilityRule::battle_all()
+            },
+            content: NodeContent::Widget(WidgetKind::TacticalMap(TacticalMapWidgetConfig {
+                size_px: 200.0,
+                full_map_zoom: true,
+                ..TacticalMapWidgetConfig::default()
+            })),
+            ..HudNode::default()
+        },
+        "grp_air_right_column",
+        1,
+    ));
 
     let mut profile = HudProfile {
         id: "air_rb_pro".to_owned(),
         name: "Air RB Pro (WTRTI)".to_owned(),
-        description:
-            "Aviator cockpit HUD with crosshair flanks, G-dial, SEP graph & cross-field gradients"
-                .to_owned(),
+        description: "Aviator HUD showing only telemetry War Thunder lacks: SEP energy graph, Vy climb, AoA, G-dial, Mach, thrust/MEC, trim/sweep & airfield RTB".to_owned(),
         role: ProfileRole::Full,
         builtin: true,
         source_template_id: Some("air_rb_pro".to_owned()),
@@ -1786,89 +1817,125 @@ pub fn preset_air_rb_pro() -> HudProfile {
     profile
 }
 
-/// Template 3: Ground RB Combat Minimal — center-screen combat alerts + clean tactical awareness.
+/// Template 3: Ground RB Combat Minimal — silent when healthy; critical alerts above crosshair
+/// (clear of compass, kill banner, FPE prompt, own damage text, SPAA radar & hit cam).
 pub fn preset_ground_minimal() -> HudProfile {
     let mut base = preset_default_tactical();
     "ground_minimal".clone_into(&mut base.id);
     "Ground RB Combat Minimal".clone_into(&mut base.name);
-    "Center-screen LWS/Fire/Repair/Ammo alerts + clean tactical battle intel"
+    "Zero-clutter Tank & SPAA combat HUD: silent when healthy, top-center low 1st-stage ammo alert only"
         .clone_into(&mut base.description);
     base.source_template_id = Some("ground_minimal".to_owned());
 
-    // Move critical tank alerts directly beneath crosshair (`Center` + offset `[0, 140]`)
+    // Detach critical combat alerts cleanly to Top-Center above the crosshair and below kill banner
     if let Some(grp) = base.node_mut("grp_telemetry") {
         "Combat Alert Cluster".clone_into(&mut grp.name);
-        grp.anchor = Anchor9::Center;
-        grp.offset = [0.0, 150.0];
+        grp.parent_id = None;
+        grp.anchor = Anchor9::TopCenter;
+        grp.offset = [0.0, 152.0];
         if let NodeContent::Group(g) = &mut grp.content {
             g.layout = GroupLayoutMode::Vertical {
-                gap: 4.0,
+                gap: 2.0,
                 align: StackAlign::Center,
                 collapse_hidden: true,
             };
         }
     }
-    if let Some(lws) = base.node_mut("alert_lws") {
-        lws.style.font_size = Some(17.0);
-        lws.style.background = FillStyle::Solid {
-            color: ColorSource::gradient(
-                "0.35 + 0.65 * pulse(5)",
-                GradientSpace::Oklab,
-                vec![
-                    GradientStop {
-                        at: 0.35,
-                        color: RgbaColor::rgba(140, 24, 20, 110),
-                    },
-                    GradientStop {
-                        at: 1.0,
-                        color: RgbaColor::rgba(220, 38, 32, 185),
-                    },
-                ],
-            ),
+    if let Some(ammo) = base.node_mut("tank_low_ammo") {
+        ammo.style.font_size = Some(16.0);
+        ammo.style.background = FillStyle::Solid {
+            color: ColorSource::static_rgba(RgbaColor::rgba(140, 24, 20, 145)),
         };
-        lws.style.border.padding = [4.0, 10.0, 4.0, 10.0];
+        ammo.style.border.padding = [4.0, 10.0, 4.0, 10.0];
     }
+    // Keep Ground Minimal 100% quiet when healthy, showing only low 1st-stage ready-rack ammo
+    // alert (not prominently surfaced by WT's native HUD), with zero native HUD duplication.
+    let drop_ids = [
+        "m_sep",
+        "m_vy",
+        "m_aoa",
+        "m_g",
+        "m_mach",
+        "own_grid",
+        "w_air_powerplant",
+        "w_air_controls",
+        "w_cap_zones",
+        "w_tactical_map",
+        "w_map_rtb",
+        "grp_opt_feeds",
+        "opt_kill_feed",
+        "opt_battle_chat",
+        "opt_local_api_status",
+    ];
+    base.nodes.retain(|n| !drop_ids.contains(&n.id.as_str()));
     base.sanitize();
     base
 }
 
-/// Template 4: Squadron Commander — large tactical map, kill feed, and expanded intel.
+/// Template 4: Squadron Commander — expanded 320px Tactical Map anchored cleanly to the minimap
+/// corner + live battle log in the right rail (never covering the Tank Action Bar).
 pub fn preset_squadron_commander() -> HudProfile {
     let mut base = preset_default_tactical();
     "squadron_commander".clone_into(&mut base.id);
     "Squadron Commander".clone_into(&mut base.name);
-    "Expanded tactical map, live battle log, full enemy & ally rosters"
+    "Expanded 320px Tactical Map, live battle log, full enemy & ally rosters without overlapping radar, hit cam or action bar"
         .clone_into(&mut base.description);
     base.source_template_id = Some("squadron_commander".to_owned());
 
+    // Detach Tactical Map into an expanded 320px corner command map (always visible for Commander).
     if let Some(map) = base.node_mut("w_tactical_map") {
-        map.size = [Some(390.0), Some(390.0)];
+        map.parent_id = None;
+        map.anchor = Anchor9::BottomRight;
+        map.offset = [-12.0, -12.0];
+        map.size = [Some(320.0), Some(320.0)];
+        map.visibility.formula.clear();
         if let NodeContent::Widget(WidgetKind::TacticalMap(m)) = &mut map.content {
-            m.size_px = 390.0;
+            m.size_px = 320.0;
         }
     }
 
-    base.nodes.push(HudNode {
-        id: "cmd_killfeed".to_owned(),
-        name: "Battle Log".to_owned(),
-        anchor: Anchor9::BottomCenter,
-        offset: [0.0, -24.0],
-        size: [Some(380.0), None],
-        style: StyleSpec {
-            background: FillStyle::Solid {
-                color: ColorSource::static_rgba(RgbaColor::rgba(14, 18, 24, 110)),
+    // Restore expanded callouts capacity for Squadron Commander.
+    if let Some(feed) = base.node_mut("w_tactical_feed")
+        && let NodeContent::Widget(WidgetKind::TacticalCalloutsFeed {
+            max_callouts,
+            max_recommendations,
+            ..
+        }) = &mut feed.content
+    {
+        *max_callouts = 4;
+        *max_recommendations = 2;
+    }
+
+    // Remove opt-in kill feed from commander preset since `cmd_killfeed` is always active.
+    base.nodes.retain(|n| n.id != "opt_kill_feed");
+
+    base.nodes.push(attach_to(
+        HudNode {
+            id: "cmd_killfeed".to_owned(),
+            name: "Battle Log".to_owned(),
+            anchor: Anchor9::MidRight,
+            offset: [0.0, 0.0],
+            size: [Some(300.0), None],
+            style: StyleSpec {
+                background: FillStyle::Solid {
+                    color: ColorSource::static_rgba(RgbaColor::rgba(14, 18, 24, 152)),
+                },
+                border: BorderStyle {
+                    width: 1.0,
+                    color: ColorSource::static_rgba(RgbaColor::rgba(185, 206, 230, 42)),
+                    padding: [5.0, 8.0, 5.0, 8.0],
+                    ..BorderStyle::default()
+                },
+                font_size: Some(11.0),
+                ..StyleSpec::default()
             },
-            border: BorderStyle {
-                padding: [5.0, 8.0, 5.0, 8.0],
-                ..BorderStyle::default()
-            },
-            font_size: Some(11.5),
-            ..StyleSpec::default()
+            visibility: VisibilityRule::battle_all(),
+            content: NodeContent::Widget(WidgetKind::KillFeedLog { max_lines: 6 }),
+            ..HudNode::default()
         },
-        visibility: VisibilityRule::battle_all(),
-        content: NodeContent::Widget(WidgetKind::KillFeedLog { max_lines: 6 }),
-        ..HudNode::default()
-    });
+        "grp_right_column",
+        2,
+    ));
 
     base.sanitize();
     base
@@ -1923,11 +1990,24 @@ pub fn preset_sre_tactical_layer() -> HudProfile {
         .collect();
     for node in &mut nodes {
         node.visibility.mode_filter = GameModeFilter::SquadronOnly;
+        match node.id.as_str() {
+            "grp_enemy_intel" => {
+                node.parent_id = None;
+                node.anchor = Anchor9::MidLeft;
+                node.offset = [14.0, 20.0];
+            }
+            "grp_callouts" => {
+                node.parent_id = None;
+                node.anchor = Anchor9::MidRight;
+                node.offset = [-14.0, -30.0];
+            }
+            _ => {}
+        }
     }
     let mut profile = HudProfile {
         id: "sre_tactical_layer".to_owned(),
         name: "Squadron Battles Layer".to_owned(),
-        description: "Composable SRE add-on layer (Enemy Intel, 8v8 Force/Gate bar, Gate C callouts, Hangar Readiness) stacked over any vehicle profile"
+        description: "Composable SRE add-on layer (Enemy Intel, 8v8 Force/Gate bar, Gate C callouts, Hangar Readiness) stacked safely over any vehicle profile"
             .to_owned(),
         role: ProfileRole::Layer,
         builtin: true,
@@ -1941,10 +2021,7 @@ pub fn preset_sre_tactical_layer() -> HudProfile {
 }
 
 /// Template 6: Local API Complete (8111) — complete, scannable live layout covering every
-/// War Thunder localhost endpoint: compass & capture zones, flight kinematics/energy/aero/fuel,
-/// E1..E8 powerplant & MEC, visual control surfaces, cockpit/tank/naval systems, damaged modules
-/// & crew, personal HUD alerts, mission objectives, map info/RTB, tactical map, combat feed,
-/// local battle chat, hangar Protection Analysis/DM log & 14-endpoint health monitor.
+/// War Thunder localhost endpoint while respecting SPAA radar, hit cam, tank X-ray, action bar & minimap.
 #[allow(clippy::too_many_lines)]
 pub fn preset_local_api_complete() -> HudProfile {
     let mut nodes = Vec::new();
@@ -1959,12 +2036,12 @@ pub fn preset_local_api_complete() -> HudProfile {
         ..BorderStyle::default()
     };
 
-    // Top-Center: Compass Tape + Capture Zone Diamonds
+    // Top-Center: Compact Horizontal Compass Tape + Capture Zone Diamonds (below WT compass/tickets)
     nodes.push(HudNode {
         id: "grp_8111_top".to_owned(),
         name: "Navigation & Zones (8111)".to_owned(),
         anchor: Anchor9::TopCenter,
-        offset: [0.0, 12.0],
+        offset: [0.0, 92.0],
         z_index: 12,
         style: StyleSpec {
             background: FillStyle::None,
@@ -1972,9 +2049,10 @@ pub fn preset_local_api_complete() -> HudProfile {
         },
         visibility: VisibilityRule::battle_all(),
         content: NodeContent::Group(GroupConfig {
-            layout: GroupLayoutMode::Vertical {
-                gap: 4.0,
+            layout: GroupLayoutMode::Horizontal {
+                gap: 8.0,
                 align: StackAlign::Center,
+                wrap: false,
                 collapse_hidden: true,
             },
             hide_when_empty: true,
@@ -1985,7 +2063,7 @@ pub fn preset_local_api_complete() -> HudProfile {
         HudNode {
             id: "api_compass".to_owned(),
             name: "Compass Tape".to_owned(),
-            size: [Some(280.0), Some(24.0)],
+            size: [Some(240.0), Some(24.0)],
             style: StyleSpec {
                 background: card_bg.clone(),
                 border: BorderStyle {
@@ -2019,7 +2097,7 @@ pub fn preset_local_api_complete() -> HudProfile {
             visibility: VisibilityRule::battle_all(),
             content: NodeContent::Widget(WidgetKind::CaptureZoneDiamond {
                 zone_index: None,
-                diamond_radius: 10.0,
+                diamond_radius: 8.5,
                 show_timer: true,
                 spacing: 8.0,
                 friendly_color: ColorSource::static_rgba(RgbaColor::FRIENDLY),
@@ -2033,12 +2111,12 @@ pub fn preset_local_api_complete() -> HudProfile {
         1,
     ));
 
-    // Top-Left: Vehicle Identity + Flight Kinematics + Powerplant/MEC + Control Surfaces + Cockpit/Tank Systems + Damage/Crew + Alerts
+    // Mid-Left Rail: Vehicle Identity + Flight/Powerplant/Controls (Air) + Tank Systems/Crew/Modules (Ground) + Alerts + Local Feeds
     nodes.push(HudNode {
         id: "grp_8111_left".to_owned(),
         name: "Vehicle & Systems (8111)".to_owned(),
-        anchor: Anchor9::TopLeft,
-        offset: [16.0, 50.0],
+        anchor: Anchor9::MidLeft,
+        offset: [14.0, 12.0],
         z_index: 12,
         style: StyleSpec {
             background: FillStyle::None,
@@ -2233,12 +2311,13 @@ pub fn preset_local_api_complete() -> HudProfile {
         7,
     ));
 
-    // Top-Right: Local API Monitor + Mission Objectives + Map Info & RTB + Protection Analysis / DM Log
+    // Mid-Right Rail: Local API Monitor + Mission Objectives + Map Info & RTB + Compact Map
+    // (clear of Top-Right Enemy Hit Cam and Bottom-Right Native Minimap)
     nodes.push(HudNode {
         id: "grp_8111_right".to_owned(),
         name: "Mission, Map & Status (8111)".to_owned(),
-        anchor: Anchor9::TopRight,
-        offset: [-16.0, 50.0],
+        anchor: Anchor9::MidRight,
+        offset: [-14.0, 8.0],
         z_index: 12,
         style: StyleSpec {
             background: FillStyle::None,
@@ -2259,7 +2338,7 @@ pub fn preset_local_api_complete() -> HudProfile {
         HudNode {
             id: "api_dashboard".to_owned(),
             name: "Local API Monitor (8111)".to_owned(),
-            size: [Some(310.0), None],
+            size: [Some(290.0), None],
             style: StyleSpec {
                 background: card_bg.clone(),
                 border: card_border.clone(),
@@ -2281,7 +2360,7 @@ pub fn preset_local_api_complete() -> HudProfile {
         HudNode {
             id: "api_mission".to_owned(),
             name: "Mission Objectives (/mission.json)".to_owned(),
-            size: [Some(310.0), None],
+            size: [Some(290.0), None],
             style: StyleSpec {
                 background: card_bg.clone(),
                 border: card_border.clone(),
@@ -2302,7 +2381,7 @@ pub fn preset_local_api_complete() -> HudProfile {
         HudNode {
             id: "api_map_summary".to_owned(),
             name: "Map Info & Airfield RTB".to_owned(),
-            size: [Some(310.0), None],
+            size: [Some(290.0), None],
             style: StyleSpec {
                 background: card_bg.clone(),
                 border: card_border.clone(),
@@ -2321,56 +2400,59 @@ pub fn preset_local_api_complete() -> HudProfile {
         "grp_8111_right",
         2,
     ));
+
+    // Compact Live Tactical Map inside Mid-Right Rail (never covers WT's bottom-right minimap)
     nodes.push(attach_to(
         HudNode {
-            id: "api_protection_log".to_owned(),
-            name: "Protection Analysis & DM Log".to_owned(),
-            size: [Some(340.0), None],
-            style: StyleSpec {
-                background: card_bg.clone(),
-                border: card_border.clone(),
-                font_size: Some(11.0),
-                ..StyleSpec::default()
-            },
-            visibility: VisibilityRule::always(),
-            content: NodeContent::Widget(WidgetKind::ProtectionAnalysisLog {
-                max_lines: 6,
-                show_dm_log: true,
-                show_weblog: true,
-            }),
+            id: "api_minimap".to_owned(),
+            name: "Tactical Map (/map.img)".to_owned(),
+            anchor: Anchor9::MidRight,
+            offset: [0.0, 0.0],
+            size: [Some(200.0), Some(200.0)],
+            z_index: 10,
+            // Local API Complete always exposes `/map.img` in battle (useful with Alt+Z or debugging).
+            visibility: VisibilityRule::battle_all(),
+            content: NodeContent::Widget(WidgetKind::TacticalMap(TacticalMapWidgetConfig {
+                size_px: 200.0,
+                ..TacticalMapWidgetConfig::default()
+            })),
             ..HudNode::default()
         },
         "grp_8111_right",
         3,
     ));
 
-    // Bottom-Left: Local Battle Chat + Combat Feed
-    nodes.push(HudNode {
-        id: "grp_8111_feeds".to_owned(),
-        name: "Battle Feeds (/hudmsg & /gamechat)".to_owned(),
-        anchor: Anchor9::BottomLeft,
-        offset: [16.0, -24.0],
-        z_index: 10,
-        style: StyleSpec {
-            background: FillStyle::None,
-            ..StyleSpec::default()
-        },
-        visibility: VisibilityRule::battle_all(),
-        content: NodeContent::Group(GroupConfig {
-            layout: GroupLayoutMode::Vertical {
-                gap: 5.0,
-                align: StackAlign::Start,
-                collapse_hidden: true,
+    // Local Battle Chat + Combat Feed inside Mid-Left Rail (below alerts, never covers Tank X-Ray)
+    nodes.push(attach_to(
+        HudNode {
+            id: "grp_8111_feeds".to_owned(),
+            name: "Battle Feeds (/hudmsg & /gamechat)".to_owned(),
+            anchor: Anchor9::MidLeft,
+            offset: [0.0, 0.0],
+            z_index: 10,
+            style: StyleSpec {
+                background: FillStyle::None,
+                ..StyleSpec::default()
             },
-            hide_when_empty: true,
-        }),
-        ..HudNode::default()
-    });
+            visibility: VisibilityRule::battle_all(),
+            content: NodeContent::Group(GroupConfig {
+                layout: GroupLayoutMode::Vertical {
+                    gap: 4.0,
+                    align: StackAlign::Start,
+                    collapse_hidden: true,
+                },
+                hide_when_empty: true,
+            }),
+            ..HudNode::default()
+        },
+        "grp_8111_left",
+        8,
+    ));
     nodes.push(attach_to(
         HudNode {
             id: "api_kill_feed".to_owned(),
             name: "Combat Feed (/hudmsg damage)".to_owned(),
-            size: [Some(360.0), None],
+            size: [Some(300.0), None],
             style: StyleSpec {
                 background: card_bg.clone(),
                 border: card_border.clone(),
@@ -2378,7 +2460,7 @@ pub fn preset_local_api_complete() -> HudProfile {
                 ..StyleSpec::default()
             },
             visibility: VisibilityRule::battle_all(),
-            content: NodeContent::Widget(WidgetKind::KillFeedLog { max_lines: 6 }),
+            content: NodeContent::Widget(WidgetKind::KillFeedLog { max_lines: 5 }),
             ..HudNode::default()
         },
         "grp_8111_feeds",
@@ -2388,16 +2470,16 @@ pub fn preset_local_api_complete() -> HudProfile {
         HudNode {
             id: "api_battle_chat".to_owned(),
             name: "Battle Chat (/gamechat)".to_owned(),
-            size: [Some(360.0), None],
+            size: [Some(300.0), None],
             style: StyleSpec {
-                background: card_bg,
-                border: card_border,
+                background: card_bg.clone(),
+                border: card_border.clone(),
                 font_size: Some(11.0),
                 ..StyleSpec::default()
             },
             visibility: VisibilityRule::battle_all(),
             content: NodeContent::Widget(WidgetKind::BattleChatFeed {
-                max_lines: 5,
+                max_lines: 4,
                 squad_only: false,
                 show_timestamps: true,
             }),
@@ -2407,26 +2489,33 @@ pub fn preset_local_api_complete() -> HudProfile {
         1,
     ));
 
-    // Bottom-Right: Live Tactical Map (`/map.img` + friendly markers + capture zones)
+    // Hangar Protection Analysis (`/weblog`) & Test Drive `/dm_log` — clears crew bar & Hit Cam
     nodes.push(HudNode {
-        id: "api_minimap".to_owned(),
-        name: "Tactical Map (/map.img)".to_owned(),
+        id: "api_protection_log".to_owned(),
+        name: "Protection Analysis & DM Log".to_owned(),
         anchor: Anchor9::BottomRight,
-        offset: [-16.0, -24.0],
-        size: [Some(220.0), Some(220.0)],
-        z_index: 10,
-        visibility: VisibilityRule::battle_all(),
-        content: NodeContent::Widget(WidgetKind::TacticalMap(TacticalMapWidgetConfig {
-            size_px: 220.0,
-            ..TacticalMapWidgetConfig::default()
-        })),
+        offset: [-24.0, -170.0],
+        size: [Some(330.0), None],
+        z_index: 12,
+        style: StyleSpec {
+            background: card_bg,
+            border: card_border,
+            font_size: Some(11.0),
+            ..StyleSpec::default()
+        },
+        visibility: VisibilityRule::always(),
+        content: NodeContent::Widget(WidgetKind::ProtectionAnalysisLog {
+            max_lines: 6,
+            show_dm_log: true,
+            show_weblog: true,
+        }),
         ..HudNode::default()
     });
 
     let mut profile = HudProfile {
         id: "local_api_pro".to_owned(),
         name: "Local API Complete (8111)".to_owned(),
-        description: "Complete human-readable overlay for every War Thunder localhost:8111 endpoint (flight/energy, E1..E8 powerplant/MEC, controls, cockpit/tank/naval, mission, map RTB, minimap, alerts, chat, weblog & status)".to_owned(),
+        description: "Complete human-readable overlay for every War Thunder localhost:8111 endpoint arranged in safe side zones".to_owned(),
         role: ProfileRole::Full,
         builtin: true,
         source_template_id: Some("local_api_pro".to_owned()),
@@ -4555,6 +4644,36 @@ mod tests {
             let mut node = (entry.build)();
             node.sanitize();
             assert_ne!(node.id, "");
+        }
+    }
+
+    #[test]
+    fn builtin_battle_roots_avoid_war_thunder_native_hud_corners() {
+        for preset in builtin_profile_presets() {
+            for &idx in &preset.root_indices() {
+                let node = &preset.nodes[idx];
+                if !node.enabled || !node.visibility.in_battle {
+                    continue;
+                }
+                // Battle root panels must NEVER anchor into:
+                // - TopLeft (SPAA Radar PPI & native Air HUD)
+                // - TopRight (Enemy Hit Cam / Kill Cam & module damage list)
+                // - BottomLeft (Tank X-Ray circle & Air damage paperdoll)
+                // - BottomCenter (Tank Action Bar, FPE prompt & own damage log)
+                assert!(
+                    !matches!(
+                        node.anchor,
+                        Anchor9::TopLeft
+                            | Anchor9::TopRight
+                            | Anchor9::BottomLeft
+                            | Anchor9::BottomCenter
+                    ),
+                    "preset '{}' battle root '{}' uses unsafe War Thunder HUD anchor {:?}",
+                    preset.id,
+                    node.id,
+                    node.anchor
+                );
+            }
         }
     }
 }

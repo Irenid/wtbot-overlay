@@ -200,7 +200,8 @@ pub(crate) fn render_atomic_profile_stack(
     let mut any_animated = false;
 
     for &profile in profiles {
-        let mut eval_ctx = HudEvalContext::new(snap, time_sec, opts.simulator);
+        let mut eval_ctx =
+            HudEvalContext::new(snap, time_sec, opts.simulator).with_hud_config(&config.hud);
         eval_ctx.populate_widget_values(profile, &mut runtime.formula_cache);
 
         // Record live sparkline samples for enabled Sparkline nodes, skipping descendants of
@@ -571,16 +572,19 @@ fn widget_enabled_by_config(kind: &WidgetKind, snap: &AppSnapshot, config: &Clie
         WidgetKind::HangarChecklist { .. } | WidgetKind::HangarQueueRadar { .. } => {
             config.squadron.show_hangar_panel
         }
-        WidgetKind::KillFeedLog { .. }
-        | WidgetKind::MissionObjectives { .. }
-        | WidgetKind::BattleChatFeed { .. }
-        | WidgetKind::VehicleAlertsLog { .. }
-        | WidgetKind::FlightKinematics { .. }
+        WidgetKind::MissionObjectives { .. } | WidgetKind::TacticalMapSummary { .. } => {
+            config.hud.show_mission_objectives
+        }
+        WidgetKind::FlightKinematics { .. }
         | WidgetKind::ControlSurfaces { .. }
         | WidgetKind::EnginePowerplant { .. }
         | WidgetKind::CockpitSystems { .. }
-        | WidgetKind::TacticalMapSummary { .. }
-        | WidgetKind::ProtectionAnalysisLog { .. }
+        | WidgetKind::VehicleAlertsLog { .. } => {
+            config.hud.enabled && config.hud.show_vehicle_systems
+        }
+        WidgetKind::ProtectionAnalysisLog { .. } => config.hud.show_protection_log,
+        WidgetKind::KillFeedLog { .. }
+        | WidgetKind::BattleChatFeed { .. }
         | WidgetKind::LocalApiDashboard { .. }
         | WidgetKind::ConnectionStatusBadge { .. }
         | WidgetKind::CustomText { .. }
@@ -632,8 +636,9 @@ fn widget_has_live_data(
             eval_ctx.get_var("crew").is_some() && eval_ctx.get_var("crew_total").is_some()
         }
         WidgetKind::VehicleIdentity { .. } => t.valid && t.display_vehicle_name().is_some(),
-        WidgetKind::GridSectorBadge { .. } => {
-            (t.valid && own_grid_sector(snap).is_some()) || eval_ctx.get_var("hdg").is_some()
+        WidgetKind::GridSectorBadge { show_heading, .. } => {
+            (t.valid && own_grid_sector(snap).is_some())
+                || (*show_heading && eval_ctx.get_var("hdg").is_some())
         }
         WidgetKind::BattleClock { .. } => snap.battle_state.is_some(),
         WidgetKind::OpposingTicketBar { .. } => {
@@ -755,18 +760,41 @@ fn widget_has_live_data(
                     || t.gear_pct.is_some()
                     || t.wing_sweep_pct.is_some())
         }
-        WidgetKind::EnginePowerplant { .. } => {
+        WidgetKind::EnginePowerplant {
+            show_per_engine,
+            show_mec,
+        } => {
             t.valid
-                && (!t.engines.is_empty()
-                    || t.throttle_pct.is_some()
-                    || t.radiator_pct.is_some()
-                    || t.mixture_pct.is_some()
-                    || t.nozzle_pct.is_some())
+                && ((*show_per_engine && !t.engines.is_empty())
+                    || (*show_mec
+                        && (t.rpm_throttle_pct.is_some()
+                            || t.radiator_pct.is_some()
+                            || t.oil_radiator_pct.is_some()
+                            || t.mixture_pct.is_some()
+                            || t.compressor_stage.is_some()
+                            || t.magneto.is_some()
+                            || t.nozzle_pct.is_some()
+                            || t.manifold_pressure_atm.is_some()
+                            || t.prop_efficiency_pct.is_some()
+                            || t.prop_pitch_deg.is_some())))
         }
         WidgetKind::CockpitSystems { .. } => t.valid,
-        WidgetKind::TacticalMapSummary { .. } => {
+        WidgetKind::TacticalMapSummary {
+            show_dimensions,
+            show_airfield_rtb,
+            show_objectives,
+            show_friendly_counts,
+        } => {
+            let sum = &snap.map_objects_summary;
             snap.in_battle
-                && (snap.map_info.is_some() || snap.map_objects_summary.total_objects > 0)
+                && ((*show_dimensions && snap.map_info.is_some())
+                    || (*show_airfield_rtb && sum.nearest_friendly_airfield.is_some())
+                    || (*show_objectives
+                        && (snap.capture_zones.iter().any(|z| z.distance_m.is_some())
+                            || sum.nearest_bombing_point.is_some()
+                            || sum.bombing_point_count > 0
+                            || sum.defending_point_count > 0))
+                    || (*show_friendly_counts && sum.total_objects > 0))
         }
         WidgetKind::ProtectionAnalysisLog {
             show_dm_log,
@@ -774,8 +802,7 @@ fn widget_has_live_data(
             ..
         } => {
             (*show_weblog && !snap.weblog.entries.is_empty())
-                || (*show_dm_log
-                    && (!snap.dm_log.entries.is_empty() || snap.is_replay_or_test_drive))
+                || (*show_dm_log && !snap.dm_log.entries.is_empty())
         }
         WidgetKind::HangarChecklist { .. } => snap.hangar_checklist.is_some(),
         WidgetKind::HangarQueueRadar { .. } => snap.hangar_checklist.as_ref().is_some_and(|h| {
@@ -838,81 +865,101 @@ fn render_node_in_ui(
         left: pad[3].round() as i8,
     };
 
-    let frame_resp = egui::Frame::new()
-        .fill(Color32::TRANSPARENT)
-        .stroke(Stroke::NONE)
-        .inner_margin(margin)
-        .show(ui, |ui| {
-            let screen_w = ui.ctx().screen_rect().width().max(120.0);
-            let max_auto_w = (screen_w - pad[1] - pad[3] - 16.0).max(60.0);
-            let origin = ui.cursor().min;
-            if let Some(w) = node.size[0] {
-                let inner_w = (w - pad[1] - pad[3]).max(8.0);
-                ui.set_min_width(inner_w);
-                ui.set_max_width(inner_w);
-                let clip = ui.clip_rect();
-                wt_clip_ui_rect(
-                    ui,
-                    Rect::from_min_max(
-                        Pos2::new(origin.x, clip.min.y),
-                        Pos2::new(origin.x + inner_w, clip.max.y),
-                    ),
-                );
-            } else if ui.max_rect().width() > max_auto_w {
-                ui.set_max_width(max_auto_w);
-            }
-            if let Some(h) = node.size[1] {
-                let inner_h = (h - pad[0] - pad[2]).max(6.0);
-                ui.set_min_height(inner_h);
-                ui.set_max_height(inner_h);
-                let clip = ui.clip_rect();
-                wt_clip_ui_rect(
-                    ui,
-                    Rect::from_min_max(
-                        Pos2::new(clip.min.x, origin.y),
-                        Pos2::new(clip.max.x, origin.y + inner_h),
-                    ),
-                );
-            }
-
-            let mut render_inner = |ui: &mut egui::Ui| match &node.content {
-                NodeContent::Group(gcfg) => {
-                    render_group_children(
-                        ui, profile, node, gcfg, &style, snap, config, minimap, eval_ctx, runtime,
-                        lang, opts, actions, hit_map,
+    let mut render_frame = |ui: &mut egui::Ui| {
+        egui::Frame::new()
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .inner_margin(margin)
+            .show(ui, |ui| {
+                let screen_w = ui.ctx().screen_rect().width().max(120.0);
+                let max_auto_w = (screen_w - pad[1] - pad[3] - 16.0).max(60.0);
+                let origin = ui.cursor().min;
+                if let Some(w) = node.size[0] {
+                    let inner_w = (w - pad[1] - pad[3]).max(8.0);
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    let clip = ui.clip_rect();
+                    wt_clip_ui_rect(
+                        ui,
+                        Rect::from_min_max(
+                            Pos2::new(origin.x, clip.min.y),
+                            Pos2::new(origin.x + inner_w, clip.max.y),
+                        ),
+                    );
+                } else if ui.max_rect().width() > max_auto_w {
+                    ui.set_max_width(max_auto_w);
+                }
+                if let Some(h) = node.size[1] {
+                    let inner_h = (h - pad[0] - pad[2]).max(6.0);
+                    ui.set_min_height(inner_h);
+                    ui.set_max_height(inner_h);
+                    let clip = ui.clip_rect();
+                    wt_clip_ui_rect(
+                        ui,
+                        Rect::from_min_max(
+                            Pos2::new(clip.min.x, origin.y),
+                            Pos2::new(clip.max.x, origin.y + inner_h),
+                        ),
                     );
                 }
-                NodeContent::Widget(kind) => {
-                    // Always reset internal widget layout to top-down left-aligned so a parent
-                    // `StackAlign::End` vertical group aligns the widget block to the right edge
-                    // without flipping internal `ui.horizontal` calls into right-to-left order.
-                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                        render_atomic_widget(
-                            ui,
-                            &profile.id,
-                            node,
-                            kind,
-                            &style,
-                            self_val,
-                            snap,
-                            config,
-                            minimap,
-                            eval_ctx,
-                            runtime,
-                            lang,
-                            opts,
-                            actions,
-                            hit_map,
+
+                let mut render_inner = |ui: &mut egui::Ui| match &node.content {
+                    NodeContent::Group(gcfg) => {
+                        render_group_children(
+                            ui, profile, node, gcfg, &style, snap, config, minimap, eval_ctx,
+                            runtime, lang, opts, actions, hit_map,
                         );
-                    });
+                    }
+                    NodeContent::Widget(kind) => {
+                        // Always reset internal widget layout to top-down left-aligned so a parent
+                        // `StackAlign::End` vertical group aligns the widget block to the right edge
+                        // without flipping internal `ui.horizontal` calls into right-to-left order.
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            render_atomic_widget(
+                                ui,
+                                &profile.id,
+                                node,
+                                kind,
+                                &style,
+                                self_val,
+                                snap,
+                                config,
+                                minimap,
+                                eval_ctx,
+                                runtime,
+                                lang,
+                                opts,
+                                actions,
+                                hit_map,
+                            );
+                        });
+                    }
+                };
+                if node.size[0].is_some() {
+                    with_auto_size_hud_width(false, || render_inner(ui));
+                } else {
+                    render_inner(ui);
                 }
-            };
-            if node.size[0].is_some() {
-                with_auto_size_hud_width(false, || render_inner(ui));
-            } else {
-                render_inner(ui);
-            }
-        });
+            })
+    };
+
+    // Inside `StackAlign::End` / `StackAlign::Center` vertical parents, allocate a fixed-width
+    // left-to-right slot first so `set_max_width` & `clip_rect` stay properly aligned to the
+    // child's positioned left edge instead of shrinking against the parent's opposite edge.
+    let frame_resp = if let Some(w) = node.size[0]
+        && ui.layout().cross_align() != egui::Align::Min
+    {
+        let req_w = w.max(pad[1] + pad[3] + 8.0);
+        let req_h = node.size[1].unwrap_or(0.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(req_w, req_h),
+            egui::Layout::top_down(egui::Align::Min),
+            render_frame,
+        )
+        .inner
+    } else {
+        render_frame(ui)
+    };
 
     let mut rect = frame_resp.response.rect;
     if let Some(w) = node.size[0] {
@@ -1042,24 +1089,85 @@ fn render_group_children(
             align,
             collapse_hidden,
         } => {
-            let layout = match align {
-                StackAlign::Start => egui::Layout::top_down(egui::Align::Min),
-                StackAlign::Center => egui::Layout::top_down(egui::Align::Center),
-                StackAlign::End => egui::Layout::top_down(egui::Align::Max),
-                StackAlign::Stretch => egui::Layout::top_down_justified(egui::Align::Min),
+            // For `StackAlign::Center` and `StackAlign::End`, lay out children inside a normal
+            // `top_down(Align::Min)` column with explicit leading padding computed from measured
+            // sibling widths. Using egui's `top_down(Align::Max)` directly inside an auto-sizing
+            // `Area` latches to `max_rect.max.x` and prevents the group from ever shrinking or
+            // converging cleanly on right-anchored rails.
+            let use_explicit_align = matches!(align, StackAlign::Center | StackAlign::End);
+            let layout = if matches!(align, StackAlign::Stretch) {
+                egui::Layout::top_down_justified(egui::Align::Min)
+            } else {
+                egui::Layout::top_down(egui::Align::Min)
             };
+            let pad = group_node.style.border.padding;
+            let explicit_inner_w =
+                group_node.size[0].map_or(0.0, |w| (w - pad[1] - pad[3]).max(0.0));
             ui.with_layout(layout, |ui| {
                 ui.spacing_mut().item_spacing.y = *gap;
+                let mut visible_children: Vec<(usize, bool)> =
+                    Vec::with_capacity(child_indices.len());
+                let mut max_child_w = explicit_inner_w;
                 for ci in child_indices {
                     let child = &profile.nodes[ci];
-                    if !node_has_visible_content(
+                    let vis = node_has_visible_content(
                         profile, child, snap, config, eval_ctx, runtime, lang, opts,
-                    ) {
-                        if !collapse_hidden {
-                            let sz = estimated_node_size(child, runtime);
-                            ui.allocate_exact_size(Vec2::new(sz[0], sz[1]), Sense::hover());
+                    );
+                    if vis {
+                        if use_explicit_align {
+                            let cw = child.size[0].unwrap_or_else(|| {
+                                runtime
+                                    .last_measured_sizes
+                                    .get(&child.id)
+                                    .map_or(0.0, |s| s[0])
+                            });
+                            max_child_w = max_child_w.max(cw);
                         }
+                        visible_children.push((ci, true));
+                    } else if !collapse_hidden {
+                        visible_children.push((ci, false));
+                    }
+                }
+                for (ci, vis) in visible_children {
+                    let child = &profile.nodes[ci];
+                    if !vis {
+                        let sz = estimated_node_size(child, runtime);
+                        ui.allocate_exact_size(Vec2::new(sz[0], sz[1]), Sense::hover());
                         continue;
+                    }
+                    if use_explicit_align {
+                        let child_w = child.size[0]
+                            .or_else(|| runtime.last_measured_sizes.get(&child.id).map(|s| s[0]));
+                        let lead = child_w.map_or(0.0, |cw| {
+                            let slack = (max_child_w - cw).max(0.0);
+                            if matches!(align, StackAlign::Center) {
+                                slack * 0.5
+                            } else {
+                                slack
+                            }
+                        });
+                        if lead > 0.5 {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.add_space(lead);
+                                render_node_in_ui(
+                                    ui,
+                                    profile,
+                                    child,
+                                    group_style,
+                                    snap,
+                                    config,
+                                    minimap,
+                                    eval_ctx,
+                                    runtime,
+                                    lang,
+                                    opts,
+                                    actions,
+                                    hit_map,
+                                );
+                            });
+                            continue;
+                        }
                     }
                     render_node_in_ui(
                         ui,
@@ -3170,14 +3278,18 @@ fn render_atomic_widget(
         } => {
             let sector =
                 own_grid_sector(snap).or_else(|| opts.studio_mode.then(|| "D5".to_owned()));
-            let hdg = snap.telemetry.compass_deg.or_else(|| {
-                eval_ctx.get_var("hdg").map(|v| {
-                    #[allow(clippy::cast_possible_truncation)]
-                    {
-                        v as f32
-                    }
+            let hdg = if *show_heading {
+                snap.telemetry.compass_deg.or_else(|| {
+                    eval_ctx.get_var("hdg").map(|v| {
+                        #[allow(clippy::cast_possible_truncation)]
+                        {
+                            v as f32
+                        }
+                    })
                 })
-            });
+            } else {
+                None
+            };
             if sector.is_none() && hdg.is_none() {
                 return;
             }

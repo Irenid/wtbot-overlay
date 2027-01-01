@@ -8,6 +8,7 @@ use egui::{Color32, FontId};
 use overlay_core::color_engine::{
     ColorSource, FillStyle, FontChoice, OpacitySource, OutlineMode, RgbaColor, StyleSpec, TextAlign,
 };
+use overlay_core::config::HudSection;
 use overlay_core::formula::{CompiledExpr, FormulaError, FormulaVars};
 use overlay_core::game_mode::{BattleDifficulty, BattleDomain, GameModeCategory};
 use overlay_core::hud_schema::{HudProfile, MAX_GROUP_DEPTH, NodeContent, VisibilityRule};
@@ -195,6 +196,7 @@ impl Default for StudioSimulator {
 /// Live variable & cross-widget value resolver for a single rendered frame.
 pub(crate) struct HudEvalContext<'a> {
     pub(crate) snap: &'a AppSnapshot,
+    pub(crate) hud_cfg: Option<&'a HudSection>,
     pub(crate) time_sec: f64,
     pub(crate) sim: Option<&'a StudioSimulator>,
     pub(crate) widget_values: HashMap<String, f64>,
@@ -210,12 +212,18 @@ impl<'a> HudEvalContext<'a> {
     ) -> Self {
         Self {
             snap,
+            hud_cfg: None,
             time_sec,
             sim,
             widget_values: HashMap::new(),
             self_value: None,
             any_animated: false,
         }
+    }
+
+    pub(crate) const fn with_hud_config(mut self, hud_cfg: &'a HudSection) -> Self {
+        self.hud_cfg = Some(hud_cfg);
+        self
     }
 
     /// Pre-evaluates every enabled widget's primary numeric expression in 2 passes (skipping
@@ -1117,6 +1125,30 @@ impl FormulaVars for HudEvalContext<'_> {
             } else {
                 0.0
             }),
+            "cfg.ground_alerts_only" => {
+                Some(if self.hud_cfg.is_none_or(|h| h.ground_alerts_only) {
+                    1.0
+                } else {
+                    0.0
+                })
+            }
+            "cfg.kill_feed" => Some(if self.hud_cfg.is_some_and(|h| h.show_kill_feed) {
+                1.0
+            } else {
+                0.0
+            }),
+            "cfg.battle_chat" => Some(if self.hud_cfg.is_some_and(|h| h.show_battle_chat) {
+                1.0
+            } else {
+                0.0
+            }),
+            "cfg.local_api_status" => {
+                Some(if self.hud_cfg.is_some_and(|h| h.show_local_api_status) {
+                    1.0
+                } else {
+                    0.0
+                })
+            }
             _ => None,
         }
     }

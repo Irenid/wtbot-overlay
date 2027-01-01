@@ -28,7 +28,7 @@ use overlay_net::updater::current_target_key;
 
 use super::backup_tab::{BackupTabState, render_backup_share_tab};
 use super::hotkeys_tab::{HotkeysTabState, render_hotkeys_tab};
-use super::local_api_panel::{LocalApiPanelState, render_local_api_panel};
+use super::local_api_panel::LocalApiPanelState;
 use super::theme::{
     BG_BADGE_SUBTLE, BG_FOOTER, BG_MODAL_CANVAS, BG_MODAL_HEADER_BOT, BG_MODAL_HEADER_TOP,
     BG_SIDEBAR, BG_STATUS_BAY, BG_WELL, BORDER_CARD, BORDER_MODAL_RIM, BORDER_RULE,
@@ -677,7 +677,7 @@ pub(crate) fn render_edit_mode(
                                     ui,
                                     *active_tab == SettingsTab::Overview,
                                     st.tab_general,
-                                    None,
+                                    snap.webui_hud_degraded.then_some(COLOR_DANGER),
                                     None,
                                     Some(WtFontGlyph::Gear),
                                     Some(WtUiIcon::NavGeneral),
@@ -727,19 +727,6 @@ pub(crate) fn render_edit_mode(
                                     Some(WtUiIcon::NavDisplay),
                                 ) {
                                     *active_tab = SettingsTab::DisplayStartup;
-                                }
-                                if wt_nav_tab_styled(
-                                    ui,
-                                    *active_tab == SettingsTab::LocalApi,
-                                    st.tab_local_api,
-                                    snap.webui_hud_degraded
-                                        .then_some(COLOR_DANGER)
-                                        .or_else(|| snap.wt_connected.then_some(COLOR_OK)),
-                                    None,
-                                    Some(WtFontGlyph::Pulse),
-                                    Some(WtUiIcon::SimPulse),
-                                ) {
-                                    *active_tab = SettingsTab::LocalApi;
                                 }
                                 if wt_nav_tab_styled(
                                     ui,
@@ -955,15 +942,6 @@ pub(crate) fn render_edit_mode(
                                                             lang,
                                                             actions,
                                                             &mut output.interactive_rects,
-                                                        );
-                                                    }
-                                                    SettingsTab::LocalApi => {
-                                                        render_local_api_panel(
-                                                            ui,
-                                                            snap,
-                                                            lang,
-                                                            &mut state.local_api,
-                                                            actions,
                                                         );
                                                     }
                                                     SettingsTab::BackupShare => {
@@ -1519,6 +1497,75 @@ fn render_general_tab(
         );
     }
 
+    // Compact Local API (127.0.0.1:8111) health & WebUIHud degraded diagnostic banner
+    {
+        let h = &snap.local_api_health;
+        let url_short = snap
+            .wt_active_url
+            .as_deref()
+            .unwrap_or("http://127.0.0.1:8111")
+            .trim_start_matches("http://");
+        let active_ep = [
+            h.state_ok,
+            h.indicators_ok,
+            h.map_info_ok,
+            h.map_obj_ok,
+            h.map_img_ok,
+            h.mission_ok,
+            h.hudmsg_ok,
+            h.gamechat_ok,
+            h.replay_status_ok,
+            h.replay_oracle_ok,
+            h.loc_ok,
+            h.weblog_ok,
+            h.dm_log_enabled,
+            h.fm_commands_ok || h.fm_log_ok,
+            h.rpc_ok,
+        ]
+        .into_iter()
+        .filter(|&ok| ok)
+        .count();
+        let (api_state, api_col) = if !snap.wt_connected {
+            (st.local_api_waiting, COLOR_WARN)
+        } else if snap.webui_hud_degraded {
+            (st.local_api_degraded, COLOR_DANGER)
+        } else if snap.is_replay_or_test_drive {
+            (st.local_api_replay, COLOR_GOLD)
+        } else if snap.in_battle {
+            (st.local_api_battle, COLOR_OK)
+        } else {
+            (st.local_api_hangar, COLOR_OK)
+        };
+        let status_summary = if snap.wt_connected && active_ep > 0 {
+            format!("{api_state} · {url_short} ({active_ep}/15)")
+        } else {
+            format!("{api_state} · {url_short}")
+        };
+        wt_flat_row(
+            ui,
+            st.local_api_status_label,
+            Some(st.local_api_status_tip),
+            360.0,
+            |ui| {
+                ui.add(egui::Label::new(rt_ui(status_summary, 11.5, api_col)).truncate());
+            },
+        );
+        if snap.webui_hud_degraded {
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(BG_WELL)
+                .stroke(Stroke::new(1.0_f32, with_alpha(COLOR_DANGER, 0.72)))
+                .corner_radius(CornerRadius::same(2))
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(rt_ui(st.local_api_degraded_hint, 10.8, COLOR_WARN))
+                            .wrap(),
+                    );
+                });
+        }
+    }
+
     let url_trimmed = config.server.url.trim();
     let can_reset_default = !url_trimmed.is_empty() && url_trimmed != DEFAULT_SERVER_URL;
     let placeholder_url = if DEFAULT_SERVER_URL.is_empty() {
@@ -1764,16 +1811,9 @@ fn render_hud_layout_tab(
         .collect();
     let active_prof = workspace.active_profile();
     let active_is_builtin = active_prof.builtin;
-    let active_label = {
-        let base = lang
-            .template_meta(&active_prof.id)
-            .map_or_else(|| active_prof.name.clone(), |(n, _)| n.to_owned());
-        if active_is_builtin {
-            format!("{base} [{}]", st.builtin_preset_badge)
-        } else {
-            base
-        }
-    };
+    let active_label = lang
+        .template_meta(&active_prof.id)
+        .map_or_else(|| active_prof.name.clone(), |(n, _)| n.to_owned());
     let can_delete_profile = !active_is_builtin && workspace.profiles.len() > 1;
     let can_reset_profile = !active_is_builtin;
     let mut delete_active_profile = false;
@@ -1816,12 +1856,7 @@ fn render_hud_layout_tab(
                 reset_active_profile = true;
             }
             let clone_w = wt_measure_small_button_width(ui, &[st.clone_btn], 50.0);
-            let clone_tone = if active_is_builtin {
-                WtButtonTone::PrimaryBlue
-            } else {
-                WtButtonTone::Standard
-            };
-            if wt_small_button_fixed(ui, clone_w, true, st.clone_btn, clone_tone)
+            if wt_small_button_fixed(ui, clone_w, true, st.clone_btn, WtButtonTone::Standard)
                 .on_hover_text(st.new_clone_profile_tip)
                 .clicked()
             {
@@ -1844,53 +1879,26 @@ fn render_hud_layout_tab(
             }
         },
     );
-    if active_is_builtin {
-        egui::Frame::new()
-            .fill(BG_WELL)
-            .stroke(Stroke::new(1.0_f32, BORDER_CARD))
-            .corner_radius(CornerRadius::same(2))
-            .inner_margin(egui::Margin::symmetric(10, 6))
-            .show(ui, |ui| {
-                ui.set_min_width((avail_w - 22.0).max(200.0));
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let copy_w = wt_measure_small_button_width(ui, &[st.copy_preset_btn], 84.0);
-                    let text_w = (ui.available_width() - copy_w - 10.0).max(120.0);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(text_w, 22.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(rt_ui(st.builtin_preset_banner, 10.5, COLOR_GOLD))
-                                    .wrap(),
-                            );
-                        },
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if wt_small_button_fixed(
-                            ui,
-                            copy_w,
-                            true,
-                            st.copy_preset_btn,
-                            WtButtonTone::PrimaryBlue,
-                        )
-                        .clicked()
-                        {
-                            clone_active_profile = true;
-                        }
-                    });
-                });
-            });
-    }
+    let auto_copy_name = |prof: &overlay_core::hud_schema::HudProfile| -> String {
+        let raw = lang
+            .template_meta(&prof.id)
+            .map_or(prof.name.as_str(), |(n, _)| n);
+        let base = raw
+            .strip_suffix(" (Default)")
+            .or_else(|| raw.strip_suffix(" (базовый)"))
+            .unwrap_or(raw);
+        match lang {
+            UiLanguage::Ru => format!("{base} (Копия)"),
+            UiLanguage::En => format!("{base} (Custom)"),
+        }
+    };
     if reset_active_profile && workspace.reset_active_profile_to_factory() {
         actions.push(UiAction::SaveHudWorkspaceQuiet);
     }
     if clone_active_profile {
-        let base_name = lang
-            .template_meta(&workspace.active_profile().id)
-            .map(|(n, _)| format!("{n} Copy"));
+        let copy_name = auto_copy_name(workspace.active_profile());
         let active_id = workspace.active_profile_id.clone();
-        let _ = workspace.duplicate_profile(&active_id, base_name.as_deref());
+        let _ = workspace.duplicate_profile(&active_id, Some(&copy_name));
         actions.push(UiAction::SaveHudWorkspaceQuiet);
     }
     if delete_active_profile && workspace.delete_profile(&workspace.active_profile_id.clone()) {
@@ -1923,50 +1931,44 @@ fn render_hud_layout_tab(
         },
     );
 
-    let editable_profile = !workspace.is_active_profile_builtin();
-    wt_flat_row_enabled(
+    wt_flat_row(
         ui,
-        editable_profile,
         gm.profile_role_label,
-        Some(if editable_profile {
-            gm.profile_role_tip
-        } else {
-            st.builtin_readonly_tip
-        }),
+        Some(gm.profile_role_tip),
         270.0,
         |ui| {
-            let prof = workspace.active_profile_mut();
-            let mut role_draft = prof.role;
+            let mut role_draft = workspace.active_profile().role;
             let role_opts = [
                 (ProfileRole::Full, gm.profile_role_full, false),
                 (ProfileRole::Layer, gm.profile_role_layer, false),
             ];
-            if wt_segmented_control(ui, &mut role_draft, &role_opts) && editable_profile {
+            if wt_segmented_control(ui, &mut role_draft, &role_opts) {
+                let copy_name = auto_copy_name(workspace.active_profile());
+                let prof = workspace.ensure_active_profile_editable(Some(&copy_name));
                 prof.role = role_draft;
                 actions.push(UiAction::SaveHudWorkspaceQuiet);
             }
         },
     );
 
-    wt_flat_row_enabled(
+    wt_flat_row(
         ui,
-        editable_profile,
         st.master_hud_opacity,
-        Some(if editable_profile {
-            st.master_hud_opacity_tip
-        } else {
-            st.builtin_readonly_tip
-        }),
+        Some(st.master_hud_opacity_tip),
         236.0,
         |ui| {
             let w = ui.available_width();
-            let prof = workspace.active_profile_mut();
-            let mut op_draft = prof.master_opacity;
+            let mut op_draft = workspace.active_profile().master_opacity;
             let lbl = format!("{:.0}%", op_draft * 100.0);
-            if wt_slider_f32(ui, &mut op_draft, 0.10..=1.0, Some(0.01), &lbl, w).changed()
-                && editable_profile
-            {
+            let resp = wt_slider_f32(ui, &mut op_draft, 0.10..=1.0, Some(0.01), &lbl, w);
+            if resp.changed() {
+                let was_builtin = workspace.is_active_profile_builtin();
+                let copy_name = auto_copy_name(workspace.active_profile());
+                let prof = workspace.ensure_active_profile_editable(Some(&copy_name));
                 prof.master_opacity = op_draft;
+                if was_builtin {
+                    actions.push(UiAction::SaveHudWorkspaceQuiet);
+                }
             }
         },
     );
@@ -1983,6 +1985,92 @@ fn render_hud_layout_tab(
             state.draft_ui_scale = None;
         }
     });
+
+    // ── Overlay Modules (8111 & Tactical) — works immediately on read-only built-in presets too ──
+    wt_group_header(ui, st.grp_overlay_modules, 16.0);
+    wt_flat_row(
+        ui,
+        st.mod_telemetry,
+        Some(st.mod_telemetry_tip),
+        50.0,
+        |ui| {
+            wt_toggle_switch(ui, &mut config.hud.enabled);
+        },
+    );
+    wt_flat_row_enabled(
+        ui,
+        config.hud.enabled,
+        st.ground_alerts_only,
+        Some(st.ground_alerts_only_tip),
+        50.0,
+        |ui| {
+            wt_toggle_switch(ui, &mut config.hud.ground_alerts_only);
+        },
+    );
+    wt_flat_row_enabled(
+        ui,
+        config.hud.enabled,
+        st.mod_vehicle_systems,
+        Some(st.mod_vehicle_systems_tip),
+        50.0,
+        |ui| {
+            wt_toggle_switch(ui, &mut config.hud.show_vehicle_systems);
+        },
+    );
+    wt_flat_row(
+        ui,
+        st.mod_mission_rtb,
+        Some(st.mod_mission_rtb_tip),
+        50.0,
+        |ui| {
+            wt_toggle_switch(ui, &mut config.hud.show_mission_objectives);
+        },
+    );
+    wt_flat_row(
+        ui,
+        st.mod_protection_log,
+        Some(st.mod_protection_log_tip),
+        50.0,
+        |ui| {
+            wt_toggle_switch(ui, &mut config.hud.show_protection_log);
+        },
+    );
+    wt_flat_row(
+        ui,
+        st.mod_tactical_map,
+        Some(st.mod_tactical_map_tip),
+        50.0,
+        |ui| {
+            wt_toggle_switch(ui, &mut config.squadron.show_minimap);
+        },
+    );
+    wt_flat_row(
+        ui,
+        st.mod_kill_feed,
+        Some(st.mod_kill_feed_tip),
+        50.0,
+        |ui| {
+            wt_toggle_switch(ui, &mut config.hud.show_kill_feed);
+        },
+    );
+    wt_flat_row(
+        ui,
+        st.mod_battle_chat,
+        Some(st.mod_battle_chat_tip),
+        50.0,
+        |ui| {
+            wt_toggle_switch(ui, &mut config.hud.show_battle_chat);
+        },
+    );
+    wt_flat_row(
+        ui,
+        st.mod_local_api_status,
+        Some(st.mod_local_api_status_tip),
+        50.0,
+        |ui| {
+            wt_toggle_switch(ui, &mut config.hud.show_local_api_status);
+        },
+    );
 
     // ── Auto-Switch by Vehicle (always rendered, dimmed when OFF -> zero vertical jump) ──
     wt_group_header(ui, st.grp_auto_switch, 16.0);
@@ -2911,16 +2999,6 @@ fn render_display_startup_tab(
                 &lbl,
                 w,
             );
-        },
-    );
-    wt_flat_row_enabled(
-        ui,
-        is_windowed_mode,
-        st.ground_alerts_only,
-        Some(st.ground_alerts_only_tip),
-        50.0,
-        |ui| {
-            wt_toggle_switch(ui, &mut config.hud.ground_alerts_only);
         },
     );
 

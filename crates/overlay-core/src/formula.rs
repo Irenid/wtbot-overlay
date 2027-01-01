@@ -3262,6 +3262,42 @@ pub const VARIABLE_CATALOG: &[VariableDescriptor] = &[
         sim_max: 60.0,
         sim_default: 1.0,
     },
+    VariableDescriptor {
+        name: "cfg.ground_alerts_only",
+        label: "Setting: Ground Alerts Only",
+        unit: "0/1",
+        category: VarCategory::System,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 1.0,
+    },
+    VariableDescriptor {
+        name: "cfg.kill_feed",
+        label: "Setting: Overlay Battle Log",
+        unit: "0/1",
+        category: VarCategory::System,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 0.0,
+    },
+    VariableDescriptor {
+        name: "cfg.battle_chat",
+        label: "Setting: Overlay Battle Chat",
+        unit: "0/1",
+        category: VarCategory::System,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 0.0,
+    },
+    VariableDescriptor {
+        name: "cfg.local_api_status",
+        label: "Setting: Compact 8111 Status",
+        unit: "0/1",
+        category: VarCategory::System,
+        sim_min: 0.0,
+        sim_max: 1.0,
+        sim_default: 0.0,
+    },
 ];
 
 #[cfg(test)]

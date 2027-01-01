@@ -1745,6 +1745,7 @@ impl HudProfile {
             || self.description != other.description
             || self.role != other.role
             || (self.master_opacity - other.master_opacity).abs() > 1e-4
+            || self.snap != other.snap
             || self.nodes != other.nodes
     }
 
@@ -2858,6 +2859,54 @@ impl HudWorkspace {
         Some(self.save_as_new_profile(&orig, custom_name))
     }
 
+    /// Transparent copy-on-write for immutable built-in presets: if `profile_id` refers to a
+    /// built-in preset, silently creates a writable custom copy (preserving the factory preset
+    /// untouched for future updates), remaps `active_profile_id`, vehicle auto-switch bindings,
+    /// and routing rules referencing `profile_id` onto the new copy, and returns the editable ID.
+    /// If `profile_id` is already an editable user profile, returns `profile_id` unchanged.
+    pub fn ensure_profile_editable(
+        &mut self,
+        profile_id: &str,
+        custom_name: Option<&str>,
+    ) -> String {
+        if !self.is_builtin_profile(profile_id) {
+            return profile_id.to_owned();
+        }
+        let Some(factory) = self.profiles.iter().find(|p| p.id == profile_id).cloned() else {
+            return self.active_profile_id.clone();
+        };
+        let old_id = factory.id.clone();
+        let new_id = self.save_as_new_profile(&factory, custom_name);
+        if new_id != old_id {
+            self.remap_profile_references(&old_id, &new_id);
+        }
+        new_id
+    }
+
+    /// Transparent copy-on-write for the currently active profile. Returns a mutable reference to
+    /// the resulting editable profile without ever mutating a built-in preset in place.
+    pub fn ensure_active_profile_editable(&mut self, custom_name: Option<&str>) -> &mut HudProfile {
+        let active_id = self.active_profile_id.clone();
+        let _ = self.ensure_profile_editable(&active_id, custom_name);
+        self.active_profile_mut()
+    }
+
+    /// Promotes a modified working copy of a built-in preset into a writable custom profile and
+    /// remaps `active_profile_id`, vehicle auto-switch bindings, and routing rules from the
+    /// built-in preset onto the new copy so edits feel completely seamless.
+    pub fn promote_modified_builtin_copy(
+        &mut self,
+        modified: &HudProfile,
+        custom_name: Option<&str>,
+    ) -> String {
+        let old_id = modified.id.clone();
+        let new_id = self.save_as_new_profile(modified, custom_name);
+        if new_id != old_id && is_builtin_preset_id(&old_id) {
+            self.remap_profile_references(&old_id, &new_id);
+        }
+        new_id
+    }
+
     /// Resets the currently active editable user profile back to its originating factory preset
     /// while preserving its `id` and `name`. Returns `false` when the active profile is an
     /// immutable built-in preset (which is always at canonical factory defaults).
@@ -3136,7 +3185,11 @@ impl HudWorkspace {
     /// template as a new editable profile instead of overwriting the built-in preset.
     pub fn apply_template_replace_active(&mut self, tmpl: &HudProfile) {
         if self.is_active_profile_builtin() {
-            self.apply_template_as_new_profile(tmpl);
+            let old_id = self.active_profile_id.clone();
+            let new_id = self.apply_template_as_new_profile(tmpl);
+            if new_id != old_id {
+                self.remap_profile_references(&old_id, &new_id);
+            }
             return;
         }
         let cur_id = self.active_profile().id.clone();
@@ -4054,6 +4107,32 @@ mod tests {
         assert_ne!(saved_id, "air_rb_pro");
         assert!(!ws.is_active_profile_builtin());
         assert!((ws.active_profile().master_opacity - 0.65).abs() < 1e-4);
+
+        // Transparent copy-on-write forks built-in presets and remaps active + vehicle bindings +
+        // routing references onto the new copy while keeping the factory preset untouched.
+        ws.active_profile_id = "air_rb_pro".to_owned();
+        ws.bindings.air_profile_id = Some("air_rb_pro".to_owned());
+        ws.routing.rules.push(ProfileRoutingRule {
+            id: "r_air".to_owned(),
+            name: "Air Rule".to_owned(),
+            profile_id: Some("air_rb_pro".to_owned()),
+            ..ProfileRoutingRule::default()
+        });
+        let cow_id = ws.ensure_profile_editable("air_rb_pro", Some("Air RB Pro (Custom)"));
+        assert_ne!(cow_id, "air_rb_pro");
+        assert_eq!(ws.active_profile_id, cow_id);
+        assert_eq!(ws.bindings.air_profile_id.as_deref(), Some(cow_id.as_str()));
+        assert_eq!(
+            ws.routing
+                .rules
+                .last()
+                .and_then(|r| r.profile_id.as_deref()),
+            Some(cow_id.as_str())
+        );
+        // Calling ensure_profile_editable again on the already-editable copy is a no-op.
+        let same_id = ws.ensure_profile_editable(&cow_id, Some("Should Not Fork Twice"));
+        assert_eq!(same_id, cow_id);
+        assert!(ws.is_builtin_profile("air_rb_pro"));
 
         // Built-in Air RB Pro remains untouched even if someone tries to tamper and sanitize.
         if let Some(p) = ws.profiles.iter_mut().find(|p| p.id == "air_rb_pro") {

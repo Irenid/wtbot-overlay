@@ -16,7 +16,6 @@ pub enum SettingsTab {
     Hotkeys,
     BattleAudio,
     DisplayStartup,
-    LocalApi,
     BackupShare,
     Updates,
 }
@@ -30,7 +29,6 @@ impl SettingsTab {
             Self::Hotkeys => "hotkeys",
             Self::BattleAudio => "battle_audio",
             Self::DisplayStartup => "display_startup",
-            Self::LocalApi => "local_api",
             Self::BackupShare => "backup_share",
             Self::Updates => "updates",
         }
@@ -39,12 +37,11 @@ impl SettingsTab {
     /// Parses a tab identifier, returning `None` for unknown/corrupt values.
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "overview" => Some(Self::Overview),
+            "overview" | "local_api" | "8111" => Some(Self::Overview),
             "hud_layout" => Some(Self::HudLayout),
             "hotkeys" => Some(Self::Hotkeys),
             "battle_audio" => Some(Self::BattleAudio),
             "display_startup" => Some(Self::DisplayStartup),
-            "local_api" | "8111" => Some(Self::LocalApi),
             "backup_share" | "backup" | "import_export" => Some(Self::BackupShare),
             "updates" => Some(Self::Updates),
             _ => None,

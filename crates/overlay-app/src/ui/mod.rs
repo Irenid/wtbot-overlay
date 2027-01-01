@@ -1886,6 +1886,12 @@ fn ui_non_url_config_changed(a: &ClientConfig, b: &ClientConfig) -> bool {
         || a.hud.show_g_load != b.hud.show_g_load
         || a.hud.show_engine_temps != b.hud.show_engine_temps
         || a.hud.show_fuel != b.hud.show_fuel
+        || a.hud.show_vehicle_systems != b.hud.show_vehicle_systems
+        || a.hud.show_mission_objectives != b.hud.show_mission_objectives
+        || a.hud.show_protection_log != b.hud.show_protection_log
+        || a.hud.show_kill_feed != b.hud.show_kill_feed
+        || a.hud.show_battle_chat != b.hud.show_battle_chat
+        || a.hud.show_local_api_status != b.hud.show_local_api_status
         || a.squadron.show_force_bar != b.squadron.show_force_bar
         || a.squadron.show_scout_panel != b.squadron.show_scout_panel
         || a.squadron.show_positions != b.squadron.show_positions
@@ -2823,7 +2829,7 @@ mod tests {
 
         // 2b. Full Interactive HUD Studio Mode (Canvas + Top Toolbar + Palette + Inspector)
         tabs.layout_editor = true;
-        studio.selected_ids = vec!["m_ias".to_owned()];
+        studio.selected_ids = vec!["m_sep".to_owned()];
         studio.inspector_tab = hud_studio::StudioInspectorTab::Style;
         studio.expanded_color_key = Some("text_color".to_owned());
         let mut layout_res = FrameResult::default();
@@ -3359,7 +3365,7 @@ mod tests {
                 hud_ws.active_profile_id = "ground_minimal".to_owned();
             } else if filename == "02g_hud_layout_editor.png" || filename == "02k_hud_studio_ru.png"
             {
-                studio.selected_ids = vec!["m_ias".to_owned()];
+                studio.selected_ids = vec!["m_sep".to_owned()];
                 studio.inspector_tab = hud_studio::StudioInspectorTab::Style;
                 studio.expanded_color_key = Some("text_color".to_owned());
             }
@@ -3598,7 +3604,7 @@ mod tests {
             }
 
             // 2. Full HUD Studio in this language
-            studio.selected_ids = vec!["m_ias".to_owned()];
+            studio.selected_ids = vec!["m_sep".to_owned()];
             let mut studio_tabs = UiTabState {
                 settings_tab: SettingsTab::HudLayout,
                 workspace_tab: WorkspaceTab::Battle,
@@ -3753,8 +3759,8 @@ mod tests {
             let mut prev_toolbar: Option<InteractiveRect> = None;
             for sel in [
                 Vec::new(),
-                vec!["m_ias".to_owned()],
-                vec!["m_ias".to_owned(), "m_alt".to_owned()],
+                vec!["m_sep".to_owned()],
+                vec!["m_sep".to_owned(), "m_vy".to_owned()],
             ] {
                 studio.selected_ids = sel;
                 // Run 3 passes so egui Area sizing and `last_toolbar_size` centering settle cleanly
@@ -4376,8 +4382,8 @@ mod tests {
                 studio.show_simulator = false;
                 let sample_selections: Vec<(&str, Vec<String>)> = vec![
                     ("None", vec![]),
-                    ("Multi", vec!["m_ias".into(), "m_alt".into()]),
-                    ("Metric", vec!["m_ias".into()]),
+                    ("Multi", vec!["m_sep".into(), "m_vy".into()]),
+                    ("Metric", vec!["m_sep".into()]),
                 ];
                 for (sel_name, sel_ids) in &sample_selections {
                     studio.selected_ids = sel_ids.clone();
@@ -4425,7 +4431,7 @@ mod tests {
                 }
 
                 // Studio left tabs at 1080p & 720p (toolbar must stay strictly inside 1280px screen)
-                studio.selected_ids = vec!["m_ias".into()];
+                studio.selected_ids = vec!["m_sep".into()];
                 studio.inspector_tab = hud_studio::StudioInspectorTab::Data;
                 for ltab in [
                     hud_studio::StudioLeftTab::Widgets,
@@ -5123,8 +5129,9 @@ mod tests {
             d.nodes.pop();
         }
 
-        // Frame 2: commits draft history in EN & RU, renders dirty banner cleanly, and keeps the
-        // built-in preset in `ws` 100% untouched.
+        // Frame 2: transparent copy-on-write automatically promotes the modified draft into a
+        // brand-new editable custom profile, swaps active_profile_id, and keeps the factory
+        // built-in preset 100% untouched.
         for lang in [UiLanguage::En, UiLanguage::Ru] {
             let _ = ctx.run(
                 egui::RawInput {
@@ -5147,24 +5154,310 @@ mod tests {
                         &mut studio,
                         &mut actions,
                     );
-                    assert!(!out.workspace_modified);
+                    assert_eq!(
+                        out.workspace_modified,
+                        lang == UiLanguage::En,
+                        "copy-on-write promotion should dirty workspace on first frame only"
+                    );
                 },
             );
         }
 
-        // Studio renders the modified draft while workspace's built-in preset stays pristine!
-        assert!((studio.active_profile_for_render(&ws).master_opacity - 0.55).abs() < 1e-4);
-        assert_eq!(
-            studio.active_profile_for_render(&ws).nodes.len(),
-            orig_node_count - 1
-        );
-        assert!((ws.active_profile().master_opacity - orig_opacity).abs() < 1e-4);
-        assert_eq!(ws.active_profile().nodes.len(), orig_node_count);
+        // Workspace seamlessly switched to the new writable copy while built-in stayed pristine!
+        assert!(!ws.is_active_profile_builtin());
+        assert_ne!(ws.active_profile_id, "default_tactical");
+        assert!((ws.active_profile().master_opacity - 0.55).abs() < 1e-4);
+        assert_eq!(ws.active_profile().nodes.len(), orig_node_count - 1);
+        let factory = ws
+            .profiles
+            .iter()
+            .find(|p| p.id == "default_tactical")
+            .expect("built-in preset preserved");
+        assert!(factory.builtin);
+        assert!((factory.master_opacity - orig_opacity).abs() < 1e-4);
+        assert_eq!(factory.nodes.len(), orig_node_count);
 
-        // Undo/Redo works seamlessly on built-in preset draft edits!
+        // Undo/Redo cleanly reverts right back to the untouched built-in preset and forward again!
         assert!(studio.undo_workspace(&mut ws));
+        assert!(ws.is_active_profile_builtin());
         assert!((studio.active_profile_for_render(&ws).master_opacity - orig_opacity).abs() < 1e-4);
         assert!(studio.redo_workspace(&mut ws));
-        assert!((studio.active_profile_for_render(&ws).master_opacity - 0.55).abs() < 1e-4);
+        assert!(!ws.is_active_profile_builtin());
+        assert!((ws.active_profile().master_opacity - 0.55).abs() < 1e-4);
+    }
+
+    #[test]
+    fn builtin_ground_presets_clear_wt_native_hud_across_resolutions_and_toggles() {
+        let ctx = egui::Context::default();
+        theme::apply_hud_visuals(&ctx);
+        ctx.set_fonts(crate::wt_fonts::default_egui_font_definitions());
+
+        // Representative displays across OS DPI scales and aspect ratios:
+        // 1080p@100%, 1440p@125% (2048x1152), 1440p@100%, and 21:9 ultrawide.
+        let viewports: [(f32, f32); 4] = [
+            (1920.0, 1080.0),
+            (2048.0, 1152.0),
+            (2560.0, 1440.0),
+            (3440.0, 1440.0),
+        ];
+
+        for preset_id in ["default_tactical", "ground_minimal"] {
+            for (vw, vh) in viewports {
+                let mut cfg = ClientConfig::default();
+                let mut ws = HudWorkspace {
+                    active_profile_id: preset_id.to_owned(),
+                    ..HudWorkspace::default()
+                };
+                let mut snap = rich_battle_snapshot(false, true);
+                // Simulate a typical Ground RB / SPAA combat frame (Random Ground RB + own alerts)
+                snap.manual_mode_override =
+                    Some(overlay_core::game_mode::GameModeCategory::GroundRealistic);
+                snap.resolved_mode.effective_mode =
+                    overlay_core::game_mode::GameModeCategory::GroundRealistic;
+                snap.resolved_mode.is_squadron_battle = false;
+                snap.telemetry.army = Some("tank".to_owned());
+                snap.telemetry.vehicle_type = Some("ussr_pantsir_s1".to_owned());
+                snap.telemetry.vehicle_name = Some("Pantsir-S1".to_owned());
+                snap.telemetry.ias_kmh = None;
+                snap.telemetry.mach = None;
+                snap.telemetry.altitude_m = None;
+                snap.telemetry.climb_ms = None;
+                snap.telemetry.specific_excess_power_ms = None;
+                snap.telemetry.g_load = None;
+                snap.telemetry.throttle_pct = None;
+                snap.telemetry.ground_speed_kmh = Some(0.0);
+                snap.telemetry.crew_current = Some(3);
+                snap.telemetry.crew_total = Some(4);
+                snap.telemetry.lws = Some(true);
+                snap.telemetry.first_stage_ammo = Some(2);
+                snap.telemetry.damaged_modules = vec!["ENGINE".to_owned()];
+
+                let mut tabs = UiTabState::default();
+                let mut edit_state = EditModeState::default();
+                let mut minimap = MiniMapState::new();
+                let mut atomic_rt = AtomicHudRuntime::default();
+                let mut studio = HudStudioState::default();
+                let mut result = FrameResult::default();
+                let mut last_hit = atomic_renderer::FrameHitMap::default();
+
+                // Run 4 passes so MidLeft/MidRight/TopCenter anchor sizes settle cleanly.
+                for pass in 0..4 {
+                    let raw = egui::RawInput {
+                        time: Some(f64::from(pass) * 0.25),
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(vw, vh),
+                        )),
+                        ..egui::RawInput::default()
+                    };
+                    let _ = ctx.run(raw, |ctx| {
+                        last_hit = render_transparent_overlay(
+                            ctx,
+                            &snap,
+                            &mut cfg,
+                            &mut ws,
+                            &mut tabs,
+                            &mut edit_state,
+                            &mut minimap,
+                            &mut atomic_rt,
+                            &mut studio,
+                            &mut result,
+                        );
+                    });
+                }
+
+                // War Thunder native Ground/SPAA hard exclusion zones:
+                let spaa_radar = egui::Rect::from_min_max(
+                    egui::pos2(0.0, vh * 0.03),
+                    egui::pos2(vw * 0.20, vh * 0.42),
+                );
+                let tank_xray = egui::Rect::from_min_max(
+                    egui::pos2(0.0, vh * 0.69),
+                    egui::pos2(vw * 0.175, vh),
+                );
+                let action_bar = egui::Rect::from_min_max(
+                    egui::pos2(vw * 0.31, vh * 0.88),
+                    egui::pos2(vw * 0.69, vh),
+                );
+                let hit_cam_video =
+                    egui::Rect::from_min_max(egui::pos2(vw * 0.77, 0.0), egui::pos2(vw, vh * 0.23));
+                let native_minimap = egui::Rect::from_min_max(
+                    egui::pos2(vw * 0.825, vh * 0.695),
+                    egui::pos2(vw, vh),
+                );
+
+                for (node_id, rect) in &last_hit.rects {
+                    assert!(
+                        !rect.intersects(spaa_radar),
+                        "{preset_id} @{vw}x{vh}: '{node_id}' ({rect:?}) overlaps SPAA radar ({spaa_radar:?})"
+                    );
+                    assert!(
+                        !rect.intersects(tank_xray),
+                        "{preset_id} @{vw}x{vh}: '{node_id}' ({rect:?}) overlaps Tank X-Ray ({tank_xray:?})"
+                    );
+                    assert!(
+                        !rect.intersects(action_bar),
+                        "{preset_id} @{vw}x{vh}: '{node_id}' ({rect:?}) overlaps Action Bar ({action_bar:?})"
+                    );
+                    assert!(
+                        !rect.intersects(hit_cam_video),
+                        "{preset_id} @{vw}x{vh}: '{node_id}' ({rect:?}) overlaps Enemy Hit Cam ({hit_cam_video:?})"
+                    );
+                    assert!(
+                        !rect.intersects(native_minimap),
+                        "{preset_id} @{vw}x{vh}: '{node_id}' ({rect:?}) overlaps Native Minimap ({native_minimap:?})"
+                    );
+                }
+                // Even in squad Ground RB, native WT mission/tank-systems duplicates must stay absent.
+                assert!(
+                    !last_hit.rects.contains_key("w_mission_obj"),
+                    "{preset_id} should not duplicate native mission banner"
+                );
+                assert!(
+                    !last_hit.rects.contains_key("w_tank_systems"),
+                    "{preset_id} should not duplicate native tank X-ray systems"
+                );
+            }
+        }
+
+        // In solo Random Ground RB (no squad, no SRE), default_tactical must NOT duplicate WT's
+        // native minimap or calm static capture icons, while still surfacing unique LWS/low-ammo alerts.
+        {
+            let mut cfg = ClientConfig::default();
+            let mut ws = HudWorkspace::default();
+            let mut snap = rich_battle_snapshot(false, true);
+            snap.battle_state = None;
+            snap.squad_state = None;
+            snap.allies.clear();
+            snap.squadmate_dots.clear();
+            snap.squad_chat_senders.clear();
+            for z in &mut snap.capture_zones {
+                z.side = overlay_core::wt8111::CaptureZoneSide::Friendly;
+                z.blink = 0;
+                z.capture_progress = 0.0;
+            }
+            snap.manual_mode_override =
+                Some(overlay_core::game_mode::GameModeCategory::GroundRealistic);
+            snap.recompute_resolved_mode();
+            snap.telemetry.army = Some("tank".to_owned());
+            snap.telemetry.vehicle_type = Some("ussr_t_80bvm".to_owned());
+            snap.telemetry.vehicle_name = Some("T-80BVM".to_owned());
+            snap.telemetry.ias_kmh = None;
+            snap.telemetry.altitude_m = None;
+            snap.telemetry.lws = Some(true);
+            snap.telemetry.first_stage_ammo = Some(2);
+
+            let mut tabs = UiTabState::default();
+            let mut edit_state = EditModeState::default();
+            let mut minimap = MiniMapState::new();
+            let mut atomic_rt = AtomicHudRuntime::default();
+            let mut studio = HudStudioState::default();
+            let mut result = FrameResult::default();
+            let mut solo_hit = atomic_renderer::FrameHitMap::default();
+            for pass in 0..3 {
+                let raw = egui::RawInput {
+                    time: Some(f64::from(pass) * 0.25),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1920.0, 1080.0),
+                    )),
+                    ..egui::RawInput::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    solo_hit = render_transparent_overlay(
+                        ctx,
+                        &snap,
+                        &mut cfg,
+                        &mut ws,
+                        &mut tabs,
+                        &mut edit_state,
+                        &mut minimap,
+                        &mut atomic_rt,
+                        &mut studio,
+                        &mut result,
+                    );
+                });
+            }
+            assert!(
+                !solo_hit.rects.contains_key("w_tactical_map"),
+                "default_tactical should not duplicate native minimap in solo Random Ground RB"
+            );
+            assert!(
+                !solo_hit.rects.contains_key("w_cap_zones"),
+                "default_tactical should not duplicate calm A/B/C icons in solo Random Ground RB"
+            );
+            assert!(
+                !solo_hit.rects.contains_key("alert_lws"),
+                "default_tactical should not duplicate WT's native LWS warning"
+            );
+            assert!(
+                solo_hit.rects.contains_key("tank_low_ammo"),
+                "default_tactical must still surface low 1st-stage ammo alerts in solo Ground RB"
+            );
+        }
+
+        // Verify optional 8111 modules respond live to HudSection toggles on read-only default_tactical
+        let mut cfg = ClientConfig::default();
+        let mut ws = HudWorkspace::default();
+        let mut snap = rich_battle_snapshot(false, true);
+        snap.recent_hud_lines.push("Test kill".to_owned());
+        snap.recent_chat_messages
+            .push(overlay_core::wt8111::LocalGameChatMessage {
+                id: 1,
+                msg: "Push B".to_owned(),
+                sender: "Mate".to_owned(),
+                raw_sender: "Mate".to_owned(),
+                enemy: false,
+                mode: "Team".to_owned(),
+                time_sec: Some(42),
+            });
+
+        let mut run_once = |cfg: &mut ClientConfig| -> atomic_renderer::FrameHitMap {
+            let mut tabs = UiTabState::default();
+            let mut edit_state = EditModeState::default();
+            let mut minimap = MiniMapState::new();
+            let mut atomic_rt = AtomicHudRuntime::default();
+            let mut studio = HudStudioState::default();
+            let mut result = FrameResult::default();
+            let mut hit = atomic_renderer::FrameHitMap::default();
+            for pass in 0..2 {
+                let raw = egui::RawInput {
+                    time: Some(f64::from(pass) * 0.25),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1920.0, 1080.0),
+                    )),
+                    ..egui::RawInput::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    hit = render_transparent_overlay(
+                        ctx,
+                        &snap,
+                        cfg,
+                        &mut ws,
+                        &mut tabs,
+                        &mut edit_state,
+                        &mut minimap,
+                        &mut atomic_rt,
+                        &mut studio,
+                        &mut result,
+                    );
+                });
+            }
+            hit
+        };
+
+        let off_hit = run_once(&mut cfg);
+        assert!(!off_hit.rects.contains_key("opt_kill_feed"));
+        assert!(!off_hit.rects.contains_key("opt_battle_chat"));
+        assert!(!off_hit.rects.contains_key("opt_local_api_status"));
+
+        cfg.hud.show_kill_feed = true;
+        cfg.hud.show_battle_chat = true;
+        cfg.hud.show_local_api_status = true;
+        let on_hit = run_once(&mut cfg);
+        assert!(on_hit.rects.contains_key("opt_kill_feed"));
+        assert!(on_hit.rects.contains_key("opt_battle_chat"));
+        assert!(on_hit.rects.contains_key("opt_local_api_status"));
     }
 }

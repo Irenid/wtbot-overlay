@@ -340,6 +340,18 @@ pub struct HudSection {
     pub show_g_load: bool,
     pub show_engine_temps: bool,
     pub show_fuel: bool,
+    /// Show vehicle systems & powerplant widgets (Air MEC/controls/alerts, Ground tank systems).
+    pub show_vehicle_systems: bool,
+    /// Show mission objectives and Air/Heli nearest friendly airfield RTB guidance.
+    pub show_mission_objectives: bool,
+    /// Show Hangar Protection Analysis (`/weblog`) and Test Drive `/dm_log` when shots occur.
+    pub show_protection_log: bool,
+    /// Show optional overlay Battle Log (`/hudmsg`) in default presets.
+    pub show_kill_feed: bool,
+    /// Show optional overlay Battle Chat (`/gamechat`, strictly local) in default presets.
+    pub show_battle_chat: bool,
+    /// Show optional compact Local API (`127.0.0.1:8111`) status strip in default presets.
+    pub show_local_api_status: bool,
 }
 
 impl Default for HudSection {
@@ -352,6 +364,12 @@ impl Default for HudSection {
             show_g_load: true,
             show_engine_temps: true,
             show_fuel: true,
+            show_vehicle_systems: true,
+            show_mission_objectives: true,
+            show_protection_log: true,
+            show_kill_feed: false,
+            show_battle_chat: false,
+            show_local_api_status: false,
         }
     }
 }

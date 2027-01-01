@@ -434,30 +434,24 @@ fn execute_one_shot(
             let delta = f32::from(*delta_pct) / 100.0;
             let snap = store.load();
             let mut new_opacity = 1.0_f32;
-            let mut blocked_builtin = false;
             config_store.hud_workspace().update(|ws| {
-                let prof = resolve_base_profile_mut(ws, &snap);
-                if prof.builtin {
-                    blocked_builtin = true;
-                    new_opacity = prof.master_opacity;
-                } else {
+                let ctx = resolution_context_from_snap(&snap);
+                let base_id = ws.resolve_stack(&ctx).base_profile_id;
+                let edit_id = ws.ensure_profile_editable(&base_id, None);
+                if let Some(prof) = ws.profiles.iter_mut().find(|p| p.id == edit_id) {
                     prof.master_opacity = (prof.master_opacity + delta).clamp(0.10, 1.0);
                     new_opacity = prof.master_opacity;
                 }
             });
+            config_store.update(|c| {
+                c.overlay.opacity = (c.overlay.opacity + delta).clamp(0.0, 0.95);
+            });
             let ht = &active_lang(config_store, store).text().hotkeys;
-            if blocked_builtin {
-                show_hotkey_osd(store, ht.osd_builtin_readonly.to_owned());
-            } else {
-                config_store.update(|c| {
-                    c.overlay.opacity = (c.overlay.opacity + delta).clamp(0.0, 0.95);
-                });
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let pct = (new_opacity * 100.0).round() as u32;
-                show_hotkey_osd(store, format!("{}: {pct}%", ht.osd_opacity_prefix));
-                let _ = action_tx.try_send(UiAction::SaveHudWorkspaceQuiet);
-                let _ = action_tx.try_send(UiAction::SaveConfigQuiet);
-            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let pct = (new_opacity * 100.0).round() as u32;
+            show_hotkey_osd(store, format!("{}: {pct}%", ht.osd_opacity_prefix));
+            let _ = action_tx.try_send(UiAction::SaveHudWorkspaceQuiet);
+            let _ = action_tx.try_send(UiAction::SaveConfigQuiet);
             on_repaint();
         }
         HotkeyAction::ToggleHideWhenUnfocused => {
@@ -471,23 +465,26 @@ fn execute_one_shot(
             if !node_id.is_empty() {
                 let snap = store.load();
                 let mut changed = false;
-                let mut blocked_builtin = false;
                 config_store.hud_workspace().update(|ws| {
-                    let prof = resolve_base_profile_mut(ws, &snap);
-                    if prof.builtin {
-                        blocked_builtin = true;
+                    let ctx = resolution_context_from_snap(&snap);
+                    let base_id = ws.resolve_stack(&ctx).base_profile_id;
+                    let has_node = ws
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == base_id)
+                        .is_some_and(|p| p.nodes.iter().any(|n| n.id == *node_id));
+                    if !has_node {
                         return;
                     }
-                    if let Some(node) = prof.nodes.iter_mut().find(|n| n.id == *node_id) {
+                    let edit_id = ws.ensure_profile_editable(&base_id, None);
+                    if let Some(prof) = ws.profiles.iter_mut().find(|p| p.id == edit_id)
+                        && let Some(node) = prof.nodes.iter_mut().find(|n| n.id == *node_id)
+                    {
                         node.enabled = !node.enabled;
                         changed = true;
                     }
                 });
-                if blocked_builtin {
-                    let ht = &active_lang(config_store, store).text().hotkeys;
-                    show_hotkey_osd(store, ht.osd_builtin_readonly.to_owned());
-                    on_repaint();
-                } else if changed {
+                if changed {
                     let _ = action_tx.try_send(UiAction::SaveHudWorkspaceQuiet);
                     on_repaint();
                 }
@@ -733,13 +730,21 @@ fn execute_hold_start(
                 let snap = store.load();
                 let mut saved = Vec::new();
                 config_store.hud_workspace().update(|ws| {
-                    let prof = resolve_base_profile_mut(ws, &snap);
-                    if prof.builtin {
+                    let ctx = resolution_context_from_snap(&snap);
+                    let base_id = ws.resolve_stack(&ctx).base_profile_id;
+                    let has_node = ws
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == base_id)
+                        .is_some_and(|p| p.nodes.iter().any(|n| n.id == *node_id));
+                    if !has_node {
                         return;
                     }
-                    let prof_id = prof.id.clone();
-                    if let Some(node) = prof.nodes.iter_mut().find(|n| n.id == *node_id) {
-                        saved.push((prof_id, node.id.clone(), node.enabled));
+                    let edit_id = ws.ensure_profile_editable(&base_id, None);
+                    if let Some(prof) = ws.profiles.iter_mut().find(|p| p.id == edit_id)
+                        && let Some(node) = prof.nodes.iter_mut().find(|n| n.id == *node_id)
+                    {
+                        saved.push((edit_id, node.id.clone(), node.enabled));
                         node.enabled = !node.enabled;
                     }
                 });
@@ -1288,7 +1293,8 @@ mod tests {
             first_node_orig
         );
 
-        // 3b. Built-in presets remain read-only when ToggleAtomicNode or AdjustHudOpacity fires.
+        // 3b. Modifying a built-in preset via ToggleAtomicNode / AdjustHudOpacity silently
+        // copy-on-writes into an editable copy and swaps active_profile_id, leaving the built-in untouched.
         cfg_store.hud_workspace().update(|ws| {
             ws.active_profile_id = "default_tactical".to_owned();
         });
@@ -1315,12 +1321,32 @@ mod tests {
             &noop,
             &mut hold_mem,
         );
-        let ws_builtin = cfg_store.hud_workspace().load();
+        let ws_after_cow = cfg_store.hud_workspace().load();
+        assert_ne!(ws_after_cow.active_profile_id, "default_tactical");
+        assert!(!ws_after_cow.is_active_profile_builtin());
         assert_eq!(
-            ws_builtin.active_profile().nodes[0].enabled,
-            builtin_node_orig
+            ws_after_cow.active_profile().nodes[0].enabled,
+            !builtin_node_orig
         );
-        assert!((ws_builtin.active_profile().master_opacity - 1.0).abs() < 1e-4);
+        assert!((ws_after_cow.active_profile().master_opacity - 0.80).abs() < 1e-4);
+        let factory = ws_after_cow
+            .profiles
+            .iter()
+            .find(|p| p.id == "default_tactical")
+            .expect("built-in preset preserved");
+        assert_eq!(factory.nodes[0].enabled, builtin_node_orig);
+        assert!((factory.master_opacity - 1.0).abs() < 1e-4);
+        // Drain quiet save actions emitted by copy-on-write edits before step 4.
+        let mut saw_ws_save = false;
+        while let Ok(act) = rx.try_recv() {
+            if matches!(act, UiAction::SaveHudWorkspaceQuiet) {
+                saw_ws_save = true;
+            }
+        }
+        assert!(
+            saw_ws_save,
+            "copy-on-write hotkey edit must persist HUD workspace"
+        );
 
         // 4. OpenHudStudio increments sequence and opens edit mode; CommanderPing sends UiAction.
         dispatch_hotkey_events(

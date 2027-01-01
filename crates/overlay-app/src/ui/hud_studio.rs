@@ -70,8 +70,8 @@ use super::wt_widgets::{
     paint_brand_insignia_at, paint_ui_vector_icon_at, paint_vertical_gradient,
     soft_shadow_shape_rounded, wt_close_button, wt_dropdown_trigger_button, wt_header_with_meta,
     wt_labeled_slider_f32, wt_measure_small_button_width, wt_segmented_control,
-    wt_segmented_control_fill, wt_slider_f32, wt_small_button, wt_small_button_enabled,
-    wt_small_button_fixed, wt_text_input, wt_toggle_chip, wt_toggle_chip_colored, wt_toggle_switch,
+    wt_segmented_control_fill, wt_slider_f32, wt_small_button, wt_small_button_fixed,
+    wt_text_input, wt_toggle_chip, wt_toggle_chip_colored, wt_toggle_switch,
 };
 use crate::wt_icons::{WtAtlasIcon, WtFontGlyph};
 
@@ -139,12 +139,10 @@ pub(crate) struct StudioUndoEntry {
     builtin_draft: Option<HudProfile>,
 }
 
-#[derive(Debug, Clone)]
-enum PendingStudioExit {
+#[derive(Debug, Clone, Copy)]
+enum StudioExitKind {
     CloseEditMode,
     BackToSettings,
-    SwitchProfile(String),
-    SaveOnly,
 }
 
 fn default_copy_name(profile: &HudProfile, lang: UiLanguage) -> String {
@@ -170,12 +168,9 @@ pub(crate) struct HudStudioState {
     last_undo_at: Option<Instant>,
     discrete_edit_pending: bool,
     undo_redo_this_frame: bool,
-    /// Unsaved working copy when editing an immutable built-in preset (never persisted directly
-    /// onto the built-in preset; saved only when the player clicks "Save as New").
+    /// Invisible single-frame copy-on-write buffer while viewing a built-in preset; any actual
+    /// modification is immediately and silently promoted to an editable custom copy.
     pub(crate) builtin_draft: Option<HudProfile>,
-    save_as_new_name: String,
-    unsaved_prompt: Option<PendingStudioExit>,
-    last_banner_size: Vec2,
     pub(crate) shortcuts_modal_open: bool,
     pub(crate) clipboard_style: Option<StyleSpec>,
     pub(crate) clipboard_nodes: Vec<HudNode>,
@@ -237,9 +232,6 @@ impl Default for HudStudioState {
             discrete_edit_pending: false,
             undo_redo_this_frame: false,
             builtin_draft: None,
-            save_as_new_name: String::new(),
-            unsaved_prompt: None,
-            last_banner_size: Vec2::new(480.0, 34.0),
             shortcuts_modal_open: false,
             clipboard_style: None,
             clipboard_nodes: Vec::new(),
@@ -426,11 +418,9 @@ impl HudStudioState {
     /// Invalidates cached language-dependent chrome measurements on runtime locale switches.
     pub(crate) fn on_language_changed(&mut self) {
         self.last_toolbar_size = Vec2::ZERO;
-        self.last_banner_size = Vec2::ZERO;
     }
 
-    /// Returns the profile currently rendered in HUD Studio (the live unsaved draft when a
-    /// built-in preset is active, or `workspace.active_profile()` for custom profiles).
+    /// Returns the profile currently rendered in HUD Studio.
     #[must_use]
     pub(crate) fn active_profile_for_render<'a>(
         &'a self,
@@ -445,11 +435,9 @@ impl HudStudioState {
         workspace.active_profile()
     }
 
-    /// Clears any unsaved built-in preset draft when leaving HUD Studio.
+    /// Clears the internal built-in copy-on-write buffer when leaving HUD Studio.
     pub(crate) fn clear_builtin_draft(&mut self) {
         self.builtin_draft = None;
-        self.unsaved_prompt = None;
-        self.save_as_new_name.clear();
     }
 
     fn sync_builtin_draft(&mut self, workspace: &HudWorkspace, _lang: UiLanguage) {
@@ -461,12 +449,9 @@ impl HudStudioState {
             if needs_init {
                 let active = workspace.active_profile();
                 self.builtin_draft = Some(active.clone());
-                self.save_as_new_name.clear();
-                self.unsaved_prompt = None;
             }
         } else {
             self.builtin_draft = None;
-            self.unsaved_prompt = None;
         }
     }
 
@@ -475,47 +460,31 @@ impl HudStudioState {
             && draft.is_some_and(|d| d.content_differs_from(workspace.active_profile()))
     }
 
-    fn commit_save_draft_as_new(
+    /// Invisible copy-on-write promotion: whenever any edit diverges from an immutable built-in
+    /// preset, silently forks it into an editable custom profile and remaps active/binding/routing
+    /// references onto the copy so the player never notices a read-only boundary.
+    fn promote_draft_if_modified(
         &mut self,
         workspace: &mut HudWorkspace,
         draft: &mut Option<HudProfile>,
         lang: UiLanguage,
-    ) {
-        let source = draft
-            .take()
-            .unwrap_or_else(|| workspace.active_profile().clone());
-        let factory = workspace.active_profile();
-        let chosen = if !self.save_as_new_name.trim().is_empty() {
-            self.save_as_new_name.trim().to_owned()
-        } else if source.name != factory.name && !source.name.trim().is_empty() {
-            source.name.clone()
-        } else {
-            default_copy_name(factory, lang)
-        };
-        workspace.save_as_new_profile(&source, Some(&chosen));
-        self.unsaved_prompt = None;
-        self.save_as_new_name.clear();
-        self.last_active_profile_id = Some(workspace.active_profile_id.clone());
-        self.discrete_edit_pending = true;
-        self.dirty_workspace = true;
-    }
-
-    fn discard_builtin_draft(
-        &mut self,
-        workspace: &HudWorkspace,
-        draft: &mut Option<HudProfile>,
-        _lang: UiLanguage,
-    ) {
-        if workspace.is_active_profile_builtin() {
-            let active = workspace.active_profile();
-            *draft = Some(active.clone());
-        } else {
-            *draft = None;
+    ) -> bool {
+        if !Self::is_draft_modified(workspace, draft.as_ref()) {
+            return false;
         }
-        self.save_as_new_name.clear();
-        self.unsaved_prompt = None;
-        self.reset_profile_session();
-        self.discrete_edit_pending = true;
+        if let Some(modified) = draft.take() {
+            let factory = workspace.active_profile();
+            let chosen = if modified.name != factory.name && !modified.name.trim().is_empty() {
+                modified.name.clone()
+            } else {
+                default_copy_name(factory, lang)
+            };
+            workspace.promote_modified_builtin_copy(&modified, Some(&chosen));
+            self.last_active_profile_id = Some(workspace.active_profile_id.clone());
+            self.dirty_workspace = true;
+            return true;
+        }
+        false
     }
 
     fn apply_profile_switch_immediate(
@@ -523,8 +492,13 @@ impl HudStudioState {
         workspace: &mut HudWorkspace,
         draft: &mut Option<HudProfile>,
         target_id: String,
-        _lang: UiLanguage,
+        lang: UiLanguage,
     ) {
+        self.promote_draft_if_modified(workspace, draft, lang);
+        if target_id == workspace.active_profile_id {
+            self.profile_picker_open = false;
+            return;
+        }
         if !workspace.profiles.iter().any(|p| p.id == target_id) {
             return;
         }
@@ -535,8 +509,6 @@ impl HudStudioState {
         } else {
             *draft = None;
         }
-        self.save_as_new_name.clear();
-        self.unsaved_prompt = None;
         self.reset_profile_session();
         self.last_active_profile_id = Some(workspace.active_profile_id.clone());
         self.profile_picker_open = false;
@@ -544,50 +516,25 @@ impl HudStudioState {
         self.dirty_workspace = true;
     }
 
-    fn request_profile_switch(
+    fn exit_studio(
         &mut self,
         workspace: &mut HudWorkspace,
         draft: &mut Option<HudProfile>,
-        target_id: String,
         lang: UiLanguage,
-    ) {
-        if target_id == workspace.active_profile_id {
-            self.profile_picker_open = false;
-            return;
-        }
-        if Self::is_draft_modified(workspace, draft.as_ref()) {
-            self.unsaved_prompt = Some(PendingStudioExit::SwitchProfile(target_id));
-            self.profile_picker_open = false;
-            self.zen_mode = false;
-        } else {
-            self.apply_profile_switch_immediate(workspace, draft, target_id, lang);
-        }
-    }
-
-    fn request_exit_studio(
-        &mut self,
-        workspace: &HudWorkspace,
-        draft: Option<&HudProfile>,
-        exit_kind: PendingStudioExit,
+        exit_kind: StudioExitKind,
         layout_editor: &mut bool,
         actions: &mut Vec<UiAction>,
     ) {
-        if Self::is_draft_modified(workspace, draft) {
-            self.unsaved_prompt = Some(exit_kind);
-            self.zen_mode = false;
-            self.profile_picker_open = false;
-            return;
-        }
+        self.promote_draft_if_modified(workspace, draft, lang);
         match exit_kind {
-            PendingStudioExit::CloseEditMode => {
+            StudioExitKind::CloseEditMode => {
                 *layout_editor = false;
                 actions.push(UiAction::CloseEditMode);
             }
-            PendingStudioExit::BackToSettings => {
+            StudioExitKind::BackToSettings => {
                 *layout_editor = false;
                 actions.push(UiAction::SaveHudWorkspaceQuiet);
             }
-            PendingStudioExit::SwitchProfile(_) | PendingStudioExit::SaveOnly => {}
         }
     }
 
@@ -1452,24 +1399,6 @@ pub(crate) fn render_hud_studio(
             }
         }
 
-        // 5b. Built-in read-only preset notice & "Save as New" / "Copy" banner docked directly
-        // above the bottom command bar (pushed after toolbar/left/right so chrome rect indices stay stable).
-        if !active_drag_dim
-            && workspace.is_active_profile_builtin()
-            && let Some(br) = render_builtin_preset_banner(
-                ctx,
-                screen,
-                top_rect,
-                workspace,
-                &mut active_draft,
-                lang,
-                studio,
-            )
-        {
-            frame_chrome_rects.push(br);
-            output.interactive_rects.push(br);
-        }
-
         // 6. Floating right-click context menu.
         if !active_drag_dim {
             let active_mut = active_draft
@@ -1498,21 +1427,9 @@ pub(crate) fn render_hud_studio(
         }
     }
 
-    // 9. Unsaved built-in preset draft confirmation modal (shown even if triggered from Zen mode).
-    if studio.unsaved_prompt.is_some() {
-        let ur = render_unsaved_draft_modal(
-            ctx,
-            screen,
-            workspace,
-            &mut active_draft,
-            lang,
-            layout_editor,
-            studio,
-            actions,
-        );
-        frame_chrome_rects.push(ur);
-        output.interactive_rects.push(ur);
-    }
+    // Transparent copy-on-write: silently fork & replace any modified built-in preset BEFORE
+    // recording undo history so the player never sees a read-only banner or save prompt.
+    studio.promote_draft_if_modified(workspace, &mut active_draft, lang);
 
     // Commit workspace-wide undo history cleanly once any canvas drag completes.
     if !studio.is_canvas_dragging() && !studio.undo_redo_this_frame {
@@ -1551,7 +1468,7 @@ fn cycle_workspace_profile(
     };
     if let Some(target) = workspace.profiles.get(next) {
         let target_id = target.id.clone();
-        studio.request_profile_switch(workspace, draft, target_id, lang);
+        studio.apply_profile_switch_immediate(workspace, draft, target_id, lang);
     }
 }
 
@@ -1566,7 +1483,7 @@ fn select_workspace_profile_slot(
         && target.id != workspace.active_profile_id
     {
         let target_id = target.id.clone();
-        studio.request_profile_switch(workspace, draft, target_id, lang);
+        studio.apply_profile_switch_immediate(workspace, draft, target_id, lang);
     }
 }
 
@@ -1643,12 +1560,6 @@ fn handle_studio_keyboard(
     actions: &mut Vec<UiAction>,
 ) {
     if ctx.wants_keyboard_input() || studio.json_modal_open {
-        return;
-    }
-    if studio.unsaved_prompt.is_some() {
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            studio.unsaved_prompt = None;
-        }
         return;
     }
 
@@ -1786,12 +1697,8 @@ fn handle_studio_keyboard(
         return;
     }
     if save_k {
-        if HudStudioState::is_draft_modified(workspace, draft.as_ref()) {
-            studio.unsaved_prompt = Some(PendingStudioExit::SaveOnly);
-            studio.zen_mode = false;
-        } else {
-            actions.push(UiAction::SaveHudWorkspace);
-        }
+        studio.promote_draft_if_modified(workspace, draft, lang);
+        actions.push(UiAction::SaveHudWorkspace);
         return;
     }
     if backup_k {
@@ -1860,10 +1767,11 @@ fn handle_studio_keyboard(
         } else if !studio.selected_ids.is_empty() {
             studio.selected_ids.clear();
         } else {
-            studio.request_exit_studio(
+            studio.exit_studio(
                 workspace,
-                draft.as_ref(),
-                PendingStudioExit::BackToSettings,
+                draft,
+                lang,
+                StudioExitKind::BackToSettings,
                 layout_editor,
                 actions,
             );
@@ -2854,7 +2762,6 @@ fn render_zen_floating_pill(
 ) -> Rect {
     let st = &lang.text().studio;
     let cmn = &lang.text().common;
-    let draft_dirty = HudStudioState::is_draft_modified(workspace, draft.as_ref());
     let default_pos = Pos2::new(
         (screen.center().x - 165.0).max(screen.min.x + 12.0),
         screen.min.y + 10.0,
@@ -2862,7 +2769,6 @@ fn render_zen_floating_pill(
     let current_pos = studio.toolbar_pos.unwrap_or(default_pos);
     let clamped_pos = HudStudioState::clamp_panel_pos(screen, current_pos, Vec2::new(330.0, 30.0));
     let alpha = studio.chrome_opacity.clamp(0.45, 1.0);
-    let mut trigger_save_as_new = false;
 
     let area = egui::Area::new(egui::Id::new("hud_studio_zen_pill"))
         .current_pos(clamped_pos)
@@ -2912,22 +2818,16 @@ fn render_zen_floating_pill(
                             font_accent(10.5),
                             COLOR_GOLD,
                         );
-                        if draft_dirty
-                            && wt_small_button(ui, st.save_as_new_btn, WtButtonTone::PrimaryBlue)
-                                .on_hover_text(st.save_as_new_tip)
-                                .clicked()
-                        {
-                            trigger_save_as_new = true;
-                        }
                         if wt_small_button(ui, st.show_panels_tab, WtButtonTone::Standard).clicked()
                         {
                             studio.zen_mode = false;
                         }
                         if wt_small_button(ui, cmn.done, WtButtonTone::PrimaryBlue).clicked() {
-                            studio.request_exit_studio(
+                            studio.exit_studio(
                                 workspace,
-                                draft.as_ref(),
-                                PendingStudioExit::CloseEditMode,
+                                draft,
+                                lang,
+                                StudioExitKind::CloseEditMode,
                                 layout_editor,
                                 actions,
                             );
@@ -2942,9 +2842,6 @@ fn render_zen_floating_pill(
             );
             zr
         });
-    if trigger_save_as_new {
-        studio.commit_save_draft_as_new(workspace, draft, lang);
-    }
     area.response.rect
 }
 
@@ -3244,15 +3141,9 @@ fn render_studio_toolbar(
                         // Fixed-width Profile selector popover with right-pinned vector chevron
                         // (never shifts toolbar or clips chevron when profile names differ)
                         let active_prof = workspace.active_profile();
-                        let base_name = lang
+                        let active_name = lang
                             .template_meta(&active_prof.id)
                             .map_or_else(|| active_prof.name.clone(), |(n, _)| n.to_owned());
-                        let active_name =
-                            if HudStudioState::is_draft_modified(workspace, draft.as_ref()) {
-                                format!("{base_name} *")
-                            } else {
-                                base_name
-                            };
                         let prof_btn = wt_dropdown_trigger_button(
                             ui,
                             prof_btn_w,
@@ -3293,22 +3184,17 @@ fn render_studio_toolbar(
 
                         // Canvas quick toggles (Snap / Grid / All)
                         {
-                            let active_is_builtin = workspace.is_active_profile_builtin();
                             let profile = draft
                                 .as_mut()
                                 .unwrap_or_else(|| workspace.active_profile_mut());
                             if wt_toggle_chip(ui, &mut profile.snap.magnetic_enabled, st.snap_chip)
                             {
                                 studio.discrete_edit_pending = true;
-                                if !active_is_builtin {
-                                    studio.dirty_workspace = true;
-                                }
+                                studio.dirty_workspace = true;
                             }
                             if wt_toggle_chip(ui, &mut profile.snap.grid_enabled, st.grid_chip) {
                                 studio.discrete_edit_pending = true;
-                                if !active_is_builtin {
-                                    studio.dirty_workspace = true;
-                                }
+                                studio.dirty_workspace = true;
                             }
                         }
                         wt_toggle_chip(ui, &mut studio.show_hidden_widgets, st.all_chip);
@@ -3378,10 +3264,11 @@ fn render_studio_toolbar(
                             .on_hover_text(st.cfg_tip)
                             .clicked()
                         {
-                            studio.request_exit_studio(
+                            studio.exit_studio(
                                 workspace,
-                                draft.as_ref(),
-                                PendingStudioExit::BackToSettings,
+                                draft,
+                                lang,
+                                StudioExitKind::BackToSettings,
                                 layout_editor,
                                 actions,
                             );
@@ -3397,10 +3284,11 @@ fn render_studio_toolbar(
                         .on_hover_text(st.done_tip)
                         .clicked()
                         {
-                            studio.request_exit_studio(
+                            studio.exit_studio(
                                 workspace,
-                                draft.as_ref(),
-                                PendingStudioExit::CloseEditMode,
+                                draft,
+                                lang,
+                                StudioExitKind::CloseEditMode,
                                 layout_editor,
                                 actions,
                             );
@@ -3565,13 +3453,12 @@ fn render_profile_popover(
                             }
                         });
                     if let Some(id) = switch_to {
-                        studio.request_profile_switch(workspace, draft, id, lang);
+                        studio.apply_profile_switch_immediate(workspace, draft, id, lang);
                     }
                     if let Some((src_id, name)) = copy_id
                         && workspace.duplicate_profile(&src_id, Some(&name)).is_some()
                     {
                         *draft = None;
-                        studio.unsaved_prompt = None;
                         studio.reset_profile_session();
                         studio.last_active_profile_id = Some(workspace.active_profile_id.clone());
                         studio.profile_picker_open = false;
@@ -3604,7 +3491,6 @@ fn render_profile_popover(
                             let name = std::mem::take(&mut studio.new_profile_name);
                             workspace.create_blank_profile(&name);
                             *draft = None;
-                            studio.unsaved_prompt = None;
                             studio.reset_profile_session();
                             studio.last_active_profile_id =
                                 Some(workspace.active_profile_id.clone());
@@ -3621,7 +3507,6 @@ fn render_profile_popover(
                             } else {
                                 workspace.duplicate_active_profile();
                             }
-                            studio.unsaved_prompt = None;
                             studio.reset_profile_session();
                             studio.last_active_profile_id =
                                 Some(workspace.active_profile_id.clone());
@@ -3635,258 +3520,6 @@ fn render_profile_popover(
                     });
                 });
         });
-    area.response.rect
-}
-
-/// Docked read-only built-in preset banner rendered directly above the bottom Studio toolbar.
-/// Lets players copy a built-in preset immediately, or freely edit it in-memory and click
-/// "Save as New" (or "Discard") without ever mutating the built-in preset.
-#[allow(clippy::too_many_arguments)]
-fn render_builtin_preset_banner(
-    ctx: &egui::Context,
-    screen: Rect,
-    _toolbar_rect: Rect,
-    workspace: &mut HudWorkspace,
-    draft: &mut Option<HudProfile>,
-    lang: UiLanguage,
-    studio: &mut HudStudioState,
-) -> Option<Rect> {
-    if !workspace.is_active_profile_builtin() {
-        return None;
-    }
-    let st = &lang.text().studio;
-    let is_dirty = HudStudioState::is_draft_modified(workspace, draft.as_ref());
-    let max_w = (screen.width() - 24.0).max(280.0);
-    let est_w = studio.last_banner_size.x.clamp(260.0, max_w);
-    // Centered cleanly below the top Force Bar (y <= 56) and strictly above the floating
-    // Library / Inspector panels (y >= 100 on 720p, y >= 148 on 1080p) so it never collides
-    // with panels or the bottom toolbar at any supported viewport size.
-    let pos_x = (screen.min.x + ((screen.width() - est_w) * 0.5).max(12.0)).round();
-    let pos_y = (screen.min.y + 62.0).round();
-    let alpha = studio.chrome_opacity.clamp(0.45, 1.0);
-    let border_col = if is_dirty {
-        COLOR_GOLD
-    } else {
-        BORDER_MODAL_RIM
-    };
-
-    let mut do_save_as_new = false;
-    let mut do_discard = false;
-    let mut do_copy = false;
-
-    let area = egui::Area::new(egui::Id::new("hud_studio_builtin_preset_banner"))
-        .current_pos(Pos2::new(pos_x, pos_y))
-        .movable(false)
-        .constrain(true)
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            let shadow = ui.painter().add(egui::Shape::Noop);
-            let resp = egui::Frame::new()
-                .fill(with_alpha(BG_MODAL_HEADER, alpha))
-                .stroke(Stroke::new(1.0_f32, with_alpha(border_col, alpha)))
-                .corner_radius(CornerRadius::same(3))
-                .inner_margin(egui::Margin::symmetric(10, 5))
-                .show(ui, |ui| {
-                    ui.set_max_width((max_w - 20.0).max(240.0));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                        ui.label(rt_accent(
-                            format!("[{}]", st.builtin_preset_badge),
-                            10.5,
-                            COLOR_GOLD,
-                        ));
-                        if is_dirty {
-                            ui.label(rt_ui(st.builtin_banner_dirty, 11.0, COLOR_TEXT_BRIGHT));
-                            wt_text_input(
-                                ui,
-                                &mut studio.save_as_new_name,
-                                st.new_copy_name_placeholder,
-                                156.0,
-                            );
-                            if wt_small_button(ui, st.save_as_new_btn, WtButtonTone::PrimaryBlue)
-                                .on_hover_text(st.save_as_new_tip)
-                                .clicked()
-                            {
-                                do_save_as_new = true;
-                            }
-                            if wt_small_button(ui, st.discard_draft_btn, WtButtonTone::GhostDanger)
-                                .on_hover_text(st.discard_draft_tip)
-                                .clicked()
-                            {
-                                do_discard = true;
-                            }
-                        } else {
-                            ui.label(rt_ui(st.builtin_banner_clean, 11.0, COLOR_TEXT));
-                            if wt_small_button(ui, st.copy_preset_btn, WtButtonTone::PrimaryBlue)
-                                .on_hover_text(st.copy_preset_tip)
-                                .clicked()
-                            {
-                                do_copy = true;
-                            }
-                        }
-                    });
-                });
-            let br = resp.response.rect;
-            ui.painter().rect_filled(
-                Rect::from_min_max(br.min, Pos2::new(br.max.x, br.min.y + 1.5)),
-                CornerRadius::ZERO,
-                with_alpha(COLOR_GOLD, alpha),
-            );
-            ui.painter().set(
-                shadow,
-                soft_shadow_shape_rounded(br, 0.72 * alpha, CornerRadius::same(3)),
-            );
-            br
-        });
-
-    let measured = area.response.rect.size();
-    if (measured.x - studio.last_banner_size.x).abs() > 1.0
-        || (measured.y - studio.last_banner_size.y).abs() > 1.0
-    {
-        studio.last_banner_size = Vec2::new(measured.x.round(), measured.y.max(30.0).round());
-        ctx.request_repaint();
-    }
-
-    if do_save_as_new {
-        studio.commit_save_draft_as_new(workspace, draft, lang);
-    } else if do_discard {
-        studio.discard_builtin_draft(workspace, draft, lang);
-    } else if do_copy {
-        let name = default_copy_name(workspace.active_profile(), lang);
-        let active_id = workspace.active_profile_id.clone();
-        if workspace
-            .duplicate_profile(&active_id, Some(&name))
-            .is_some()
-        {
-            *draft = None;
-            studio.unsaved_prompt = None;
-            studio.last_active_profile_id = Some(workspace.active_profile_id.clone());
-            studio.discrete_edit_pending = true;
-            studio.dirty_workspace = true;
-        }
-    }
-    Some(area.response.rect)
-}
-
-/// Modal shown when leaving HUD Studio or switching profiles with unsaved edits on a built-in
-/// preset, letting the player save as a new profile, discard changes, or keep editing.
-#[allow(clippy::too_many_arguments)]
-fn render_unsaved_draft_modal(
-    ctx: &egui::Context,
-    screen: Rect,
-    workspace: &mut HudWorkspace,
-    draft: &mut Option<HudProfile>,
-    lang: UiLanguage,
-    layout_editor: &mut bool,
-    studio: &mut HudStudioState,
-    actions: &mut Vec<UiAction>,
-) -> Rect {
-    let st = &lang.text().studio;
-    let modal_w = 430.0_f32.min((screen.width() - 32.0).max(260.0));
-    let modal_h = 172.0_f32;
-    let pos = Pos2::new(
-        (screen.center().x - modal_w * 0.5).round(),
-        (screen.center().y - modal_h * 0.5).round(),
-    );
-    let mut choice: Option<u8> = None;
-
-    let area = egui::Area::new(egui::Id::new("hud_studio_unsaved_draft_modal"))
-        .fixed_pos(pos)
-        .constrain(true)
-        .order(egui::Order::Tooltip)
-        .show(ctx, |ui| {
-            let shadow = ui.painter().add(egui::Shape::Noop);
-            let resp = egui::Frame::new()
-                .fill(with_alpha(BG_MODAL_CANVAS, 0.98))
-                .stroke(Stroke::new(1.0_f32, COLOR_GOLD))
-                .corner_radius(CornerRadius::same(3))
-                .inner_margin(egui::Margin::same(14))
-                .show(ui, |ui| {
-                    ui.set_min_width(modal_w - 28.0);
-                    ui.set_max_width(modal_w - 28.0);
-                    ui.spacing_mut().item_spacing.y = 8.0;
-
-                    ui.label(rt_accent(st.unsaved_modal_title, 13.0, COLOR_TEXT_BRIGHT));
-                    ui.add(egui::Label::new(rt_ui(st.unsaved_modal_body, 11.5, COLOR_TEXT)).wrap());
-                    wt_text_input(
-                        ui,
-                        &mut studio.save_as_new_name,
-                        st.new_copy_name_placeholder,
-                        (modal_w - 32.0).max(180.0),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                        if wt_small_button(ui, st.save_as_new_btn, WtButtonTone::PrimaryBlue)
-                            .clicked()
-                        {
-                            choice = Some(1);
-                        }
-                        if wt_small_button(ui, st.discard_draft_btn, WtButtonTone::GhostDanger)
-                            .clicked()
-                        {
-                            choice = Some(2);
-                        }
-                        if wt_small_button(ui, st.continue_editing_btn, WtButtonTone::Standard)
-                            .clicked()
-                        {
-                            choice = Some(3);
-                        }
-                    });
-                });
-            ui.painter().set(
-                shadow,
-                soft_shadow_shape_rounded(resp.response.rect, 0.92, CornerRadius::same(3)),
-            );
-        });
-
-    if let Some(c) = choice {
-        let pending = studio.unsaved_prompt.take();
-        match c {
-            1 => {
-                studio.commit_save_draft_as_new(workspace, draft, lang);
-                if let Some(act) = pending {
-                    match act {
-                        PendingStudioExit::CloseEditMode => {
-                            *layout_editor = false;
-                            actions.push(UiAction::CloseEditMode);
-                        }
-                        PendingStudioExit::BackToSettings => {
-                            *layout_editor = false;
-                            actions.push(UiAction::SaveHudWorkspaceQuiet);
-                        }
-                        PendingStudioExit::SwitchProfile(target_id) => {
-                            studio
-                                .apply_profile_switch_immediate(workspace, draft, target_id, lang);
-                        }
-                        PendingStudioExit::SaveOnly => {
-                            actions.push(UiAction::SaveHudWorkspace);
-                        }
-                    }
-                }
-            }
-            2 => {
-                studio.discard_builtin_draft(workspace, draft, lang);
-                if let Some(act) = pending {
-                    match act {
-                        PendingStudioExit::CloseEditMode => {
-                            *layout_editor = false;
-                            actions.push(UiAction::CloseEditMode);
-                        }
-                        PendingStudioExit::BackToSettings => {
-                            *layout_editor = false;
-                            actions.push(UiAction::SaveHudWorkspaceQuiet);
-                        }
-                        PendingStudioExit::SwitchProfile(target_id) => {
-                            studio
-                                .apply_profile_switch_immediate(workspace, draft, target_id, lang);
-                        }
-                        PendingStudioExit::SaveOnly => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
     area.response.rect
 }
 
@@ -4492,7 +4125,6 @@ fn render_templates_tab(
     let set_t = &lang.text().settings;
     let cmn = &lang.text().common;
     let field_w = (inner_w - 6.0).max(160.0);
-    let active_is_builtin = workspace.is_active_profile_builtin();
 
     // ── Create New Template Form (Unlimited) ──
     wt_text_input(
@@ -4651,18 +4283,9 @@ fn render_templates_tab(
                             }
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-                                if wt_small_button_enabled(
-                                    ui,
-                                    !active_is_builtin,
-                                    st.load_btn,
-                                    WtButtonTone::PrimaryBlue,
-                                )
-                                .on_hover_text(if active_is_builtin {
-                                    st.builtin_load_locked_tip
-                                } else {
-                                    st.load_tmpl_tip
-                                })
-                                .clicked()
+                                if wt_small_button(ui, st.load_btn, WtButtonTone::PrimaryBlue)
+                                    .on_hover_text(st.load_tmpl_tip)
+                                    .clicked()
                                 {
                                     action_load = Some(tmpl.clone());
                                 }
@@ -4743,18 +4366,9 @@ fn render_templates_tab(
                         ui.add(egui::Label::new(rt_micro(disp_desc, 9.5, COLOR_MUTED)).wrap());
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
-                            if wt_small_button_enabled(
-                                ui,
-                                !active_is_builtin,
-                                st.load_btn,
-                                WtButtonTone::Standard,
-                            )
-                            .on_hover_text(if active_is_builtin {
-                                st.builtin_load_locked_tip
-                            } else {
-                                st.load_tmpl_tip
-                            })
-                            .clicked()
+                            if wt_small_button(ui, st.load_btn, WtButtonTone::Standard)
+                                .on_hover_text(st.load_tmpl_tip)
+                                .clicked()
                             {
                                 action_load = Some(tmpl.clone());
                             }
@@ -4774,20 +4388,20 @@ fn render_templates_tab(
             }
         });
 
-    if let Some(tmpl) = action_load
-        && !workspace.is_active_profile_builtin()
-    {
+    if let Some(tmpl) = action_load {
         studio.push_undo(workspace.active_profile());
         workspace.apply_template_replace_active(&tmpl);
+        *draft = None;
         studio.selected_ids.clear();
         studio.hex_drafts.clear();
         studio.expanded_color_key = None;
+        studio.last_active_profile_id = Some(workspace.active_profile_id.clone());
+        studio.discrete_edit_pending = true;
         studio.dirty_workspace = true;
     }
     if let Some(tmpl) = action_new_prof {
         workspace.apply_template_as_new_profile(&tmpl);
         *draft = None;
-        studio.unsaved_prompt = None;
         studio.selected_ids.clear();
         studio.hex_drafts.clear();
         studio.expanded_color_key = None;
@@ -5218,8 +4832,6 @@ fn render_right_inspector(
     studio: &mut HudStudioState,
 ) -> Rect {
     let st = &lang.text().studio;
-    let is_builtin = workspace.is_active_profile_builtin();
-    let is_draft_dirty = HudStudioState::is_draft_modified(workspace, draft.as_ref());
     let mut pos = studio.right_pos;
     let mut sz = studio.right_size;
     let mut shaded = studio.right_shaded;
@@ -5246,7 +4858,6 @@ fn render_right_inspector(
     };
 
     let mut toggle_sim = false;
-    let mut overview_action: Option<u8> = None;
     let sim_active = studio.show_simulator;
     let sim_overrides = studio.simulator.overrides_enabled;
     let rect = show_floating_studio_window(
@@ -5319,15 +4930,7 @@ fn render_right_inspector(
                     if studio.show_simulator {
                         render_live_simulator_section(ui, content_w, lang, studio);
                     } else if studio.selected_ids.is_empty() {
-                        overview_action = render_profile_overview_inspector(
-                            ui,
-                            content_w,
-                            profile,
-                            is_builtin,
-                            is_draft_dirty,
-                            lang,
-                            studio,
-                        );
+                        render_profile_overview_inspector(ui, content_w, profile, lang, studio);
                     } else if studio.selected_ids.len() > 1 {
                         render_multi_select_inspector(
                             ui, content_w, profile, lang, hit_map, viewport, studio,
@@ -5386,25 +4989,6 @@ fn render_right_inspector(
         },
     );
 
-    match overview_action {
-        Some(1) => studio.commit_save_draft_as_new(workspace, draft, lang),
-        Some(2) => studio.discard_builtin_draft(workspace, draft, lang),
-        Some(3) => {
-            let name = default_copy_name(workspace.active_profile(), lang);
-            let active_id = workspace.active_profile_id.clone();
-            if workspace
-                .duplicate_profile(&active_id, Some(&name))
-                .is_some()
-            {
-                *draft = None;
-                studio.unsaved_prompt = None;
-                studio.last_active_profile_id = Some(workspace.active_profile_id.clone());
-                studio.discrete_edit_pending = true;
-                studio.dirty_workspace = true;
-            }
-        }
-        _ => {}
-    }
     if toggle_sim {
         studio.show_simulator = !studio.show_simulator;
     }
@@ -5419,65 +5003,14 @@ fn render_profile_overview_inspector(
     ui: &mut egui::Ui,
     content_w: f32,
     profile: &mut HudProfile,
-    is_builtin: bool,
-    is_draft_dirty: bool,
     lang: UiLanguage,
     studio: &mut HudStudioState,
-) -> Option<u8> {
+) {
     let st = &lang.text().studio;
-    let mut action = None;
     inspector_heading(ui, st.profile_settings);
-    if is_builtin {
-        egui::Frame::new()
-            .fill(BG_WELL)
-            .stroke(Stroke::new(
-                1.0_f32,
-                if is_draft_dirty {
-                    COLOR_GOLD
-                } else {
-                    BORDER_WELL_SUBTLE
-                },
-            ))
-            .corner_radius(CornerRadius::same(2))
-            .inner_margin(egui::Margin::symmetric(8, 6))
-            .show(ui, |ui| {
-                ui.set_min_width((content_w - 18.0).max(180.0));
-                ui.spacing_mut().item_spacing.y = 5.0;
-                ui.add(
-                    egui::Label::new(rt_micro(st.builtin_overview_hint, 10.0, COLOR_GOLD)).wrap(),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-                    if is_draft_dirty {
-                        if wt_small_button(ui, st.save_as_new_btn, WtButtonTone::PrimaryBlue)
-                            .on_hover_text(st.save_as_new_tip)
-                            .clicked()
-                        {
-                            action = Some(1);
-                        }
-                        if wt_small_button(ui, st.discard_draft_btn, WtButtonTone::GhostDanger)
-                            .on_hover_text(st.discard_draft_tip)
-                            .clicked()
-                        {
-                            action = Some(2);
-                        }
-                    } else if wt_small_button(ui, st.copy_preset_btn, WtButtonTone::PrimaryBlue)
-                        .on_hover_text(st.copy_preset_tip)
-                        .clicked()
-                    {
-                        action = Some(3);
-                    }
-                });
-            });
-    } else {
-        ui.label(rt_micro(st.profile_overview_hint, 10.5, COLOR_MUTED));
-    }
+    ui.label(rt_micro(st.profile_overview_hint, 10.5, COLOR_MUTED));
 
-    let mut draft_name = if is_builtin {
-        studio.save_as_new_name.clone()
-    } else {
-        profile.name.clone()
-    };
+    let mut draft_name = profile.name.clone();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.allocate_ui_with_layout(
@@ -5490,22 +5023,14 @@ fn render_profile_overview_inspector(
         if wt_text_input(
             ui,
             &mut draft_name,
-            if is_builtin {
-                st.new_copy_name_placeholder
-            } else {
-                st.profile_name_placeholder
-            },
+            st.profile_name_placeholder,
             (content_w - 104.0).max(120.0),
         )
         .changed()
         {
-            if is_builtin {
-                studio.save_as_new_name = draft_name;
-            } else {
-                studio.push_undo_coalesced(profile, "profile:name");
-                profile.name = draft_name;
-                studio.dirty_workspace = true;
-            }
+            studio.push_undo_coalesced(profile, "profile:name");
+            profile.name = draft_name;
+            studio.dirty_workspace = true;
         }
     });
 
@@ -5527,9 +5052,7 @@ fn render_profile_overview_inspector(
         if wt_segmented_control(ui, &mut draft_role, &role_opts) {
             studio.push_undo_coalesced(profile, "profile:role");
             profile.role = draft_role;
-            if !is_builtin {
-                studio.dirty_workspace = true;
-            }
+            studio.dirty_workspace = true;
         }
     });
 
@@ -5548,9 +5071,7 @@ fn render_profile_overview_inspector(
     {
         studio.push_undo_coalesced(profile, "profile:opacity");
         profile.master_opacity = draft_opacity;
-        if !is_builtin {
-            studio.dirty_workspace = true;
-        }
+        studio.dirty_workspace = true;
     }
 
     // Studio chrome settings moved cleanly out of the bottom toolbar into one dedicated place.
@@ -5579,7 +5100,6 @@ fn render_profile_overview_inspector(
     });
 
     render_snap_settings_section(ui, content_w, profile, lang, studio);
-    action
 }
 
 fn render_multi_select_inspector(
@@ -9660,7 +9180,6 @@ fn render_json_modal(
     studio: &mut HudStudioState,
 ) -> Rect {
     let st = &lang.text().studio;
-    let active_is_builtin = workspace.is_active_profile_builtin();
     let modal_sz = Vec2::new(
         560.0_f32.min(screen.width() - 40.0),
         420.0_f32.min(screen.height() - 60.0),
@@ -9760,9 +9279,7 @@ fn render_json_modal(
                                         );
                                         studio.selected_ids = new_ids;
                                         studio.discrete_edit_pending = true;
-                                        if !active_is_builtin {
-                                            studio.dirty_workspace = true;
-                                        }
+                                        studio.dirty_workspace = true;
                                         studio.json_status =
                                             Some(st.pasted_nodes_status.to_owned());
                                         studio.json_modal_open = false;
@@ -9782,9 +9299,7 @@ fn render_json_modal(
                                                     n.sanitize();
                                                 }
                                             }
-                                            if !active_is_builtin {
-                                                studio.dirty_workspace = true;
-                                            }
+                                            studio.dirty_workspace = true;
                                         }
                                         studio.discrete_edit_pending = true;
                                         studio.json_modal_open = false;
@@ -9801,9 +9316,7 @@ fn render_json_modal(
                                         );
                                         studio.selected_ids = new_ids;
                                         studio.discrete_edit_pending = true;
-                                        if !active_is_builtin {
-                                            studio.dirty_workspace = true;
-                                        }
+                                        studio.dirty_workspace = true;
                                         studio.json_modal_open = false;
                                     }
                                     _ => {
@@ -9859,10 +9372,11 @@ fn render_json_modal(
                                     OverlayFragment::HudProfile { profile, .. } => {
                                         workspace.apply_template_as_new_profile(&profile);
                                         *draft = None;
-                                        studio.unsaved_prompt = None;
                                         studio.selected_ids.clear();
                                         studio.hex_drafts.clear();
                                         studio.expanded_color_key = None;
+                                        studio.last_active_profile_id =
+                                            Some(workspace.active_profile_id.clone());
                                         studio.discrete_edit_pending = true;
                                         studio.dirty_workspace = true;
                                         studio.json_modal_open = false;
@@ -9877,27 +9391,19 @@ fn render_json_modal(
                                 }
                             }
                         }
-                        if wt_small_button_enabled(
-                            ui,
-                            !active_is_builtin,
-                            st.replace_active,
-                            WtButtonTone::Standard,
-                        )
-                        .on_hover_text(if active_is_builtin {
-                            st.builtin_replace_locked_tip
-                        } else {
-                            ""
-                        })
-                        .clicked()
+                        if wt_small_button(ui, st.replace_active, WtButtonTone::Standard).clicked()
                         {
                             match OverlayPackage::decode(&studio.json_buffer) {
                                 Ok(dec) => match dec.package.fragment {
                                     OverlayFragment::HudProfile { profile, .. } => {
                                         studio.push_undo(workspace.active_profile());
                                         workspace.apply_template_replace_active(&profile);
+                                        *draft = None;
                                         studio.selected_ids.clear();
                                         studio.hex_drafts.clear();
                                         studio.expanded_color_key = None;
+                                        studio.last_active_profile_id =
+                                            Some(workspace.active_profile_id.clone());
                                         studio.discrete_edit_pending = true;
                                         studio.dirty_workspace = true;
                                         studio.json_modal_open = false;

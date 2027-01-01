@@ -16,7 +16,7 @@ use overlay_core::game_mode::{
 use overlay_core::hud_schema::{NodeContent, WidgetKind};
 use overlay_core::i18n::StatusBanner;
 use overlay_core::protocol::ScoutState;
-use overlay_core::state::{SettingsTab, StateStore};
+use overlay_core::state::StateStore;
 use overlay_core::wt_identity::SquadPaletteHues;
 use overlay_core::wt8111::{
     HudMsgStream, LocalAirfield, LocalApiHealth, LocalBattleFeedStats, LocalCaptureZone,
@@ -1603,10 +1603,8 @@ pub async fn run_wt8111_poller(
                                         )
                                 })
                             });
-                    let local_api_tab_open = store.load().ui_settings_tab == SettingsTab::LocalApi;
                     let wants_map_img = cfg_now.squadron.show_minimap
                         || hud_has_map
-                        || local_api_tab_open
                         || matches!(cfg_now.overlay.display_mode, DisplayMode::Windowed)
                         || matches!(cfg_now.overlay.backend, OverlayBackend::Windowed);
                     let map_img_retry_ready =
