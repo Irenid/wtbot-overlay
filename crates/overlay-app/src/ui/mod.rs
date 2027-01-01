@@ -3777,9 +3777,10 @@ mod tests {
                 vec!["m_ias".to_owned(), "m_alt".to_owned()],
             ] {
                 studio.selected_ids = sel;
-                // Run 2 passes so toolbar initial width settles cleanly.
+                // Run 3 passes so egui Area sizing and `last_toolbar_size` centering settle cleanly
+                // after a language switch (including on headless Linux fallback fonts).
                 let mut last_res = FrameResult::default();
-                for _ in 0..2 {
+                for _ in 0..3 {
                     let mut res = FrameResult::default();
                     let _ = ctx.run(raw(), |ctx| {
                         let _ = render_transparent_overlay(
