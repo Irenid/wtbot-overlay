@@ -434,20 +434,30 @@ fn execute_one_shot(
             let delta = f32::from(*delta_pct) / 100.0;
             let snap = store.load();
             let mut new_opacity = 1.0_f32;
+            let mut blocked_builtin = false;
             config_store.hud_workspace().update(|ws| {
                 let prof = resolve_base_profile_mut(ws, &snap);
-                prof.master_opacity = (prof.master_opacity + delta).clamp(0.10, 1.0);
-                new_opacity = prof.master_opacity;
+                if prof.builtin {
+                    blocked_builtin = true;
+                    new_opacity = prof.master_opacity;
+                } else {
+                    prof.master_opacity = (prof.master_opacity + delta).clamp(0.10, 1.0);
+                    new_opacity = prof.master_opacity;
+                }
             });
-            config_store.update(|c| {
-                c.overlay.opacity = (c.overlay.opacity + delta).clamp(0.0, 0.95);
-            });
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let pct = (new_opacity * 100.0).round() as u32;
             let ht = &active_lang(config_store, store).text().hotkeys;
-            show_hotkey_osd(store, format!("{}: {pct}%", ht.osd_opacity_prefix));
-            let _ = action_tx.try_send(UiAction::SaveHudWorkspaceQuiet);
-            let _ = action_tx.try_send(UiAction::SaveConfigQuiet);
+            if blocked_builtin {
+                show_hotkey_osd(store, ht.osd_builtin_readonly.to_owned());
+            } else {
+                config_store.update(|c| {
+                    c.overlay.opacity = (c.overlay.opacity + delta).clamp(0.0, 0.95);
+                });
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let pct = (new_opacity * 100.0).round() as u32;
+                show_hotkey_osd(store, format!("{}: {pct}%", ht.osd_opacity_prefix));
+                let _ = action_tx.try_send(UiAction::SaveHudWorkspaceQuiet);
+                let _ = action_tx.try_send(UiAction::SaveConfigQuiet);
+            }
             on_repaint();
         }
         HotkeyAction::ToggleHideWhenUnfocused => {
@@ -461,17 +471,23 @@ fn execute_one_shot(
             if !node_id.is_empty() {
                 let snap = store.load();
                 let mut changed = false;
+                let mut blocked_builtin = false;
                 config_store.hud_workspace().update(|ws| {
-                    if let Some(node) = resolve_base_profile_mut(ws, &snap)
-                        .nodes
-                        .iter_mut()
-                        .find(|n| n.id == *node_id)
-                    {
+                    let prof = resolve_base_profile_mut(ws, &snap);
+                    if prof.builtin {
+                        blocked_builtin = true;
+                        return;
+                    }
+                    if let Some(node) = prof.nodes.iter_mut().find(|n| n.id == *node_id) {
                         node.enabled = !node.enabled;
                         changed = true;
                     }
                 });
-                if changed {
+                if blocked_builtin {
+                    let ht = &active_lang(config_store, store).text().hotkeys;
+                    show_hotkey_osd(store, ht.osd_builtin_readonly.to_owned());
+                    on_repaint();
+                } else if changed {
                     let _ = action_tx.try_send(UiAction::SaveHudWorkspaceQuiet);
                     on_repaint();
                 }
@@ -718,6 +734,9 @@ fn execute_hold_start(
                 let mut saved = Vec::new();
                 config_store.hud_workspace().update(|ws| {
                     let prof = resolve_base_profile_mut(ws, &snap);
+                    if prof.builtin {
+                        return;
+                    }
                     let prof_id = prof.id.clone();
                     if let Some(node) = prof.nodes.iter_mut().find(|n| n.id == *node_id) {
                         saved.push((prof_id, node.id.clone(), node.enabled));
@@ -1084,6 +1103,9 @@ fn snapshot_and_toggle_module_group(
     let mut saved = Vec::new();
     config_store.hud_workspace().update(|ws| {
         let prof = resolve_base_profile_mut(ws, &snap);
+        if prof.builtin {
+            return;
+        }
         let prof_id = prof.id.clone();
         let any_enabled = prof.nodes.iter().any(|n| {
             matches!(&n.content, NodeContent::Widget(w) if widget_matches_module_group(w, group))
@@ -1120,7 +1142,10 @@ fn toggle_module_group(
 fn restore_node_states(config_store: &ConfigStore, saved: &[(String, String, bool)]) {
     config_store.hud_workspace().update(|ws| {
         for (prof_id, node_id, prev_enabled) in saved {
-            if let Some(prof) = ws.profiles.iter_mut().find(|p| p.id == *prof_id)
+            if let Some(prof) = ws
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == *prof_id && !p.builtin)
                 && let Some(node) = prof.nodes.iter_mut().find(|n| n.id == *node_id)
             {
                 node.enabled = *prev_enabled;
@@ -1154,9 +1179,9 @@ mod tests {
     #[test]
     fn dispatches_while_held_visibility_profile_node_and_one_shot_actions() {
         let mut ws = HudWorkspace::default();
-        ws.create_blank_profile("Second");
-        let first_id = ws.profiles[0].id.clone();
-        let second_id = ws.profiles[1].id.clone();
+        // Duplicate the built-in default preset into an editable user profile for node toggle test.
+        let first_id = ws.duplicate_active_profile();
+        let second_id = ws.create_blank_profile("Second");
         ws.active_profile_id.clone_from(&first_id);
         let first_node_id = ws.active_profile().nodes[0].id.clone();
         let first_node_orig = ws.active_profile().nodes[0].enabled;
@@ -1263,6 +1288,40 @@ mod tests {
             first_node_orig
         );
 
+        // 3b. Built-in presets remain read-only when ToggleAtomicNode or AdjustHudOpacity fires.
+        cfg_store.hud_workspace().update(|ws| {
+            ws.active_profile_id = "default_tactical".to_owned();
+        });
+        let builtin_node_id = cfg_store.hud_workspace().load().active_profile().nodes[0]
+            .id
+            .clone();
+        let builtin_node_orig = cfg_store.hud_workspace().load().active_profile().nodes[0].enabled;
+        dispatch_hotkey_events(
+            vec![
+                HotkeyDispatch::Trigger {
+                    binding_id: "t_builtin_node".to_owned(),
+                    action: HotkeyAction::ToggleAtomicNode {
+                        node_id: builtin_node_id,
+                    },
+                },
+                HotkeyDispatch::Trigger {
+                    binding_id: "t_builtin_op".to_owned(),
+                    action: HotkeyAction::AdjustHudOpacity { delta_pct: -20 },
+                },
+            ],
+            &cfg_store,
+            &state_store,
+            &tx,
+            &noop,
+            &mut hold_mem,
+        );
+        let ws_builtin = cfg_store.hud_workspace().load();
+        assert_eq!(
+            ws_builtin.active_profile().nodes[0].enabled,
+            builtin_node_orig
+        );
+        assert!((ws_builtin.active_profile().master_opacity - 1.0).abs() < 1e-4);
+
         // 4. OpenHudStudio increments sequence and opens edit mode; CommanderPing sends UiAction.
         dispatch_hotkey_events(
             vec![
@@ -1305,11 +1364,11 @@ mod tests {
     #[test]
     fn switch_hud_profile_slot_and_cycle_override_auto_switch_and_emit_osd() {
         let mut ws = overlay_core::hud_schema::HudWorkspace::default();
-        ws.profiles.truncate(1);
-        ws.create_blank_profile("Air Preset");
-        ws.create_blank_profile("Ground Preset");
-        let air_id = ws.profiles[1].id.clone();
-        let ground_id = ws.profiles[2].id.clone();
+        let builtin_count = ws.profiles.len();
+        let air_id = ws.create_blank_profile("Air Preset");
+        let ground_id = ws.create_blank_profile("Ground Preset");
+        let total = builtin_count + 2;
+        let ground_slot = u8::try_from(total).expect("slot fits u8");
         ws.bindings.enabled = true;
         ws.bindings.hangar_profile_id = Some(air_id.clone());
 
@@ -1319,11 +1378,11 @@ mod tests {
         let noop = || {};
         let mut hold_mem = HoldRevertMap::default();
 
-        // Direct slot #3 activates Ground Preset, pauses conflicting auto-switch, and shows OSD.
+        // Direct slot activates Ground Preset, pauses conflicting auto-switch, and shows OSD.
         dispatch_hotkey_events(
             vec![HotkeyDispatch::Trigger {
-                binding_id: "std_profile_slot_3".to_owned(),
-                action: HotkeyAction::SwitchHudProfileSlot { slot: 3 },
+                binding_id: "std_profile_slot_ground".to_owned(),
+                action: HotkeyAction::SwitchHudProfileSlot { slot: ground_slot },
             }],
             &cfg_store,
             &state_store,
@@ -1340,10 +1399,10 @@ mod tests {
             .clone()
             .expect("OSD emitted on preset slot switch");
         assert!(osd_txt.contains("Ground Preset"));
-        assert!(osd_txt.contains("(3/3)"));
+        assert!(osd_txt.contains(&format!("({total}/{total})")));
         assert!(exp > 0);
 
-        // Cycle previous wraps cleanly back to Air Preset (#2).
+        // Cycle previous wraps cleanly back to Air Preset.
         dispatch_hotkey_events(
             vec![HotkeyDispatch::Trigger {
                 binding_id: "std_cycle_profile_prev".to_owned(),

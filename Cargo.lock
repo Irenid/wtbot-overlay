@@ -2178,7 +2178,7 @@ dependencies = [
 
 [[package]]
 name = "overlay-core"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -2192,7 +2192,7 @@ dependencies = [
 
 [[package]]
 name = "overlay-net"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -4239,7 +4239,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "wtbot-overlay"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "arc-swap",
  "ashpd",

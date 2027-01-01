@@ -1743,6 +1743,11 @@ fn render_hud_layout_tab(
             let display_name = lang
                 .template_meta(&p.id)
                 .map_or(p.name.as_str(), |(n, _)| n);
+            let builtin_tag = if p.builtin {
+                format!(" [{}]", st.builtin_preset_badge)
+            } else {
+                String::new()
+            };
             let role_tag = if p.role == ProfileRole::Layer {
                 " [Layer]"
             } else {
@@ -1751,17 +1756,26 @@ fn render_hud_layout_tab(
             (
                 p.id.clone(),
                 format!(
-                    "{display_name}{role_tag} ({})",
+                    "{display_name}{builtin_tag}{role_tag} ({})",
                     lang.format_items(p.nodes.len())
                 ),
             )
         })
         .collect();
     let active_prof = workspace.active_profile();
-    let active_label = lang
-        .template_meta(&active_prof.id)
-        .map_or_else(|| active_prof.name.clone(), |(n, _)| n.to_owned());
-    let can_delete_profile = workspace.profiles.len() > 1;
+    let active_is_builtin = active_prof.builtin;
+    let active_label = {
+        let base = lang
+            .template_meta(&active_prof.id)
+            .map_or_else(|| active_prof.name.clone(), |(n, _)| n.to_owned());
+        if active_is_builtin {
+            format!("{base} [{}]", st.builtin_preset_badge)
+        } else {
+            base
+        }
+    };
+    let can_delete_profile = !active_is_builtin && workspace.profiles.len() > 1;
+    let can_reset_profile = !active_is_builtin;
     let mut delete_active_profile = false;
     let mut reset_active_profile = false;
     let mut clone_active_profile = false;
@@ -1775,20 +1789,39 @@ fn render_hud_layout_tab(
             ui.spacing_mut().item_spacing.x = 5.0;
             let ctrl_avail = ui.available_width();
             if wt_small_button_fixed(ui, 24.0, can_delete_profile, "X", WtButtonTone::GhostDanger)
-                .on_hover_text(st.delete_profile_tip)
+                .on_hover_text(if active_is_builtin {
+                    st.builtin_delete_locked_tip
+                } else {
+                    st.delete_profile_tip
+                })
                 .clicked()
             {
                 delete_active_profile = true;
             }
             let rst_w = wt_measure_small_button_width(ui, &[cmn.reset], 50.0);
-            if wt_small_button_fixed(ui, rst_w, true, cmn.reset, WtButtonTone::Standard)
-                .on_hover_text(st.reset_active_tip)
-                .clicked()
+            if wt_small_button_fixed(
+                ui,
+                rst_w,
+                can_reset_profile,
+                cmn.reset,
+                WtButtonTone::Standard,
+            )
+            .on_hover_text(if active_is_builtin {
+                st.builtin_reset_locked_tip
+            } else {
+                st.reset_active_tip
+            })
+            .clicked()
             {
                 reset_active_profile = true;
             }
             let clone_w = wt_measure_small_button_width(ui, &[st.clone_btn], 50.0);
-            if wt_small_button_fixed(ui, clone_w, true, st.clone_btn, WtButtonTone::Standard)
+            let clone_tone = if active_is_builtin {
+                WtButtonTone::PrimaryBlue
+            } else {
+                WtButtonTone::Standard
+            };
+            if wt_small_button_fixed(ui, clone_w, true, st.clone_btn, clone_tone)
                 .on_hover_text(st.new_clone_profile_tip)
                 .clicked()
             {
@@ -1811,31 +1844,56 @@ fn render_hud_layout_tab(
             }
         },
     );
-    if reset_active_profile {
-        let cur = workspace.active_profile().clone();
-        let origin_id = cur
-            .source_template_id
-            .clone()
-            .unwrap_or_else(|| cur.id.clone());
-        let mut replacement = builtin_templates()
-            .into_iter()
-            .find(|p| p.id == origin_id || p.id == cur.id)
-            .unwrap_or_else(overlay_core::hud_presets::preset_default_tactical);
-        let matched_tpl_id = replacement.id.clone();
-        replacement.id = cur.id;
-        replacement.name = cur.name;
-        replacement.source_template_id = Some(matched_tpl_id);
-        *workspace.active_profile_mut() = replacement;
+    if active_is_builtin {
+        egui::Frame::new()
+            .fill(BG_WELL)
+            .stroke(Stroke::new(1.0_f32, BORDER_CARD))
+            .corner_radius(CornerRadius::same(2))
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_min_width((avail_w - 22.0).max(200.0));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let copy_w = wt_measure_small_button_width(ui, &[st.copy_preset_btn], 84.0);
+                    let text_w = (ui.available_width() - copy_w - 10.0).max(120.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_w, 22.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(rt_ui(st.builtin_preset_banner, 10.5, COLOR_GOLD))
+                                    .wrap(),
+                            );
+                        },
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if wt_small_button_fixed(
+                            ui,
+                            copy_w,
+                            true,
+                            st.copy_preset_btn,
+                            WtButtonTone::PrimaryBlue,
+                        )
+                        .clicked()
+                        {
+                            clone_active_profile = true;
+                        }
+                    });
+                });
+            });
+    }
+    if reset_active_profile && workspace.reset_active_profile_to_factory() {
         actions.push(UiAction::SaveHudWorkspaceQuiet);
     }
     if clone_active_profile {
-        workspace.duplicate_active_profile();
+        let base_name = lang
+            .template_meta(&workspace.active_profile().id)
+            .map(|(n, _)| format!("{n} Copy"));
+        let active_id = workspace.active_profile_id.clone();
+        let _ = workspace.duplicate_profile(&active_id, base_name.as_deref());
         actions.push(UiAction::SaveHudWorkspaceQuiet);
     }
-    if delete_active_profile && workspace.profiles.len() > 1 {
-        let remove_id = workspace.active_profile_id.clone();
-        workspace.profiles.retain(|p| p.id != remove_id);
-        workspace.sanitize();
+    if delete_active_profile && workspace.delete_profile(&workspace.active_profile_id.clone()) {
         actions.push(UiAction::SaveHudWorkspaceQuiet);
     }
 
@@ -1865,40 +1923,51 @@ fn render_hud_layout_tab(
         },
     );
 
-    wt_flat_row(
+    let editable_profile = !workspace.is_active_profile_builtin();
+    wt_flat_row_enabled(
         ui,
+        editable_profile,
         gm.profile_role_label,
-        Some(gm.profile_role_tip),
+        Some(if editable_profile {
+            gm.profile_role_tip
+        } else {
+            st.builtin_readonly_tip
+        }),
         270.0,
         |ui| {
             let prof = workspace.active_profile_mut();
+            let mut role_draft = prof.role;
             let role_opts = [
                 (ProfileRole::Full, gm.profile_role_full, false),
                 (ProfileRole::Layer, gm.profile_role_layer, false),
             ];
-            if wt_segmented_control(ui, &mut prof.role, &role_opts) {
+            if wt_segmented_control(ui, &mut role_draft, &role_opts) && editable_profile {
+                prof.role = role_draft;
                 actions.push(UiAction::SaveHudWorkspaceQuiet);
             }
         },
     );
 
-    wt_flat_row(
+    wt_flat_row_enabled(
         ui,
+        editable_profile,
         st.master_hud_opacity,
-        Some(st.master_hud_opacity_tip),
+        Some(if editable_profile {
+            st.master_hud_opacity_tip
+        } else {
+            st.builtin_readonly_tip
+        }),
         236.0,
         |ui| {
             let w = ui.available_width();
             let prof = workspace.active_profile_mut();
-            let lbl = format!("{:.0}%", prof.master_opacity * 100.0);
-            wt_slider_f32(
-                ui,
-                &mut prof.master_opacity,
-                0.10..=1.0,
-                Some(0.01),
-                &lbl,
-                w,
-            );
+            let mut op_draft = prof.master_opacity;
+            let lbl = format!("{:.0}%", op_draft * 100.0);
+            if wt_slider_f32(ui, &mut op_draft, 0.10..=1.0, Some(0.01), &lbl, w).changed()
+                && editable_profile
+            {
+                prof.master_opacity = op_draft;
+            }
         },
     );
 

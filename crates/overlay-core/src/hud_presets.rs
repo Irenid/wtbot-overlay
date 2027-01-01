@@ -1233,6 +1233,7 @@ pub fn preset_default_tactical() -> HudProfile {
         description: "Full modular tactical HUD with automatic Squadron Battles mode separation"
             .to_owned(),
         role: ProfileRole::Full,
+        builtin: true,
         source_template_id: Some("default_tactical".to_owned()),
         master_opacity: 1.0,
         snap: SnapConfig::default(),
@@ -1768,6 +1769,7 @@ pub fn preset_air_rb_pro() -> HudProfile {
             "Aviator cockpit HUD with crosshair flanks, G-dial, SEP graph & cross-field gradients"
                 .to_owned(),
         role: ProfileRole::Full,
+        builtin: true,
         source_template_id: Some("air_rb_pro".to_owned()),
         master_opacity: 1.0,
         snap: SnapConfig::default(),
@@ -1880,6 +1882,7 @@ pub fn preset_blank_canvas() -> HudProfile {
         description: "Empty canvas — add atomic widgets from the palette to build your own UI"
             .to_owned(),
         role: ProfileRole::Full,
+        builtin: false,
         source_template_id: Some("blank_canvas".to_owned()),
         master_opacity: 1.0,
         snap: SnapConfig::default(),
@@ -1927,6 +1930,7 @@ pub fn preset_sre_tactical_layer() -> HudProfile {
         description: "Composable SRE add-on layer (Enemy Intel, 8v8 Force/Gate bar, Gate C callouts, Hangar Readiness) stacked over any vehicle profile"
             .to_owned(),
         role: ProfileRole::Layer,
+        builtin: true,
         source_template_id: Some("sre_tactical_layer".to_owned()),
         master_opacity: 1.0,
         snap: SnapConfig::default(),
@@ -2419,20 +2423,40 @@ pub fn preset_local_api_complete() -> HudProfile {
         ..HudNode::default()
     });
 
-    HudProfile {
+    let mut profile = HudProfile {
         id: "local_api_pro".to_owned(),
         name: "Local API Complete (8111)".to_owned(),
         description: "Complete human-readable overlay for every War Thunder localhost:8111 endpoint (flight/energy, E1..E8 powerplant/MEC, controls, cockpit/tank/naval, mission, map RTB, minimap, alerts, chat, weblog & status)".to_owned(),
         role: ProfileRole::Full,
+        builtin: true,
         source_template_id: Some("local_api_pro".to_owned()),
         master_opacity: 1.0,
         snap: SnapConfig::default(),
         nodes,
-    }
+    };
+    profile.sanitize();
+    profile
 }
 
-/// All 7 built-in factory layout templates (6 full profiles + 1 composable SRE add-on layer).
-pub fn builtin_templates() -> Vec<HudProfile> {
+/// Canonical IDs of the read-only built-in workspace presets that are always present and immutable.
+pub const BUILTIN_PRESET_IDS: &[&str] = &[
+    "default_tactical",
+    "air_rb_pro",
+    "ground_minimal",
+    "squadron_commander",
+    "sre_tactical_layer",
+    "local_api_pro",
+];
+
+/// Returns `true` if `id` identifies one of the canonical immutable built-in workspace presets.
+#[must_use]
+pub fn is_builtin_preset_id(id: &str) -> bool {
+    BUILTIN_PRESET_IDS.contains(&id)
+}
+
+/// Canonical immutable built-in presets always present in every [`HudWorkspace`].
+#[must_use]
+pub fn builtin_profile_presets() -> Vec<HudProfile> {
     vec![
         preset_default_tactical(),
         preset_air_rb_pro(),
@@ -2440,8 +2464,14 @@ pub fn builtin_templates() -> Vec<HudProfile> {
         preset_squadron_commander(),
         preset_sre_tactical_layer(),
         preset_local_api_complete(),
-        preset_blank_canvas(),
     ]
+}
+
+/// All 7 built-in factory layout templates (6 immutable presets + Blank Canvas starter).
+pub fn builtin_templates() -> Vec<HudProfile> {
+    let mut templates = builtin_profile_presets();
+    templates.push(preset_blank_canvas());
+    templates
 }
 
 /// Default workspace created on first run when `hud_layout.json` does not yet exist.
@@ -2451,14 +2481,7 @@ pub fn default_workspace() -> HudWorkspace {
         active_profile_id: "default_tactical".to_owned(),
         bindings: VehicleProfileBindings::default(),
         routing: ProfileRoutingConfig::default(),
-        profiles: vec![
-            preset_default_tactical(),
-            preset_air_rb_pro(),
-            preset_ground_minimal(),
-            preset_squadron_commander(),
-            preset_sre_tactical_layer(),
-            preset_local_api_complete(),
-        ],
+        profiles: builtin_profile_presets(),
         user_templates: Vec::new(),
         saved_styles: Vec::new(),
     }

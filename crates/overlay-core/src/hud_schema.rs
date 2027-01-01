@@ -15,7 +15,10 @@ use crate::color_engine::{
 };
 use crate::formula::{rewrite_template_widget_refs, rewrite_widget_refs};
 use crate::game_mode::{BattleDifficulty, GameModeCategory};
-use crate::hud_presets::{default_workspace, preset_sre_tactical_layer};
+use crate::hud_presets::{
+    builtin_profile_presets, builtin_templates, default_workspace, is_builtin_preset_id,
+    preset_default_tactical, preset_sre_tactical_layer,
+};
 use crate::storage::{
     atomic_write_private, sanitize_formula_expr, sanitize_identifier, sanitize_multiline,
     sanitize_single_line,
@@ -23,7 +26,7 @@ use crate::storage::{
 use crate::wt8111::HudVehiclePreset;
 
 /// Current JSON schema version for `hud_layout.json` / `settings.json` HUD workspace.
-pub const HUD_SCHEMA_VERSION: u32 = 3;
+pub const HUD_SCHEMA_VERSION: u32 = 4;
 /// Maximum group nesting depth enforced during sanitization.
 pub const MAX_GROUP_DEPTH: usize = 8;
 /// Maximum nodes allowed in a single profile (guards against corrupted imports).
@@ -1704,6 +1707,10 @@ pub struct HudProfile {
     /// Whether this profile is a full standalone HUD or a composable add-on overlay layer.
     #[serde(default)]
     pub role: ProfileRole,
+    /// `true` for immutable built-in presets shipped with the overlay (cannot be edited or deleted
+    /// in-place; users can copy them or edit a draft and save it as a new custom profile).
+    #[serde(default, skip_serializing_if = "is_false_bool")]
+    pub builtin: bool,
     /// Optional ID of the built-in or user template this profile was instantiated from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_template_id: Option<String>,
@@ -1720,6 +1727,7 @@ impl Default for HudProfile {
             name: "War Thunder Tactical".to_owned(),
             description: "Default atomic tactical layout".to_owned(),
             role: ProfileRole::Full,
+            builtin: false,
             source_template_id: None,
             master_opacity: 1.0,
             snap: SnapConfig::default(),
@@ -1729,6 +1737,26 @@ impl Default for HudProfile {
 }
 
 impl HudProfile {
+    /// Returns `true` when user-meaningful layout content differs from `other` (ignores `id`,
+    /// `builtin`, `source_template_id`, and temporary Studio `snap` toggles).
+    #[must_use]
+    pub fn content_differs_from(&self, other: &Self) -> bool {
+        self.name != other.name
+            || self.description != other.description
+            || self.role != other.role
+            || (self.master_opacity - other.master_opacity).abs() > 1e-4
+            || self.nodes != other.nodes
+    }
+
+    /// Returns `true` when a legacy persisted profile diverges from its factory preset in layout,
+    /// role, opacity, or custom name (ignoring copy updates to factory descriptions).
+    #[must_use]
+    pub fn differs_from_factory(&self, factory: &Self) -> bool {
+        self.name != factory.name
+            || self.role != factory.role
+            || (self.master_opacity - factory.master_opacity).abs() > 1e-4
+            || self.nodes != factory.nodes
+    }
     /// Enforces unique IDs, strips missing parent references, breaks any parent cycles,
     /// enforces depth/node limits, and clamps all numeric parameters.
     pub fn sanitize(&mut self) {
@@ -2554,17 +2582,56 @@ impl HudWorkspace {
                 self.profiles.push(preset_sre_tactical_layer());
             }
         }
+        // v3 -> v4 migration: built-in presets become read-only immutable entries.
+        // If an existing user previously customized one of the factory preset IDs, preserve their
+        // customized layout as a brand-new editable custom profile and remap active/binding/routing
+        // references to it so zero user customization is lost on upgrade.
+        if self.schema_version < 4 {
+            let factories = builtin_profile_presets();
+            let mut preserved_custom: Vec<(String, HudProfile)> = Vec::new();
+            for factory in &factories {
+                if let Some(existing) = self.profiles.iter().find(|p| p.id == factory.id)
+                    && !existing.builtin
+                {
+                    let mut normalized = existing.clone();
+                    normalized.sanitize();
+                    if normalized.differs_from_factory(factory) {
+                        preserved_custom.push((factory.id.clone(), normalized));
+                    }
+                }
+            }
+            for (factory_id, mut custom) in preserved_custom {
+                let custom_id = self.next_unique_profile_id(&format!("{factory_id}_custom"));
+                if let Some(factory) = factories.iter().find(|f| f.id == factory_id)
+                    && custom.name == factory.name
+                {
+                    custom.name = format!("{} (Custom)", custom.name);
+                }
+                custom.id.clone_from(&custom_id);
+                custom.builtin = false;
+                custom.source_template_id = Some(factory_id.clone());
+                custom.sanitize();
+                self.profiles.push(custom);
+                self.remap_profile_references(&factory_id, &custom_id);
+            }
+        }
         self.schema_version = HUD_SCHEMA_VERSION;
-        if self.profiles.is_empty() {
-            let preserved_templates = std::mem::take(&mut self.user_templates);
-            let preserved_styles = std::mem::take(&mut self.saved_styles);
-            *self = default_workspace();
-            self.user_templates = preserved_templates;
-            self.saved_styles = preserved_styles;
+        // Enforce canonical immutable built-in presets on every sanitize:
+        // - All 6 factory presets are always present in canonical order with `builtin = true`.
+        // - User profiles follow with `builtin = false` and can never collide with a built-in ID.
+        let builtins = builtin_profile_presets();
+        let mut user_profiles: Vec<HudProfile> = self
+            .profiles
+            .drain(..)
+            .filter(|p| !is_builtin_preset_id(&p.id))
+            .collect();
+        let max_user_profiles = MAX_PROFILES.saturating_sub(builtins.len());
+        if user_profiles.len() > max_user_profiles {
+            user_profiles.truncate(max_user_profiles);
         }
-        if self.profiles.len() > MAX_PROFILES {
-            self.profiles.truncate(MAX_PROFILES);
-        }
+        let builtin_count = builtins.len();
+        self.profiles = builtins;
+        self.profiles.extend(user_profiles);
         if self.user_templates.len() > MAX_USER_TEMPLATES {
             self.user_templates.truncate(MAX_USER_TEMPLATES);
         }
@@ -2573,11 +2640,17 @@ impl HudWorkspace {
         }
         let mut seen = HashSet::new();
         for (idx, p) in self.profiles.iter_mut().enumerate() {
+            if idx < builtin_count {
+                p.builtin = true;
+                seen.insert(p.id.clone());
+                continue;
+            }
+            p.builtin = false;
             p.sanitize();
-            if p.id.trim().is_empty() || !seen.insert(p.id.clone()) {
+            if p.id.trim().is_empty() || is_builtin_preset_id(&p.id) || !seen.insert(p.id.clone()) {
                 let mut cand = format!("profile_{idx}");
                 let mut n = idx + 1;
-                while !seen.insert(cand.clone()) {
+                while is_builtin_preset_id(&cand) || !seen.insert(cand.clone()) {
                     cand = format!("profile_{n}");
                     n += 1;
                 }
@@ -2586,6 +2659,7 @@ impl HudWorkspace {
         }
         let mut seen_tpl = HashSet::new();
         for (idx, t) in self.user_templates.iter_mut().enumerate() {
+            t.builtin = false;
             t.sanitize();
             if t.id.trim().is_empty() || !seen_tpl.insert(t.id.clone()) {
                 let mut cand = format!("tmpl_{idx}");
@@ -2655,16 +2729,172 @@ impl HudWorkspace {
         }
     }
 
-    /// Generates a guaranteed-unique profile ID based on `base`.
+    fn remap_profile_references(&mut self, from_id: &str, to_id: &str) {
+        if self.active_profile_id == from_id {
+            to_id.clone_into(&mut self.active_profile_id);
+        }
+        for binding in [
+            &mut self.bindings.air_profile_id,
+            &mut self.bindings.heli_profile_id,
+            &mut self.bindings.ground_profile_id,
+            &mut self.bindings.naval_profile_id,
+            &mut self.bindings.hangar_profile_id,
+            &mut self.bindings.sre_layer_profile_id,
+        ] {
+            if binding.as_deref() == Some(from_id) {
+                *binding = Some(to_id.to_owned());
+            }
+        }
+        for rule in &mut self.routing.rules {
+            if rule.profile_id.as_deref() == Some(from_id) {
+                rule.profile_id = Some(to_id.to_owned());
+            }
+            for lid in &mut rule.overlay_profile_ids {
+                if lid == from_id {
+                    to_id.clone_into(lid);
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when `id` refers to an immutable built-in preset.
+    #[must_use]
+    pub fn is_builtin_profile(&self, id: &str) -> bool {
+        self.profiles
+            .iter()
+            .find(|p| p.id == id)
+            .map_or_else(|| is_builtin_preset_id(id), |p| p.builtin)
+    }
+
+    /// Returns `true` when the currently active profile is an immutable built-in preset.
+    #[must_use]
+    pub fn is_active_profile_builtin(&self) -> bool {
+        self.active_profile().builtin
+    }
+
+    /// Deletes a user profile by ID. Refuses to delete immutable built-in presets or the final
+    /// remaining profile, returning `false` in either case.
+    pub fn delete_profile(&mut self, id: &str) -> bool {
+        if self.is_builtin_profile(id) || self.profiles.len() <= 1 {
+            return false;
+        }
+        let before = self.profiles.len();
+        self.profiles.retain(|p| p.id != id);
+        if self.profiles.len() == before {
+            return false;
+        }
+        self.sanitize();
+        true
+    }
+
+    /// Saves any profile or unsaved built-in draft as a brand-new editable custom profile and
+    /// switches `active_profile_id` to it. Never overwrites a built-in preset.
+    pub fn save_as_new_profile(
+        &mut self,
+        source: &HudProfile,
+        custom_name: Option<&str>,
+    ) -> String {
+        if self.profiles.len() >= MAX_PROFILES {
+            return self.active_profile().id.clone();
+        }
+        let mut copy = source.clone();
+        let origin_id = source
+            .source_template_id
+            .clone()
+            .unwrap_or_else(|| source.id.clone());
+        copy.builtin = false;
+        copy.source_template_id = Some(origin_id);
+
+        let requested = custom_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || {
+                    let stem = source.name.trim();
+                    if stem.is_empty() {
+                        format!("Custom HUD {}", self.profiles.len() + 1)
+                    } else {
+                        format!("{stem} Copy")
+                    }
+                },
+                str::to_owned,
+            );
+        let unique_name = if self
+            .profiles
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(&requested))
+        {
+            let mut idx = 2_usize;
+            loop {
+                let cand = format!("{requested} ({idx})");
+                if !self
+                    .profiles
+                    .iter()
+                    .any(|p| p.name.eq_ignore_ascii_case(&cand))
+                {
+                    break cand;
+                }
+                idx += 1;
+            }
+        } else {
+            requested
+        };
+        copy.name = unique_name;
+        copy.id = self.next_unique_profile_id(&copy.name);
+        copy.sanitize();
+        let id = copy.id.clone();
+        self.profiles.push(copy);
+        self.active_profile_id.clone_from(&id);
+        id
+    }
+
+    /// Clones any profile (built-in or custom) into a new editable custom profile and activates it.
+    pub fn duplicate_profile(
+        &mut self,
+        source_id: &str,
+        custom_name: Option<&str>,
+    ) -> Option<String> {
+        let orig = self.profiles.iter().find(|p| p.id == source_id)?.clone();
+        Some(self.save_as_new_profile(&orig, custom_name))
+    }
+
+    /// Resets the currently active editable user profile back to its originating factory preset
+    /// while preserving its `id` and `name`. Returns `false` when the active profile is an
+    /// immutable built-in preset (which is always at canonical factory defaults).
+    pub fn reset_active_profile_to_factory(&mut self) -> bool {
+        if self.is_active_profile_builtin() {
+            return false;
+        }
+        let cur = self.active_profile().clone();
+        let origin_id = cur
+            .source_template_id
+            .clone()
+            .unwrap_or_else(|| cur.id.clone());
+        let mut replacement = builtin_templates()
+            .into_iter()
+            .find(|p| p.id == origin_id || p.id == cur.id)
+            .unwrap_or_else(preset_default_tactical);
+        let matched_tpl_id = replacement.id.clone();
+        replacement.id = cur.id;
+        replacement.name = cur.name;
+        replacement.builtin = false;
+        replacement.source_template_id = Some(matched_tpl_id);
+        replacement.sanitize();
+        *self.active_profile_mut() = replacement;
+        self.sanitize();
+        true
+    }
+
+    /// Generates a guaranteed-unique non-builtin profile ID based on `base`.
     pub fn next_unique_profile_id(&self, base: &str) -> String {
         let stem = slugify_hud_id(base, "profile");
-        if !self.profiles.iter().any(|p| p.id == stem) {
+        if !is_builtin_preset_id(&stem) && !self.profiles.iter().any(|p| p.id == stem) {
             return stem;
         }
         let mut idx = 2_usize;
         loop {
             let cand = format!("{stem}_{idx}");
-            if !self.profiles.iter().any(|p| p.id == cand) {
+            if !is_builtin_preset_id(&cand) && !self.profiles.iter().any(|p| p.id == cand) {
                 return cand;
             }
             idx += 1;
@@ -2710,6 +2940,7 @@ impl HudWorkspace {
             desc.trim().clone_into(&mut tmpl.description);
         }
         tmpl.id = self.next_unique_template_id(&resolved_name);
+        tmpl.builtin = false;
         tmpl.sanitize();
         let id = tmpl.id.clone();
         self.user_templates.push(tmpl);
@@ -2777,16 +3008,10 @@ impl HudWorkspace {
         id
     }
 
-    /// Duplicates the currently active profile and switches to the copy.
+    /// Duplicates the currently active profile as a new editable custom profile and switches to it.
     pub fn duplicate_active_profile(&mut self) -> String {
-        let mut copy = self.active_profile().clone();
-        copy.name = format!("{} Copy", copy.name);
-        copy.id = self.next_unique_profile_id(&copy.name);
-        copy.sanitize();
-        let id = copy.id.clone();
-        self.profiles.push(copy);
-        self.active_profile_id.clone_from(&id);
-        id
+        let active = self.active_profile().clone();
+        self.save_as_new_profile(&active, None)
     }
 
     /// Clones an existing user template into a new independent user template.
@@ -2813,6 +3038,7 @@ impl HudWorkspace {
         slot.id = kept_id;
         slot.name = kept_name;
         slot.description = kept_desc;
+        slot.builtin = false;
         slot.sanitize();
         true
     }
@@ -2874,6 +3100,7 @@ impl HudWorkspace {
             return fallback_id;
         }
         prof.id = self.next_unique_profile_id(&prof.name);
+        prof.builtin = false;
         prof.sanitize();
         let id = prof.id.clone();
         self.profiles.push(prof);
@@ -2904,8 +3131,14 @@ impl HudWorkspace {
         self.apply_template_as_new_profile(tmpl)
     }
 
-    /// Replaces the active profile's layout with a template while preserving its profile ID.
+    /// Replaces the active editable profile's layout with a template while preserving its profile
+    /// ID. If the currently active profile is an immutable built-in preset, instantiates the
+    /// template as a new editable profile instead of overwriting the built-in preset.
     pub fn apply_template_replace_active(&mut self, tmpl: &HudProfile) {
+        if self.is_active_profile_builtin() {
+            self.apply_template_as_new_profile(tmpl);
+            return;
+        }
         let cur_id = self.active_profile().id.clone();
         let origin_id = tmpl
             .source_template_id
@@ -2913,6 +3146,7 @@ impl HudWorkspace {
             .unwrap_or_else(|| tmpl.id.clone());
         let mut next = tmpl.clone();
         next.id = cur_id;
+        next.builtin = false;
         next.source_template_id = Some(origin_id);
         next.sanitize();
         *self.active_profile_mut() = next;
@@ -3758,9 +3992,11 @@ mod tests {
             }
         }
 
-        // Once migrated to v2, explicit user toggles remain preserved across sanitize().
-        for profile in &mut ws.profiles {
-            for node in &mut profile.nodes {
+        // Once migrated to v2, explicit user toggles on editable profiles remain preserved across
+        // sanitize(), while built-in presets stay at canonical factory defaults.
+        let custom_id = ws.duplicate_active_profile();
+        if let Some(custom) = ws.profiles.iter_mut().find(|p| p.id == custom_id) {
+            for node in &mut custom.nodes {
                 if let NodeContent::Widget(WidgetKind::AllyRoster(r)) = &mut node.content {
                     r.show_self = true;
                     r.show_sector = true;
@@ -3768,14 +4004,120 @@ mod tests {
             }
         }
         ws.sanitize();
-        for profile in &ws.profiles {
-            for node in &profile.nodes {
-                if let NodeContent::Widget(WidgetKind::AllyRoster(r)) = &node.content {
-                    assert!(r.show_self);
-                    assert!(r.show_sector);
-                }
+        let custom = ws
+            .profiles
+            .iter()
+            .find(|p| p.id == custom_id)
+            .expect("custom profile preserved");
+        for node in &custom.nodes {
+            if let NodeContent::Widget(WidgetKind::AllyRoster(r)) = &node.content {
+                assert!(r.show_self);
+                assert!(r.show_sector);
             }
         }
+    }
+
+    #[test]
+    fn builtin_presets_are_immutable_and_can_be_copied_or_saved_as_new() {
+        let mut ws = HudWorkspace::default();
+        ws.sanitize();
+        assert!(ws.is_active_profile_builtin());
+        assert_eq!(ws.active_profile().id, "default_tactical");
+
+        // Built-in presets cannot be deleted or reset in-place.
+        assert!(!ws.delete_profile("default_tactical"));
+        assert!(!ws.reset_active_profile_to_factory());
+
+        // Attempting to overwrite a built-in via apply_template_replace_active forks a new custom
+        // profile instead of mutating the built-in preset.
+        let mut custom_tmpl = crate::hud_presets::preset_blank_canvas();
+        custom_tmpl.name = "My Empty".to_owned();
+        ws.apply_template_replace_active(&custom_tmpl);
+        assert!(!ws.is_active_profile_builtin());
+        assert_eq!(ws.active_profile().nodes.len(), 0);
+        let builtin_default = ws
+            .profiles
+            .iter()
+            .find(|p| p.id == "default_tactical")
+            .expect("built-in default still exists");
+        assert!(builtin_default.builtin);
+        assert_ne!(builtin_default.nodes.len(), 0);
+
+        // Switch back to built-in, modify an in-memory draft, and save it as a new custom profile.
+        ws.active_profile_id = "air_rb_pro".to_owned();
+        assert!(ws.is_active_profile_builtin());
+        let mut draft = ws.active_profile().clone();
+        draft.master_opacity = 0.65;
+        draft.nodes.pop();
+        assert!(draft.content_differs_from(ws.active_profile()));
+        let saved_id = ws.save_as_new_profile(&draft, Some("Air RB Pro"));
+        assert_ne!(saved_id, "air_rb_pro");
+        assert!(!ws.is_active_profile_builtin());
+        assert!((ws.active_profile().master_opacity - 0.65).abs() < 1e-4);
+
+        // Built-in Air RB Pro remains untouched even if someone tries to tamper and sanitize.
+        if let Some(p) = ws.profiles.iter_mut().find(|p| p.id == "air_rb_pro") {
+            p.master_opacity = 0.25;
+            p.nodes.clear();
+        }
+        ws.sanitize();
+        let air = ws
+            .profiles
+            .iter()
+            .find(|p| p.id == "air_rb_pro")
+            .expect("built-in air_rb_pro restored");
+        assert!(air.builtin);
+        assert!((air.master_opacity - 1.0).abs() < 1e-4);
+        assert_ne!(air.nodes.len(), 0);
+
+        // Copying a built-in preset directly creates an editable copy and activates it.
+        let copied_id = ws
+            .duplicate_profile("ground_minimal", Some("My Ground"))
+            .expect("copy built-in");
+        assert_eq!(ws.active_profile_id, copied_id);
+        assert!(!ws.active_profile().builtin);
+        assert_eq!(
+            ws.active_profile().source_template_id.as_deref(),
+            Some("ground_minimal")
+        );
+        // Custom profiles CAN be deleted cleanly.
+        assert!(ws.delete_profile(&copied_id));
+        assert!(!ws.profiles.iter().any(|p| p.id == copied_id));
+    }
+
+    #[test]
+    fn v3_to_v4_migration_preserves_legacy_customized_builtin_as_custom_profile() {
+        let mut ws = HudWorkspace {
+            schema_version: 3,
+            ..HudWorkspace::default()
+        };
+        // Simulate a v3 user who had customized `default_tactical` directly and bound it to Air.
+        if let Some(p) = ws.profiles.iter_mut().find(|p| p.id == "default_tactical") {
+            p.builtin = false;
+            p.master_opacity = 0.72;
+        }
+        ws.active_profile_id = "default_tactical".to_owned();
+        ws.bindings.enabled = true;
+        ws.bindings.air_profile_id = Some("default_tactical".to_owned());
+
+        ws.sanitize();
+        assert_eq!(ws.schema_version, HUD_SCHEMA_VERSION);
+        // User's customized profile was preserved as a new editable custom profile and kept active.
+        assert_ne!(ws.active_profile_id, "default_tactical");
+        assert!(!ws.active_profile().builtin);
+        assert!((ws.active_profile().master_opacity - 0.72).abs() < 1e-4);
+        assert_eq!(
+            ws.bindings.air_profile_id.as_deref(),
+            Some(ws.active_profile_id.as_str())
+        );
+        // Canonical built-in `default_tactical` is restored at factory opacity 1.0.
+        let builtin_default = ws
+            .profiles
+            .iter()
+            .find(|p| p.id == "default_tactical")
+            .expect("canonical built-in restored");
+        assert!(builtin_default.builtin);
+        assert!((builtin_default.master_opacity - 1.0).abs() < 1e-4);
     }
 
     #[test]

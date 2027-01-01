@@ -643,31 +643,7 @@ impl OverlayRenderer {
         }
 
         if sync_reset_hud_ws && let Some(hud_ws) = hud_ws_edit.as_mut() {
-            let active_id = hud_ws.active_profile_id.clone();
-            let (active_name, source_tpl) = hud_ws
-                .profiles
-                .iter()
-                .find(|p| p.id == active_id)
-                .map_or_else(
-                    || (String::new(), None),
-                    |p| (p.name.clone(), p.source_template_id.clone()),
-                );
-            let lookup_id = source_tpl.as_deref().unwrap_or(active_id.as_str());
-            let mut replacement = overlay_core::hud_presets::builtin_templates()
-                .into_iter()
-                .find(|p| p.id == lookup_id)
-                .unwrap_or_else(overlay_core::hud_presets::preset_default_tactical);
-            replacement.source_template_id = Some(replacement.id.clone());
-            replacement.id.clone_from(&active_id);
-            if !active_name.is_empty() {
-                replacement.name = active_name;
-            }
-            if let Some(existing) = hud_ws.profiles.iter_mut().find(|p| p.id == active_id) {
-                *existing = replacement;
-            } else {
-                hud_ws.profiles.push(replacement);
-            }
-            hud_ws.sanitize();
+            let _ = hud_ws.reset_active_profile_to_factory();
         }
 
         if let Some(cfg) = cfg_edit {
@@ -1654,8 +1630,12 @@ fn render_transparent_overlay_inner(
         None
     };
 
+    if !studio_active {
+        studio.clear_builtin_draft();
+    }
+
     let render_profiles: Vec<&overlay_core::hud_schema::HudProfile> = if studio_active {
-        vec![hud_ws_ref.active_profile()]
+        vec![studio.active_profile_for_render(hud_ws_ref)]
     } else {
         let res_ctx = overlay_core::hud_schema::HudResolutionContext {
             in_battle: effective_snap.in_battle,
@@ -5089,5 +5069,102 @@ mod tests {
             unique.len(),
             unique.into_iter().collect::<Vec<_>>().join("\n")
         );
+    }
+
+    #[test]
+    fn studio_builtin_preset_draft_edits_undo_redo_and_never_mutate_builtin() {
+        let ctx = egui::Context::default();
+        theme::apply_hud_visuals(&ctx);
+        ctx.set_fonts(crate::wt_fonts::default_egui_font_definitions());
+
+        let mut ws = HudWorkspace::default();
+        ws.sanitize();
+        assert!(ws.is_active_profile_builtin());
+        let orig_opacity = ws.active_profile().master_opacity;
+        let orig_node_count = ws.active_profile().nodes.len();
+
+        let snap = rich_battle_snapshot(true, true);
+        let hit_map = atomic_renderer::FrameHitMap::default();
+        let mut formula_cache = telemetry_ctx::FormulaCache::default();
+        let mut studio = HudStudioState::default();
+        let mut layout_editor = true;
+        let mut actions = Vec::new();
+
+        // Frame 1: initializes in-memory draft from built-in preset without dirtying workspace.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                let out = render_hud_studio(
+                    ctx,
+                    &snap,
+                    &mut ws,
+                    UiLanguage::Ru,
+                    &hit_map,
+                    &mut formula_cache,
+                    0.0,
+                    &mut layout_editor,
+                    &mut studio,
+                    &mut actions,
+                );
+                assert!(!out.workspace_modified);
+            },
+        );
+        assert!(studio.builtin_draft.is_some());
+
+        // Simulate user editing the built-in preset draft (opacity + node removal).
+        if let Some(d) = studio.builtin_draft.as_mut() {
+            d.master_opacity = 0.55;
+            d.nodes.pop();
+        }
+
+        // Frame 2: commits draft history in EN & RU, renders dirty banner cleanly, and keeps the
+        // built-in preset in `ws` 100% untouched.
+        for lang in [UiLanguage::En, UiLanguage::Ru] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let out = render_hud_studio(
+                        ctx,
+                        &snap,
+                        &mut ws,
+                        lang,
+                        &hit_map,
+                        &mut formula_cache,
+                        1.0,
+                        &mut layout_editor,
+                        &mut studio,
+                        &mut actions,
+                    );
+                    assert!(!out.workspace_modified);
+                },
+            );
+        }
+
+        // Studio renders the modified draft while workspace's built-in preset stays pristine!
+        assert!((studio.active_profile_for_render(&ws).master_opacity - 0.55).abs() < 1e-4);
+        assert_eq!(
+            studio.active_profile_for_render(&ws).nodes.len(),
+            orig_node_count - 1
+        );
+        assert!((ws.active_profile().master_opacity - orig_opacity).abs() < 1e-4);
+        assert_eq!(ws.active_profile().nodes.len(), orig_node_count);
+
+        // Undo/Redo works seamlessly on built-in preset draft edits!
+        assert!(studio.undo_workspace(&mut ws));
+        assert!((studio.active_profile_for_render(&ws).master_opacity - orig_opacity).abs() < 1e-4);
+        assert!(studio.redo_workspace(&mut ws));
+        assert!((studio.active_profile_for_render(&ws).master_opacity - 0.55).abs() < 1e-4);
     }
 }

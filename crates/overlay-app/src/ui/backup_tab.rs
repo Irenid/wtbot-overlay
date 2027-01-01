@@ -900,21 +900,39 @@ pub(crate) fn render_backup_share_tab(
 
                 // Conflict strategy (Merge vs Replace) or Profile Import Mode.
                 if matches!(decoded.package.fragment, OverlayFragment::HudProfile { .. }) {
+                    let active_is_builtin = workspace.is_active_profile_builtin();
+                    if active_is_builtin
+                        && state.import_opts.profile_mode == ProfileImportMode::ReplaceActive
+                    {
+                        state.import_opts.profile_mode = ProfileImportMode::AddAsNew;
+                    }
                     wt_flat_row(ui, bt.profile_mode_label, None, 260.0, |ui| {
-                        let opts = [
-                            (ProfileImportMode::AddAsNew, bt.profile_add_new, false),
-                            (
-                                ProfileImportMode::SaveAsTemplate,
-                                bt.profile_as_template,
-                                false,
-                            ),
-                            (
-                                ProfileImportMode::ReplaceActive,
-                                bt.profile_replace_active,
-                                false,
-                            ),
-                        ];
-                        wt_segmented_control(ui, &mut state.import_opts.profile_mode, &opts);
+                        if active_is_builtin {
+                            let opts = [
+                                (ProfileImportMode::AddAsNew, bt.profile_add_new, false),
+                                (
+                                    ProfileImportMode::SaveAsTemplate,
+                                    bt.profile_as_template,
+                                    false,
+                                ),
+                            ];
+                            wt_segmented_control(ui, &mut state.import_opts.profile_mode, &opts);
+                        } else {
+                            let opts = [
+                                (ProfileImportMode::AddAsNew, bt.profile_add_new, false),
+                                (
+                                    ProfileImportMode::SaveAsTemplate,
+                                    bt.profile_as_template,
+                                    false,
+                                ),
+                                (
+                                    ProfileImportMode::ReplaceActive,
+                                    bt.profile_replace_active,
+                                    false,
+                                ),
+                            ];
+                            wt_segmented_control(ui, &mut state.import_opts.profile_mode, &opts);
+                        }
                     });
                 } else if matches!(
                     decoded.package.fragment,

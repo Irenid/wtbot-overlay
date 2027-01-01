@@ -1531,21 +1531,62 @@ pub fn apply_import(
                     && let Some(profiles) = &hud.profiles
                     && !profiles.is_empty()
                 {
+                    let factories = crate::hud_presets::builtin_profile_presets();
                     match options.merge_mode {
                         ImportMergeMode::Replace => {
-                            workspace.profiles.clone_from(profiles);
+                            // Never drop or overwrite immutable built-in presets on Replace:
+                            // retain canonical built-ins and import user profiles (preserving any
+                            // legacy customized built-in copy under a new custom ID).
+                            let mut next_profiles = factories.clone();
+                            for p in profiles {
+                                if let Some(factory) = factories.iter().find(|f| f.id == p.id) {
+                                    let mut norm = p.clone();
+                                    norm.sanitize();
+                                    if !p.builtin
+                                        && norm.differs_from_factory(factory)
+                                        && next_profiles.len() < MAX_PROFILES
+                                    {
+                                        norm.id = format!("{}_imported", factory.id);
+                                        norm.builtin = false;
+                                        norm.source_template_id = Some(factory.id.clone());
+                                        next_profiles.push(norm);
+                                    }
+                                } else if next_profiles.len() < MAX_PROFILES {
+                                    let mut custom = p.clone();
+                                    custom.builtin = false;
+                                    next_profiles.push(custom);
+                                }
+                            }
+                            workspace.profiles = next_profiles;
                             if let Some(active_id) = &hud.active_profile_id {
                                 workspace.active_profile_id.clone_from(active_id);
                             }
                         }
                         ImportMergeMode::Merge => {
                             for p in profiles {
-                                if let Some(slot) =
-                                    workspace.profiles.iter_mut().find(|e| e.id == p.id)
+                                if let Some(factory) = factories.iter().find(|f| f.id == p.id) {
+                                    let mut norm = p.clone();
+                                    norm.sanitize();
+                                    if !p.builtin && norm.differs_from_factory(factory) {
+                                        let custom_name = if norm.name == factory.name {
+                                            format!("{} (Imported)", factory.name)
+                                        } else {
+                                            norm.name.clone()
+                                        };
+                                        workspace.save_as_new_profile(&norm, Some(&custom_name));
+                                    }
+                                    continue;
+                                }
+                                let mut custom = p.clone();
+                                custom.builtin = false;
+                                if let Some(slot) = workspace
+                                    .profiles
+                                    .iter_mut()
+                                    .find(|e| e.id == custom.id && !e.builtin)
                                 {
-                                    *slot = p.clone();
+                                    *slot = custom;
                                 } else if workspace.profiles.len() < MAX_PROFILES {
-                                    workspace.profiles.push(p.clone());
+                                    workspace.profiles.push(custom);
                                 }
                             }
                         }
@@ -1668,6 +1709,9 @@ pub fn apply_import(
             }
         }
         OverlayFragment::HudNodes { nodes, .. } => {
+            if workspace.is_active_profile_builtin() {
+                workspace.duplicate_active_profile();
+            }
             let new_ids =
                 paste_nodes_into_profile(workspace.active_profile_mut(), nodes, [16.0, 16.0]);
             report.pasted_node_ids = new_ids;
@@ -1676,10 +1720,16 @@ pub fn apply_import(
         }
         OverlayFragment::HudTemplates { templates } => {
             for t in templates {
-                if let Some(slot) = workspace.user_templates.iter_mut().find(|e| e.id == t.id) {
-                    *slot = t.clone();
+                let mut custom = t.clone();
+                custom.builtin = false;
+                if let Some(slot) = workspace
+                    .user_templates
+                    .iter_mut()
+                    .find(|e| e.id == custom.id)
+                {
+                    *slot = custom;
                 } else if workspace.user_templates.len() < MAX_USER_TEMPLATES {
-                    workspace.user_templates.push(t.clone());
+                    workspace.user_templates.push(custom);
                 }
             }
             report.workspace_changed = true;
@@ -1697,6 +1747,9 @@ pub fn apply_import(
                     report.summary_items.push("hud_style_saved".to_owned());
                 }
             } else {
+                if workspace.is_active_profile_builtin() {
+                    workspace.duplicate_active_profile();
+                }
                 let active = workspace.active_profile_mut();
                 for nid in target_style_node_ids {
                     if let Some(node) = active.node_mut(nid) {
@@ -1726,6 +1779,9 @@ pub fn apply_import(
                     report.summary_items.push("color_gradient_saved".to_owned());
                 }
             } else {
+                if workspace.is_active_profile_builtin() {
+                    workspace.duplicate_active_profile();
+                }
                 let active = workspace.active_profile_mut();
                 for nid in target_style_node_ids {
                     if let Some(node) = active.node_mut(nid) {
@@ -2151,5 +2207,97 @@ mod tests {
         };
         grad.normalize();
         assert_eq!(grad.stops.len(), crate::color_engine::MAX_GRADIENT_STOPS);
+    }
+
+    #[test]
+    fn imports_never_overwrite_or_delete_builtin_presets() {
+        let mut cfg = ClientConfig::default();
+        let mut ws = HudWorkspace::default();
+        ws.sanitize();
+        let orig_default_nodes = ws.active_profile().nodes.len();
+        assert!(ws.is_active_profile_builtin());
+
+        // 1. ReplaceActive on a built-in profile must fork into a new editable profile instead.
+        let mut incoming = crate::hud_presets::preset_blank_canvas();
+        incoming.name = "Imported Blank".to_owned();
+        let pkg_prof = OverlayPackage::from_profile(&incoming, Vec::new());
+        let dec_prof = DecodedPackage {
+            source: DecodedSourceFormat::PackageJson,
+            package: pkg_prof,
+        };
+        let opts_replace = ImportOptions {
+            hud_profiles: true,
+            profile_mode: ProfileImportMode::ReplaceActive,
+            ..ImportOptions::default()
+        };
+        apply_import(&dec_prof, &opts_replace, &mut cfg, &mut ws, &[]).expect("import profile");
+        assert!(!ws.is_active_profile_builtin());
+        assert_eq!(ws.active_profile().nodes.len(), 0);
+        let builtin_default = ws
+            .profiles
+            .iter()
+            .find(|p| p.id == "default_tactical")
+            .expect("built-in still present");
+        assert!(builtin_default.builtin);
+        assert_eq!(builtin_default.nodes.len(), orig_default_nodes);
+
+        // 2. Pasting HudNodes while a built-in preset is active forks an editable copy first.
+        ws.active_profile_id = "default_tactical".to_owned();
+        let node_pkg = OverlayPackage::from_selected_nodes(
+            ws.active_profile(),
+            &[ws.active_profile().nodes[0].id.clone()],
+        )
+        .expect("extract node");
+        let dec_nodes = DecodedPackage {
+            source: DecodedSourceFormat::PackageJson,
+            package: node_pkg,
+        };
+        apply_import(
+            &dec_nodes,
+            &ImportOptions::default(),
+            &mut cfg,
+            &mut ws,
+            &[],
+        )
+        .expect("paste nodes");
+        assert!(!ws.is_active_profile_builtin());
+        assert!(ws.active_profile().nodes.len() > orig_default_nodes);
+        let builtin_default_after = ws
+            .profiles
+            .iter()
+            .find(|p| p.id == "default_tactical")
+            .expect("built-in untouched");
+        assert_eq!(builtin_default_after.nodes.len(), orig_default_nodes);
+
+        // 3. Full bundle Replace import still retains all canonical built-in presets.
+        let mut src_ws = HudWorkspace::default();
+        src_ws.create_blank_profile("Custom From Backup");
+        let pkg_bundle = OverlayPackage::from_selection(
+            &cfg,
+            &src_ws,
+            &ExportSelection::all_portable(),
+            PackageMeta::default(),
+        )
+        .expect("bundle export");
+        let dec_bundle = DecodedPackage {
+            source: DecodedSourceFormat::PackageJson,
+            package: pkg_bundle,
+        };
+        let opts_bundle = ImportOptions {
+            merge_mode: ImportMergeMode::Replace,
+            ..ImportOptions::default()
+        };
+        apply_import(&dec_bundle, &opts_bundle, &mut cfg, &mut ws, &[]).expect("bundle import");
+        for builtin_id in crate::hud_presets::BUILTIN_PRESET_IDS {
+            assert!(
+                ws.profiles.iter().any(|p| p.id == *builtin_id && p.builtin),
+                "built-in preset {builtin_id} must remain intact after Replace import"
+            );
+        }
+        assert!(
+            ws.profiles
+                .iter()
+                .any(|p| !p.builtin && p.name == "Custom From Backup")
+        );
     }
 }

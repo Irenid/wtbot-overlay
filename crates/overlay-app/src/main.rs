@@ -51,7 +51,6 @@ use overlay_core::crash::{
     delete_pending_crash, format_github_issue_markdown, load_latest_pending_crash,
     load_latest_sent_crash, write_pending_crash,
 };
-use overlay_core::hud_presets::{builtin_templates, preset_default_tactical};
 use overlay_core::hud_schema::HudWorkspace;
 use overlay_core::i18n::{StatusBanner, UiLanguageSetting};
 #[cfg(unix)]
@@ -3802,21 +3801,7 @@ async fn run_coordinator(
                         }
                         let hud_ws = config_store.hud_workspace();
                         hud_ws.update(|ws| {
-                            let active = ws.active_profile().clone();
-                            let origin_id = active
-                                .source_template_id
-                                .clone()
-                                .unwrap_or_else(|| active.id.clone());
-                            let mut replacement = builtin_templates()
-                                .into_iter()
-                                .find(|p| p.id == origin_id || p.id == active.id)
-                                .unwrap_or_else(preset_default_tactical);
-                            let matched_tpl_id = replacement.id.clone();
-                            replacement.id = active.id;
-                            replacement.name = active.name;
-                            replacement.source_template_id = Some(matched_tpl_id);
-                            *ws.active_profile_mut() = replacement;
-                            ws.sanitize();
+                            let _ = ws.reset_active_profile_to_factory();
                         });
                         hud_save_announce.store(true, Ordering::Release);
                         hud_save_notify.notify_one();
