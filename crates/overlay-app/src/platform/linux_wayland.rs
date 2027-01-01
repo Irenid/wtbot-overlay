@@ -2976,48 +2976,18 @@ pub(crate) fn run_wayland_overlay(
                     if snap.ui_wants_keyboard_input != wants_kb {
                         store.update(|s| s.ui_wants_keyboard_input = wants_kb);
                     }
-                    // Restrict Wayland input region in Settings Edit Mode to the actual interactive
-                    // modal/popup rects so clicks outside the Settings dialog pass through to War Thunder.
-                    // In HUD Studio, keep full-surface input so widgets can be dragged anywhere.
-                    if effective_edit_mode {
-                        let desired_rects: Option<Vec<(i32, i32, i32, i32)>> = if snap.ui_hud_studio
-                            || frame.interactive_rects.is_empty()
-                        {
-                            None
-                        } else {
-                            #[allow(clippy::cast_possible_truncation)]
-                            let rects: Vec<(i32, i32, i32, i32)> = frame
-                                .interactive_rects
-                                .iter()
-                                .filter_map(|r| {
-                                    let x = r.x.floor() as i32;
-                                    let y = r.y.floor() as i32;
-                                    let w = r.width.ceil() as i32;
-                                    let h = r.height.ceil() as i32;
-                                    (w > 0 && h > 0).then_some((x, y, w, h))
-                                })
-                                .collect();
-                            (!rects.is_empty()).then_some(rects)
-                        };
-                        if state.applied_input_rects != desired_rects
-                            && let Some(ls) = &state.layer_surface
-                        {
-                            if let Some(rects) = &desired_rects {
-                                if let Ok(region) = Region::new(&state.compositor_state) {
-                                    for &(x, y, w, h) in rects {
-                                        region.add(x, y, w, h);
-                                    }
-                                    ls.wl_surface().set_input_region(Some(region.wl_region()));
-                                    ls.commit();
-                                    let _ = conn.flush();
-                                }
-                            } else {
-                                ls.wl_surface().set_input_region(None);
-                                ls.commit();
-                                let _ = conn.flush();
-                            }
-                            state.applied_input_rects = desired_rects;
+                    // Keep full-surface Wayland input region (`None`) throughout Edit Mode
+                    // (both Settings dialog and HUD Studio). Restricting the input region to
+                    // only `interactive_rects` causes `PointerLeave` as soon as the cursor exits
+                    // the Settings dialog, allowing War Thunder underneath to immediately
+                    // re-capture/lock the pointer so it cannot return to the overlay.
+                    if effective_edit_mode && state.applied_input_rects.is_some() {
+                        if let Some(ls) = &state.layer_surface {
+                            ls.wl_surface().set_input_region(None);
+                            ls.commit();
+                            let _ = conn.flush();
                         }
+                        state.applied_input_rects = None;
                     }
                     let cursor_icon = map_egui_cursor(frame.platform_output.cursor_icon);
                     state.desired_cursor_icon = cursor_icon;

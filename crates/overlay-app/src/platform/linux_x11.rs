@@ -1086,23 +1086,10 @@ impl ApplicationHandler for X11OverlayApp {
                             self.store.update(|s| s.ui_wants_keyboard_input = wants_kb);
                         }
                         if interactive {
-                            let xrects: Vec<(i16, i16, u16, u16)> = if snap.ui_hud_studio {
-                                Vec::new()
-                            } else {
-                                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                                frame
-                                    .interactive_rects
-                                    .iter()
-                                    .filter_map(|r| {
-                                        let x = (r.x * ppp).floor().clamp(0.0, 32760.0) as i16;
-                                        let y = (r.y * ppp).floor().clamp(0.0, 32760.0) as i16;
-                                        let w = (r.width * ppp).ceil().clamp(0.0, 65535.0) as u16;
-                                        let h = (r.height * ppp).ceil().clamp(0.0, 65535.0) as u16;
-                                        (w > 0 && h > 0).then_some((x, y, w, h))
-                                    })
-                                    .collect()
-                            };
-                            self.sync_click_through(true, size.width, size.height, xrects);
+                            // Keep full-window input shape throughout Edit Mode so moving the
+                            // cursor outside the Settings dialog never hands pointer focus back
+                            // to War Thunder (which would immediately re-grab/lock the cursor).
+                            self.sync_click_through(true, size.width, size.height, Vec::new());
                         }
                         self.next_egui_repaint = if frame.repaint_after == Duration::MAX {
                             None
