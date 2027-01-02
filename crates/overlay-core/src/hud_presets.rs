@@ -265,7 +265,7 @@ pub fn preset_default_tactical() -> HudProfile {
         ..BorderStyle::default()
     };
 
-    // ── Root 1: Left Tactical Rail (Mid-Left: below SPAA Radar / Air HUD, above Tank X-Ray) ──
+    // ── Root 1: Left Tactical Rail (Mid-Left: below SPAA Radar / Air HUD, cleanly above WT Battle Chat) ──
     nodes.push(HudNode {
         id: "grp_left_column".to_owned(),
         name: "Left Tactical Rail".to_owned(),
@@ -274,7 +274,7 @@ pub fn preset_default_tactical() -> HudProfile {
         enabled: true,
         locked: false,
         anchor: Anchor9::MidLeft,
-        offset: [14.0, 44.0],
+        offset: [14.0, -38.0],
         size: [None, None],
         z_index: 10,
         style: StyleSpec {
@@ -921,7 +921,7 @@ pub fn preset_default_tactical() -> HudProfile {
         1,
     ));
 
-    // ── Root 3: Right Tactical Rail (Mid-Right: below Enemy Hit Cam, above Native Minimap) ──
+    // ── Root 3: Right Tactical Rail (Mid-Right: below Enemy Hit Cam, cleanly above WT Kill Feed & Native Minimap) ──
     nodes.push(HudNode {
         id: "grp_right_column".to_owned(),
         name: "Right Tactical Rail".to_owned(),
@@ -930,7 +930,7 @@ pub fn preset_default_tactical() -> HudProfile {
         enabled: true,
         locked: false,
         anchor: Anchor9::MidRight,
-        offset: [-14.0, 0.0],
+        offset: [-14.0, -42.0],
         size: [None, None],
         z_index: 15,
         style: StyleSpec {
@@ -1137,7 +1137,7 @@ pub fn preset_default_tactical() -> HudProfile {
         2,
     ));
 
-    // ── Root 4: Hangar Card (Right side, visible in Hangar SRE only) ────────
+    // ── Root 4: Hangar Card (Left of WT's ~335 px right sidebar, visible in Hangar SRE only)
     nodes.push(HudNode {
         id: "grp_hangar".to_owned(),
         name: "Hangar Readiness".to_owned(),
@@ -1146,7 +1146,7 @@ pub fn preset_default_tactical() -> HudProfile {
         enabled: true,
         locked: false,
         anchor: Anchor9::TopRight,
-        offset: [-24.0, 120.0],
+        offset: [-356.0, 118.0],
         size: [Some(370.0), None],
         z_index: 10,
         style: StyleSpec {

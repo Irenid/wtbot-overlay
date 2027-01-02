@@ -189,6 +189,8 @@ pub struct AppSnapshot {
     /// all known local/linked candidate UIDs (`403 invalid user`), meaning an unknown alt is logged in.
     pub wt_identity_unknown_live: bool,
     pub in_battle: bool,
+    /// Monotonic local start instant of the active battle (used as offline fallback for `BattleClock`).
+    pub battle_started_at: Option<Instant>,
     /// True during the brief 150–600 ms deferral window right after `map_info.json` reports
     /// a new battle while `/mission.json` is still resolving Test Drive vs live battle.
     pub battle_start_pending: bool,
@@ -356,6 +358,7 @@ impl Default for AppSnapshot {
             local_wt_identity: None,
             wt_identity_unknown_live: false,
             in_battle: false,
+            battle_started_at: None,
             battle_start_pending: false,
             is_replay_or_test_drive: false,
             local_battle_signals: BattleModeSignals::default(),
@@ -540,6 +543,31 @@ impl AppSnapshot {
         self.resolved_mode.is_squadron_battle
     }
 
+    /// `true` when green `/map_obj.json` squadmate dots reflect a real premade squad rather than
+    /// War Thunder's automatic 2-player random auto-squad (`1` green dot in a solo random match).
+    ///
+    /// Auto-squad pairs at most 1 random teammate (`squadmate_dots.len() == 1`), so `>= 2` green
+    /// dots (3+ players) is guaranteed premade, whereas `1` dot counts only when recent local
+    /// replay history also recorded a premade squad and server `squad_state` has not explicitly
+    /// reported `in_squad == false`.
+    #[must_use]
+    fn has_premade_squadmate_dots(&self) -> bool {
+        if !self.in_battle || self.squadmate_dots.is_empty() {
+            return false;
+        }
+        if self.squadmate_dots.len() >= 2 {
+            return true;
+        }
+        if self.squad_state.as_ref().is_some_and(|sq| !sq.in_squad) {
+            return false;
+        }
+        self.local_wt_identity
+            .as_ref()
+            .filter(|id| !id.not_logged_in)
+            .and_then(|id| id.recent_premade_squad.as_ref())
+            .is_some_and(|sq| sq.members.len() >= 2)
+    }
+
     /// Number of known premade squad members including self (`0` or `1` when solo).
     #[must_use]
     pub fn squad_member_count(&self) -> usize {
@@ -553,7 +581,7 @@ impl AppSnapshot {
         if from_allies >= 2 {
             return from_allies;
         }
-        if self.in_battle && !self.squadmate_dots.is_empty() {
+        if self.has_premade_squadmate_dots() {
             return self.squadmate_dots.len().saturating_add(1);
         }
         self.local_wt_identity
@@ -562,14 +590,14 @@ impl AppSnapshot {
             .map_or(from_allies, |sq| sq.members.len())
     }
 
-    /// `true` when the player is currently grouped in an active squad (`>= 2` members).
+    /// `true` when the player is currently grouped in an active premade squad (`>= 2` members).
     #[must_use]
     pub fn is_in_squad(&self) -> bool {
         if let Some(sq) = self.squad_state.as_ref() {
             if sq.in_squad {
                 return true;
             }
-            return self.in_battle && !self.squadmate_dots.is_empty();
+            return self.has_premade_squadmate_dots();
         }
         let from_allies = self.allies.iter().filter(|a| a.is_squadmate).count();
         if from_allies >= 2 {
@@ -578,7 +606,7 @@ impl AppSnapshot {
         if self.resolved_mode.leader_mode.is_some() {
             return true;
         }
-        self.in_battle && !self.squadmate_dots.is_empty()
+        self.has_premade_squadmate_dots()
     }
 
     /// `true` when the server reports this player as the current squad leader (`msquad` or manual creator).
@@ -654,7 +682,7 @@ impl AppSnapshot {
                         .is_some()
             },
             |sq| sq.in_squad,
-        ) || (self.in_battle && !self.squadmate_dots.is_empty());
+        ) || self.has_premade_squadmate_dots();
 
         self.resolved_mode = resolve_effective_mode(&ModeResolutionInput {
             in_battle: self.in_battle,
@@ -666,6 +694,20 @@ impl AppSnapshot {
             recent_replay_mode,
             in_squad,
         });
+
+        // Never retain stale SRE-only state after switching into a confirmed non-SRE mode.
+        if self.resolved_mode.effective_mode != GameModeCategory::Unknown
+            && !self.resolved_mode.is_squadron_battle
+        {
+            if !self.in_battle {
+                self.hangar_checklist = None;
+                self.setup_hints = None;
+            } else if self.resolved_mode.confidence >= crate::game_mode::ModeConfidence::High {
+                self.tactical_advice = None;
+                self.wants_flags_refresh = false;
+                self.wants_flags_refresh_reason = None;
+            }
+        }
     }
 }
 
@@ -825,6 +867,33 @@ mod tests {
             sq.leader_nick = Some("Bravo".to_owned());
         }
         assert!(!snap.is_squad_leader());
+
+        // A single green auto-squad dot in a solo random battle must NOT force `is_in_squad()`.
+        snap.in_battle = true;
+        snap.squad_state = Some(OverlaySquadView {
+            in_squad: false,
+            ..OverlaySquadView::default()
+        });
+        snap.squadmate_dots = vec![crate::wt8111::LocalSquadmateDot {
+            x: 0.3,
+            y: 0.4,
+            dx: None,
+            dy: None,
+            kind: "tank".to_owned(),
+        }];
+        assert!(!snap.is_in_squad());
+        assert_eq!(snap.squad_member_count(), 0);
+
+        // Two or more green dots (3+ players) cannot be WT auto-squad and always indicate premade.
+        snap.squadmate_dots.push(crate::wt8111::LocalSquadmateDot {
+            x: 0.35,
+            y: 0.45,
+            dx: None,
+            dy: None,
+            kind: "tank".to_owned(),
+        });
+        assert!(snap.is_in_squad());
+        assert_eq!(snap.squad_member_count(), 3);
     }
 
     #[test]
@@ -871,6 +940,8 @@ mod tests {
             hangar_game_mode_raw: None,
             recent_battle_mode: None,
             active_wrpl_header: None,
+            game_locale: None,
+            hangar_profile: crate::wt_identity::LocalHangarProfile::default(),
         });
         assert_eq!(snap.active_game_wt_user_id(), None);
 
@@ -878,5 +949,68 @@ mod tests {
         snap.local_wt_identity = None;
         snap.wt_identity_unknown_live = true;
         assert_eq!(snap.active_game_wt_user_id(), None);
+    }
+
+    #[test]
+    fn recompute_resolved_mode_prunes_stale_sre_state_on_non_sre_mode() {
+        use crate::game_mode::ModeConfidence;
+        use crate::protocol::{HangarChecklistView, OverlaySetupHintsView, TacticalAdviceView};
+        use crate::wt_identity::{LocalHangarProfile, LocalWtIdentitySource, SquadPaletteHues};
+
+        let mut snap = AppSnapshot {
+            in_battle: false,
+            hangar_checklist: Some(HangarChecklistView::default()),
+            setup_hints: Some(OverlaySetupHintsView::default()),
+            local_wt_identity: Some(LocalWtIdentity {
+                wt_user_id: "82922922".to_owned(),
+                nick: Some("Pilot".to_owned()),
+                clan_tag: None,
+                in_roster: Some(true),
+                verified_live: true,
+                not_logged_in: false,
+                streamer_mode: Some(false),
+                source: LocalWtIdentitySource::LiveOracle,
+                candidate_count: 1,
+                squad_hues: SquadPaletteHues::default(),
+                recent_premade_squad: None,
+                hangar_game_mode: Some(GameModeCategory::SquadronRealistic),
+                hangar_game_mode_raw: Some("clan_battles_2_e".to_owned()),
+                recent_battle_mode: None,
+                active_wrpl_header: None,
+                game_locale: None,
+                hangar_profile: LocalHangarProfile::default(),
+            }),
+            ..AppSnapshot::default()
+        };
+        snap.recompute_resolved_mode();
+        assert!(snap.is_squadron_battle());
+        assert!(snap.hangar_checklist.is_some());
+        assert!(snap.setup_hints.is_some());
+
+        // Switching to Air RB in Hangar must immediately clear stale SRE checklist & setup hints.
+        snap.local_wt_identity
+            .as_mut()
+            .expect("id")
+            .hangar_game_mode = Some(GameModeCategory::AirRealistic);
+        snap.recompute_resolved_mode();
+        assert!(!snap.is_squadron_battle());
+        assert!(snap.hangar_checklist.is_none());
+        assert!(snap.setup_hints.is_none());
+
+        // High-confidence non-SRE battle must also prune stale SRE tactical advice & refresh flags.
+        snap.in_battle = true;
+        snap.tactical_advice = Some(TacticalAdviceView::default());
+        snap.wants_flags_refresh = true;
+        snap.wants_flags_refresh_reason = Some("stale".to_owned());
+        snap.local_mode_hint = Some(crate::game_mode::LocalGameModeHint {
+            mode: GameModeCategory::GroundRealistic,
+            source: crate::game_mode::ModeDetectionSource::BattleWrplHeader,
+            confidence: ModeConfidence::Authoritative,
+            raw_mode: None,
+        });
+        snap.recompute_resolved_mode();
+        assert!(snap.tactical_advice.is_none());
+        assert!(!snap.wants_flags_refresh);
+        assert!(snap.wants_flags_refresh_reason.is_none());
     }
 }

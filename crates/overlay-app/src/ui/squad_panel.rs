@@ -1366,6 +1366,8 @@ mod tests {
                 hangar_game_mode_raw: None,
                 recent_battle_mode: None,
                 active_wrpl_header: None,
+                game_locale: None,
+                hangar_profile: overlay_core::wt_identity::LocalHangarProfile::default(),
             }),
             map_info: Some(LocalMapInfo {
                 valid: true,
@@ -1447,6 +1449,8 @@ mod tests {
                 hangar_game_mode_raw: None,
                 recent_battle_mode: None,
                 active_wrpl_header: None,
+                game_locale: None,
+                hangar_profile: overlay_core::wt_identity::LocalHangarProfile::default(),
             }),
             allies: vec![
                 AllyStatus {
@@ -1521,6 +1525,8 @@ mod tests {
                 hangar_game_mode_raw: None,
                 recent_battle_mode: None,
                 active_wrpl_header: None,
+                game_locale: None,
+                hangar_profile: overlay_core::wt_identity::LocalHangarProfile::default(),
             }),
             ..AppSnapshot::default()
         };

@@ -46,6 +46,151 @@ pub struct SquadPaletteHues {
     pub enemy_hue_deg: Option<u16>,
 }
 
+/// Matchmaking & gameplay queue toggle preferences parsed from `Saves/<uid>/production/machine.blk`
+/// (`OPTIONS_MODE_GAMEPLAY.USEROPT_CAN_QUEUE_TO_*`, `USEROPT_AUTO_SQUAD`, `USEROPT_HUD_SHOW_SQUADRON_NAMES_IN_KILLLOG`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalQueueOptions {
+    /// Air RB Classic mode toggle (`USEROPT_CAN_QUEUE_TO_AIR_RB_CLASSIC_BATTLES`).
+    #[serde(default)]
+    pub air_rb_classic: Option<bool>,
+    /// Air RB Nuclear Escalation sub-mode toggle (`USEROPT_CAN_QUEUE_TO_AIR_RB_NUCLEAR_ESCALATION_BATTLES`).
+    #[serde(default)]
+    pub air_rb_nuclear_escalation: Option<bool>,
+    /// Smaller teams / Tactical Expanse toggle (`USEROPT_CAN_QUEUE_TO_SMALL_TEAMS_BATTLES`).
+    #[serde(default)]
+    pub small_teams: Option<bool>,
+    /// Bullet Hell Air RB sub-mode toggle (`USEROPT_CAN_QUEUE_TO_BULLET_HELL_BATTLES`).
+    #[serde(default)]
+    pub bullet_hell: Option<bool>,
+    /// Night Battles opt-in toggle (`USEROPT_CAN_QUEUE_TO_NIGHT_BATLLES` / `..._BATTLES`).
+    #[serde(default)]
+    pub night_battles: Option<bool>,
+    /// Automatic 2-player random squad opt-in (`USEROPT_AUTO_SQUAD`).
+    #[serde(default)]
+    pub auto_squad: Option<bool>,
+    /// Whether squadron tags are shown in `/hudmsg` kill logs (`USEROPT_HUD_SHOW_SQUADRON_NAMES_IN_KILLLOG`).
+    #[serde(default)]
+    pub show_squadron_names_in_killlog: Option<bool>,
+}
+
+impl LocalQueueOptions {
+    /// Returns `true` when none of the queue/HUD toggles were present in local `.blk` files.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.air_rb_classic.is_none()
+            && self.air_rb_nuclear_escalation.is_none()
+            && self.small_teams.is_none()
+            && self.bullet_hell.is_none()
+            && self.night_battles.is_none()
+            && self.auto_squad.is_none()
+            && self.show_squadron_names_in_killlog.is_none()
+    }
+
+    /// Fills any `None` fields in `self` from `fallback`.
+    pub fn merge_missing(&mut self, fallback: &Self) {
+        if self.air_rb_classic.is_none() {
+            self.air_rb_classic = fallback.air_rb_classic;
+        }
+        if self.air_rb_nuclear_escalation.is_none() {
+            self.air_rb_nuclear_escalation = fallback.air_rb_nuclear_escalation;
+        }
+        if self.small_teams.is_none() {
+            self.small_teams = fallback.small_teams;
+        }
+        if self.bullet_hell.is_none() {
+            self.bullet_hell = fallback.bullet_hell;
+        }
+        if self.night_battles.is_none() {
+            self.night_battles = fallback.night_battles;
+        }
+        if self.auto_squad.is_none() {
+            self.auto_squad = fallback.auto_squad;
+        }
+        if self.show_squadron_names_in_killlog.is_none() {
+            self.show_squadron_names_in_killlog = fallback.show_squadron_names_in_killlog;
+        }
+    }
+}
+
+/// Active nation, hangar vehicle, active slotbar preset lineup, and matchmaking queue toggles
+/// parsed locally from `Saves/<uid>/production/{global,machine}.blk`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalHangarProfile {
+    /// War Thunder `profile.countryId2` (`1=usa .. 10=israel`).
+    #[serde(default)]
+    pub country_id: Option<u8>,
+    /// Normalized nation slug (`usa`, `germany`, `ussr`, `britain`, `japan`, `china`, `italy`, `france`, `sweden`, `israel`).
+    #[serde(default)]
+    pub country_slug: Option<String>,
+    /// Currently highlighted hangar vehicle unit ID (`selectedAir.current_model`).
+    #[serde(default)]
+    pub selected_vehicle: Option<String>,
+    /// Display name of the currently active slotbar preset for the selected nation.
+    #[serde(default)]
+    pub active_preset_name: Option<String>,
+    /// Unit IDs assigned to the active slotbar preset (bounded to 16 entries).
+    #[serde(default)]
+    pub active_preset_units: Vec<String>,
+    /// Air RB sub-mode & gameplay queue toggles from `machine.blk`.
+    #[serde(default)]
+    pub queue_options: LocalQueueOptions,
+}
+
+impl LocalHangarProfile {
+    /// Returns `true` when no profile or queue metadata was extracted.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.country_id.is_none()
+            && self.country_slug.is_none()
+            && self.selected_vehicle.is_none()
+            && self.active_preset_name.is_none()
+            && self.active_preset_units.is_empty()
+            && self.queue_options.is_empty()
+    }
+
+    /// Fills any missing fields in `self` from `fallback`.
+    pub fn merge_missing(&mut self, fallback: &Self) {
+        if self.country_id.is_none() {
+            self.country_id = fallback.country_id;
+        }
+        if self.country_slug.is_none() {
+            self.country_slug.clone_from(&fallback.country_slug);
+        }
+        if self.selected_vehicle.is_none() {
+            self.selected_vehicle.clone_from(&fallback.selected_vehicle);
+        }
+        if self.active_preset_name.is_none() {
+            self.active_preset_name
+                .clone_from(&fallback.active_preset_name);
+        }
+        if self.active_preset_units.is_empty() {
+            self.active_preset_units
+                .clone_from(&fallback.active_preset_units);
+        }
+        self.queue_options.merge_missing(&fallback.queue_options);
+    }
+}
+
+/// Maps War Thunder `global.blk` `profile.countryId2` (`1..=10`) to its nation slug.
+#[must_use]
+pub const fn country_slug_for_id(id: u8) -> Option<&'static str> {
+    match id {
+        1 => Some("usa"),
+        2 => Some("germany"),
+        3 => Some("ussr"),
+        4 => Some("britain"),
+        5 => Some("japan"),
+        6 => Some("china"),
+        7 => Some("italy"),
+        8 => Some("france"),
+        9 => Some("sweden"),
+        10 => Some("israel"),
+        _ => None,
+    }
+}
+
 /// One member of a premade squad (`autoSquad == false`) extracted from a local client `.wrpl`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -151,6 +296,12 @@ pub struct LocalWtIdentity {
     /// Live header + `settingsBlk` of the newest active client `.wrpl` file (written at battle load).
     #[serde(default)]
     pub active_wrpl_header: Option<WrplLiveHeaderInfo>,
+    /// Client UI language detected directly from `Saves/<uid>/production/machine.blk` (`language:t`).
+    #[serde(default)]
+    pub game_locale: Option<crate::config::GameLocale>,
+    /// Active hangar nation, selected vehicle, slotbar lineup, and matchmaking queue toggles.
+    #[serde(default)]
+    pub hangar_profile: LocalHangarProfile,
 }
 
 impl LocalWtIdentity {
@@ -183,6 +334,8 @@ pub struct WtIdentityCandidate {
     pub squad_hues: SquadPaletteHues,
     pub hangar_game_mode: Option<GameModeCategory>,
     pub hangar_game_mode_raw: Option<String>,
+    pub game_locale: Option<crate::config::GameLocale>,
+    pub hangar_profile: LocalHangarProfile,
 }
 
 /// Author metadata extracted from a local client replay (`Replays/#*.wrpl`) `resultsBLK`.
@@ -237,21 +390,22 @@ pub fn validate_wt_user_id(raw: &str) -> Option<String> {
 
 /// Parses `Saves/lastlogin.blk` (e.g. `uid:i64=82922922`).
 pub fn parse_lastlogin_blk(text: &str) -> Option<String> {
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        let Some((lhs, rhs)) = line.split_once('=') else {
-            continue;
-        };
-        let key = lhs.split(':').next().unwrap_or("").trim();
-        if !key.eq_ignore_ascii_case("uid") {
-            continue;
-        }
-        let val = rhs.trim().trim_matches('"').trim_matches('\'');
-        if let Some(uid) = validate_wt_user_id(val) {
-            return Some(uid);
-        }
+    let root = crate::blk::BlkBlock::parse(text);
+    if let Some(val) = root.get_str_ci("uid")
+        && let Some(uid) = validate_wt_user_id(val)
+    {
+        return Some(uid);
     }
-    None
+    let mut found: Option<String> = None;
+    root.walk(|_, block| {
+        if found.is_none()
+            && let Some(val) = block.get_str_ci("uid")
+            && let Some(uid) = validate_wt_user_id(val)
+        {
+            found = Some(uid);
+        }
+    });
+    found
 }
 
 /// Parses `Saves/last/lastUid` (null-terminated ASCII decimal string, e.g. `b"82922922\0"`).
@@ -270,24 +424,33 @@ pub fn parse_last_uid_bytes(bytes: &[u8]) -> Option<String> {
 /// Returns `Some(true)` when Streamer/Privacy mode is active (`b=no`), `Some(false)` when
 /// the real nick is displayed (`b=yes`), or `None` if the option is absent.
 pub fn parse_machine_blk_streamer_mode(text: &str) -> Option<bool> {
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        let Some((lhs, rhs)) = line.split_once('=') else {
-            continue;
-        };
-        let key = lhs.split(':').next().unwrap_or("").trim();
-        if !key.eq_ignore_ascii_case("USEROPT_DISPLAY_MY_REAL_NICK") {
-            continue;
+    let root = crate::blk::BlkBlock::parse(text);
+    parse_machine_blk_streamer_mode_from_root(&root)
+}
+
+/// Single-pass AST helper for [`parse_machine_blk_streamer_mode`].
+#[must_use]
+pub fn parse_machine_blk_streamer_mode_from_root(root: &crate::blk::BlkBlock) -> Option<bool> {
+    let mut gameplay_val: Option<bool> = None;
+    let mut fallback_val: Option<bool> = None;
+    root.walk(|path, block| {
+        if path.iter().any(|seg| {
+            seg.eq_ignore_ascii_case("controls")
+                || seg.eq_ignore_ascii_case("hotkeys")
+                || seg.eq_ignore_ascii_case("chat")
+        }) {
+            return;
         }
-        let val = rhs.trim();
-        if val.eq_ignore_ascii_case("no") || val.eq_ignore_ascii_case("false") || val == "0" {
-            return Some(true);
+        if let Some(display_real) = block.get_bool_ci("USEROPT_DISPLAY_MY_REAL_NICK") {
+            let streamer = !display_real;
+            if block.name.eq_ignore_ascii_case("OPTIONS_MODE_GAMEPLAY") {
+                gameplay_val = Some(streamer);
+            } else {
+                fallback_val = Some(streamer);
+            }
         }
-        if val.eq_ignore_ascii_case("yes") || val.eq_ignore_ascii_case("true") || val == "1" {
-            return Some(false);
-        }
-    }
-    None
+    });
+    gameplay_val.or(fallback_val)
 }
 
 /// Parses `hueSquad:p3`, `hueAlly:p3`, and `hueEnemy:p3` from `Saves/<uid>/production/machine.blk`.
@@ -295,33 +458,276 @@ pub fn parse_machine_blk_streamer_mode(text: &str) -> Option<bool> {
 /// War Thunder encodes custom HSV hues as `hueSquad:p3=<hue_deg>, <S>, <V>` where `-1` means
 /// game default and `<hue_deg>` may exceed `360` (e.g. `472` -> `112°` green).
 pub fn parse_machine_blk_squad_hues(text: &str) -> SquadPaletteHues {
+    let root = crate::blk::BlkBlock::parse(text);
+    parse_machine_blk_squad_hues_from_root(&root)
+}
+
+/// Single-pass AST helper for [`parse_machine_blk_squad_hues`].
+#[must_use]
+pub fn parse_machine_blk_squad_hues_from_root(root: &crate::blk::BlkBlock) -> SquadPaletteHues {
     let mut hues = SquadPaletteHues::default();
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        let Some((lhs, rhs)) = line.split_once('=') else {
-            continue;
-        };
-        let key = lhs.split(':').next().unwrap_or("").trim();
-        let target = if key.eq_ignore_ascii_case("hueSquad") {
-            &mut hues.squad_hue_deg
-        } else if key.eq_ignore_ascii_case("hueAlly") {
-            &mut hues.ally_hue_deg
-        } else if key.eq_ignore_ascii_case("hueEnemy") {
-            &mut hues.enemy_hue_deg
-        } else {
-            continue;
-        };
-        let first_val = rhs.split(',').next().unwrap_or("").trim();
-        if let Ok(raw_h) = first_val.parse::<f32>()
-            && raw_h.is_finite()
-            && raw_h >= 0.0
+    root.walk(|path, block| {
+        if path.iter().any(|seg| {
+            seg.eq_ignore_ascii_case("controls")
+                || seg.eq_ignore_ascii_case("hotkeys")
+                || seg.eq_ignore_ascii_case("chat")
+        }) {
+            return;
+        }
+        for param in &block.params {
+            let target = if param.key.eq_ignore_ascii_case("hueSquad") {
+                &mut hues.squad_hue_deg
+            } else if param.key.eq_ignore_ascii_case("hueAlly") {
+                &mut hues.ally_hue_deg
+            } else if param.key.eq_ignore_ascii_case("hueEnemy") {
+                &mut hues.enemy_hue_deg
+            } else {
+                continue;
+            };
+            let first_val = param.value.split(',').next().unwrap_or("").trim();
+            if let Ok(raw_h) = first_val.parse::<f32>()
+                && raw_h.is_finite()
+                && raw_h >= 0.0
+            {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let deg = (raw_h.rem_euclid(360.0).round() as u16) % 360;
+                *target = Some(deg);
+            }
+        }
+    });
+    hues
+}
+
+/// Parses War Thunder's client language (`language:t="Russian"` / `"English"`) from
+/// `Saves/<uid>/production/machine.blk` or `config.blk`, ignoring empty sub-block overrides.
+#[must_use]
+pub fn parse_blk_game_locale(text: &str) -> Option<crate::config::GameLocale> {
+    let root = crate::blk::BlkBlock::parse(text);
+    parse_blk_game_locale_from_root(&root)
+}
+
+/// Single-pass AST helper for [`parse_blk_game_locale`].
+#[must_use]
+pub fn parse_blk_game_locale_from_root(
+    root: &crate::blk::BlkBlock,
+) -> Option<crate::config::GameLocale> {
+    let mut found: Option<crate::config::GameLocale> = None;
+    root.walk(|path, block| {
+        if found.is_some()
+            || path.iter().any(|seg| {
+                seg.eq_ignore_ascii_case("controls")
+                    || seg.eq_ignore_ascii_case("hotkeys")
+                    || seg.eq_ignore_ascii_case("chat")
+            })
         {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let deg = (raw_h.rem_euclid(360.0).round() as u16) % 360;
-            *target = Some(deg);
+            return;
+        }
+        for param in block.params_ci("language") {
+            let val = param.value.trim();
+            if val.is_empty() {
+                continue;
+            }
+            if val.eq_ignore_ascii_case("russian") || val.eq_ignore_ascii_case("ru") {
+                found = Some(crate::config::GameLocale::Ru);
+                return;
+            }
+            if val.eq_ignore_ascii_case("english") || val.eq_ignore_ascii_case("en") {
+                found = Some(crate::config::GameLocale::En);
+                return;
+            }
+        }
+    });
+    found
+}
+
+/// Parses Air RB sub-mode toggles, night battles, auto-squad, and kill-log squadron tag
+/// preferences from `Saves/<uid>/production/machine.blk` (`OPTIONS_MODE_GAMEPLAY`).
+#[must_use]
+pub fn parse_machine_blk_queue_options(text: &str) -> LocalQueueOptions {
+    let root = crate::blk::BlkBlock::parse(text);
+    parse_machine_blk_queue_options_from_root(&root)
+}
+
+/// Single-pass AST helper for [`parse_machine_blk_queue_options`].
+#[must_use]
+pub fn parse_machine_blk_queue_options_from_root(root: &crate::blk::BlkBlock) -> LocalQueueOptions {
+    let mut gameplay = LocalQueueOptions::default();
+    let mut fallback = LocalQueueOptions::default();
+    root.walk(|path, block| {
+        if path.iter().any(|seg| {
+            seg.eq_ignore_ascii_case("controls")
+                || seg.eq_ignore_ascii_case("hotkeys")
+                || seg.eq_ignore_ascii_case("chat")
+        }) {
+            return;
+        }
+        let target = if block.name.eq_ignore_ascii_case("OPTIONS_MODE_GAMEPLAY") {
+            &mut gameplay
+        } else {
+            &mut fallback
+        };
+        if let Some(v) = block.get_bool_ci("USEROPT_CAN_QUEUE_TO_AIR_RB_CLASSIC_BATTLES") {
+            target.air_rb_classic = Some(v);
+        }
+        if let Some(v) = block.get_bool_ci("USEROPT_CAN_QUEUE_TO_AIR_RB_NUCLEAR_ESCALATION_BATTLES")
+        {
+            target.air_rb_nuclear_escalation = Some(v);
+        }
+        if let Some(v) = block.get_bool_ci("USEROPT_CAN_QUEUE_TO_SMALL_TEAMS_BATTLES") {
+            target.small_teams = Some(v);
+        }
+        if let Some(v) = block.get_bool_ci("USEROPT_CAN_QUEUE_TO_BULLET_HELL_BATTLES") {
+            target.bullet_hell = Some(v);
+        }
+        // Note: War Thunder 2.63 spells this key `USEROPT_CAN_QUEUE_TO_NIGHT_BATLLES` (typo);
+        // accept both the live spelling and the corrected spelling for forward compatibility.
+        if let Some(v) = block
+            .get_bool_ci("USEROPT_CAN_QUEUE_TO_NIGHT_BATLLES")
+            .or_else(|| block.get_bool_ci("USEROPT_CAN_QUEUE_TO_NIGHT_BATTLES"))
+        {
+            target.night_battles = Some(v);
+        }
+        if let Some(v) = block.get_bool_ci("USEROPT_AUTO_SQUAD") {
+            target.auto_squad = Some(v);
+        }
+        if let Some(v) = block.get_bool_ci("USEROPT_HUD_SHOW_SQUADRON_NAMES_IN_KILLLOG") {
+            target.show_squadron_names_in_killlog = Some(v);
+        }
+    });
+    gameplay.merge_missing(&fallback);
+    gameplay
+}
+
+/// Parses active hangar nation (`countryId2`), selected hangar vehicle (`selectedAir.current_model`),
+/// and active slotbar preset lineup (`slotbar_presets.country_<slug>`) from `global.blk`.
+#[must_use]
+pub fn parse_global_blk_hangar_profile(text: &str, target_uid: Option<&str>) -> LocalHangarProfile {
+    let root = crate::blk::BlkBlock::parse(text);
+    parse_global_blk_hangar_profile_from_root(&root, target_uid)
+}
+
+/// Single-pass AST helper for [`parse_global_blk_hangar_profile`].
+#[must_use]
+pub fn parse_global_blk_hangar_profile_from_root(
+    root: &crate::blk::BlkBlock,
+    target_uid: Option<&str>,
+) -> LocalHangarProfile {
+    fn account_matches_uid(block_name: &str, uid: &str) -> bool {
+        if block_name.eq_ignore_ascii_case(uid) {
+            return true;
+        }
+        block_name
+            .strip_prefix(uid)
+            .is_some_and(|rest| rest.starts_with('.'))
+    }
+
+    fn parse_slotbar_for_country(
+        acct: &crate::blk::BlkBlock,
+        country_slug: &str,
+    ) -> Option<(Option<String>, Vec<String>)> {
+        let presets_root = acct.find_block_ci("slotbar_presets")?;
+        let block_name = format!("country_{country_slug}");
+        let country_blk = presets_root.find_block_ci(&block_name)?;
+        let selected_idx = usize::try_from(country_blk.get_i64_ci("selected").unwrap_or(0)).ok()?;
+        let preset_val = country_blk
+            .params_ci("preset")
+            .nth(selected_idx)
+            .or_else(|| country_blk.params_ci("preset").next())
+            .map(|p| p.value.as_str())?;
+        let mut parts = preset_val.split('|');
+        let _active_slot = parts.next();
+        let _slot_ids = parts.next();
+        let units: Vec<String> = parts
+            .next()
+            .unwrap_or("")
+            .split(',')
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .take(16)
+            .map(|u| u.chars().take(64).collect())
+            .collect();
+        let name = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(64).collect());
+        if name.is_none() && units.is_empty() {
+            return None;
+        }
+        Some((name, units))
+    }
+
+    let mut out = LocalHangarProfile::default();
+    let mut selected_air_slug_fallback: Option<String> = None;
+    let target_uid = target_uid.map(str::trim).filter(|u| !u.is_empty());
+
+    root.walk(|path, block| {
+        if path.iter().any(|seg| {
+            seg.eq_ignore_ascii_case("controls")
+                || seg.eq_ignore_ascii_case("hotkeys")
+                || seg.eq_ignore_ascii_case("chat")
+                || seg.eq_ignore_ascii_case("delayed_download_contents")
+        }) {
+            return;
+        }
+        if block.name.eq_ignore_ascii_case("profile")
+            && let Some(cid) = block.get_i64_ci("countryId2")
+            && let Ok(cid_u8) = u8::try_from(cid)
+            && cid_u8 > 0
+        {
+            out.country_id = Some(cid_u8);
+            if let Some(slug) = country_slug_for_id(cid_u8) {
+                out.country_slug = Some(slug.to_owned());
+            }
+        }
+        if block.name.eq_ignore_ascii_case("selectedAir")
+            && let Some(model) = block
+                .get_str_ci("current_model")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            out.selected_vehicle = Some(model.chars().take(64).collect());
+            if selected_air_slug_fallback.is_none() {
+                for p in &block.params {
+                    if !p.key.eq_ignore_ascii_case("current_model")
+                        && p.value.trim().eq_ignore_ascii_case(model)
+                    {
+                        selected_air_slug_fallback = Some(p.key.to_ascii_lowercase());
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    if out.country_slug.is_none() {
+        out.country_slug = selected_air_slug_fallback;
+    }
+
+    if let Some(slug) = out.country_slug.as_deref() {
+        let mut uid_slotbar: Option<(Option<String>, Vec<String>)> = None;
+        let mut any_slotbar: Option<(Option<String>, Vec<String>)> = None;
+        root.walk(|_, block| {
+            if !block.name.eq_ignore_ascii_case("accounts") {
+                return;
+            }
+            for acct in &block.children {
+                if let Some(parsed) = parse_slotbar_for_country(acct, slug) {
+                    if target_uid.is_some_and(|uid| account_matches_uid(&acct.name, uid)) {
+                        uid_slotbar = Some(parsed);
+                    } else if any_slotbar.is_none() {
+                        any_slotbar = Some(parsed);
+                    }
+                }
+            }
+        });
+        if let Some((name, units)) = uid_slotbar.or(any_slotbar) {
+            out.active_preset_name = name;
+            out.active_preset_units = units;
         }
     }
-    hues
+
+    out
 }
 
 /// Extracts Steam library root paths from `steamapps/libraryfolders.vdf`.
@@ -1058,6 +1464,9 @@ pub fn rank_candidates(candidates: Vec<WtIdentityCandidate>) -> Vec<WtIdentityCa
                         .hangar_game_mode_raw
                         .clone()
                         .or_else(|| existing.hangar_game_mode_raw.clone());
+                    let preserved_locale = normalized.game_locale.or(existing.game_locale);
+                    let mut merged_profile = normalized.hangar_profile.clone();
+                    merged_profile.merge_missing(&existing.hangar_profile);
                     let merged_hues = SquadPaletteHues {
                         squad_hue_deg: normalized
                             .squad_hues
@@ -1078,6 +1487,8 @@ pub fn rank_candidates(candidates: Vec<WtIdentityCandidate>) -> Vec<WtIdentityCa
                     existing.squad_hues = merged_hues;
                     existing.hangar_game_mode = preserved_mode;
                     existing.hangar_game_mode_raw = preserved_mode_raw;
+                    existing.game_locale = preserved_locale;
+                    existing.hangar_profile = merged_profile;
                     existing.modified_ms = max_mtime;
                 } else {
                     if existing.streamer_mode.is_none() {
@@ -1087,6 +1498,12 @@ pub fn rank_candidates(candidates: Vec<WtIdentityCandidate>) -> Vec<WtIdentityCa
                         existing.hangar_game_mode = normalized.hangar_game_mode;
                         existing.hangar_game_mode_raw = normalized.hangar_game_mode_raw;
                     }
+                    if existing.game_locale.is_none() {
+                        existing.game_locale = normalized.game_locale;
+                    }
+                    existing
+                        .hangar_profile
+                        .merge_missing(&normalized.hangar_profile);
                     if existing.squad_hues.squad_hue_deg.is_none() {
                         existing.squad_hues.squad_hue_deg = normalized.squad_hues.squad_hue_deg;
                     }
@@ -1325,6 +1742,8 @@ mod tests {
                 squad_hues: SquadPaletteHues::default(),
                 hangar_game_mode: None,
                 hangar_game_mode_raw: None,
+                game_locale: None,
+                hangar_profile: LocalHangarProfile::default(),
             },
             WtIdentityCandidate {
                 wt_user_id: "158058688".to_owned(),
@@ -1335,6 +1754,8 @@ mod tests {
                 squad_hues: SquadPaletteHues::default(),
                 hangar_game_mode: None,
                 hangar_game_mode_raw: None,
+                game_locale: None,
+                hangar_profile: LocalHangarProfile::default(),
             },
             WtIdentityCandidate {
                 wt_user_id: "158058688".to_owned(),
@@ -1349,6 +1770,13 @@ mod tests {
                 },
                 hangar_game_mode: Some(GameModeCategory::SquadronRealistic),
                 hangar_game_mode_raw: Some("clan_battles_realistic".to_owned()),
+                game_locale: Some(crate::config::GameLocale::Ru),
+                hangar_profile: LocalHangarProfile {
+                    country_id: Some(1),
+                    country_slug: Some("usa".to_owned()),
+                    selected_vehicle: Some("f-4s".to_owned()),
+                    ..LocalHangarProfile::default()
+                },
             },
         ]);
         assert_eq!(ranked.len(), 2);
@@ -1356,8 +1784,80 @@ mod tests {
         assert_eq!(ranked[0].source, LocalWtIdentitySource::SavesLastLogin);
         assert_eq!(ranked[0].streamer_mode, Some(true));
         assert_eq!(ranked[0].squad_hues.squad_hue_deg, Some(112));
+        assert_eq!(ranked[0].game_locale, Some(crate::config::GameLocale::Ru));
+        assert_eq!(
+            ranked[0].hangar_profile.selected_vehicle.as_deref(),
+            Some("f-4s")
+        );
         assert_eq!(ranked[0].modified_ms, 6_000);
         assert_eq!(ranked[1].wt_user_id, "82922922");
+    }
+
+    #[test]
+    fn parses_wt_263_machine_blk_queue_options_and_global_blk_hangar_profile() {
+        let machine_blk = r#"
+content{
+  gameplay{
+    OPTIONS_MODE_GAMEPLAY{
+      USEROPT_AUTO_SQUAD:b=yes
+      USEROPT_HUD_SHOW_SQUADRON_NAMES_IN_KILLLOG:b=yes
+      USEROPT_CAN_QUEUE_TO_NIGHT_BATLLES:b=no
+      USEROPT_CAN_QUEUE_TO_SMALL_TEAMS_BATTLES:b=yes
+      USEROPT_CAN_QUEUE_TO_BULLET_HELL_BATTLES:b=yes
+      USEROPT_CAN_QUEUE_TO_AIR_RB_CLASSIC_BATTLES:b=yes
+      USEROPT_CAN_QUEUE_TO_AIR_RB_NUCLEAR_ESCALATION_BATTLES:b=no
+    }
+  }
+  language:t="Russian"
+  sub{
+    language:t=""
+  }
+}
+"#;
+        let q = parse_machine_blk_queue_options(machine_blk);
+        assert_eq!(q.air_rb_classic, Some(true));
+        assert_eq!(q.air_rb_nuclear_escalation, Some(false));
+        assert_eq!(q.small_teams, Some(true));
+        assert_eq!(q.bullet_hell, Some(true));
+        assert_eq!(q.night_battles, Some(false));
+        assert_eq!(q.auto_squad, Some(true));
+        assert_eq!(q.show_squadron_names_in_killlog, Some(true));
+        assert_eq!(
+            parse_blk_game_locale(machine_blk),
+            Some(crate::config::GameLocale::Ru)
+        );
+
+        let global_blk = r#"
+content{
+  profile{
+    countryId2:i=1
+    accounts{
+      82922922.production{
+        slotbar_presets{
+          country_usa{
+            preset:t="0|0,1|f-4s,f-16c|Air Top|air_realistic|0,1"
+            preset:t="0|0,1,2|us_m1a2_sep_v2,us_hstvl,f-16c|SRE 12.0|clan_battles_2_e|0,1,2"
+            selected:i=1
+          }
+        }
+      }
+    }
+  }
+  selectedAir{
+    current_model:t="f-4s"
+    usa:t="f-4s"
+  }
+}
+"#;
+        let prof = parse_global_blk_hangar_profile(global_blk, Some("82922922"));
+        assert_eq!(prof.country_id, Some(1));
+        assert_eq!(prof.country_slug.as_deref(), Some("usa"));
+        assert_eq!(prof.selected_vehicle.as_deref(), Some("f-4s"));
+        assert_eq!(prof.active_preset_name.as_deref(), Some("SRE 12.0"));
+        assert_eq!(
+            prof.active_preset_units,
+            vec!["us_m1a2_sep_v2", "us_hstvl", "f-16c"]
+        );
     }
 
     #[test]

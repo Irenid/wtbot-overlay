@@ -5271,6 +5271,10 @@ mod tests {
                     egui::pos2(0.0, vh * 0.03),
                     egui::pos2(vw * 0.20, vh * 0.42),
                 );
+                let battle_chat = egui::Rect::from_min_max(
+                    egui::pos2(0.0, vh * 0.525),
+                    egui::pos2(vw * 0.24, vh * 0.685),
+                );
                 let tank_xray = egui::Rect::from_min_max(
                     egui::pos2(0.0, vh * 0.69),
                     egui::pos2(vw * 0.175, vh),
@@ -5290,6 +5294,10 @@ mod tests {
                     assert!(
                         !rect.intersects(spaa_radar),
                         "{preset_id} @{vw}x{vh}: '{node_id}' ({rect:?}) overlaps SPAA radar ({spaa_radar:?})"
+                    );
+                    assert!(
+                        !rect.intersects(battle_chat),
+                        "{preset_id} @{vw}x{vh}: '{node_id}' ({rect:?}) overlaps Battle Chat ({battle_chat:?})"
                     );
                     assert!(
                         !rect.intersects(tank_xray),

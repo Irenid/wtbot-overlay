@@ -21,6 +21,7 @@
 mod en;
 mod ru;
 
+use std::borrow::Cow;
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -29,8 +30,8 @@ use crate::color_engine::{FontChoice, GradientSpace, OutlineMode};
 use crate::formula::VarCategory;
 use crate::hud_presets::CatalogCategory;
 use crate::hud_schema::{
-    Anchor9, BarOrientation, ForceCounterKind, MetricLayout, StackAlign, StatusBadgeKind,
-    WidgetKind,
+    Anchor9, BarOrientation, ForceCounterKind, HudNode, MetricLayout, NodeContent, StackAlign,
+    StatusBadgeKind, WidgetKind,
 };
 use crate::protocol::CommanderActionKind;
 use crate::wt_identity::LocalWtIdentitySource;
@@ -510,6 +511,118 @@ impl UiLanguage {
             WidgetKind::CustomText { .. } => w.custom_text,
             WidgetKind::DividerLine { .. } => w.divider_line,
             WidgetKind::ShapeBox { .. } => w.shape_box,
+        }
+    }
+
+    /// Returns a localized display name for a HUD node in HUD Studio (canvas tags, layers tree,
+    /// and empty-group placeholders) when the node still uses its built-in English default name,
+    /// while preserving any custom user-edited name verbatim.
+    #[must_use]
+    pub fn node_display_name(self, node: &HudNode) -> Cow<'_, str> {
+        if self == Self::En {
+            return Cow::Borrowed(&node.name);
+        }
+        match &node.content {
+            NodeContent::Widget(kind) => {
+                if node.name.eq_ignore_ascii_case(kind.type_label())
+                    || node
+                        .name
+                        .eq_ignore_ascii_case(Self::En.widget_kind_label(kind))
+                {
+                    Cow::Borrowed(self.widget_kind_label(kind))
+                } else {
+                    Cow::Borrowed(&node.name)
+                }
+            }
+            NodeContent::Group(_) => match self {
+                Self::En => Cow::Borrowed(&node.name),
+                Self::Ru => {
+                    let mapped = match node.name.as_str() {
+                        "Left Tactical Rail" => Some("Левая тактическая панель"),
+                        "Telemetry Stack" => Some("Стек телеметрии"),
+                        "Force & Capture Bar" => Some("Панель сил и точек"),
+                        "Force Row" => Some("Строка сил"),
+                        "Enemy Intel" => Some("Разведка противника"),
+                        "Optional Battle Feeds (8111)" => Some("Доп. ленты боя (8111)"),
+                        "Right Tactical Rail" => Some("Правая тактическая панель"),
+                        "Reports & Designations" => Some("Донесения и цели"),
+                        "Hangar Readiness" => Some("Готовность в ангаре"),
+                        "Cockpit Left (AoA/Mach/G)" => Some("Кабина слева (УА/Мах/G)"),
+                        "Cockpit Right (Vy/Energy)" => Some("Кабина справа (Vy/Энергия)"),
+                        "Air Left Rail (Engine/Controls/Intel)" => {
+                            Some("Авиа слева (Двиг./Рули/Разв.)")
+                        }
+                        "Engine & Fuel Grid" => Some("Сетка двигателя и топлива"),
+                        "Air Right Rail (RTB/Map)" => Some("Авиа справа (ВПП/Карта)"),
+                        "Navigation & Zones (8111)" => Some("Навигация и точки (8111)"),
+                        "Vehicle & Systems (8111)" => Some("Техника и системы (8111)"),
+                        "Mission, Map & Status (8111)" => Some("Миссия, карта и статус (8111)"),
+                        "Battle Feeds (/hudmsg & /gamechat)" => {
+                            Some("Боевые ленты (/hudmsg и /gamechat)")
+                        }
+                        _ => None,
+                    };
+                    Cow::Borrowed(mapped.unwrap_or(node.name.as_str()))
+                }
+            },
+        }
+    }
+
+    /// Localizes cardinal/intercardinal tactical directions and air-approach descriptors
+    /// (e.g. `"NORTH"` -> `"СЕВЕР"`, `"NW high"` -> `"СЗ верх"` in Russian).
+    #[must_use]
+    pub fn localize_tactical_direction(self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if self == Self::En || trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+        match self {
+            Self::En => trimmed.to_owned(),
+            Self::Ru => {
+                // Single-token spawn sides use full cardinal words (`NORTH` -> `СЕВЕР`).
+                if !trimmed.contains(char::is_whitespace) {
+                    let single = match trimmed.to_ascii_uppercase().as_str() {
+                        "NORTH" => Some("СЕВЕР"),
+                        "SOUTH" => Some("ЮГ"),
+                        "EAST" => Some("ВОСТОК"),
+                        "WEST" => Some("ЗАПАД"),
+                        "CENTER" | "CENTRE" => Some("ЦЕНТР"),
+                        "N" => Some("С"),
+                        "S" => Some("Ю"),
+                        "E" => Some("В"),
+                        "W" => Some("З"),
+                        "NE" | "NORTHEAST" => Some("СВ"),
+                        "NW" | "NORTHWEST" => Some("СЗ"),
+                        "SE" | "SOUTHEAST" => Some("ЮВ"),
+                        "SW" | "SOUTHWEST" => Some("ЮЗ"),
+                        _ => None,
+                    };
+                    if let Some(s) = single {
+                        return s.to_owned();
+                    }
+                }
+                trimmed
+                    .split_whitespace()
+                    .map(|tok| match tok.to_ascii_lowercase().as_str() {
+                        "north" | "n" => "С",
+                        "south" | "s" => "Ю",
+                        "east" | "e" => "В",
+                        "west" | "w" => "З",
+                        "ne" | "northeast" => "СВ",
+                        "nw" | "northwest" => "СЗ",
+                        "se" | "southeast" => "ЮВ",
+                        "sw" | "southwest" => "ЮЗ",
+                        "center" | "centre" => "центр",
+                        "high" => "верх",
+                        "low" => "низ",
+                        "mid" | "medium" => "сред.",
+                        "flank" => "фланг",
+                        "spawn" => "респ",
+                        _ => tok,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }
         }
     }
 
@@ -2788,5 +2901,46 @@ mod tests {
 
         let unknown: Wrap = toml::from_str("language = \"zz_future\"").expect("fallback");
         assert_eq!(unknown.language, UiLanguageSetting::Auto);
+    }
+    #[test]
+    fn localizes_builtin_node_names_and_tactical_directions_in_russian() {
+        let mut w = HudNode {
+            id: "w_opening_sectors".to_owned(),
+            name: "Opening Sectors".to_owned(),
+            content: NodeContent::Widget(WidgetKind::OpeningSectorsSummary {
+                show_air_approach: true,
+            }),
+            ..HudNode::default()
+        };
+        assert_eq!(UiLanguage::Ru.node_display_name(&w), "Сектора выдвижения");
+        assert_eq!(UiLanguage::En.node_display_name(&w), "Opening Sectors");
+        // Custom user rename must be preserved verbatim.
+        w.name = "Мой виджет".to_owned();
+        assert_eq!(UiLanguage::Ru.node_display_name(&w), "Мой виджет");
+
+        let grp = HudNode {
+            id: "grp_enemy_intel".to_owned(),
+            name: "Enemy Intel".to_owned(),
+            content: NodeContent::Group(crate::hud_schema::GroupConfig::default()),
+            ..HudNode::default()
+        };
+        assert_eq!(
+            UiLanguage::Ru.node_display_name(&grp),
+            "Разведка противника"
+        );
+
+        assert_eq!(UiLanguage::Ru.localize_tactical_direction("NORTH"), "СЕВЕР");
+        assert_eq!(
+            UiLanguage::Ru.localize_tactical_direction("NW high"),
+            "СЗ верх"
+        );
+        assert_eq!(
+            UiLanguage::Ru.localize_tactical_direction("SE low"),
+            "ЮВ низ"
+        );
+        assert_eq!(
+            UiLanguage::En.localize_tactical_direction("NW high"),
+            "NW high"
+        );
     }
 }

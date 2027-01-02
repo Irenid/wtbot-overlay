@@ -28,8 +28,9 @@ const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 const MAX_SEEN_ALERT_IDS: usize = 128;
 /// Idle watchdog for SSE fallback (matches server's 8 s ping cadence with 2-ping loss margin).
 const SSE_IDLE_WATCHDOG: Duration = Duration::from_secs(22);
-/// Active WebSocket app-ping response deadline: black-holed sockets reconnect within ~3.5 s.
-const WS_PONG_TIMEOUT: Duration = Duration::from_millis(3_500);
+/// Active WebSocket app-ping response deadline (exceeds server SQLite 5 s `busy_timeout` + RTT,
+/// while still reconnecting black-holed sockets well before the 12 s in-battle idle watchdog).
+const WS_PONG_TIMEOUT: Duration = Duration::from_millis(7_000);
 /// Tighter response deadline when a WS RPC just timed out and triggered an immediate probe.
 const WS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Backoff window before re-probing WebSocket after a proxy/older server rejects Upgrade.
@@ -1051,7 +1052,10 @@ async fn run_ws_session(
                     std::future::pending::<()>().await;
                 }
             } => {
-                eprintln!("[overlay-ws] active pong watchdog expired (3.5 s), reconnecting");
+                eprintln!(
+                    "[overlay-ws] active pong watchdog expired ({:.1} s), reconnecting",
+                    WS_PONG_TIMEOUT.as_secs_f32()
+                );
                 let _ = out_tx.try_send(WsOutgoing::Close);
                 break WsSessionExit::Disconnected { was_established: received_server_frame };
             }

@@ -97,6 +97,10 @@ pub struct LocalEngineTelemetry {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LocalVehicleTelemetry {
     pub valid: bool,
+    /// `true` when `/state` JSON parsed cleanly with `"valid": true`.
+    pub state_valid: bool,
+    /// `true` when `/indicators` JSON parsed cleanly with `"valid": true`.
+    pub indicators_valid: bool,
     pub is_dummy_plane: bool,
     pub in_spawn_screen: bool,
     pub army: Option<String>,
@@ -618,6 +622,24 @@ pub enum HudMsgKind {
     Other,
 }
 
+/// Returns `true` when a `/hudmsg` line references an intercepted missile/bomb/rocket
+/// (`weapons/...` localization key) so ordnance shootdowns never inflate player kill counters.
+#[must_use]
+fn contains_ordnance_victim(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let needle = b"weapons/";
+    let mut start = 0;
+    while let Some(pos) = lower[start..].find("weapons/") {
+        let abs = start + pos;
+        let boundary_ok = abs == 0 || matches!(bytes[abs - 1], b' ' | b'\t' | b'(' | b'"' | b'\'');
+        if boundary_ok && abs + needle.len() < bytes.len() {
+            return true;
+        }
+        start = abs + needle.len();
+    }
+    false
+}
+
 /// Classifies a `/hudmsg` line into a human-friendly visual category.
 #[must_use]
 pub fn classify_hud_message(msg: &LocalHudMessage) -> HudMsgKind {
@@ -627,6 +649,7 @@ pub fn classify_hud_message(msg: &LocalHudMessage) -> HudMsgKind {
     let lower = msg.msg.to_lowercase();
     if lower.contains("has disconnected")
         || lower.contains("отключился")
+        || lower.contains("отключилась")
         || lower.contains("net_player_disconnect")
     {
         return HudMsgKind::Disconnect;
@@ -638,17 +661,29 @@ pub fn classify_hud_message(msg: &LocalHudMessage) -> HudMsgKind {
         || lower.contains("получила \"")
         || lower.contains("достижение \"")
         || lower.contains("первый удар")
+        || lower.contains("ударил первым")
+        || lower.contains("ударила первым")
+        || lower.contains("нанёс первый удар")
+        || lower.contains("нанес первый удар")
     {
         return HudMsgKind::Award;
     }
     if lower.contains("destroyed")
         || lower.contains("shot down")
         || lower.contains("уничтожил")
+        || lower.contains("уничтожила")
         || lower.contains("сбил")
+        || lower.contains("сбила")
     {
+        if contains_ordnance_victim(&lower) {
+            return HudMsgKind::Other;
+        }
         return HudMsgKind::Kill;
     }
-    if lower.contains("set afire") || lower.contains("поджёг") || lower.contains("поджег")
+    if lower.contains("set afire")
+        || lower.contains("поджёг")
+        || lower.contains("поджег")
+        || lower.contains("подожгла")
     {
         return HudMsgKind::Fire;
     }
@@ -656,14 +691,23 @@ pub fn classify_hud_message(msg: &LocalHudMessage) -> HudMsgKind {
         || lower.contains("critically damaged")
         || lower.contains("критически повредил")
         || lower.contains("тяжело повредил")
+        || lower.contains("подбил")
+        || lower.contains("подбила")
     {
         return HudMsgKind::Crit;
     }
     if lower.contains("has crashed")
         || lower.contains("has been wrecked")
         || lower.contains("drowned")
+        || lower.contains("bailed out")
         || lower.contains("разбился")
+        || lower.contains("разбилась")
         || lower.contains("утонул")
+        || lower.contains("утонула")
+        || lower.contains("потерпел крушение")
+        || lower.contains("потерпела крушение")
+        || lower.contains("покинул технику")
+        || lower.contains("покинула технику")
     {
         return HudMsgKind::Crash;
     }
@@ -2003,9 +2047,32 @@ pub fn refine_capture_zones_with_history(
     }
 }
 
+/// Returns `true` strictly for empty lines or broken War Thunder localization keys
+/// (e.g. `td! kd?NET_PLAYER_DISCONNECT_FROM_GAME`, `UI/...`).
+#[must_use]
+fn is_broken_hudmsg_key(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || trimmed.contains("NET_PLAYER_")
+        || trimmed.starts_with("td!")
+        || trimmed.contains("kd?NET_")
+        || trimmed.starts_with("UI/")
+}
+
+/// Returns `true` when a `/hudmsg` line carries a parenthesized `(Vehicle)` label that can
+/// confirm an ally or enemy vehicle type on the server before their first kill.
+#[must_use]
+fn has_vehicle_parenthetical(trimmed: &str) -> bool {
+    if let Some(open) = trimmed.find('(') {
+        let rest = &trimmed[open + 1..];
+        if let Some(close) = rest.find(')') {
+            return !rest[..close].trim().is_empty();
+        }
+    }
+    false
+}
+
 /// Returns `true` for raw broken localization keys (e.g. `td! kd?NET_PLAYER_DISCONNECT_FROM_GAME`)
-/// or non-combat battle award spam that would otherwise evict real kills from the local
-/// killfeed and `/hudmsg` upload buffer.
+/// or battle award spam that would otherwise evict real kills from the compact local killfeed.
 #[must_use]
 pub fn is_noise_hudmsg(msg: &str) -> bool {
     const AWARD_MARKERS: &[&str] = &[
@@ -2023,18 +2090,28 @@ pub fn is_noise_hudmsg(msg: &str) -> bool {
         "по данным разведки",
     ];
     let trimmed = msg.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    if trimmed.contains("NET_PLAYER_")
-        || trimmed.starts_with("td!")
-        || trimmed.contains("kd?NET_")
-        || trimmed.starts_with("UI/")
-    {
+    if is_broken_hudmsg_key(trimmed) {
         return true;
     }
     let lower = trimmed.to_lowercase();
     AWARD_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// Returns `true` when a `/hudmsg` line should be excluded from server `/hudmsg` batch uploads.
+///
+/// Unlike [`is_noise_hudmsg`] (which keeps the compact HUD killfeed focused on kills/crits),
+/// this preserves vehicle-bearing combat awards (e.g. `Player (T-90M) получил "Спасатель танков: x1"`
+/// or `Player (Type 90 (B) "Fuji") ударил первым!`) so the server can confirm enemy vehicles early.
+#[must_use]
+pub fn is_hud_upload_noise(msg: &str) -> bool {
+    let trimmed = msg.trim();
+    if is_broken_hudmsg_key(trimmed) {
+        return true;
+    }
+    if is_noise_hudmsg(trimmed) {
+        return !has_vehicle_parenthetical(trimmed);
+    }
+    false
 }
 
 const TANK_MODULE_DAMAGE_KEYS: [(&str, &str, bool); 25] = [
@@ -2179,6 +2256,7 @@ pub fn parse_vehicle_telemetry_json(
 
     if let Some(obj) = state_obj {
         out.valid = true;
+        out.state_valid = true;
         // Capture bounded strictly-local numeric snapshot of ALL `/state` keys (never uploaded).
         for (k, v) in obj {
             if out.raw_state.len() >= MAX_RAW_TELEMETRY_KEYS {
@@ -2448,12 +2526,15 @@ pub fn parse_vehicle_telemetry_json(
             // Reset stale `/state` telemetry so dead/spawn-screen frames never display old speeds/temps.
             out = LocalVehicleTelemetry {
                 valid: false,
+                state_valid: state_obj.is_some(),
+                indicators_valid: true,
                 is_dummy_plane: true,
                 in_spawn_screen: true,
                 ..LocalVehicleTelemetry::default()
             };
         } else {
             out.valid = true;
+            out.indicators_valid = true;
             // Capture bounded strictly-local numeric snapshot of ALL `/indicators` keys (never uploaded).
             for (k, v) in obj {
                 if out.raw_indicators.len() >= MAX_RAW_TELEMETRY_KEYS {
@@ -2494,7 +2575,10 @@ pub fn parse_vehicle_telemetry_json(
             out.g_min = as_f32(obj.get("g_meter_min"));
             out.g_max = as_f32(obj.get("g_meter_max"));
             if out.rpm.is_none() {
-                out.rpm = as_f32(obj.get("rpm")).or_else(|| as_f32(obj.get("rpm1")));
+                out.rpm = as_f32(obj.get("rpm"))
+                    .or_else(|| as_f32(obj.get("rpm1")))
+                    .or_else(|| as_f32(obj.get("rpm_min")))
+                    .or_else(|| as_f32(obj.get("rpm1_min")));
             }
             if out.rotor_rpm.is_none() {
                 out.rotor_rpm = as_f32(obj.get("rotor_rpm"));
@@ -2502,12 +2586,16 @@ pub fn parse_vehicle_telemetry_json(
             if out.water_temp_c.is_none() {
                 out.water_temp_c = as_f32(obj.get("water_temp"))
                     .or_else(|| as_f32(obj.get("water_temperature")))
-                    .or_else(|| as_f32(obj.get("water_temperature1")));
+                    .or_else(|| as_f32(obj.get("water_temperature1")))
+                    .or_else(|| as_f32(obj.get("water_temperature_hour")))
+                    .or_else(|| as_f32(obj.get("water_temperature1_hour")));
             }
             if out.oil_temp_c.is_none() {
                 out.oil_temp_c = as_f32(obj.get("oil_temp"))
                     .or_else(|| as_f32(obj.get("oil_temperature")))
-                    .or_else(|| as_f32(obj.get("oil_temperature1")));
+                    .or_else(|| as_f32(obj.get("oil_temperature1")))
+                    .or_else(|| as_f32(obj.get("oil_temperature_hour")))
+                    .or_else(|| as_f32(obj.get("oil_temperature1_hour")));
             }
             if out.altitude_m.is_none() {
                 out.altitude_m = as_f32(obj.get("altitude_10k"))
@@ -3597,6 +3685,65 @@ mod tests {
             }),
             HudMsgKind::Award
         );
+        // Russian First Strike (`ударил первым!`) is an Award, never Other/Kill.
+        assert_eq!(
+            classify_hud_message(&LocalHudMessage {
+                stream: HudMsgStream::Damage,
+                id: 3,
+                msg: "PilotA (Type 90 (B) \"Fuji\") ударил первым!".to_owned(),
+                sender: None,
+                enemy: false,
+                time_sec: Some(61),
+            }),
+            HudMsgKind::Award
+        );
+        // Ordnance shootdowns (`weapons/...`) must NOT inflate player kills.
+        assert_eq!(
+            classify_hud_message(&LocalHudMessage {
+                stream: HudMsgStream::Damage,
+                id: 4,
+                msg: "P1 (Pantsir-S1) сбил (weapons/us_agm_88a/short)".to_owned(),
+                sender: None,
+                enemy: false,
+                time_sec: Some(62),
+            }),
+            HudMsgKind::Other
+        );
+        assert_eq!(
+            classify_hud_message(&LocalHudMessage {
+                stream: HudMsgStream::Damage,
+                id: 5,
+                msg: "P1 (F-4S) потерпел крушение".to_owned(),
+                sender: None,
+                enemy: false,
+                time_sec: Some(63),
+            }),
+            HudMsgKind::Crash
+        );
+        // Upload noise keeps vehicle-bearing combat awards while still dropping raw broken keys
+        // and vehicle-less spam; local killfeed noise keeps awards out of compact killfeed.
+        assert!(is_noise_hudmsg(
+            "P1 (T-90M) получил \"Спасатель танков: x1\""
+        ));
+        assert!(!is_hud_upload_noise(
+            "P1 (T-90M) получил \"Спасатель танков: x1\""
+        ));
+        assert!(is_hud_upload_noise("Teamwork: x1"));
+        assert!(is_hud_upload_noise(
+            "td! kd?NET_PLAYER_DISCONNECT_FROM_GAME"
+        ));
+
+        // Aircraft `/indicators` fallbacks (`rpm_min`, `water_temperature_hour`) + valid flags.
+        let air_tel = parse_vehicle_telemetry_json(
+            Some(r#"{"valid":true,"IAS, km/h":720.0}"#),
+            Some(
+                r#"{"valid":true,"army":"air","type":"f-4s","rpm_min":98.5,"water_temperature_hour":410.0}"#,
+            ),
+            None,
+        );
+        assert!(air_tel.valid && air_tel.state_valid && air_tel.indicators_valid);
+        assert_eq!(air_tel.rpm, Some(98.5));
+        assert_eq!(air_tel.water_temp_c, Some(410.0));
 
         // Fair-play /map_obj.json summary & nearest friendly airfield RTB
         let map_info = parse_map_info_json(

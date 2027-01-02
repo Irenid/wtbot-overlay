@@ -6,6 +6,7 @@
 //! protocol DTOs, `127.0.0.1:8111` telemetry models/match detection, and fast
 //! local scoreboard frame verification.
 
+pub mod blk;
 pub mod bundle;
 pub mod capture_verify;
 pub mod color_engine;

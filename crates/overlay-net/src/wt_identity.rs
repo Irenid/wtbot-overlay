@@ -12,18 +12,23 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use overlay_core::blk::BlkBlock;
+use overlay_core::config::GameLocale;
 use overlay_core::game_mode::{
-    GameModeCategory, WrplLiveHeaderInfo, classify_wrpl_live_header, parse_blk_hangar_mode,
+    GameModeCategory, WrplLiveHeaderInfo, classify_wrpl_live_header,
+    parse_blk_hangar_mode_from_root,
 };
 use overlay_core::state::StateStore;
 use overlay_core::wt_identity::{
-    LocalWtIdentity, LocalWtIdentitySource, MAX_WRPL_RESULTS_BLK_BYTES,
+    LocalHangarProfile, LocalWtIdentity, LocalWtIdentitySource, MAX_WRPL_RESULTS_BLK_BYTES,
     MAX_WRPL_SETTINGS_BLK_BYTES, RecentPremadeSquad, ReplayStartProbeResult, SquadPaletteHues,
     WRPL_STREAM_HEADER_SIZE, WrplAuthorInfo, WrplReplaySummary, WtIdentityCandidate,
-    classify_replay_start_probe, parse_client_wrpl_header_results_offset,
-    parse_client_wrpl_live_header, parse_last_uid_bytes, parse_lastlogin_blk,
-    parse_machine_blk_squad_hues, parse_machine_blk_streamer_mode, parse_steam_library_paths,
-    parse_wrpl_results_blk, rank_candidates, validate_wt_user_id,
+    classify_replay_start_probe, parse_blk_game_locale_from_root,
+    parse_client_wrpl_header_results_offset, parse_client_wrpl_live_header,
+    parse_global_blk_hangar_profile_from_root, parse_last_uid_bytes, parse_lastlogin_blk,
+    parse_machine_blk_queue_options_from_root, parse_machine_blk_squad_hues_from_root,
+    parse_machine_blk_streamer_mode_from_root, parse_steam_library_paths, parse_wrpl_results_blk,
+    rank_candidates, validate_wt_user_id,
 };
 use reqwest::Client;
 use tokio::sync::{Notify, watch};
@@ -98,10 +103,14 @@ fn fast_disk_stat_fingerprint(
         Vec::with_capacity(saves_roots.len() * (3 + active_uids.len() * 3) + replay_dirs.len());
     for root in saves_roots {
         let (login_mtime, login_len) = file_stat_sig(&root.join("lastlogin.blk"));
-        let (uid_mtime, uid_len) = file_stat_sig(&root.join("last").join("lastUid"));
+        let last_dir = root.join("last");
+        let (uid_mtime, uid_len) = file_stat_sig(&last_dir.join("lastUid"));
+        let last_prod = last_dir.join("production");
+        let (last_global_mtime, last_global_len) = file_stat_sig(&last_prod.join("global.blk"));
+        let (last_machine_mtime, last_machine_len) = file_stat_sig(&last_prod.join("machine.blk"));
         let (dir_mtime, _) = file_stat_sig(root);
         parts.push(format!(
-            "s:{login_mtime}:{login_len}:{uid_mtime}:{uid_len}:{dir_mtime}"
+            "s:{login_mtime}:{login_len}:{uid_mtime}:{uid_len}:{last_global_mtime}:{last_global_len}:{last_machine_mtime}:{last_machine_len}:{dir_mtime}"
         ));
         for uid in active_uids.iter().take(4) {
             let prod = root.join(uid).join("production");
@@ -371,56 +380,101 @@ pub fn discover_replay_dirs(hints: &LocalWtPathHints) -> Vec<PathBuf> {
     out
 }
 
-fn read_uid_blk_prefs(
-    saves_root: &Path,
-    uid: &str,
-) -> (
-    Option<bool>,
-    SquadPaletteHues,
-    Option<GameModeCategory>,
-    Option<String>,
-) {
+#[derive(Debug, Clone, Default)]
+struct UidBlkPrefs {
+    streamer_mode: Option<bool>,
+    squad_hues: SquadPaletteHues,
+    hangar_game_mode: Option<GameModeCategory>,
+    hangar_game_mode_raw: Option<String>,
+    game_locale: Option<GameLocale>,
+    hangar_profile: LocalHangarProfile,
+}
+
+fn pick_newest_profile_file(primary: PathBuf, mirror: Option<PathBuf>) -> Option<(PathBuf, u64)> {
+    let p_mtime = file_mtime_ms(&primary);
+    let m_pair = mirror.and_then(|mp| {
+        let mt = file_mtime_ms(&mp);
+        (mt > 0).then_some((mp, mt))
+    });
+    match (p_mtime > 0, m_pair) {
+        (true, Some((mp, mt))) if mt > p_mtime => Some((mp, mt)),
+        (true, _) => Some((primary, p_mtime)),
+        (false, Some((mp, mt))) => Some((mp, mt)),
+        (false, None) => None,
+    }
+}
+
+fn read_uid_blk_prefs(saves_root: &Path, uid: &str) -> UidBlkPrefs {
     let prod = saves_root.join(uid).join("production");
-    let machine_path = prod.join("machine.blk");
-    let mut streamer = None;
-    let mut hues = SquadPaletteHues::default();
+    // War Thunder sometimes mirrors the active profile into `Saves/last/production/` when
+    // `Saves/last/lastUid` matches `uid`; prefer whichever copy has the newer mtime.
+    let last_dir = saves_root.join("last");
+    let last_matches_uid = fs::read(last_dir.join("lastUid"))
+        .ok()
+        .and_then(|b| parse_last_uid_bytes(&b))
+        .is_some_and(|u| u == uid);
+    let last_prod = last_matches_uid.then(|| last_dir.join("production"));
+
+    let mut out = UidBlkPrefs::default();
     let mut mode: Option<(u64, GameModeCategory, String)> = None;
 
-    if let Ok(meta) = fs::metadata(&machine_path)
+    if let Some((machine_path, mtime)) = pick_newest_profile_file(
+        prod.join("machine.blk"),
+        last_prod.as_ref().map(|lp| lp.join("machine.blk")),
+    ) && let Ok(meta) = fs::metadata(&machine_path)
         && meta.len() <= MAX_MACHINE_BLK_BYTES as u64
         && let Ok(bytes) = fs::read(&machine_path)
     {
         let text = String::from_utf8_lossy(&bytes);
-        streamer = parse_machine_blk_streamer_mode(&text);
-        hues = parse_machine_blk_squad_hues(&text);
-        if let Some((m, raw)) = parse_blk_hangar_mode(&text) {
-            mode = Some((file_mtime_ms(&machine_path), m, raw));
+        let root = BlkBlock::parse(&text);
+        out.streamer_mode = parse_machine_blk_streamer_mode_from_root(&root);
+        out.squad_hues = parse_machine_blk_squad_hues_from_root(&root);
+        out.game_locale = parse_blk_game_locale_from_root(&root);
+        out.hangar_profile.queue_options = parse_machine_blk_queue_options_from_root(&root);
+        if let Some((m, raw)) = parse_blk_hangar_mode_from_root(&root, Some(uid)) {
+            mode = Some((mtime, m, raw));
         }
     }
 
-    // Check `global.blk` and `storage.blk` and select the mode from the most recently modified
-    // profile file so an older `global.blk` never shadows a freshly written `machine.blk`/`storage.blk`.
-    for fname in ["global.blk", "storage.blk"] {
-        let path = prod.join(fname);
-        if let Ok(meta) = fs::metadata(&path)
-            && meta.len() <= MAX_MACHINE_BLK_BYTES as u64
-            && let Ok(bytes) = fs::read(&path)
+    if let Some((global_path, mtime)) = pick_newest_profile_file(
+        prod.join("global.blk"),
+        last_prod.as_ref().map(|lp| lp.join("global.blk")),
+    ) && let Ok(meta) = fs::metadata(&global_path)
+        && meta.len() <= MAX_MACHINE_BLK_BYTES as u64
+        && let Ok(bytes) = fs::read(&global_path)
+    {
+        let text = String::from_utf8_lossy(&bytes);
+        let root = BlkBlock::parse(&text);
+        let mut gp = parse_global_blk_hangar_profile_from_root(&root, Some(uid));
+        gp.queue_options = out.hangar_profile.queue_options;
+        out.hangar_profile = gp;
+        if let Some((m, raw)) = parse_blk_hangar_mode_from_root(&root, Some(uid))
+            && mode.as_ref().is_none_or(|(prev_t, _, _)| mtime >= *prev_t)
         {
-            let text = String::from_utf8_lossy(&bytes);
-            if let Some((m, raw)) = parse_blk_hangar_mode(&text) {
-                let mtime = file_mtime_ms(&path);
-                if mode.as_ref().is_none_or(|(prev_t, _, _)| mtime >= *prev_t) {
-                    mode = Some((mtime, m, raw));
-                }
-            }
+            mode = Some((mtime, m, raw));
         }
     }
 
-    let (hangar_mode, hangar_mode_raw) = match mode {
-        Some((_, m, raw)) => (Some(m), Some(raw)),
-        None => (None, None),
-    };
-    (streamer, hues, hangar_mode, hangar_mode_raw)
+    let storage_path = prod.join("storage.blk");
+    if let Ok(meta) = fs::metadata(&storage_path)
+        && meta.len() <= MAX_MACHINE_BLK_BYTES as u64
+        && let Ok(bytes) = fs::read(&storage_path)
+    {
+        let text = String::from_utf8_lossy(&bytes);
+        let root = BlkBlock::parse(&text);
+        let mtime = file_mtime_ms(&storage_path);
+        if let Some((m, raw)) = parse_blk_hangar_mode_from_root(&root, Some(uid))
+            && mode.as_ref().is_none_or(|(prev_t, _, _)| mtime >= *prev_t)
+        {
+            mode = Some((mtime, m, raw));
+        }
+    }
+
+    if let Some((_, m, raw)) = mode {
+        out.hangar_game_mode = Some(m);
+        out.hangar_game_mode_raw = Some(raw);
+    }
+    out
 }
 
 fn read_client_wrpl_live_header(path: &Path, modified_ms: u64) -> Option<WrplLiveHeaderInfo> {
@@ -485,20 +539,27 @@ fn scan_disk_identity_from_dirs(
             && let Some(uid) = parse_lastlogin_blk(&text)
         {
             let mtime = file_mtime_ms(&lastlogin_path);
-            let (streamer, squad_hues, hangar_game_mode, hangar_game_mode_raw) =
-                read_uid_blk_prefs(root, &uid);
+            let prefs = read_uid_blk_prefs(root, &uid);
             fp_parts.push(format!(
-                "ll:{uid}:{mtime}:{streamer:?}:{squad_hues:?}:{hangar_game_mode:?}"
+                "ll:{uid}:{mtime}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
+                prefs.streamer_mode,
+                prefs.squad_hues,
+                prefs.game_locale,
+                prefs.hangar_game_mode,
+                prefs.hangar_game_mode_raw,
+                prefs.hangar_profile
             ));
             raw_candidates.push(WtIdentityCandidate {
                 wt_user_id: uid,
                 source: LocalWtIdentitySource::SavesLastLogin,
                 saves_root: Some(root.clone()),
                 modified_ms: mtime,
-                streamer_mode: streamer,
-                squad_hues,
-                hangar_game_mode,
-                hangar_game_mode_raw,
+                streamer_mode: prefs.streamer_mode,
+                squad_hues: prefs.squad_hues,
+                hangar_game_mode: prefs.hangar_game_mode,
+                hangar_game_mode_raw: prefs.hangar_game_mode_raw,
+                game_locale: prefs.game_locale,
+                hangar_profile: prefs.hangar_profile,
             });
         }
 
@@ -507,18 +568,27 @@ fn scan_disk_identity_from_dirs(
             && let Some(uid) = parse_last_uid_bytes(&bytes)
         {
             let mtime = file_mtime_ms(&last_uid_path);
-            let (streamer, squad_hues, hangar_game_mode, hangar_game_mode_raw) =
-                read_uid_blk_prefs(root, &uid);
-            fp_parts.push(format!("lu:{uid}:{mtime}:{hangar_game_mode:?}"));
+            let prefs = read_uid_blk_prefs(root, &uid);
+            fp_parts.push(format!(
+                "lu:{uid}:{mtime}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
+                prefs.streamer_mode,
+                prefs.squad_hues,
+                prefs.game_locale,
+                prefs.hangar_game_mode,
+                prefs.hangar_game_mode_raw,
+                prefs.hangar_profile
+            ));
             raw_candidates.push(WtIdentityCandidate {
                 wt_user_id: uid,
                 source: LocalWtIdentitySource::SavesLastUid,
                 saves_root: Some(root.clone()),
                 modified_ms: mtime,
-                streamer_mode: streamer,
-                squad_hues,
-                hangar_game_mode,
-                hangar_game_mode_raw,
+                streamer_mode: prefs.streamer_mode,
+                squad_hues: prefs.squad_hues,
+                hangar_game_mode: prefs.hangar_game_mode,
+                hangar_game_mode_raw: prefs.hangar_game_mode_raw,
+                game_locale: prefs.game_locale,
+                hangar_profile: prefs.hangar_profile,
             });
         }
 
@@ -544,18 +614,27 @@ fn scan_disk_identity_from_dirs(
                 .into_iter()
                 .max()
                 .unwrap_or(0);
-                let (streamer, squad_hues, hangar_game_mode, hangar_game_mode_raw) =
-                    read_uid_blk_prefs(root, &uid);
-                fp_parts.push(format!("dir:{uid}:{mtime}:{hangar_game_mode:?}"));
+                let prefs = read_uid_blk_prefs(root, &uid);
+                fp_parts.push(format!(
+                    "dir:{uid}:{mtime}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
+                    prefs.streamer_mode,
+                    prefs.squad_hues,
+                    prefs.game_locale,
+                    prefs.hangar_game_mode,
+                    prefs.hangar_game_mode_raw,
+                    prefs.hangar_profile
+                ));
                 raw_candidates.push(WtIdentityCandidate {
                     wt_user_id: uid,
                     source: LocalWtIdentitySource::SavesDirMtime,
                     saves_root: Some(root.clone()),
                     modified_ms: mtime,
-                    streamer_mode: streamer,
-                    squad_hues,
-                    hangar_game_mode,
-                    hangar_game_mode_raw,
+                    streamer_mode: prefs.streamer_mode,
+                    squad_hues: prefs.squad_hues,
+                    hangar_game_mode: prefs.hangar_game_mode,
+                    hangar_game_mode_raw: prefs.hangar_game_mode_raw,
+                    game_locale: prefs.game_locale,
+                    hangar_profile: prefs.hangar_profile,
                 });
             }
         }
@@ -603,6 +682,8 @@ fn scan_disk_identity_from_dirs(
                 squad_hues: SquadPaletteHues::default(),
                 hangar_game_mode: None,
                 hangar_game_mode_raw: None,
+                game_locale: None,
+                hangar_profile: LocalHangarProfile::default(),
             });
             // Only the newest battle replay for a given UID represents the current premade squad;
             // if the player's latest battle was solo/autoSquad, do NOT reuse an older premade squad.
@@ -708,6 +789,8 @@ fn build_identity(
         hangar_game_mode_raw: cand.hangar_game_mode_raw.clone(),
         recent_battle_mode,
         active_wrpl_header: scan.newest_live_wrpl_header.clone(),
+        game_locale: cand.game_locale,
+        hangar_profile: cand.hangar_profile.clone(),
     }
 }
 
@@ -763,6 +846,8 @@ async fn resolve_local_wt_identity_with_scan(
                 squad_hues: SquadPaletteHues::default(),
                 hangar_game_mode: None,
                 hangar_game_mode_raw: None,
+                game_locale: None,
+                hangar_profile: LocalHangarProfile::default(),
             });
         }
     }
@@ -1642,7 +1727,8 @@ mod tests {
             "fast_disk_stat_fingerprint must detect <uid>/production/*.blk edits immediately"
         );
 
-        let (_, _, mode1, _) = read_uid_blk_prefs(&root, "55555");
+        let prefs1 = read_uid_blk_prefs(&root, "55555");
+        let mode1 = prefs1.hangar_game_mode;
         assert_eq!(
             mode1,
             Some(GameModeCategory::AirRealistic),
@@ -1659,7 +1745,8 @@ mod tests {
         let fp3 =
             fast_disk_stat_fingerprint(std::slice::from_ref(&root), &[], &["55555".to_owned()]);
         assert_ne!(fp2, fp3);
-        let (_, _, mode2, _) = read_uid_blk_prefs(&root, "55555");
+        let prefs2 = read_uid_blk_prefs(&root, "55555");
+        let mode2 = prefs2.hangar_game_mode;
         assert_eq!(mode2, Some(GameModeCategory::SquadronRealistic));
 
         let _ = fs::remove_dir_all(&root);

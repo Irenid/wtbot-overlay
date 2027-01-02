@@ -397,10 +397,274 @@ pub(crate) fn render_local_api_panel(
         render_gamechat_card(ui, snap, state, is_ru);
     }
     if show_tools {
+        render_blk_profile_card(ui, snap, is_ru);
         render_replay_and_loc_card(ui, snap, state, actions, is_ru);
         render_logs_card(ui, snap, actions, is_ru);
         render_fm_and_rpc_card(ui, snap, state, actions, is_ru);
     }
+}
+
+fn render_blk_profile_card(ui: &mut egui::Ui, snap: &AppSnapshot, is_ru: bool) {
+    let title = if is_ru {
+        "Локальный профиль (.blk) и фильтры очереди"
+    } else {
+        "Local Profile (.blk) & Queue Toggles"
+    };
+    let (status_lbl, status_col) = match snap.local_wt_identity.as_ref() {
+        Some(id) if id.not_logged_in => (
+            if is_ru {
+                "ЭКРАН ВХОДА"
+            } else {
+                "LOGIN SCREEN"
+            },
+            COLOR_WARN,
+        ),
+        Some(id) if id.verified_live => (
+            if is_ru {
+                "ПОДТВЕРЖДЁН 8111"
+            } else {
+                "VERIFIED 8111"
+            },
+            COLOR_OK,
+        ),
+        Some(_) => (
+            if is_ru {
+                "ДИСК (SAVES)"
+            } else {
+                "DISK (SAVES)"
+            },
+            COLOR_ACCENT,
+        ),
+        None => (
+            if is_ru {
+                "НЕ НАЙДЕН"
+            } else {
+                "NOT FOUND"
+            },
+            COLOR_DIM,
+        ),
+    };
+
+    card_frame(
+        ui,
+        title,
+        "Saves/{global,machine}.blk",
+        status_lbl,
+        status_col,
+        |ui| {
+            let Some(id) = snap.local_wt_identity.as_ref() else {
+                ui.label(super::theme::rt_ui(
+                    if is_ru {
+                        "Локальные файлы профиля Saves/<uid>/production/*.blk ещё не обнаружены."
+                    } else {
+                        "Local War Thunder profile files Saves/<uid>/production/*.blk not detected yet."
+                    },
+                    11.5,
+                    COLOR_MUTED,
+                ));
+                return;
+            };
+
+            let prof = &id.hangar_profile;
+            egui::Grid::new("local_api_blk_profile_grid")
+                .num_columns(2)
+                .spacing([14.0, 4.0])
+                .show(ui, |ui| {
+                    let uid_val = if id.wt_user_id.is_empty() {
+                        "—".to_owned()
+                    } else {
+                        format!("{} ({})", id.display_label(), id.source.label())
+                    };
+                    kv_row(
+                        ui,
+                        if is_ru {
+                            "Аккаунт WT"
+                        } else {
+                            "WT Account"
+                        },
+                        &uid_val,
+                        COLOR_TEXT_BRIGHT,
+                    );
+
+                    let lang_str = match id.game_locale {
+                        Some(overlay_core::config::GameLocale::Ru) => "Russian (ru)",
+                        Some(overlay_core::config::GameLocale::En) => "English (en)",
+                        None => "—",
+                    };
+                    kv_row(
+                        ui,
+                        if is_ru {
+                            "Язык клиента (machine.blk)"
+                        } else {
+                            "Client Language (machine.blk)"
+                        },
+                        lang_str,
+                        if id.game_locale.is_some() {
+                            COLOR_OK
+                        } else {
+                            COLOR_DIM
+                        },
+                    );
+
+                    let mode_str = match (id.hangar_game_mode, id.hangar_game_mode_raw.as_deref()) {
+                        (Some(m), Some(raw)) => format!("{} ({raw})", m.display_label(is_ru)),
+                        (Some(m), None) => m.display_label(is_ru).to_owned(),
+                        (None, Some(raw)) => format!("? ({raw})"),
+                        (None, None) => "—".to_owned(),
+                    };
+                    kv_row(
+                        ui,
+                        if is_ru {
+                            "Режим ангара (global.blk)"
+                        } else {
+                            "Hangar Mode (global.blk)"
+                        },
+                        &mode_str,
+                        if id.hangar_game_mode.is_some() {
+                            COLOR_ACCENT
+                        } else {
+                            COLOR_DIM
+                        },
+                    );
+
+                    let nation_str = match (prof.country_slug.as_deref(), prof.country_id) {
+                        (Some(slug), Some(cid)) => format!("{} (#{cid})", slug.to_uppercase()),
+                        (Some(slug), None) => slug.to_uppercase(),
+                        (None, Some(cid)) => format!("#{cid}"),
+                        (None, None) => "—".to_owned(),
+                    };
+                    kv_row(
+                        ui,
+                        if is_ru { "Нация" } else { "Nation" },
+                        &nation_str,
+                        COLOR_TEXT,
+                    );
+
+                    if let Some(veh) = prof.selected_vehicle.as_deref() {
+                        kv_row(
+                            ui,
+                            if is_ru {
+                                "Техника в ангаре"
+                            } else {
+                                "Hangar Vehicle"
+                            },
+                            veh,
+                            COLOR_TEXT_BRIGHT,
+                        );
+                    }
+
+                    if prof.active_preset_name.is_some() || !prof.active_preset_units.is_empty() {
+                        let preset_lbl = prof.active_preset_name.as_deref().unwrap_or("—");
+                        let lineup = if prof.active_preset_units.is_empty() {
+                            preset_lbl.to_owned()
+                        } else {
+                            format!(
+                                "{preset_lbl} [{}]: {}",
+                                prof.active_preset_units.len(),
+                                prof.active_preset_units.join(", ")
+                            )
+                        };
+                        kv_row(
+                            ui,
+                            if is_ru {
+                                "Активный набор"
+                            } else {
+                                "Active Preset"
+                            },
+                            &lineup,
+                            COLOR_TEXT,
+                        );
+                    }
+
+                    let (streamer_lbl, streamer_col) = match id.streamer_mode {
+                        Some(true) => (
+                            if is_ru {
+                                "ВКЛ (ник скрыт)"
+                            } else {
+                                "ON (nick hidden)"
+                            },
+                            COLOR_WARN,
+                        ),
+                        Some(false) => (if is_ru { "ВЫКЛ" } else { "OFF" }, COLOR_OK),
+                        None => ("—", COLOR_DIM),
+                    };
+                    kv_row(
+                        ui,
+                        if is_ru {
+                            "Режим стримера"
+                        } else {
+                            "Streamer Mode"
+                        },
+                        streamer_lbl,
+                        streamer_col,
+                    );
+
+                    let hues_str = format!(
+                        "Sq:{}  Ally:{}  Enemy:{}",
+                        id.squad_hues
+                            .squad_hue_deg
+                            .map_or_else(|| "def".to_owned(), |d| format!("{d}°")),
+                        id.squad_hues
+                            .ally_hue_deg
+                            .map_or_else(|| "def".to_owned(), |d| format!("{d}°")),
+                        id.squad_hues
+                            .enemy_hue_deg
+                            .map_or_else(|| "def".to_owned(), |d| format!("{d}°")),
+                    );
+                    kv_row(
+                        ui,
+                        if is_ru {
+                            "Палитра HUD (hue*)"
+                        } else {
+                            "HUD Hues (hue*)"
+                        },
+                        &hues_str,
+                        COLOR_TEXT,
+                    );
+                });
+
+            let q = &prof.queue_options;
+            if !q.is_empty() {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    let toggles: [(&str, &str, Option<bool>); 7] = [
+                        ("Classic Air RB", "Классика АРБ", q.air_rb_classic),
+                        (
+                            "Nuclear Escalation",
+                            "Ядерная эскалация",
+                            q.air_rb_nuclear_escalation,
+                        ),
+                        ("Small Teams", "Такт. простор", q.small_teams),
+                        ("Bullet Hell", "Bullet Hell", q.bullet_hell),
+                        ("Night Battles", "Ночные бои", q.night_battles),
+                        ("Auto-Squad", "Авто-отряд", q.auto_squad),
+                        (
+                            "Killlog Tags",
+                            "Теги полков",
+                            q.show_squadron_names_in_killlog,
+                        ),
+                    ];
+                    for (en, ru, val) in toggles {
+                        let Some(on) = val else { continue };
+                        let name = if is_ru { ru } else { en };
+                        let pill_txt = format!(
+                            "{name}: {}",
+                            if on {
+                                if is_ru { "ВКЛ" } else { "ON" }
+                            } else if is_ru {
+                                "ВЫКЛ"
+                            } else {
+                                "OFF"
+                            }
+                        );
+                        let col = if on { COLOR_OK } else { COLOR_DIM };
+                        paint_hud_micro_pill(ui, &pill_txt, col, 0.92);
+                    }
+                });
+            }
+        },
+    );
 }
 
 fn render_health_header(
@@ -1895,14 +2159,19 @@ fn render_map_card(ui: &mut egui::Ui, snap: &AppSnapshot, lang: UiLanguage, is_r
                                 } else {
                                     "Player Position"
                                 },
-                                &format!("{grid} ({wx:.0}, {wz:.0} m)"),
+                                &format!(
+                                    "{grid} ({wx:.0}, {wz:.0} {})",
+                                    if is_ru { "м" } else { "m" }
+                                ),
                                 COLOR_GOLD,
                             );
                         }
                         if let Some(af) = &sum.nearest_friendly_airfield {
+                            let rwy_lbl = if is_ru { "ВПП" } else { "RWY" };
+                            let eta_lbl = if is_ru { "Подлёт" } else { "ETA" };
                             let rwy = af
                                 .runway_heading_deg
-                                .map_or_else(String::new, |h| format!(" · RWY {h:03}°"));
+                                .map_or_else(String::new, |h| format!(" · {rwy_lbl} {h:03}°"));
                             let eta = snap
                                 .telemetry
                                 .tas_kmh
@@ -1915,7 +2184,7 @@ fn render_map_card(ui: &mut egui::Ui, snap: &AppSnapshot, lang: UiLanguage, is_r
                                     )]
                                     let sec =
                                         ((af.distance_m / (kmh / 3.6)).round() as u32).min(3599);
-                                    format!(" · ETA {}", format_duration_mmss(sec))
+                                    format!(" · {eta_lbl} {}", format_duration_mmss(sec))
                                 });
                             kv_row(
                                 ui,
@@ -1925,8 +2194,9 @@ fn render_map_card(ui: &mut egui::Ui, snap: &AppSnapshot, lang: UiLanguage, is_r
                                     "Nearest Friendly AF"
                                 },
                                 &format!(
-                                    "{:.1} km · {}{rwy}{eta}",
+                                    "{:.1} {} · {}{rwy}{eta}",
                                     af.distance_m / 1000.0,
+                                    if is_ru { "км" } else { "km" },
                                     lang.format_compass(f32::from(af.bearing_deg)),
                                 ),
                                 COLOR_OK,

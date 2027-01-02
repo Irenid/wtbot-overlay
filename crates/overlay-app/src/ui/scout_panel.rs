@@ -378,10 +378,10 @@ fn render_live_battle_scout_view(
         ui.add_space(3.0);
         for pos in &view.positions_summary {
             let sectors = pos.sectors.join(" · ");
-            let air = pos
-                .air_approach
-                .as_deref()
-                .map_or_else(String::new, |a| format!("  |  {}: {a}", cmn.air));
+            let side_loc = lang.localize_tactical_direction(&pos.side);
+            let air = pos.air_approach.as_deref().map_or_else(String::new, |a| {
+                format!("  |  {}: {}", cmn.air, lang.localize_tactical_direction(a))
+            });
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if has_icon_asset(ui.ctx(), None, Some(WtFontGlyph::MapPin)) {
@@ -389,7 +389,7 @@ fn render_live_battle_scout_view(
                 }
                 wt_hud_label(
                     ui,
-                    &format!("{}  {sectors}{air}", pos.side),
+                    &format!("{side_loc}  {sectors}{air}"),
                     font_body(11.0),
                     COLOR_LABEL,
                 );
@@ -890,10 +890,10 @@ pub(crate) fn render_scout_panel_contents(
                         ui.set_min_width(ui.available_width());
                         for pos in &view.positions_summary {
                             let sectors = pos.sectors.join(" · ");
-                            let air = pos
-                                .air_approach
-                                .as_deref()
-                                .map_or_else(String::new, |a| format!("  |  {}: {a}", cmn.air));
+                            let side_loc = lang.localize_tactical_direction(&pos.side);
+                            let air = pos.air_approach.as_deref().map_or_else(String::new, |a| {
+                                format!("  |  {}: {}", cmn.air, lang.localize_tactical_direction(a))
+                            });
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
                                 if has_icon_asset(ui.ctx(), None, Some(WtFontGlyph::MapPin)) {
@@ -907,7 +907,7 @@ pub(crate) fn render_scout_panel_contents(
                                 }
                                 ui.add(
                                     egui::Label::new(rt_micro(
-                                        format!("{} {}  {sectors}{air}", sc.side_prefix, pos.side),
+                                        format!("{} {side_loc}  {sectors}{air}", sc.side_prefix),
                                         11.0,
                                         COLOR_MUTED,
                                     ))

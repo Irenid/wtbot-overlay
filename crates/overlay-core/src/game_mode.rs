@@ -213,7 +213,18 @@ impl GameModeCategory {
                 || lower.contains("squadron_battle")
                 || lower.starts_with("sre_"))
         {
-            return if lower.contains("arcade") || lower.ends_with("_ab") {
+            // War Thunder `global.blk` uses `clan_battles_1_e` for Squadron Arcade
+            // and `clan_battles_2_e` for Squadron Realistic (SRE).
+            let is_arcade_sre = lower.contains("arcade")
+                || lower.ends_with("_ab")
+                || (!lower.contains("realistic")
+                    && !lower.contains("historical")
+                    && (lower.contains("clan_battles_1_e")
+                        || lower.contains("clan_battle_1_e")
+                        || lower == "clan_battles_1"
+                        || lower.contains("clan_battles_0_e")
+                        || lower == "clan_battles_0"));
+            return if is_arcade_sre {
                 Self::SquadronArcade
             } else {
                 Self::SquadronRealistic
@@ -234,6 +245,7 @@ impl GameModeCategory {
         if lower.contains("helicopter")
             || lower.contains("heli_pve")
             || lower.contains("heli_event")
+            || lower.contains("pve_main_heli")
         {
             return Self::HelicopterPve;
         }
@@ -256,7 +268,10 @@ impl GameModeCategory {
             || lower.contains("armored")
             || lower.contains("combined")
         {
-            return if lower.contains("sim") || lower.contains("hardcore") || lower.ends_with("_sb")
+            return if lower.contains("sim")
+                || lower.contains("hardcore")
+                || lower.contains("fullreal")
+                || lower.ends_with("_sb")
             {
                 Self::GroundSimulator
             } else if lower.contains("real") || lower.contains("hist") || lower.ends_with("_rb") {
@@ -268,16 +283,18 @@ impl GameModeCategory {
             };
         }
 
-        // Air (air_arcade, air_realistic, air_simulation, air_enduring_confrontation)
+        // Air (air_arcade, air_realistic, air_simulation, air_enduring_confrontation, custom_mode_fullreal)
         if lower.contains("air_")
             || lower.starts_with("air")
             || lower.contains("aviation")
             || lower.contains("plane")
             || lower.contains("enduring_confrontation")
+            || lower.contains("fullreal")
         {
             return if lower.contains("sim")
                 || lower.contains("hardcore")
                 || lower.contains("enduring")
+                || lower.contains("fullreal")
                 || lower.ends_with("_sb")
             {
                 Self::AirSimulator
@@ -798,14 +815,45 @@ impl BattleModeSignals {
     }
 }
 
-/// Parses War Thunder's text `.blk` save files (`global.blk`, `machine.blk`, `storage.blk`)
-/// for the player's currently selected hangar game mode.
+/// Best-effort parser for the active hangar game mode inside War Thunder's
+/// `Saves/<uid>/production/{global,machine,storage}.blk` files using the full Dagor text `.blk` AST.
 ///
-/// Strictly skips unrelated nested blocks (crosshairs, downloads, controls, chat, blacklist)
-/// and accepts only verified War Thunder mode strings.
+/// Resolution priority:
+/// 1. `accounts.<uid>.production.selected_random_battle` (or matching explicit key inside the target
+///    account block in `global.blk`).
+/// 2. Explicit hangar mode keys (`selected_random_battle`, `curGameMode`, `selected_game_mode`, ...)
+///    or nested `gameModes`/`battleMode`/`queue`/`events` blocks outside ignored noise subtrees.
+/// 3. Fallback to the active `slotbar_presets.<country>` preset selected by `countryId2` + `selected:i=N`
+///    (5th `|`-delimited field) when `selected_random_battle` is absent or unrecognized.
 #[must_use]
 pub fn parse_blk_hangar_mode(text: &str) -> Option<(GameModeCategory, String)> {
+    parse_blk_hangar_mode_for_uid(text, None)
+}
+
+/// Same as [`parse_blk_hangar_mode`], preferring `accounts.<target_uid>.production` when a
+/// `global.blk` contains blocks for multiple accounts.
+#[must_use]
+pub fn parse_blk_hangar_mode_for_uid(
+    text: &str,
+    target_uid: Option<&str>,
+) -> Option<(GameModeCategory, String)> {
+    let root = crate::blk::BlkBlock::parse(text);
+    parse_blk_hangar_mode_from_root(&root, target_uid)
+}
+
+/// Same as [`parse_blk_hangar_mode_for_uid`], operating on a pre-parsed [`crate::blk::BlkBlock`]
+/// AST to avoid parsing large `global.blk` / `machine.blk` files multiple times.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn parse_blk_hangar_mode_from_root(
+    root: &crate::blk::BlkBlock,
+    target_uid: Option<&str>,
+) -> Option<(GameModeCategory, String)> {
+    use crate::blk::BlkBlock;
+
     const EXPLICIT_MODE_KEYS: &[&str] = &[
+        "selected_random_battle",
+        "selectedrandombattle",
         "curgamemode",
         "cur_game_mode",
         "curgamemodeid",
@@ -838,83 +886,177 @@ pub fn parse_blk_hangar_mode(text: &str) -> Option<(GameModeCategory, String)> {
         "customsights",
         "decals",
         "skins",
+        "seen",
+        "battletasks",
+        "lastplayedevent",
+        "tutor",
+        "hints_count",
+        "unlocks",
+        "userlog",
+        "slotbar_presets",
     ];
 
-    let mut block_stack: Vec<String> = Vec::new();
-    let mut ignored_depth: usize = 0;
-    let mut best_explicit: Option<(GameModeCategory, String)> = None;
-    let mut fallback_difficulty: Option<BattleDifficulty> = None;
-
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with("//") {
-            continue;
-        }
-        if line.ends_with('{') {
-            let block_name = line
-                .trim_end_matches('{')
-                .trim()
-                .trim_matches('"')
-                .to_ascii_lowercase();
-            if ignored_depth > 0 || IGNORED_BLOCKS.iter().any(|b| *b == block_name) {
-                ignored_depth += 1;
-            }
-            block_stack.push(block_name);
-            continue;
-        }
-        if line == "}" || line.starts_with('}') {
-            ignored_depth = ignored_depth.saturating_sub(1);
-            block_stack.pop();
-            continue;
-        }
-        if ignored_depth > 0 {
-            continue;
-        }
-        let Some((lhs, rhs)) = line.split_once('=') else {
-            continue;
-        };
-        let key_raw = lhs.split(':').next().unwrap_or("").trim().trim_matches('"');
-        let key = key_raw.to_ascii_lowercase();
-        let val = rhs.trim().trim_matches('"').trim_matches('\'').trim();
-        if val.is_empty() {
-            continue;
-        }
-
-        if EXPLICIT_MODE_KEYS.iter().any(|k| *k == key) {
-            let parsed = GameModeCategory::from_wt_mode_string(val);
-            if parsed != GameModeCategory::Unknown {
-                best_explicit = Some((parsed, val.to_owned()));
-            }
-            continue;
-        }
-
-        // Some WT profile blocks nest mode under `gameModes { selected:t="..." }` or `battleMode { mode:t="..." }`.
-        let in_mode_block = block_stack.iter().any(|b| {
-            b.contains("gamemode")
-                || b.contains("game_mode")
-                || b.contains("battlemode")
-                || b.contains("battle_mode")
-                || b == "queue"
-                || b == "events"
-        });
-        if in_mode_block && matches!(key.as_str(), "selected" | "mode" | "name" | "id" | "event") {
-            let parsed = GameModeCategory::from_wt_mode_string(val);
-            if parsed != GameModeCategory::Unknown {
-                best_explicit = Some((parsed, val.to_owned()));
-            }
-            continue;
-        }
-
-        if key == "useropt_difficulty" {
-            let d = BattleDifficulty::from_wt_str(val);
-            if d != BattleDifficulty::Unknown {
-                fallback_difficulty = Some(d);
-            }
+    fn country_block_for_id(id: i64) -> Option<&'static str> {
+        match id {
+            1 => Some("country_usa"),
+            2 => Some("country_germany"),
+            3 => Some("country_ussr"),
+            4 => Some("country_britain"),
+            5 => Some("country_japan"),
+            6 => Some("country_china"),
+            7 => Some("country_italy"),
+            8 => Some("country_france"),
+            9 => Some("country_sweden"),
+            10 => Some("country_israel"),
+            _ => None,
         }
     }
 
-    let _ = fallback_difficulty;
+    fn extract_slotbar_preset_mode(
+        account_block: &BlkBlock,
+        country_id: Option<i64>,
+    ) -> Option<(GameModeCategory, String)> {
+        let presets_root = account_block.find_block_ci("slotbar_presets")?;
+        let country_name = country_block_for_id(country_id?)?;
+        let country_blk = presets_root.find_block_ci(country_name)?;
+        let selected_idx = usize::try_from(country_blk.get_i64_ci("selected").unwrap_or(0)).ok()?;
+        let preset_val = country_blk
+            .params_ci("preset")
+            .nth(selected_idx)
+            .map(|p| p.value.as_str())?;
+        let raw_mode = preset_val.split('|').nth(4)?.trim();
+        let parsed = GameModeCategory::from_wt_mode_string(raw_mode);
+        (parsed != GameModeCategory::Unknown).then(|| (parsed, raw_mode.to_owned()))
+    }
+
+    fn account_matches_uid(block_name: &str, uid: &str) -> bool {
+        if block_name.eq_ignore_ascii_case(uid) {
+            return true;
+        }
+        block_name
+            .strip_prefix(uid)
+            .is_some_and(|rest| rest.starts_with('.'))
+    }
+
+    let target_uid = target_uid.map(str::trim).filter(|u| !u.is_empty());
+
+    // Priority 1: `accounts.<uid>.production` inside `global.blk` (and slotbar preset fallback).
+    let mut profile_country_id: Option<i64> = None;
+    let mut uid_account_explicit: Option<(GameModeCategory, String)> = None;
+    let mut any_account_explicit: Option<(GameModeCategory, String)> = None;
+    let mut uid_slotbar_fallback: Option<(GameModeCategory, String)> = None;
+    let mut any_slotbar_fallback: Option<(GameModeCategory, String)> = None;
+
+    root.walk(|path, block| {
+        if block.name.eq_ignore_ascii_case("profile")
+            && let Some(cid) = block.get_i64_ci("countryId2")
+        {
+            profile_country_id = Some(cid);
+        }
+        if !block.name.eq_ignore_ascii_case("accounts") {
+            return;
+        }
+        if path
+            .iter()
+            .any(|seg| IGNORED_BLOCKS.iter().any(|b| seg.eq_ignore_ascii_case(b)))
+        {
+            return;
+        }
+        for acct in &block.children {
+            let is_target = target_uid.is_some_and(|uid| account_matches_uid(&acct.name, uid));
+            let mut acct_mode: Option<(GameModeCategory, String)> = None;
+            for param in &acct.params {
+                if EXPLICIT_MODE_KEYS
+                    .iter()
+                    .any(|k| param.key.eq_ignore_ascii_case(k))
+                {
+                    let val = param.value.trim();
+                    let parsed = GameModeCategory::from_wt_mode_string(val);
+                    if parsed != GameModeCategory::Unknown {
+                        acct_mode = Some((parsed, val.to_owned()));
+                    }
+                }
+            }
+            if let Some(m) = acct_mode {
+                if is_target {
+                    uid_account_explicit = Some(m);
+                } else {
+                    any_account_explicit = Some(m);
+                }
+            } else if let Some(slot_m) = extract_slotbar_preset_mode(acct, profile_country_id) {
+                if is_target {
+                    uid_slotbar_fallback = Some(slot_m);
+                } else {
+                    any_slotbar_fallback = Some(slot_m);
+                }
+            }
+        }
+    });
+
+    if let Some(m) = uid_account_explicit {
+        return Some(m);
+    }
+
+    // Priority 2: Explicit mode keys or nested `gameModes`/`battleMode`/`queue`/`events` blocks
+    // anywhere outside ignored noise subtrees (covers `machine.blk`, `storage.blk`, legacy configs).
+    let mut best_explicit: Option<(GameModeCategory, String)> = None;
+    root.walk(|path, block| {
+        if path
+            .iter()
+            .any(|seg| IGNORED_BLOCKS.iter().any(|b| seg.eq_ignore_ascii_case(b)))
+        {
+            return;
+        }
+        // Skip sibling non-target accounts when `target_uid` is specified.
+        if let Some(uid) = target_uid
+            && path.len() >= 2
+            && path[path.len() - 2].eq_ignore_ascii_case("accounts")
+            && !account_matches_uid(&block.name, uid)
+        {
+            return;
+        }
+        let in_mode_block = path.iter().any(|seg| {
+            let lower = seg.to_ascii_lowercase();
+            lower.contains("gamemode")
+                || lower.contains("game_mode")
+                || lower.contains("battlemode")
+                || lower.contains("battle_mode")
+                || lower == "queue"
+                || lower == "events"
+        });
+        for param in &block.params {
+            let val = param.value.trim();
+            if val.is_empty() {
+                continue;
+            }
+            if EXPLICIT_MODE_KEYS
+                .iter()
+                .any(|k| param.key.eq_ignore_ascii_case(k))
+            {
+                let parsed = GameModeCategory::from_wt_mode_string(val);
+                if parsed != GameModeCategory::Unknown {
+                    best_explicit = Some((parsed, val.to_owned()));
+                }
+                continue;
+            }
+            if in_mode_block
+                && matches!(
+                    param.key.to_ascii_lowercase().as_str(),
+                    "selected" | "mode" | "name" | "id" | "event"
+                )
+            {
+                let parsed = GameModeCategory::from_wt_mode_string(val);
+                if parsed != GameModeCategory::Unknown {
+                    best_explicit = Some((parsed, val.to_owned()));
+                }
+            }
+        }
+    });
+
     best_explicit
+        .or(any_account_explicit)
+        .or(uid_slotbar_fallback)
+        .or(any_slotbar_fallback)
 }
 
 /// Classifies an active battle solely from its live `.wrpl` header + `settingsBlk`.
@@ -1621,6 +1763,26 @@ mod tests {
             GameModeCategory::SquadronArcade
         );
         assert_eq!(
+            GameModeCategory::from_wt_mode_string("clan_battles_2_e"),
+            GameModeCategory::SquadronRealistic
+        );
+        assert_eq!(
+            GameModeCategory::from_wt_mode_string("clan_battles_1_e"),
+            GameModeCategory::SquadronArcade
+        );
+        assert_eq!(
+            GameModeCategory::from_wt_mode_string("custom_mode_fullreal"),
+            GameModeCategory::AirSimulator
+        );
+        assert_eq!(
+            GameModeCategory::from_wt_mode_string("tank_random_battles_simulation_1"),
+            GameModeCategory::GroundSimulator
+        );
+        assert_eq!(
+            GameModeCategory::from_wt_mode_string("pve_main_tank_arcade"),
+            GameModeCategory::GroundArcade
+        );
+        assert_eq!(
             GameModeCategory::from_wt_mode_string("tank_event_in_random_battles_historical"),
             GameModeCategory::GroundRealistic
         );
@@ -1675,6 +1837,95 @@ gameModes {
 "#;
         let (sre_mode, _) = parse_blk_hangar_mode(sre_blk).expect("sre mode");
         assert_eq!(sre_mode, GameModeCategory::SquadronRealistic);
+
+        // Real War Thunder `Saves/<uid>/production/global.blk` layout: `selected_random_battle`
+        // inside `accounts { <uid>.production { ... } }`, ignoring `slotbar_presets` & `lastPlayedEvent`.
+        let real_global_blk = r#"
+content{
+  profile{
+    accounts{
+      82922922.production{
+        selected_random_battle:t="clan_battles_2_e"
+        battle_type:i=0
+        slotbar_presets{
+          country_ussr{
+            preset:t="4|4,5|ussr_t_80ue1_sm|Preset|air_realistic|4,5"
+            selected:i=0
+          }
+        }
+        lastPlayedEvent{
+          eventName:t="new_year_aerosledge_event"
+        }
+      }
+    }
+  }
+}
+"#;
+        let (real_sre, raw_sre) =
+            parse_blk_hangar_mode(real_global_blk).expect("selected_random_battle parsed");
+        assert_eq!(real_sre, GameModeCategory::SquadronRealistic);
+        assert_eq!(raw_sre, "clan_battles_2_e");
+
+        let real_arb = real_global_blk.replace("clan_battles_2_e", "air_realistic");
+        let (arb_mode, arb_raw) =
+            parse_blk_hangar_mode(&real_arb).expect("air_realistic selected_random_battle parsed");
+        assert_eq!(arb_mode, GameModeCategory::AirRealistic);
+        assert_eq!(arb_raw, "air_realistic");
+
+        let real_gab =
+            real_global_blk.replace("clan_battles_2_e", "tank_event_in_random_battles_arcade");
+        let (gab_mode, _) =
+            parse_blk_hangar_mode(&real_gab).expect("ground_arcade selected_random_battle parsed");
+        assert_eq!(gab_mode, GameModeCategory::GroundArcade);
+
+        // Multi-account `global.blk`: `parse_blk_hangar_mode_for_uid` picks target UID's block
+        // rather than the last account in file order.
+        let multi_acct_blk = r#"
+content{
+  profile{
+    countryId2:i=3
+    accounts{
+      82922922.production{
+        selected_random_battle:t="clan_battles_2_e"
+      }
+      20000002.production{
+        selected_random_battle:t="tank_event_in_random_battles_arcade"
+      }
+    }
+  }
+}
+"#;
+        let (m1, _) = parse_blk_hangar_mode_for_uid(multi_acct_blk, Some("82922922"))
+            .expect("uid 82922922 mode");
+        assert_eq!(m1, GameModeCategory::SquadronRealistic);
+        let (m2, _) = parse_blk_hangar_mode_for_uid(multi_acct_blk, Some("20000002"))
+            .expect("uid 20000002 mode");
+        assert_eq!(m2, GameModeCategory::GroundArcade);
+
+        // Slotbar preset fallback when `selected_random_battle` is absent:
+        // `countryId2:i=3` (USSR) + `selected:i=1` -> preset #1 (`tank_event_in_random_battles_historical`).
+        let slotbar_only_blk = r#"
+content{
+  profile{
+    countryId2:i=3
+    accounts{
+      82922922.production{
+        slotbar_presets{
+          country_ussr{
+            preset:t="4|4,5|ussr_t_80ue1_sm|Preset0|air_realistic|4,5"
+            preset:t="4|4|ussr_bt_5|Preset1|tank_event_in_random_battles_historical|4,5"
+            selected:i=1
+          }
+        }
+      }
+    }
+  }
+}
+"#;
+        let (slot_m, slot_raw) = parse_blk_hangar_mode_for_uid(slotbar_only_blk, Some("82922922"))
+            .expect("slotbar fallback mode");
+        assert_eq!(slot_m, GameModeCategory::GroundRealistic);
+        assert_eq!(slot_raw, "tank_event_in_random_battles_historical");
     }
 
     #[test]

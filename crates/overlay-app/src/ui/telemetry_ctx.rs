@@ -1149,6 +1149,79 @@ impl FormulaVars for HudEvalContext<'_> {
                     0.0
                 })
             }
+
+            // Local `.blk` Profile & Matchmaking Queue Toggles
+            "wt.locale_ru" => {
+                let is_ru = self
+                    .snap
+                    .local_wt_identity
+                    .as_ref()
+                    .filter(|id| !id.not_logged_in)
+                    .and_then(|id| id.game_locale)
+                    .is_some_and(|l| l == overlay_core::config::GameLocale::Ru);
+                Some(if is_ru { 1.0 } else { 0.0 })
+            }
+            "queue.air_classic" => self
+                .snap
+                .local_wt_identity
+                .as_ref()
+                .filter(|id| !id.not_logged_in)
+                .and_then(|id| id.hangar_profile.queue_options.air_rb_classic)
+                .map(|b| if b { 1.0 } else { 0.0 }),
+            "queue.air_nuclear" => self
+                .snap
+                .local_wt_identity
+                .as_ref()
+                .filter(|id| !id.not_logged_in)
+                .and_then(|id| id.hangar_profile.queue_options.air_rb_nuclear_escalation)
+                .map(|b| if b { 1.0 } else { 0.0 }),
+            "queue.small_teams" => self
+                .snap
+                .local_wt_identity
+                .as_ref()
+                .filter(|id| !id.not_logged_in)
+                .and_then(|id| id.hangar_profile.queue_options.small_teams)
+                .map(|b| if b { 1.0 } else { 0.0 }),
+            "queue.bullet_hell" => self
+                .snap
+                .local_wt_identity
+                .as_ref()
+                .filter(|id| !id.not_logged_in)
+                .and_then(|id| id.hangar_profile.queue_options.bullet_hell)
+                .map(|b| if b { 1.0 } else { 0.0 }),
+            "queue.night_battles" => self
+                .snap
+                .local_wt_identity
+                .as_ref()
+                .filter(|id| !id.not_logged_in)
+                .and_then(|id| id.hangar_profile.queue_options.night_battles)
+                .map(|b| if b { 1.0 } else { 0.0 }),
+            "queue.auto_squad" => self
+                .snap
+                .local_wt_identity
+                .as_ref()
+                .filter(|id| !id.not_logged_in)
+                .and_then(|id| id.hangar_profile.queue_options.auto_squad)
+                .map(|b| if b { 1.0 } else { 0.0 }),
+            "hangar.country_id" => self
+                .snap
+                .local_wt_identity
+                .as_ref()
+                .filter(|id| !id.not_logged_in)
+                .and_then(|id| id.hangar_profile.country_id)
+                .map(f64::from),
+            "hangar.lineup_count" => self
+                .snap
+                .local_wt_identity
+                .as_ref()
+                .filter(|id| !id.not_logged_in)
+                .map(|id| id.hangar_profile.active_preset_units.len())
+                .filter(|n| *n > 0)
+                .map(|n| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let v = n as f64;
+                    v
+                }),
             _ => None,
         }
     }

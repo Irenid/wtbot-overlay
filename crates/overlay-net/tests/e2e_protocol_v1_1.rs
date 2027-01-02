@@ -320,6 +320,8 @@ async fn end_to_end_protocol_v1_1_poller_sse_sync_and_actions() {
             hangar_game_mode_raw: None,
             recent_battle_mode: None,
             active_wrpl_header: None,
+            game_locale: None,
+            hangar_profile: overlay_core::wt_identity::LocalHangarProfile::default(),
         }),
         ..AppSnapshot::default()
     };

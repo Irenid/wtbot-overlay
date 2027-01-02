@@ -17,7 +17,8 @@ use overlay_core::protocol::{
 };
 use overlay_core::state::{AppSnapshot, ConnectionState, StateStore};
 use overlay_core::wt8111::{
-    HudMsgStream, LocalCaptureZone, LocalVehicleTelemetry, ScoutLocalMapEvidence, is_noise_hudmsg,
+    HudMsgStream, LocalCaptureZone, LocalVehicleTelemetry, ScoutLocalMapEvidence,
+    is_hud_upload_noise,
 };
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
@@ -73,7 +74,7 @@ impl HudMsgBatcher {
         }
         *slot = Some(id);
         let trimmed = line.trim();
-        if trimmed.is_empty() || is_noise_hudmsg(trimmed) {
+        if trimmed.is_empty() || is_hud_upload_noise(trimmed) {
             return;
         }
         let clipped = truncate_chars(trimmed, 512);
@@ -218,6 +219,54 @@ fn truncate_chars(raw: &str, max_chars: usize) -> String {
     raw.chars().take(max_chars).collect()
 }
 
+/// Reconciles local room state against a heartbeat reply's room transition and `scout_state`.
+///
+/// - Entering a brand-new room while `scout_state` is `Needed`/`Processing` clears all prior-room
+///   state (`scout_view`, `battle_state`, `tactical_advice`, `last_commander_ping`).
+/// - Staying in the SAME room with `scout_state == Needed` (every random match, and every SRE
+///   match before the first `Tab` upload) invalidates only a stale `scout_view`, preserving live
+///   `battle_state` (`BattleClock`, zone timers), `tactical_advice`, and commander pings.
+fn apply_heartbeat_room_invalidation(
+    s: &mut AppSnapshot,
+    entered_new_room: bool,
+    live_effective_in_battle: bool,
+    next_scout_state: ScoutState,
+    scout_arrived_during_hb: bool,
+) -> bool {
+    let reset_room_state = entered_new_room
+        && matches!(
+            next_scout_state,
+            ScoutState::Needed | ScoutState::Processing
+        );
+    if reset_room_state
+        && (s.scout_submitted_by.is_some()
+            || s.scout_view.is_some()
+            || s.battle_state.is_some()
+            || s.tactical_advice.is_some()
+            || s.last_commander_ping.is_some())
+    {
+        s.scout_submitted_by = None;
+        s.scout_view = None;
+        s.scout_view_updated_at = None;
+        s.battle_state = None;
+        s.battle_state_updated_at = None;
+        s.tactical_advice = None;
+        s.last_commander_ping = None;
+        return true;
+    }
+
+    let stale_scout_invalidated = live_effective_in_battle
+        && matches!(next_scout_state, ScoutState::Needed)
+        && !scout_arrived_during_hb;
+    if stale_scout_invalidated && (s.scout_view.is_some() || s.scout_submitted_by.is_some()) {
+        s.scout_submitted_by = None;
+        s.scout_view = None;
+        s.scout_view_updated_at = None;
+        return true;
+    }
+    false
+}
+
 /// Builds a schema-safe `HeartbeatSelfStatus` matching `/api/overlay/v1/heartbeat` v1.1 bounds.
 pub fn build_heartbeat_self_status(t: &LocalVehicleTelemetry) -> HeartbeatSelfStatus {
     let damaged_modules = if t.damaged_modules.is_empty() {
@@ -270,7 +319,12 @@ pub fn build_heartbeat_self_status(t: &LocalVehicleTelemetry) -> HeartbeatSelfSt
     HeartbeatSelfStatus {
         alive: t.is_alive(),
         vehicle_type: truncate_chars(t.resolved_vehicle_kind(), 32),
-        vehicle_name: t.display_vehicle_name().map(|n| truncate_chars(&n, 96)),
+        // Send canonical internal unit ID (`ussr_t_80ue1_sm`) so the server can resolve vehicle
+        // dictionary metadata (country, SPAA/air class, reload catalog) across all client locales.
+        vehicle_name: t
+            .raw_unit_id()
+            .map(|id| truncate_chars(id, 96))
+            .or_else(|| t.display_vehicle_name().map(|n| truncate_chars(&n, 96))),
         altitude_m: t
             .altitude_m
             .filter(|v| v.is_finite())
@@ -391,6 +445,8 @@ fn looks_like_russian_hudmsg(line: &str) -> bool {
 fn effective_wt_locale(
     configured: GameLocale,
     detected: Option<GameLocale>,
+    blk_locale: Option<GameLocale>,
+    client_loc_primary: Option<&str>,
     mission_objective: Option<&str>,
 ) -> GameLocale {
     if configured != GameLocale::En {
@@ -399,10 +455,23 @@ fn effective_wt_locale(
     if let Some(loc) = detected {
         return loc;
     }
+    if let Some(loc) = blk_locale {
+        return loc;
+    }
+    if client_loc_primary.is_some_and(looks_like_russian_mission_text) {
+        return GameLocale::Ru;
+    }
     if mission_objective.is_some_and(looks_like_russian_mission_text) {
         return GameLocale::Ru;
     }
     configured
+}
+
+fn snapshot_blk_game_locale(snap: &AppSnapshot) -> Option<GameLocale> {
+    snap.local_wt_identity
+        .as_ref()
+        .filter(|id| !id.not_logged_in)
+        .and_then(|id| id.game_locale)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -769,6 +838,8 @@ fn spawn_heartbeat_task(
         locale: effective_wt_locale(
             cfg.war_thunder.locale,
             detected_wt_locale,
+            snapshot_blk_game_locale(snap),
+            snap.local_api_health.client_loc_primary_label.as_deref(),
             snap.mission_objective.as_deref(),
         ),
         observed_at: now_unix_sec(),
@@ -942,27 +1013,13 @@ fn spawn_heartbeat_task(
                         s.recompute_resolved_mode();
                         changed = true;
                     }
-                    let stale_scout_invalidated = live_effective_in_battle
-                        && matches!(next_scout_state, ScoutState::Needed)
-                        && !scout_arrived_during_hb;
-                    if (entered_new_room
-                        && matches!(
-                            next_scout_state,
-                            ScoutState::Needed | ScoutState::Processing
-                        )
-                        || stale_scout_invalidated)
-                        && (s.scout_view.is_some()
-                            || s.battle_state.is_some()
-                            || s.tactical_advice.is_some()
-                            || s.last_commander_ping.is_some())
-                    {
-                        s.scout_submitted_by = None;
-                        s.scout_view = None;
-                        s.scout_view_updated_at = None;
-                        s.battle_state = None;
-                        s.battle_state_updated_at = None;
-                        s.tactical_advice = None;
-                        s.last_commander_ping = None;
+                    if apply_heartbeat_room_invalidation(
+                        s,
+                        entered_new_room,
+                        live_effective_in_battle,
+                        next_scout_state,
+                        scout_arrived_during_hb,
+                    ) {
                         changed = true;
                     }
                 });
@@ -1155,6 +1212,8 @@ pub async fn run_sync_loop_with_channels(
     let mut heartbeat_tick = tokio::time::interval(Duration::from_millis(200));
     heartbeat_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut hangar_hb_counter: u16 = 0;
+    let mut last_sent_hangar_mode: Option<(Option<GameModeCategory>, Option<GameModeCategory>)> =
+        None;
     let mut saw_previous_battle_end = false;
     let mut last_urgent_hb_at: Option<tokio::time::Instant> = None;
     let mut last_sent_ui_lang = config_store
@@ -1857,6 +1916,8 @@ pub async fn run_sync_loop_with_channels(
                     locale: effective_wt_locale(
                         cfg.war_thunder.locale,
                         detected_wt_locale,
+                        snapshot_blk_game_locale(&snap),
+                        snap.local_api_health.client_loc_primary_label.as_deref(),
                         snap.mission_objective.as_deref(),
                     ),
                     captured_at: job.captured_at_ms.max(1),
@@ -2110,6 +2171,8 @@ pub async fn run_sync_loop_with_channels(
                     locale: effective_wt_locale(
                         cfg.war_thunder.locale,
                         detected_wt_locale,
+                        snapshot_blk_game_locale(&snap),
+                        snap.local_api_health.client_loc_primary_label.as_deref(),
                         snap.mission_objective.as_deref(),
                     ),
                     captured_at: now_unix_ms(),
@@ -2139,6 +2202,22 @@ pub async fn run_sync_loop_with_channels(
                 }
                 let effective_in_battle =
                     snap.in_battle && !snap.is_replay_or_test_drive && !snap.battle_start_pending;
+                let current_hangar_mode = if effective_in_battle {
+                    None
+                } else {
+                    Some((
+                        snap.manual_mode_override,
+                        snap.local_wt_identity
+                            .as_ref()
+                            .filter(|id| !id.not_logged_in)
+                            .and_then(|id| id.hangar_game_mode),
+                    ))
+                };
+                // Preserve initial 1.6 s Hangar startup grace (avoid premature `inBattle: false`
+                // if overlay launches mid-battle), then flush immediately on any subsequent mode switch.
+                let hangar_mode_changed = !effective_in_battle
+                    && last_sent_hangar_mode.is_some()
+                    && current_hangar_mode != last_sent_hangar_mode;
                 if effective_in_battle {
                     hangar_hb_counter = 0;
                     let sig = compute_fast_telemetry_sig(&snap);
@@ -2163,8 +2242,13 @@ pub async fn run_sync_loop_with_channels(
                     last_motion_sig = Some(sig);
                 } else {
                     hangar_hb_counter = hangar_hb_counter.wrapping_add(1);
-                    // 200 ms tick -> initial tick at ~1.6 s (8), then steady 5 s (25 ticks) in Hangar.
-                    if !lang_changed && hangar_hb_counter != 8 && !hangar_hb_counter.is_multiple_of(25) {
+                    // 200 ms tick -> initial tick at ~1.6 s (8), then steady 5 s (25 ticks) in Hangar,
+                    // flushing immediately whenever the user switches mode in Hangar or changes UI language.
+                    if !lang_changed
+                        && !hangar_mode_changed
+                        && hangar_hb_counter != 8
+                        && !hangar_hb_counter.is_multiple_of(25)
+                    {
                         continue;
                     }
                 }
@@ -2176,6 +2260,7 @@ pub async fn run_sync_loop_with_channels(
                 if hb_in_flight.is_some() {
                     continue;
                 }
+                last_sent_hangar_mode = current_hangar_mode;
                 hb_in_flight = spawn_heartbeat_task(
                     &client,
                     &config_store,
@@ -2229,6 +2314,45 @@ mod tests {
         assert_eq!(
             batcher.drain_batch(),
             vec!["First".to_owned(), "Second".to_owned()]
+        );
+
+        // Vehicle-bearing combat awards pass through to server; raw broken keys & vehicle-less spam are dropped.
+        batcher.push(
+            HudMsgStream::Damage,
+            13,
+            "Player1 (T-90M) получил \"Спасатель танков: x1\"",
+        );
+        batcher.push(HudMsgStream::Damage, 14, "Teamwork: x1");
+        batcher.push(
+            HudMsgStream::Damage,
+            15,
+            "td! kd?NET_PLAYER_DISCONNECT_FROM_GAME",
+        );
+        assert_eq!(
+            batcher.drain_batch(),
+            vec!["Player1 (T-90M) получил \"Спасатель танков: x1\"".to_owned()]
+        );
+    }
+
+    #[test]
+    fn effective_wt_locale_uses_machine_blk_and_loc_before_first_hudmsg() {
+        assert_eq!(
+            effective_wt_locale(GameLocale::En, None, Some(GameLocale::Ru), None, None),
+            GameLocale::Ru
+        );
+        assert_eq!(
+            effective_wt_locale(GameLocale::En, None, None, Some("Основные задачи"), None),
+            GameLocale::Ru
+        );
+        assert_eq!(
+            effective_wt_locale(
+                GameLocale::Ru,
+                Some(GameLocale::En),
+                Some(GameLocale::En),
+                None,
+                None
+            ),
+            GameLocale::Ru
         );
     }
 
@@ -2394,6 +2518,85 @@ mod tests {
 
         t.crew_current = Some(0);
         assert!(!build_heartbeat_self_status(&t).alive);
+
+        // Even when `/loc` resolved a localized display name, heartbeat must send canonical
+        // internal unit ID so server reload/country/SPAA catalogs resolve deterministically.
+        let mut loc_t = t;
+        loc_t.crew_current = Some(2);
+        loc_t.vehicle_type = Some("tankModels/ussr_t_80ue1_sm".to_owned());
+        loc_t.localized_vehicle_name = Some("◍Т-80У-Е1".to_owned());
+        assert_eq!(loc_t.display_vehicle_name().as_deref(), Some("◍Т-80У-Е1"));
+        let loc_status = build_heartbeat_self_status(&loc_t);
+        assert_eq!(loc_status.vehicle_name.as_deref(), Some("ussr_t_80ue1_sm"));
+    }
+
+    #[test]
+    fn heartbeat_invalidation_preserves_live_battle_state_and_pings_in_same_room() {
+        use overlay_core::protocol::{
+            OverlayBattleStateView, OverlayCommanderPingView, OverlayScoutView, TacticalAdviceView,
+        };
+
+        let mut snap = AppSnapshot {
+            in_battle: true,
+            battle_state: Some(OverlayBattleStateView {
+                match_key: Some("gen:10:1".to_owned()),
+                battle_elapsed_sec: 120,
+                ..OverlayBattleStateView::default()
+            }),
+            tactical_advice: Some(TacticalAdviceView::default()),
+            last_commander_ping: Some(
+                serde_json::from_str::<OverlayCommanderPingView>(
+                    r#"{"action":"ping","actorDiscordUserId":"u1","actorDisplayName":"Cmd","atMs":1000}"#,
+                )
+                .expect("ping"),
+            ),
+            ..AppSnapshot::default()
+        };
+
+        // Same room with `scout_state == Needed` and no scout_view: must be a no-op!
+        assert!(!apply_heartbeat_room_invalidation(
+            &mut snap,
+            false,
+            true,
+            ScoutState::Needed,
+            false,
+        ));
+        assert!(snap.battle_state.is_some());
+        assert!(snap.tactical_advice.is_some());
+        assert!(snap.last_commander_ping.is_some());
+
+        // Stale scout_view in same room gets cleared without touching battle_state / pings.
+        snap.scout_view = Some(
+            serde_json::from_str::<OverlayScoutView>(
+                r#"{"revision":1,"generatedAt":1000,"players":[]}"#,
+            )
+            .expect("scout"),
+        );
+        snap.scout_submitted_by = Some("OldScout".to_owned());
+        assert!(apply_heartbeat_room_invalidation(
+            &mut snap,
+            false,
+            true,
+            ScoutState::Needed,
+            false,
+        ));
+        assert!(snap.scout_view.is_none());
+        assert!(snap.scout_submitted_by.is_none());
+        assert!(snap.battle_state.is_some());
+        assert!(snap.tactical_advice.is_some());
+        assert!(snap.last_commander_ping.is_some());
+
+        // Entering a new room clears all prior-room live battle state.
+        assert!(apply_heartbeat_room_invalidation(
+            &mut snap,
+            true,
+            true,
+            ScoutState::Needed,
+            false,
+        ));
+        assert!(snap.battle_state.is_none());
+        assert!(snap.tactical_advice.is_none());
+        assert!(snap.last_commander_ping.is_none());
     }
 
     #[tokio::test]

@@ -2375,7 +2375,8 @@ fn render_studio_canvas(
                     egui::StrokeKind::Outside,
                 );
                 if let Some(node) = profile.node(hid) {
-                    paint_canvas_tag(painter, r.left_top(), &node.name, COLOR_ACCENT);
+                    let disp = lang.node_display_name(node);
+                    paint_canvas_tag(painter, r.left_top(), &disp, COLOR_ACCENT);
                 }
             }
 
@@ -2396,12 +2397,18 @@ fn render_studio_canvas(
                     );
                     paint_corner_brackets(painter, r.expand(1.5), accent);
                     if let Some(node) = profile.node(sid) {
+                        let disp = lang.node_display_name(node);
                         let tag = if node.locked {
-                            format!("[LOCK] {}", node.name)
+                            let lock_lbl = if lang == UiLanguage::Ru {
+                                "[ЗАБЛ.]"
+                            } else {
+                                "[LOCK]"
+                            };
+                            format!("{lock_lbl} {disp}")
                         } else if is_grp {
-                            format!("{} {}", st.group_tag_prefix, node.name)
+                            format!("{} {disp}", st.group_tag_prefix)
                         } else {
-                            node.name.clone()
+                            disp.into_owned()
                         };
                         paint_canvas_tag(painter, r.left_top(), &tag, accent);
                     }
@@ -4645,7 +4652,8 @@ fn render_layer_row_recursive(
             } else {
                 COLOR_TEXT
             };
-            let layer_label = format!("{prefix}{}", node.name);
+            let disp_name = lang.node_display_name(node);
+            let layer_label = format!("{prefix}{disp_name}");
             let layer_galley = layout_single_line_elided(
                 p,
                 &layer_label,
@@ -4663,7 +4671,7 @@ fn render_layer_row_recursive(
                 col,
             );
             if layer_elided {
-                resp.clone().on_hover_text(&node.name);
+                resp.clone().on_hover_text(disp_name.as_ref());
             }
         }
         if resp.clicked() {

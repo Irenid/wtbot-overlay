@@ -27,11 +27,11 @@ use overlay_core::wt8111::{
     build_local_map_evidence, build_local_map_evidence_with_hues, compute_specific_excess_power_ms,
     enrich_capture_zones_with_nav, extract_airfields_with_hues, extract_capture_zones,
     extract_capture_zones_with_hues, extract_player_map_pos, extract_player_map_pos_and_heading,
-    extract_squadmate_dots, is_noise_hudmsg, is_squad_chat_mode, parse_fm_log_response,
-    parse_fm_properties_json, parse_gamechat_json, parse_hudmsg_json, parse_map_info_hud_type,
-    parse_map_info_json, parse_map_objects_json, parse_mission_json, parse_replay_status_json,
-    parse_vehicle_telemetry_json, parse_webui_log_json, refine_capture_zones_with_history,
-    summarize_map_objects,
+    extract_squadmate_dots, is_hud_upload_noise, is_noise_hudmsg, is_squad_chat_mode,
+    parse_fm_log_response, parse_fm_properties_json, parse_gamechat_json, parse_hudmsg_json,
+    parse_map_info_hud_type, parse_map_info_json, parse_map_objects_json, parse_mission_json,
+    parse_replay_status_json, parse_vehicle_telemetry_json, parse_webui_log_json,
+    refine_capture_zones_with_history, summarize_map_objects,
 };
 use reqwest::{Client, Url};
 use tokio::sync::mpsc;
@@ -44,6 +44,59 @@ const PREWARM_POLL_MAX_MS: u64 = 400;
 /// Consecutive in-battle map polls with empty `/map_obj.json` and invalid `/indicators`
 /// before surfacing the `WebUIHud` reload-race diagnostic hint.
 const DEGRADED_HUD_POLL_THRESHOLD: u8 = 8;
+/// Continuous `127.0.0.1:8111` unreachable duration before resetting monotonic `/hudmsg` &
+/// `/gamechat` cursors (prevents 1–3 s map-loading stalls from re-ingesting prior-battle lines).
+const WT_CURSOR_RESET_DISCONNECT_SECS: u64 = 15;
+/// Safety margin (seconds) above local battle elapsed time when discarding retained prior-battle
+/// `/hudmsg` entries right after `BattleStarted` / `BattleSwitched`.
+const PRIOR_BATTLE_HUDMSG_TIME_SLACK_SEC: u32 = 30;
+
+/// Decodes a War Thunder `/loc/<key>?fmt=text` response body.
+///
+/// War Thunder's local web server returns JSON-encoded string literals (e.g. `"◍Т-80У-Е1"` or
+/// `"72В6 \"Панцирь-С1\""`, and echoes missing keys as `"ussr_t_80ue1_sm_short"`) even when
+/// `?fmt=text` is passed. Parsing JSON strings unquotes/unescapes properly and prevents missing
+/// keys from masquerading as localized names.
+fn decode_wt_loc_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("<!") || trimmed.starts_with('<') {
+        return None;
+    }
+    let decoded = if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        serde_json::from_str::<String>(trimmed)
+            .unwrap_or_else(|_| trimmed[1..trimmed.len() - 1].to_owned())
+    } else {
+        trimmed.to_owned()
+    };
+    let clean = decoded.trim();
+    if clean.is_empty() || clean.starts_with("<!") || clean.starts_with('<') {
+        None
+    } else {
+        Some(clean.to_owned())
+    }
+}
+
+/// Drops retained prior-battle `/hudmsg` entries whose battle clock (`time_sec`) is far ahead of
+/// the freshly started match's elapsed seconds.
+fn filter_prior_battle_hud_messages(
+    messages: Vec<LocalHudMessage>,
+    local_elapsed_sec: u32,
+) -> (Vec<LocalHudMessage>, bool) {
+    let max_allowed = local_elapsed_sec.saturating_add(PRIOR_BATTLE_HUDMSG_TIME_SLACK_SEC);
+    let mut saw_fresh = false;
+    let filtered = messages
+        .into_iter()
+        .filter(|m| match m.time_sec {
+            Some(t) if t > max_allowed => false,
+            Some(_) => {
+                saw_fresh = true;
+                true
+            }
+            None => true,
+        })
+        .collect();
+    (filtered, saw_fresh)
+}
 /// Maximum `/map.img` payload size cached for `windowed` `TacticalMiniMap` (8 MiB).
 const MAX_MAP_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RECENT_HUD_LINES: usize = 6;
@@ -412,8 +465,12 @@ pub async fn fetch_local_loc_key_with_fmt(
     {
         Ok(resp) if resp.status().is_success() => {
             let text = resp.text().await.unwrap_or_default();
-            let trimmed = text.trim();
-            let value = (!trimmed.is_empty() && trimmed != clean_key).then(|| trimmed.to_owned());
+            let value = if fmt_js {
+                let trimmed = text.trim();
+                (!trimmed.is_empty() && trimmed != clean_key).then(|| trimmed.to_owned())
+            } else {
+                decode_wt_loc_value(&text).filter(|v| !v.eq_ignore_ascii_case(&clean_key))
+            };
             LocalLocLookupResult {
                 key: clean_key,
                 value,
@@ -446,17 +503,13 @@ async fn fetch_localized_vehicle_name(
     let clean = validate_loc_key(unit_id).ok()?;
     for suffix in ["_short", "_shop", "_0"] {
         let key = format!("{clean}{suffix}");
-        if let Some(raw) = fetch_text(client, &format!("{base}/loc/{key}?fmt=text")).await {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty()
-                && trimmed.len() <= 80
-                && !trimmed.eq_ignore_ascii_case(&key)
-                && !trimmed.eq_ignore_ascii_case(&clean)
-                && !trimmed.starts_with("<!")
-                && !trimmed.starts_with('<')
-            {
-                return Some(trimmed.to_owned());
-            }
+        if let Some(raw) = fetch_text(client, &format!("{base}/loc/{key}?fmt=text")).await
+            && let Some(decoded) = decode_wt_loc_value(&raw)
+            && decoded.chars().count() <= 80
+            && !decoded.eq_ignore_ascii_case(&key)
+            && !decoded.eq_ignore_ascii_case(&clean)
+        {
+            return Some(decoded);
         }
     }
     None
@@ -1138,6 +1191,10 @@ pub async fn run_wt8111_poller(
     let mut last_evt: Option<u64> = None;
     let mut last_dmg: Option<u64> = None;
     let mut last_chat_id: Option<u64> = None;
+    let mut wt_disconnected_since: Option<Instant> = None;
+    let mut cursors_reset_for_disconnect = false;
+    let mut saw_prior_battle_or_hangar = false;
+    let mut battle_start_time_guard = false;
     let mut sent_map_gen: Option<u64> = None;
     let mut sent_map_richness: (usize, usize) = (0, 0);
     let mut fetched_map_img_gen: Option<u64> = None;
@@ -1173,8 +1230,11 @@ pub async fn run_wt8111_poller(
     let mut last_weblog_id: Option<u64> = None;
     let mut cached_fm_properties: Option<LocalFmProperties> = None;
     let mut fm_probed_unit: Option<String> = None;
-    let mut loc_vehicle_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut loc_vehicle_cache: HashMap<String, String> = HashMap::new();
+    let mut loc_vehicle_retry_after: HashMap<String, Instant> = HashMap::new();
     let mut loc_primary_probed = false;
+    let mut last_loc_primary_attempt: Option<Instant> = None;
+    let mut webui_prewarmed = false;
     let mut api_health = LocalApiHealth::default();
     let mut invalid_telemetry_streak: u8 = 0;
     let mut partial_telemetry_streak: u8 = 0;
@@ -1186,6 +1246,7 @@ pub async fn run_wt8111_poller(
     let mut respawn_tracker = RespawnTracker::default();
     let mut pre_battle_mode_hint: Option<GameModeCategory> = None;
     let mut battle_started_at_ms: u64 = 0;
+    let mut battle_started_instant: Option<Instant> = None;
 
     loop {
         if *shutdown.borrow() {
@@ -1277,26 +1338,43 @@ pub async fn run_wt8111_poller(
 
             if let Some(raw) = map_info_raw {
                 wt_connected = true;
+                wt_disconnected_since = None;
+                cursors_reset_for_disconnect = false;
                 api_health.map_info_ok = true;
                 if let Some(ht) = parse_map_info_hud_type(&raw) {
                     api_health.hud_type = Some(ht);
                 }
-                // Resolve client primary-objective localization label once per War Thunder session.
-                if !loc_primary_probed {
-                    loc_primary_probed = true;
+                // Resolve client primary-objective localization label per War Thunder session,
+                // retrying after 5 s if an initial startup probe timed out.
+                if !loc_primary_probed
+                    && last_loc_primary_attempt
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                {
+                    last_loc_primary_attempt = Some(Instant::now());
                     if let Some(loc_raw) = fetch_text(
                         &http,
                         &format!("{active_base}/loc/map/primary_objectives?fmt=text"),
                     )
                     .await
+                        && let Some(decoded) = decode_wt_loc_value(&loc_raw)
+                        && !decoded.eq_ignore_ascii_case("map/primary_objectives")
                     {
-                        let trimmed = loc_raw.trim();
-                        if !trimmed.is_empty() && !trimmed.starts_with('<') {
-                            api_health.loc_ok = true;
-                            api_health.client_loc_primary_label =
-                                Some(trimmed.chars().take(64).collect());
-                        }
+                        loc_primary_probed = true;
+                        api_health.loc_ok = true;
+                        api_health.client_loc_primary_label =
+                            Some(decoded.chars().take(64).collect());
                     }
+                }
+                // One-shot Hangar pre-warm of `/map_obj.json` & `/indicators` on initial connect
+                // to avoid the `webUi.vromfs.bin` hotfix reload initialization race.
+                if !webui_prewarmed && !detector.in_battle() {
+                    webui_prewarmed = true;
+                    let prewarm_map_url = format!("{active_base}/map_obj.json");
+                    let prewarm_ind_url = format!("{active_base}/indicators");
+                    let _ = tokio::join!(
+                        fetch_text(&http, &prewarm_map_url),
+                        fetch_text(&http, &prewarm_ind_url),
+                    );
                 }
                 let map_info = parse_map_info_json(&raw);
                 let transition = detector.observe(
@@ -1362,6 +1440,9 @@ pub async fn run_wt8111_poller(
                         respawn_tracker.reset();
                         let started_at_ms = now_unix_ms();
                         battle_started_at_ms = started_at_ms;
+                        battle_started_instant = Some(Instant::now());
+                        battle_start_time_guard = saw_prior_battle_or_hangar;
+                        saw_prior_battle_or_hangar = true;
                         let snap_before = store.load();
                         pre_battle_mode_hint = match snap_before.effective_mode() {
                             GameModeCategory::Unknown
@@ -1444,6 +1525,9 @@ pub async fn run_wt8111_poller(
                         pre_battle_mode_hint = None;
                         let started_at_ms = now_unix_ms();
                         battle_started_at_ms = started_at_ms;
+                        battle_started_instant = Some(Instant::now());
+                        battle_start_time_guard = true;
+                        saw_prior_battle_or_hangar = true;
                         pending_transition_ev = Some(Wt8111Event::BattleSwitched {
                             map_generation: current,
                             started_at_ms,
@@ -1497,11 +1581,17 @@ pub async fn run_wt8111_poller(
                         respawn_tracker.reset();
                         pre_battle_mode_hint = None;
                         battle_started_at_ms = 0;
+                        battle_started_instant = None;
+                        battle_start_time_guard = false;
+                        saw_prior_battle_or_hangar = true;
                         cached_replay_active = false;
                         kinematics.reset_battle();
                         pending_transition_ev = Some(Wt8111Event::BattleEnded);
                     }
                     MatchTransition::None => {
+                        if !detector.in_battle() {
+                            saw_prior_battle_or_hangar = true;
+                        }
                         if detector.in_battle() && slow_tick.is_multiple_of(40) {
                             cached_replay_status = fetch_replay_status(&http, &active_base).await;
                             api_health.replay_status_ok = cached_replay_status.is_some();
@@ -1631,15 +1721,24 @@ pub async fn run_wt8111_poller(
                 degraded_hud_streak = 0;
                 last_map_obj_empty = false;
                 loc_primary_probed = false;
+                last_loc_primary_attempt = None;
+                webui_prewarmed = false;
                 loc_vehicle_cache.clear();
+                loc_vehicle_retry_after.clear();
                 cached_replay_status = None;
                 cached_fm_properties = None;
                 fm_probed_unit = None;
                 api_health = LocalApiHealth::default();
-                // When War Thunder disconnects (even while in Hangar), reset monotonic
-                // `/hudmsg` & `/gamechat` cursors so a restarted game client's 0-based IDs
-                // are never filtered out by the previous process's high-water cursors.
-                if prev_wt_connected && !detector.in_battle() {
+                // Only reset monotonic `/hudmsg` & `/gamechat` cursors after a sustained
+                // `8111` outage (>= 15 s, indicating War Thunder actually exited/restarted).
+                // Brief 1–3 s map-loading stalls must keep high-water cursors intact so
+                // retained prior-battle `/hudmsg` lines are never re-ingested into the next match
+                // (actual restarts with 0-based IDs are also handled by `parse_hudmsg_json` wrap detection).
+                let disconnect_started = wt_disconnected_since.get_or_insert_with(Instant::now);
+                let sustained_disconnect = disconnect_started.elapsed()
+                    >= Duration::from_secs(WT_CURSOR_RESET_DISCONNECT_SECS);
+                if sustained_disconnect && !cursors_reset_for_disconnect && !detector.in_battle() {
+                    cursors_reset_for_disconnect = true;
                     last_evt = None;
                     last_dmg = None;
                     last_chat_id = None;
@@ -1649,9 +1748,14 @@ pub async fn run_wt8111_poller(
                     cached_weblog = LocalWebLogState::default();
                 }
                 if let MatchTransition::BattleEnded { .. } = detector.observe(false, None) {
-                    last_evt = None;
-                    last_dmg = None;
-                    last_chat_id = None;
+                    battle_start_time_guard = false;
+                    saw_prior_battle_or_hangar = true;
+                    if sustained_disconnect {
+                        cursors_reset_for_disconnect = true;
+                        last_evt = None;
+                        last_dmg = None;
+                        last_chat_id = None;
+                    }
                     last_dm_log_id = None;
                     last_weblog_id = None;
                     sent_map_gen = None;
@@ -1690,6 +1794,7 @@ pub async fn run_wt8111_poller(
                     respawn_tracker.reset();
                     pre_battle_mode_hint = None;
                     battle_started_at_ms = 0;
+                    battle_started_instant = None;
                     cached_replay_active = false;
                     kinematics.reset_battle();
                     pending_transition_ev = Some(Wt8111Event::BattleEnded);
@@ -1766,7 +1871,18 @@ pub async fn run_wt8111_poller(
 
             if let Some(raw) = hud_raw {
                 api_health.hudmsg_ok = true;
-                let all_messages = parse_hudmsg_json(&raw, &mut last_evt, &mut last_dmg);
+                let mut all_messages = parse_hudmsg_json(&raw, &mut last_evt, &mut last_dmg);
+                if battle_start_time_guard {
+                    let local_elapsed_sec =
+                        u32::try_from(now_unix_ms().saturating_sub(battle_started_at_ms) / 1_000)
+                            .unwrap_or(u32::MAX);
+                    let (filtered, saw_fresh) =
+                        filter_prior_battle_hud_messages(all_messages, local_elapsed_sec);
+                    all_messages = filtered;
+                    if saw_fresh || local_elapsed_sec >= 120 {
+                        battle_start_time_guard = false;
+                    }
+                }
                 // Keep structured local streams (including awards in `damage[]`, excluding broken
                 // `NET_PLAYER_DISCONNECT` raw keys) while forwarding only combat lines to server.
                 for m in &all_messages {
@@ -1792,13 +1908,15 @@ pub async fn run_wt8111_poller(
                 }
                 let messages: Vec<LocalHudMessage> = all_messages
                     .into_iter()
-                    .filter(|m| !is_noise_hudmsg(&m.msg))
+                    .filter(|m| !is_hud_upload_noise(&m.msg))
                     .collect();
                 if !messages.is_empty() {
                     for msg in &messages {
-                        recent_hud_lines.push(msg.msg.clone());
-                        if recent_hud_lines.len() > MAX_RECENT_HUD_LINES {
-                            recent_hud_lines.remove(0);
+                        if !is_noise_hudmsg(&msg.msg) {
+                            recent_hud_lines.push(msg.msg.clone());
+                            if recent_hud_lines.len() > MAX_RECENT_HUD_LINES {
+                                recent_hud_lines.remove(0);
+                            }
                         }
                     }
                     if let Some(map_generation) = detector.active_generation() {
@@ -1815,32 +1933,35 @@ pub async fn run_wt8111_poller(
                 ind_raw.as_deref(),
                 cached_map_pos,
             );
-            api_health.state_ok = state_raw
-                .as_deref()
-                .and_then(|r| serde_json::from_str::<serde_json::Value>(r.trim()).ok())
-                .and_then(|v| v.as_object()?.get("valid")?.as_bool())
-                == Some(true);
-            api_health.indicators_ok = ind_raw
-                .as_deref()
-                .and_then(|r| serde_json::from_str::<serde_json::Value>(r.trim()).ok())
-                .and_then(|v| v.as_object()?.get("valid")?.as_bool())
-                == Some(true);
+            api_health.state_ok = parsed_telemetry.state_valid;
+            api_health.indicators_ok = parsed_telemetry.indicators_valid;
 
-            // Resolve official localized vehicle display name ONCE per unique unit ID via `/loc`.
+            // Resolve official localized vehicle display name ONCE per unique unit ID via `/loc`,
+            // retrying transient misses after a 10 s cooldown instead of caching `None` forever.
             if let Some(unit_id) = parsed_telemetry.raw_unit_id().map(str::to_owned) {
                 if let Some(cached) = loc_vehicle_cache.get(&unit_id) {
-                    parsed_telemetry.localized_vehicle_name.clone_from(cached);
-                } else {
+                    parsed_telemetry.localized_vehicle_name = Some(cached.clone());
+                } else if loc_vehicle_retry_after
+                    .get(&unit_id)
+                    .is_none_or(|retry_at| Instant::now() >= *retry_at)
+                {
                     let resolved =
                         fetch_localized_vehicle_name(&http, &active_base, &unit_id).await;
-                    if resolved.is_some() {
+                    if let Some(name) = resolved {
                         api_health.loc_ok = true;
+                        loc_vehicle_retry_after.remove(&unit_id);
+                        if loc_vehicle_cache.len() >= MAX_LOC_VEHICLE_CACHE {
+                            loc_vehicle_cache.clear();
+                        }
+                        loc_vehicle_cache.insert(unit_id, name.clone());
+                        parsed_telemetry.localized_vehicle_name = Some(name);
+                    } else {
+                        if loc_vehicle_retry_after.len() >= MAX_LOC_VEHICLE_CACHE {
+                            loc_vehicle_retry_after.clear();
+                        }
+                        loc_vehicle_retry_after
+                            .insert(unit_id, Instant::now() + Duration::from_secs(10));
                     }
-                    if loc_vehicle_cache.len() >= MAX_LOC_VEHICLE_CACHE {
-                        loc_vehicle_cache.clear();
-                    }
-                    loc_vehicle_cache.insert(unit_id, resolved.clone());
-                    parsed_telemetry.localized_vehicle_name = resolved;
                 }
             }
 
@@ -2081,6 +2202,7 @@ pub async fn run_wt8111_poller(
                     s.wt_active_url.clone_from(&active_url_opt);
                     s.webui_hud_degraded = webui_hud_degraded;
                     s.in_battle = true;
+                    s.battle_started_at = battle_started_instant;
                     s.battle_start_pending = battle_start_pending;
                     s.is_replay_or_test_drive = is_replay_or_test;
                     s.local_battle_signals = live_battle_signals.clone();
@@ -2205,6 +2327,7 @@ pub async fn run_wt8111_poller(
                     s.wt_active_url = active_url_opt;
                     s.webui_hud_degraded = false;
                     s.in_battle = false;
+                    s.battle_started_at = None;
                     s.battle_start_pending = false;
                     s.is_replay_or_test_drive = false;
                     s.local_battle_signals = BattleModeSignals::default();
@@ -3192,6 +3315,42 @@ mod tests {
                 let _ = stream.write_all(resp.as_bytes()).await;
             }
         });
+
+        // JSON-quoted `/loc/<key>?fmt=text` values must be unquoted and unescaped properly,
+        // and echoed missing keys like `"ussr_t_80ue1_sm_short"` must fall back to `_shop`.
+        assert_eq!(
+            decode_wt_loc_value(r#""◍Т-80У-Е1""#).as_deref(),
+            Some("◍Т-80У-Е1")
+        );
+        assert_eq!(
+            decode_wt_loc_value(r#""72В6 \"Панцирь-С1\"""#).as_deref(),
+            Some("72В6 \"Панцирь-С1\"")
+        );
+        assert_eq!(decode_wt_loc_value("  <html>404</html>  "), None);
+
+        // Prior-battle `/hudmsg` lines (time >> local elapsed) must be dropped on fresh battle entry.
+        let prior_and_fresh = vec![
+            LocalHudMessage {
+                stream: HudMsgStream::Damage,
+                id: 816,
+                msg: "Player1 destroyed Enemy1".to_owned(),
+                sender: None,
+                enemy: false,
+                time_sec: Some(215),
+            },
+            LocalHudMessage {
+                stream: HudMsgStream::Damage,
+                id: 962,
+                msg: "Player1 destroyed Enemy2".to_owned(),
+                sender: None,
+                enemy: false,
+                time_sec: Some(12),
+            },
+        ];
+        let (kept, saw_fresh) = filter_prior_battle_hud_messages(prior_and_fresh, 15);
+        assert!(saw_fresh);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, 962);
 
         // Path traversal in /loc/ key must be rejected client-side.
         let bad_loc = fetch_local_loc_key(&base, Some(&base), "../secret").await;

@@ -947,7 +947,11 @@ impl MiniMapState {
                 // Defer Air approach directional badges until after SPAA rings so they always
                 // paint crisply on top and SPAA upper-right ring labels yield space to them.
                 if let Some(air) = &pos_summary.air_approach {
-                    air_approaches.push(format!("{}: {air}", lang.text().common.air));
+                    air_approaches.push(format!(
+                        "{}: {}",
+                        lang.text().common.air,
+                        lang.localize_tactical_direction(air)
+                    ));
                 }
             }
         }
@@ -1004,7 +1008,9 @@ impl MiniMapState {
             ] {
                 let tag = format!("{km_val} {km_u}");
                 let r_px = (range_m / world_span_m) * rect.width();
-                if r_px >= 16.0 && r_px <= rect.width() * 1.35 {
+                // Skip rings wider than 90% of the map canvas (they barely graze a corner on small
+                // ground maps and pin cluttered range labels onto grid numbers / spawn icons).
+                if r_px >= 18.0 && r_px <= rect.width() * 0.90 {
                     paint_dashed_circle(
                         &painter,
                         center,
@@ -1013,31 +1019,42 @@ impl MiniMapState {
                         5.0,
                         4.0,
                     );
-                    let top_y = center.y - r_px;
-                    let (lbl_x, mut lbl_y) = if top_y >= rect.min.y + 22.0 {
-                        (
-                            center.x.clamp(rect.min.x + 28.0, rect.max.x - 28.0),
-                            top_y.clamp(rect.min.y + 22.0, rect.max.y - 14.0),
-                        )
-                    } else {
-                        // Top pole is above the column-header band; place label on upper-right arc.
-                        let diag = r_px * std::f32::consts::FRAC_1_SQRT_2;
-                        (
-                            (center.x + diag).clamp(rect.min.x + 28.0, rect.max.x - 28.0),
-                            (center.y - diag).clamp(rect.min.y + 26.0, rect.max.y - 18.0),
-                        )
-                    };
-                    if lbl_x > rect.max.x - 112.0 {
-                        lbl_y = lbl_y.max(air_clearance_y).min(rect.max.y - 14.0);
+                    // Pick the first candidate point actually ON the circle that sits cleanly
+                    // inside the inner map area (clear of top/left grid labels, bottom-right
+                    // scale bar, and top-right air-approach badges).
+                    let safe_min_x = rect.min.x + 26.0;
+                    let safe_max_x = rect.max.x - 28.0;
+                    let safe_min_y = rect.min.y + 26.0;
+                    let safe_max_y = rect.max.y - 22.0;
+                    let d = std::f32::consts::FRAC_1_SQRT_2;
+                    let candidates = [
+                        (0.0_f32, -1.0_f32),
+                        (0.0, 1.0),
+                        (1.0, 0.0),
+                        (-1.0, 0.0),
+                        (d, d),
+                        (-d, d),
+                        (-d, -d),
+                        (d, -d),
+                    ];
+                    if let Some((lx, ly)) = candidates.into_iter().find_map(|(ux, uy)| {
+                        let px = center.x + ux * r_px;
+                        let py = center.y + uy * r_px;
+                        let in_box = (safe_min_x..=safe_max_x).contains(&px)
+                            && (safe_min_y..=safe_max_y).contains(&py);
+                        let clears_air_badge = px <= rect.max.x - 112.0 || py >= air_clearance_y;
+                        let clears_scale_bar = px <= rect.max.x - 64.0 || py <= rect.max.y - 26.0;
+                        (in_box && clears_air_badge && clears_scale_bar).then_some((px, py))
+                    }) {
+                        paint_shadow_text(
+                            &painter,
+                            Pos2::new(lx, ly),
+                            Align2::CENTER_CENTER,
+                            &tag,
+                            font_micro(9.5),
+                            col,
+                        );
                     }
-                    paint_shadow_text(
-                        &painter,
-                        Pos2::new(lbl_x, lbl_y),
-                        Align2::CENTER_BOTTOM,
-                        &tag,
-                        font_micro(9.5),
-                        col,
-                    );
                 }
             }
         }
@@ -1297,6 +1314,19 @@ impl MiniMapState {
         };
         let sre_mode = snap.is_squadron_battle();
         let ally_total = snap.allies.len().max(1);
+        let mut trail_label_avoid_pts: Vec<Pos2> = snap
+            .capture_zones
+            .iter()
+            .map(|z| {
+                #[allow(clippy::cast_possible_truncation)]
+                let (vx, vy) = map_img_to_view(z.x as f32, z.y as f32);
+                to_screen(vx, vy)
+            })
+            .collect();
+        if let Some(me) = snap.telemetry.map_pos {
+            let (vx, vy) = map_img_to_view(me.x, me.y);
+            trail_label_avoid_pts.push(to_screen(vx, vy));
+        }
         if perms.contains(Capability::ViewAllies) {
             if layers.show_ally_trails {
                 #[allow(clippy::cast_possible_truncation)]
@@ -1352,24 +1382,36 @@ impl MiniMapState {
                                 r,
                                 Stroke::new(1.4_f32, with_alpha(col, 0.88 * alpha_mul)),
                             );
-                            paint_hud_text(
-                                &painter,
-                                Pos2::new(c.x, c.y + r + 5.5),
-                                Align2::CENTER_CENTER,
-                                format_duration_mmss(stop.duration_sec),
-                                font_micro(9.0),
-                                with_alpha(COLOR_TEXT_BRIGHT, alpha_mul),
+                            let lbl_pos = Pos2::new(
+                                c.x.clamp(rect.min.x + 18.0, rect.max.x - 18.0),
+                                (c.y + r + 5.5).clamp(rect.min.y + 18.0, rect.max.y - 12.0),
                             );
+                            let collides = trail_label_avoid_pts
+                                .iter()
+                                .any(|p| p.distance(lbl_pos) < 14.0 || p.distance(c) < 12.0);
+                            if !collides {
+                                paint_hud_text(
+                                    &painter,
+                                    lbl_pos,
+                                    Align2::CENTER_CENTER,
+                                    format_duration_mmss(stop.duration_sec),
+                                    font_micro(9.0),
+                                    with_alpha(COLOR_TEXT_BRIGHT, alpha_mul),
+                                );
+                            }
                         }
                     }
 
-                    // Battle-minute badges along route
+                    // Battle-minute badges along route (yield space to capture zones & player arrow)
                     for mark in trail.minute_marks(battle_elapsed) {
                         let (vx, vy) = map_img_to_view(mark.x, mark.y);
                         if !(0.02..=0.98).contains(&vx) || !(0.02..=0.98).contains(&vy) {
                             continue;
                         }
                         let c = to_screen(vx, vy);
+                        if trail_label_avoid_pts.iter().any(|p| p.distance(c) < 13.0) {
+                            continue;
+                        }
                         painter.circle_filled(c, 6.5, scale_alpha(rgba_const(16, 19, 13, 210)));
                         painter.circle_stroke(c, 6.5, Stroke::new(1.4_f32, col));
                         painter.text(
@@ -1772,9 +1814,14 @@ fn paint_grid_and_scale(
         }
         let (cols, rows) = p.grid_labels();
         for (nx, lbl) in cols {
+            let x = rect.min.x + nx * rect.width();
+            // Skip narrow edge-sliver labels that clip against the canvas border or collide with row `a`.
+            if x < rect.min.x + 14.0 || x > rect.max.x - 10.0 {
+                continue;
+            }
             paint_hud_text(
                 painter,
-                Pos2::new(rect.min.x + nx * rect.width(), rect.min.y + 8.0),
+                Pos2::new(x, rect.min.y + 8.0),
                 Align2::CENTER_CENTER,
                 lbl,
                 font_body(9.5),
@@ -1782,9 +1829,13 @@ fn paint_grid_and_scale(
             );
         }
         for (ny, lbl) in rows {
+            let y = rect.min.y + ny * rect.height();
+            if y < rect.min.y + 15.0 || y > rect.max.y - 10.0 {
+                continue;
+            }
             paint_hud_text(
                 painter,
-                Pos2::new(rect.min.x + 8.0, rect.min.y + ny * rect.height()),
+                Pos2::new(rect.min.x + 8.0, y),
                 Align2::CENTER_CENTER,
                 lbl,
                 font_body(9.5),

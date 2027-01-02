@@ -640,7 +640,9 @@ fn widget_has_live_data(
             (t.valid && own_grid_sector(snap).is_some())
                 || (*show_heading && eval_ctx.get_var("hdg").is_some())
         }
-        WidgetKind::BattleClock { .. } => snap.battle_state.is_some(),
+        WidgetKind::BattleClock { .. } => {
+            snap.battle_state.is_some() || (snap.in_battle && snap.battle_started_at.is_some())
+        }
         WidgetKind::OpposingTicketBar { .. } => {
             snap.battle_state
                 .as_ref()
@@ -1008,7 +1010,11 @@ fn render_group_children(
     let child_indices = profile.child_indices(&group_node.id);
     if child_indices.is_empty() {
         if opts.studio_mode {
-            let empty_lbl = format!("{} {}", group_node.name, lang.text().common.empty_suffix);
+            let empty_lbl = format!(
+                "{} {}",
+                lang.node_display_name(group_node),
+                lang.text().common.empty_suffix
+            );
             let font = font_for_choice(FontChoice::Micro, 10.5);
             let text_w = ui
                 .painter()
@@ -3313,6 +3319,14 @@ fn render_atomic_widget(
                 .battle_state
                 .as_ref()
                 .map(|b| b.battle_elapsed_sec.saturating_add(delta))
+                .or_else(|| {
+                    snap.in_battle
+                        .then(|| {
+                            snap.battle_started_at
+                                .map(|t| u32::try_from(t.elapsed().as_secs()).unwrap_or(u32::MAX))
+                        })
+                        .flatten()
+                })
                 .or_else(|| opts.studio_mode.then_some(258));
             let Some(s) = sec else { return };
             let txt = if *show_prefix {
@@ -3826,7 +3840,12 @@ fn render_atomic_widget(
                         }
                         styled_label(
                             ui,
-                            &format!("NORTH  D5 · E4 · C3  |  {}: NW", cmn.air),
+                            &format!(
+                                "{}  D5 · E4 · C3  |  {}: {}",
+                                lang.localize_tactical_direction("NORTH"),
+                                cmn.air,
+                                lang.localize_tactical_direction("NW"),
+                            ),
                             lbl_font,
                             lbl_col,
                             style,
@@ -3835,10 +3854,11 @@ fn render_atomic_widget(
                 } else {
                     for pos in pos_list {
                         let sectors = pos.sectors.join(" · ");
+                        let side_loc = lang.localize_tactical_direction(&pos.side);
                         let air = if *show_air_approach {
-                            pos.air_approach
-                                .as_deref()
-                                .map_or_else(String::new, |a| format!("  |  {}: {a}", cmn.air))
+                            pos.air_approach.as_deref().map_or_else(String::new, |a| {
+                                format!("  |  {}: {}", cmn.air, lang.localize_tactical_direction(a))
+                            })
                         } else {
                             String::new()
                         };
@@ -3849,7 +3869,7 @@ fn render_atomic_widget(
                             }
                             styled_label(
                                 ui,
-                                &format!("{}  {sectors}{air}", pos.side),
+                                &format!("{side_loc}  {sectors}{air}"),
                                 lbl_font.clone(),
                                 lbl_col,
                                 style,
@@ -5343,9 +5363,11 @@ fn render_atomic_widget(
                     styled_wrapped_label(ui, &line, lbl_font.clone(), lbl_col, wrap_cap, style);
                 }
                 if *show_airfield_rtb && let Some(af) = &sum.nearest_friendly_airfield {
+                    let rwy_lbl = if is_ru { "ВПП" } else { "RWY" };
+                    let eta_lbl = if is_ru { "Подлёт" } else { "ETA" };
                     let rwy = af
                         .runway_heading_deg
-                        .map_or_else(String::new, |h| format!(" · RWY {h:03}°"));
+                        .map_or_else(String::new, |h| format!(" · {rwy_lbl} {h:03}°"));
                     let eta = snap
                         .telemetry
                         .tas_kmh
@@ -5354,7 +5376,7 @@ fn render_atomic_widget(
                         .map_or_else(String::new, |kmh| {
                             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                             let sec = ((af.distance_m / (kmh / 3.6)).round() as u32).min(3599);
-                            format!(" · ETA {}", format_duration_mmss(sec))
+                            format!(" · {eta_lbl} {}", format_duration_mmss(sec))
                         });
                     let line = format!(
                         "{} {:.1} {} · {}{rwy}{eta}",
